@@ -1,0 +1,17 @@
+name = "kukuri_flow"
+version = "0.1.0"
+internal_modules = [
+  "kukuri_flow/internal",
+  "kukuri_flow/internal/*",
+]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+mikoshi_kernel = { path = "../../kernel" }
+mikoshi_contracts = { path = "../../contracts" }
+kukuri_client = { path = "../client" }
+kukuri_session = { path = "../session" }
+kukuri_grant = { path = "../grant" }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

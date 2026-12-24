@@ -1,0 +1,13 @@
+name = "kukuri_keyring"
+version = "0.1.0"
+internal_modules = [
+  "kukuri_keyring/internal",
+  "kukuri_keyring/internal/*",
+]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+mikoshi_kernel = { path = "../../kernel" }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
