@@ -4,7 +4,7 @@ import gleeunit
 import kukuri
 import kukuri_client
 import kukuri_flow
-import kukuri_grant
+import kukuri_grant/claims
 import kukuri_keyring
 import kukuri_session
 import mikoshi_contracts
@@ -16,7 +16,7 @@ pub fn main() -> Nil {
 
 pub fn skeleton_dependency_wiring_test() {
   assert kukuri.package_name() == "kukuri"
-  assert kukuri_grant.package_name() == "kukuri_grant"
+  assert claims.is_reserved_claim("iss")
   assert kukuri_flow.package_name() == "kukuri_flow"
 
   let assert Ok(key_id) = mikoshi_kernel.new_key_id("kid-1")

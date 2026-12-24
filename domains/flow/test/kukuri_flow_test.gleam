@@ -3,7 +3,7 @@ import gleam/option.{None}
 import gleeunit
 import kukuri_client
 import kukuri_flow
-import kukuri_grant
+import kukuri_grant/claims
 import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel
@@ -14,7 +14,7 @@ pub fn main() -> Nil {
 
 pub fn skeleton_dependency_wiring_test() {
   assert kukuri_flow.package_name() == "kukuri_flow"
-  assert kukuri_grant.package_name() == "kukuri_grant"
+  assert claims.is_reserved_claim("sub")
 
   let assert Ok(client_id) = mikoshi_kernel.new_client_id("client-1")
   let assert Ok(redirect_uri) =
