@@ -5,6 +5,6 @@
 ## Development
 
 ```sh
-gleam run   # Run the project
-gleam test  # Run the tests
+mise run check  # Check all packages
+mise run test   # Test all packages
 ```

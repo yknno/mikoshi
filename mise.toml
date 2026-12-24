@@ -2,3 +2,152 @@
 erlang = "29.2"
 gleam = "1.19.2"
 rebar = "3.28.1"
+
+[task_templates."pkg:check"]
+run = [
+  "gleam deps download",
+  "gleam build --warnings-as-errors",
+  "gleam test",
+  "gleam format --check src test",
+]
+
+[task_templates."pkg:test"]
+run = "gleam test"
+
+[task_templates."pkg:fmt"]
+run = "gleam format src test"
+
+[tasks."check:kernel"]
+extends = "pkg:check"
+dir = "kernel"
+
+[tasks."check:contracts"]
+extends = "pkg:check"
+dir = "contracts"
+
+[tasks."check:keyring"]
+extends = "pkg:check"
+dir = "domains/keyring"
+
+[tasks."check:client"]
+extends = "pkg:check"
+dir = "domains/client"
+
+[tasks."check:session"]
+extends = "pkg:check"
+dir = "domains/session"
+
+[tasks."check:grant"]
+extends = "pkg:check"
+dir = "domains/grant"
+
+[tasks."check:flow"]
+extends = "pkg:check"
+dir = "domains/flow"
+
+[tasks."check:kukuri"]
+extends = "pkg:check"
+dir = "apps/kukuri"
+
+[tasks."test:kernel"]
+extends = "pkg:test"
+dir = "kernel"
+
+[tasks."test:contracts"]
+extends = "pkg:test"
+dir = "contracts"
+
+[tasks."test:keyring"]
+extends = "pkg:test"
+dir = "domains/keyring"
+
+[tasks."test:client"]
+extends = "pkg:test"
+dir = "domains/client"
+
+[tasks."test:session"]
+extends = "pkg:test"
+dir = "domains/session"
+
+[tasks."test:grant"]
+extends = "pkg:test"
+dir = "domains/grant"
+
+[tasks."test:flow"]
+extends = "pkg:test"
+dir = "domains/flow"
+
+[tasks."test:kukuri"]
+extends = "pkg:test"
+dir = "apps/kukuri"
+
+[tasks."fmt:kernel"]
+extends = "pkg:fmt"
+dir = "kernel"
+
+[tasks."fmt:contracts"]
+extends = "pkg:fmt"
+dir = "contracts"
+
+[tasks."fmt:keyring"]
+extends = "pkg:fmt"
+dir = "domains/keyring"
+
+[tasks."fmt:client"]
+extends = "pkg:fmt"
+dir = "domains/client"
+
+[tasks."fmt:session"]
+extends = "pkg:fmt"
+dir = "domains/session"
+
+[tasks."fmt:grant"]
+extends = "pkg:fmt"
+dir = "domains/grant"
+
+[tasks."fmt:flow"]
+extends = "pkg:fmt"
+dir = "domains/flow"
+
+[tasks."fmt:kukuri"]
+extends = "pkg:fmt"
+dir = "apps/kukuri"
+
+[tasks.check]
+description = "Download deps, build (--warnings-as-errors), test, and format-check all packages sequentially"
+run = [
+  { task = "check:kernel" },
+  { task = "check:contracts" },
+  { task = "check:keyring" },
+  { task = "check:client" },
+  { task = "check:session" },
+  { task = "check:grant" },
+  { task = "check:flow" },
+  { task = "check:kukuri" },
+]
+
+[tasks.test]
+description = "Run gleam test across all packages sequentially"
+run = [
+  { task = "test:kernel" },
+  { task = "test:contracts" },
+  { task = "test:keyring" },
+  { task = "test:client" },
+  { task = "test:session" },
+  { task = "test:grant" },
+  { task = "test:flow" },
+  { task = "test:kukuri" },
+]
+
+[tasks.fmt]
+description = "Format src and test across all packages sequentially"
+run = [
+  { task = "fmt:kernel" },
+  { task = "fmt:contracts" },
+  { task = "fmt:keyring" },
+  { task = "fmt:client" },
+  { task = "fmt:session" },
+  { task = "fmt:grant" },
+  { task = "fmt:flow" },
+  { task = "fmt:kukuri" },
+]
