@@ -1,3 +1,399 @@
-pub fn package_name() -> String {
-  "kukuri_keyring"
+import gleam/list
+import gleam/order
+import gleam/result
+import gleam/string
+import mikoshi_kernel.{type KeyId, type Timestamp}
+
+/// Public key material safe to publish via JWKS. Private keys never enter this package.
+pub type PublicKeyJwk {
+  EcP256PublicKey(x: String, y: String)
+}
+
+/// Lifecycle state of a signing key in the keyring.
+pub type KeyStatus {
+  PublishOnly(published_at: Timestamp)
+  ActiveSigning(published_at: Timestamp, activated_at: Timestamp)
+  Retired(
+    published_at: Timestamp,
+    activated_at: Timestamp,
+    retired_at: Timestamp,
+    retain_until: Timestamp,
+  )
+  RevokedCompromised(
+    published_at: Timestamp,
+    revoked_at: Timestamp,
+    reason: String,
+  )
+}
+
+/// Coarse-grained key state label used in error reporting.
+pub type KeyStateKind {
+  PublishOnlyState
+  ActiveSigningState
+  RetiredState
+  RevokedCompromisedState
+}
+
+pub type KeyRecord {
+  KeyRecord(id: KeyId, public_key: PublicKeyJwk, status: KeyStatus)
+}
+
+pub type JwkEntry {
+  JwkEntry(
+    kid: KeyId,
+    kty: String,
+    crv: String,
+    alg: String,
+    x: String,
+    y: String,
+  )
+}
+
+pub type KeyringError {
+  DuplicateKeyId(KeyId)
+  KeyNotFound(KeyId)
+  EmptyKeyMaterial
+  EmptyRevocationReason
+  NoActiveSigningKey
+  LastActiveSigningKeyCannotBeRemoved(KeyId)
+  InvalidRetainUntil(retired_at: Timestamp, retain_until: Timestamp)
+  InvalidKeyTransition(key_id: KeyId, from: KeyStateKind, to: KeyStateKind)
+}
+
+/// Signing keyring guaranteeing at least one `ActiveSigning` key and unique key IDs.
+pub opaque type Keyring {
+  Keyring(keys: List(KeyRecord))
+}
+
+/// Initializes a keyring with a single initial `ActiveSigning` key.
+pub fn new(
+  id: KeyId,
+  public_key: PublicKeyJwk,
+  activated_at: Timestamp,
+) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_public_key(public_key))
+  Ok(
+    Keyring(keys: [
+      KeyRecord(
+        id: id,
+        public_key: public_key,
+        status: ActiveSigning(
+          published_at: activated_at,
+          activated_at: activated_at,
+        ),
+      ),
+    ]),
+  )
+}
+
+/// Hydrates a keyring from persisted records while verifying invariants.
+pub fn from_stored(records: List(KeyRecord)) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_unique_ids(records, []))
+  use _ <- result.try(list.try_each(records, validate_record))
+  let keyring = Keyring(keys: sort_records_by_id(records))
+  case active_signing_keys(keyring) {
+    [] -> Error(NoActiveSigningKey)
+    _ -> Ok(keyring)
+  }
+}
+
+pub fn to_records(keyring: Keyring) -> List(KeyRecord) {
+  keyring.keys
+}
+
+/// Adds a new key in `PublishOnly` state so JWKS caches warm up before signing starts.
+pub fn add_publish_only(
+  keyring: Keyring,
+  id: KeyId,
+  public_key: PublicKeyJwk,
+  published_at: Timestamp,
+) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_public_key(public_key))
+  case find_key(keyring.keys, id) {
+    Ok(_) -> Error(DuplicateKeyId(id))
+    Error(_) -> {
+      let record =
+        KeyRecord(
+          id: id,
+          public_key: public_key,
+          status: PublishOnly(published_at: published_at),
+        )
+      Ok(Keyring(keys: sort_records_by_id([record, ..keyring.keys])))
+    }
+  }
+}
+
+/// Promotes a `PublishOnly` key to `ActiveSigning`.
+pub fn promote(
+  keyring: Keyring,
+  id: KeyId,
+  activated_at: Timestamp,
+) -> Result(Keyring, KeyringError) {
+  use record <- result.try(find_key(keyring.keys, id))
+  case record.status {
+    PublishOnly(published_at:) ->
+      Ok(replace_key(
+        keyring,
+        KeyRecord(
+          ..record,
+          status: ActiveSigning(
+            published_at: published_at,
+            activated_at: activated_at,
+          ),
+        ),
+      ))
+    status ->
+      Error(InvalidKeyTransition(
+        key_id: id,
+        from: state_kind(status),
+        to: ActiveSigningState,
+      ))
+  }
+}
+
+/// Retires an `ActiveSigning` key after verifying another active signing key remains.
+pub fn retire(
+  keyring: Keyring,
+  id: KeyId,
+  retired_at: Timestamp,
+  retain_until: Timestamp,
+) -> Result(Keyring, KeyringError) {
+  use record <- result.try(find_key(keyring.keys, id))
+  case record.status {
+    ActiveSigning(published_at:, activated_at:) -> {
+      use _ <- result.try(
+        case mikoshi_kernel.timestamp_is_at_or_after(retain_until, retired_at) {
+          True -> Ok(Nil)
+          False -> Error(InvalidRetainUntil(retired_at:, retain_until:))
+        },
+      )
+      use _ <- result.try(ensure_not_last_active(keyring, id))
+      Ok(replace_key(
+        keyring,
+        KeyRecord(
+          ..record,
+          status: Retired(
+            published_at: published_at,
+            activated_at: activated_at,
+            retired_at: retired_at,
+            retain_until: retain_until,
+          ),
+        ),
+      ))
+    }
+    status ->
+      Error(InvalidKeyTransition(
+        key_id: id,
+        from: state_kind(status),
+        to: RetiredState,
+      ))
+  }
+}
+
+/// Immediately revokes a compromised key. If it is the last `ActiveSigning` key,
+/// callers must promote a replacement before revoking.
+pub fn revoke_compromised(
+  keyring: Keyring,
+  id: KeyId,
+  revoked_at: Timestamp,
+  reason: String,
+) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_reason(reason))
+  use record <- result.try(find_key(keyring.keys, id))
+  case record.status {
+    RevokedCompromised(..) ->
+      Error(InvalidKeyTransition(
+        key_id: id,
+        from: RevokedCompromisedState,
+        to: RevokedCompromisedState,
+      ))
+    ActiveSigning(published_at:, ..) -> {
+      use _ <- result.try(ensure_not_last_active(keyring, id))
+      Ok(replace_key(
+        keyring,
+        KeyRecord(
+          ..record,
+          status: RevokedCompromised(
+            published_at: published_at,
+            revoked_at: revoked_at,
+            reason: reason,
+          ),
+        ),
+      ))
+    }
+    PublishOnly(published_at:) | Retired(published_at:, ..) ->
+      Ok(replace_key(
+        keyring,
+        KeyRecord(
+          ..record,
+          status: RevokedCompromised(
+            published_at: published_at,
+            revoked_at: revoked_at,
+            reason: reason,
+          ),
+        ),
+      ))
+  }
+}
+
+/// Selects the active signing key with the latest `activated_at`.
+/// Ties break deterministically by descending `KeyId`.
+pub fn signing_key(keyring: Keyring) -> Result(KeyRecord, KeyringError) {
+  case active_signing_keys(keyring) {
+    [] -> Error(NoActiveSigningKey)
+    [first, ..rest] ->
+      Ok(
+        list.fold(rest, first, fn(best, candidate) {
+          case is_preferred_signing_key(candidate, best) {
+            True -> candidate
+            False -> best
+          }
+        }),
+      )
+  }
+}
+
+/// Returns the public JWKS entries visible at `now`, ordered by `KeyId`.
+pub fn public_jwks(keyring: Keyring, now: Timestamp) -> List(JwkEntry) {
+  keyring.keys
+  |> list.filter(fn(record) { is_published_at(record.status, now) })
+  |> list.map(to_jwk_entry)
+}
+
+pub fn get_key(keyring: Keyring, id: KeyId) -> Result(KeyRecord, KeyringError) {
+  find_key(keyring.keys, id)
+}
+
+fn active_signing_keys(keyring: Keyring) -> List(KeyRecord) {
+  list.filter(keyring.keys, fn(record) {
+    case record.status {
+      ActiveSigning(..) -> True
+      PublishOnly(..) | Retired(..) | RevokedCompromised(..) -> False
+    }
+  })
+}
+
+fn ensure_not_last_active(
+  keyring: Keyring,
+  id: KeyId,
+) -> Result(Nil, KeyringError) {
+  let remaining =
+    active_signing_keys(keyring)
+    |> list.filter(fn(record) { record.id != id })
+  case remaining {
+    [] -> Error(LastActiveSigningKeyCannotBeRemoved(id))
+    _ -> Ok(Nil)
+  }
+}
+
+fn is_published_at(status: KeyStatus, now: Timestamp) -> Bool {
+  case status {
+    PublishOnly(..) | ActiveSigning(..) -> True
+    Retired(retain_until:, ..) ->
+      mikoshi_kernel.timestamp_is_before(now, retain_until)
+    RevokedCompromised(..) -> False
+  }
+}
+
+fn is_preferred_signing_key(candidate: KeyRecord, current: KeyRecord) -> Bool {
+  case candidate.status, current.status {
+    ActiveSigning(activated_at: cand_at, ..),
+      ActiveSigning(activated_at: curr_at, ..)
+    ->
+      case mikoshi_kernel.timestamp_compare(cand_at, curr_at) {
+        order.Gt -> True
+        order.Lt -> False
+        order.Eq ->
+          string.compare(
+            mikoshi_kernel.key_id_to_string(candidate.id),
+            mikoshi_kernel.key_id_to_string(current.id),
+          )
+          == order.Gt
+      }
+    _, _ -> False
+  }
+}
+
+fn to_jwk_entry(record: KeyRecord) -> JwkEntry {
+  let EcP256PublicKey(x:, y:) = record.public_key
+  JwkEntry(kid: record.id, kty: "EC", crv: "P-256", alg: "ES256", x: x, y: y)
+}
+
+fn state_kind(status: KeyStatus) -> KeyStateKind {
+  case status {
+    PublishOnly(..) -> PublishOnlyState
+    ActiveSigning(..) -> ActiveSigningState
+    Retired(..) -> RetiredState
+    RevokedCompromised(..) -> RevokedCompromisedState
+  }
+}
+
+fn find_key(
+  records: List(KeyRecord),
+  id: KeyId,
+) -> Result(KeyRecord, KeyringError) {
+  list.find(records, fn(record) { record.id == id })
+  |> result.replace_error(KeyNotFound(id))
+}
+
+fn replace_key(keyring: Keyring, updated: KeyRecord) -> Keyring {
+  let keys =
+    list.map(keyring.keys, fn(record) {
+      case record.id == updated.id {
+        True -> updated
+        False -> record
+      }
+    })
+  Keyring(keys: sort_records_by_id(keys))
+}
+
+fn sort_records_by_id(records: List(KeyRecord)) -> List(KeyRecord) {
+  list.sort(records, fn(a, b) {
+    string.compare(
+      mikoshi_kernel.key_id_to_string(a.id),
+      mikoshi_kernel.key_id_to_string(b.id),
+    )
+  })
+}
+
+fn validate_unique_ids(
+  records: List(KeyRecord),
+  seen: List(KeyId),
+) -> Result(Nil, KeyringError) {
+  case records {
+    [] -> Ok(Nil)
+    [first, ..rest] ->
+      case list.contains(seen, first.id) {
+        True -> Error(DuplicateKeyId(first.id))
+        False -> validate_unique_ids(rest, [first.id, ..seen])
+      }
+  }
+}
+
+fn validate_record(record: KeyRecord) -> Result(Nil, KeyringError) {
+  use _ <- result.try(validate_public_key(record.public_key))
+  case record.status {
+    Retired(retired_at:, retain_until:, ..) ->
+      case mikoshi_kernel.timestamp_is_at_or_after(retain_until, retired_at) {
+        True -> Ok(Nil)
+        False -> Error(InvalidRetainUntil(retired_at:, retain_until:))
+      }
+    RevokedCompromised(reason:, ..) -> validate_reason(reason)
+    PublishOnly(..) | ActiveSigning(..) -> Ok(Nil)
+  }
+}
+
+fn validate_public_key(public_key: PublicKeyJwk) -> Result(Nil, KeyringError) {
+  let EcP256PublicKey(x:, y:) = public_key
+  case x != "" && string.trim(x) == x && y != "" && string.trim(y) == y {
+    True -> Ok(Nil)
+    False -> Error(EmptyKeyMaterial)
+  }
+}
+
+fn validate_reason(reason: String) -> Result(Nil, KeyringError) {
+  case reason != "" && string.trim(reason) == reason {
+    True -> Ok(Nil)
+    False -> Error(EmptyRevocationReason)
+  }
 }
