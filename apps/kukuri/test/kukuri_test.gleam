@@ -17,7 +17,10 @@ pub fn main() -> Nil {
 pub fn skeleton_dependency_wiring_test() {
   assert kukuri.package_name() == "kukuri"
   assert claims.is_reserved_claim("iss")
-  assert kukuri_flow.package_name() == "kukuri_flow"
+
+  let assert Ok(challenge) =
+    kukuri_flow.new_pkce_s256_challenge("challenge-abc")
+  assert kukuri_flow.pkce_challenge_to_string(challenge) == "challenge-abc"
 
   let assert Ok(key_id) = mikoshi_kernel.new_key_id("kid-1")
   let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1_700_000_000)
