@@ -1,9 +1,9 @@
 import gleam/dict
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleeunit
 import kukuri_client
 import kukuri_flow
-import kukuri_grant/claims
+import kukuri_grant/consent
 import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel
@@ -12,27 +12,464 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
-pub fn skeleton_dependency_wiring_test() {
-  assert kukuri_flow.package_name() == "kukuri_flow"
-  assert claims.is_reserved_claim("sub")
+fn eq_hash(a: mikoshi_kernel.TokenHash, b: mikoshi_kernel.TokenHash) -> Bool {
+  a == b
+}
 
-  let assert Ok(client_id) = mikoshi_kernel.new_client_id("client-1")
-  let assert Ok(redirect_uri) =
-    mikoshi_kernel.new_resource_uri("https://app.example.com/cb")
+fn fid(raw: String) -> mikoshi_kernel.AuthFlowId {
+  let assert Ok(v) = mikoshi_kernel.new_auth_flow_id(raw)
+  v
+}
+
+fn cid(raw: String) -> mikoshi_kernel.ClientId {
+  let assert Ok(v) = mikoshi_kernel.new_client_id(raw)
+  v
+}
+
+fn sid(raw: String) -> mikoshi_kernel.SessionId {
+  let assert Ok(v) = mikoshi_kernel.new_session_id(raw)
+  v
+}
+
+fn sub(raw: String) -> mikoshi_kernel.Subject {
+  let assert Ok(v) = mikoshi_kernel.new_subject(raw)
+  v
+}
+
+fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
+  let assert Ok(v) = mikoshi_kernel.new_resource_uri(raw)
+  v
+}
+
+fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(v) = mikoshi_kernel.timestamp_from_unix_seconds(seconds)
+  v
+}
+
+fn hash(byte: Int) -> mikoshi_kernel.TokenHash {
+  let assert Ok(h) =
+    mikoshi_kernel.token_hash_from_bytes(<<
+      byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte,
+      byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte,
+      byte, byte, byte, byte, byte, byte, byte, byte,
+    >>)
+  h
+}
+
+fn conf_client() -> kukuri_client.Client {
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret("s1", hash(99), ts(900))
   let assert Ok(client) =
     kukuri_client.new_client(
-      id: client_id,
-      redirect_uris: [redirect_uri],
+      id: cid("conf-1"),
+      redirect_uris: [uri("https://app.example.com/cb")],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: Some(uri("https://app.example.com/bcl")),
+    )
+  client
+}
+
+fn pub_client() -> kukuri_client.Client {
+  let assert Ok(client) =
+    kukuri_client.new_client(
+      id: cid("pub-1"),
+      redirect_uris: [uri("https://spa.example.com/cb")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  assert kukuri_client.requires_pkce_s256(client)
+  client
+}
 
-  let assert Ok(oidc_sid) = kukuri_session.new_oidc_sid("oidc-sid-1")
-  assert kukuri_session.oidc_sid_to_string(oidc_sid) == "oidc-sid-1"
+fn make_request(
+  client_id: mikoshi_kernel.ClientId,
+  redirect_uri: mikoshi_kernel.ResourceUri,
+  scopes: List(String),
+  resources: List(mikoshi_kernel.ResourceUri),
+) -> kukuri_flow.AuthorizationRequest {
+  let assert Ok(challenge) =
+    kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    )
+  kukuri_flow.AuthorizationRequest(
+    client_id: client_id,
+    redirect_uri: redirect_uri,
+    scopes: scopes,
+    resources: resources,
+    state: Some("xyz"),
+    nonce: Some("nonce-1"),
+    pkce_challenge: challenge,
+  )
+}
 
-  let assert Ok(flow_id) = mikoshi_kernel.new_auth_flow_id("flow-1")
-  assert mikoshi_kernel.auth_flow_id_to_string(flow_id) == "flow-1"
+fn make_login(
+  flow_id: mikoshi_kernel.AuthFlowId,
+  subject: mikoshi_kernel.Subject,
+  now: mikoshi_kernel.Timestamp,
+) -> mikoshi_contracts.ExternalLoginResult {
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
-  assert mikoshi_contracts.claim_material_schema_version(material) == 1
+  let assert Ok(login) =
+    mikoshi_contracts.new_external_login_result(
+      auth_flow_id: flow_id,
+      subject: subject,
+      authenticated_at: now,
+      amr: ["pwd"],
+      acr: None,
+      claim_material: material,
+    )
+  login
+}
+
+fn make_session(
+  session_id: mikoshi_kernel.SessionId,
+  subject: mikoshi_kernel.Subject,
+  created_at: mikoshi_kernel.Timestamp,
+) -> kukuri_session.Session {
+  let assert Ok(oidc_sid) =
+    kukuri_session.new_oidc_sid(
+      "oidc-" <> mikoshi_kernel.session_id_to_string(session_id),
+    )
+  let assert Ok(sess) =
+    kukuri_session.new(
+      id: session_id,
+      oidc_sid: oidc_sid,
+      subject: subject,
+      cookie_hash: hash(55),
+      created_at: created_at,
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+    )
+  sess
+}
+
+pub fn happy_path_confidential_flow_with_consent_skip_test() {
+  let client = conf_client()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let issuer = uri("https://id.example.com")
+  let flow_id = fid("flow-1")
+  let req = make_request(cid("conf-1"), cb, ["openid", "items:read"], [api])
+
+  // Existing consent covers requested (scope, resource).
+  let assert Ok(stored_consent) =
+    consent.new(
+      subject: sub("user-1"),
+      client_id: cid("conf-1"),
+      issuer_resource: issuer,
+      scopes: ["openid", "items:read", "profile"],
+      resources: [api],
+      granted_at: ts(900),
+    )
+  let assert Ok(covered) =
+    consent.should_skip_consent(stored_consent, req.scopes, req.resources)
+
+  // ParStaged -> AwaitingExternalLogin -> LoginCompletedPendingReturn
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(
+      id: flow_id,
+      client: client,
+      request: req,
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow: flow,
+      client: client,
+      browser_cookie_hash: hash(2),
+      now: ts(1010),
+      ttl_seconds: 300,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow: flow,
+      login_result: make_login(flow_id, sub("user-1"), ts(1020)),
+      verifier_hash: hash(3),
+      now: ts(1020),
+      verifier_ttl_seconds: 60,
+    )
+
+  // Verify return -> AwaitingExternalConsent (with SkipConsentReadyToIssueCode).
+  let assert Ok(decision) =
+    kukuri_flow.verify_login_return(
+      flow: flow,
+      presented_cookie_hash: hash(2),
+      presented_verifier_hash: hash(3),
+      existing_session: None,
+      new_session_id: sid("sess-1"),
+      consent_already_covered: covered,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+  assert decision.session_action == kukuri_flow.CreateNewSession(sub("user-1"))
+  assert decision.next_step == kukuri_flow.SkipConsentReadyToIssueCode
+
+  let session = make_session(sid("sess-1"), sub("user-1"), ts(1030))
+
+  // Issue code -> Consume code -> FlowTerminated(CodeConsumed).
+  let assert Ok(issued) =
+    kukuri_flow.issue_authorization_code(
+      flow: decision.flow,
+      session_id: sid("sess-1"),
+      code_hash: hash(4),
+      now: ts(1031),
+      code_ttl_seconds: 60,
+    )
+  let assert Ok(consumed) =
+    kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(4),
+      session: session,
+      client_id: cid("conf-1"),
+      redirect_uri: cb,
+      now: ts(1040),
+      hash_equal: eq_hash,
+    )
+  assert consumed.session_id == sid("sess-1")
+  assert kukuri_flow.flow_state(consumed.flow)
+    == kukuri_flow.FlowTerminated(
+      terminated_at: ts(1040),
+      reason: kukuri_flow.CodeConsumed,
+    )
+}
+
+pub fn public_and_confidential_entry_rules_test() {
+  let conf = conf_client()
+  let pub_c = pub_client()
+
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-conf"),
+      client: conf,
+      request: make_request(
+        cid("conf-1"),
+        uri("https://app.example.com/cb"),
+        ["openid"],
+        [],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ParRequiredForConfidentialClient(cid("conf-1")))
+
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-offline"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        uri("https://spa.example.com/cb"),
+        ["openid", "offline_access"],
+        [],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ScopePolicyRejected(
+      kukuri_client.OfflineAccessNotAllowedForPublicClient,
+    ))
+
+  let assert Ok(_) =
+    kukuri_flow.start_public_authorization(
+      id: fid("f-pub-ok"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        uri("https://spa.example.com/cb"),
+        ["openid"],
+        [],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+}
+
+pub fn csrf_mismatch_and_verifier_expiry_and_reauth_branching_test() {
+  let client = conf_client()
+  let req =
+    make_request(
+      cid("conf-1"),
+      uri("https://app.example.com/cb"),
+      ["openid"],
+      [],
+    )
+  let flow_id = fid("flow-sec")
+
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(2),
+      ts(1010),
+      300,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-new"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+
+  // Login CSRF: mismatched browser cookie hash.
+  assert kukuri_flow.verify_login_return(
+      flow,
+      hash(9),
+      hash(3),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+    == Error(kukuri_flow.LoginCsrfMismatch)
+
+  // Expired verifier at +60s.
+  assert kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1080),
+      300,
+      eq_hash,
+    )
+    == Error(kukuri_flow.VerifierExpired)
+
+  // Mismatched verifier inside window.
+  assert kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(8),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidVerifier)
+
+  // Same user active session -> quiet reuse.
+  let same_user_sess = make_session(sid("sess-same"), sub("user-new"), ts(900))
+  let assert Ok(reuse_decision) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      Some(same_user_sess),
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert reuse_decision.session_action
+    == kukuri_flow.ReuseExistingSession(sid("sess-same"))
+  assert reuse_decision.next_step == kukuri_flow.RequireConsent
+
+  // Different user active session -> terminate old session with SwitchedAccount.
+  let other_user_sess = make_session(sid("sess-old"), sub("user-old"), ts(900))
+  let assert Ok(switch_decision) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      Some(other_user_sess),
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert switch_decision.session_action
+    == kukuri_flow.SwitchAccountTerminateOld(
+      old_session_id: sid("sess-old"),
+      new_subject: sub("user-new"),
+      termination_reason: kukuri_session.SwitchedAccount,
+    )
+}
+
+pub fn logout_rejects_unused_authorization_code_exchange_test() {
+  let client = conf_client()
+  let cb = uri("https://app.example.com/cb")
+  let req = make_request(cid("conf-1"), cb, ["openid"], [])
+  let flow_id = fid("flow-logout")
+
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(2),
+      ts(1010),
+      300,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(decision) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      None,
+      sid("sess-1"),
+      True,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  let assert Ok(issued) =
+    kukuri_flow.issue_authorization_code(
+      decision.flow,
+      sid("sess-1"),
+      hash(4),
+      ts(1031),
+      60,
+    )
+
+  // User logs out before the client exchanges the unused authorization code.
+  let session = make_session(sid("sess-1"), sub("user-1"), ts(1030))
+  let assert Ok(#(logged_out, _jobs)) =
+    kukuri_session.terminate(session, ts(1035), kukuri_session.UserLogout)
+
+  assert kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      logged_out,
+      cid("conf-1"),
+      cb,
+      ts(1040),
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionNotActiveForCodeExchange)
+
+  // Active session after code TTL also fails.
+  assert kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      session,
+      cid("conf-1"),
+      cb,
+      ts(1091),
+      eq_hash,
+    )
+    == Error(kukuri_flow.AuthorizationCodeExpired)
 }
