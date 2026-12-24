@@ -1,0 +1,12 @@
+name = "mikoshi_kernel"
+version = "0.1.0"
+internal_modules = [
+  "mikoshi_kernel/internal",
+  "mikoshi_kernel/internal/*",
+]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
