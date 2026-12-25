@@ -150,6 +150,7 @@ pub fn exchange_authorization_code(
                       client_id: client_id,
                       logout_uri: bcl_uri,
                     ),
+                    now,
                   )
                   |> result.map_error(types.Session),
                 )
@@ -186,6 +187,7 @@ pub fn exchange_authorization_code(
               id: grant_id,
               subject: subject,
               client_id: client_id,
+              session_id: consumed.session_id,
               issuer_resource: mikoshi_kernel.issuer_uri_to_resource_uri(
                 deps.config.issuer,
               ),
@@ -417,12 +419,20 @@ pub fn exchange_refresh_token(
             repos.save_grant(revoked_grant) |> result.map_error(types.Storage),
           )
           use _ <- result.try(
-            repos.save_refresh_token(refresh.mark_revoked(record))
+            repos.save_refresh_token(refresh.mark_revoked(
+              record,
+              now,
+              refresh.RevokedByReplayDetection,
+            ))
             |> result.map_error(types.Storage),
           )
           use _ <- result.try(case successor_opt {
             Some(succ) ->
-              repos.save_refresh_token(refresh.mark_revoked(succ))
+              repos.save_refresh_token(refresh.mark_revoked(
+                succ,
+                now,
+                refresh.RevokedByReplayDetection,
+              ))
               |> result.map_error(types.Storage)
             None -> Ok(Nil)
           })
@@ -727,12 +737,12 @@ fn check_successor_status(
           case refresh.refresh_token_state(succ) {
             refresh.Unused -> Ok(#(refresh.SuccessorUnused, Some(succ)))
             refresh.Rotated(..) -> Ok(#(refresh.SuccessorUsed, Some(succ)))
-            refresh.Revoked -> Ok(#(refresh.SuccessorRevoked, Some(succ)))
+            refresh.Revoked(..) -> Ok(#(refresh.SuccessorRevoked, Some(succ)))
           }
         None -> Ok(#(refresh.SuccessorMissing, None))
       }
     }
-    refresh.Unused | refresh.Revoked -> Ok(#(refresh.SuccessorUnused, None))
+    refresh.Unused | refresh.Revoked(..) -> Ok(#(refresh.SuccessorUnused, None))
   }
 }
 

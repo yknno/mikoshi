@@ -1,4 +1,5 @@
 import gleam/dict
+import gleam/list
 import gleam/option.{None, Some}
 import gleeunit
 import kukuri_client
@@ -170,6 +171,9 @@ fn make_session(
       oidc_sid: oidc_sid,
       subject: subject,
       cookie_hash: hash(55),
+      authenticated_at: created_at,
+      amr: ["pwd"],
+      acr: None,
       created_at: created_at,
       idle_timeout_seconds: 600,
       absolute_timeout_seconds: 3600,
@@ -1398,4 +1402,60 @@ pub fn external_auth_time_skew_guard_test() {
       ),
     )
     == Error(kukuri_flow.InvalidAuthenticationTime)
+}
+
+pub fn flow_from_stored_round_trip_all_states_test() {
+  let flow_id = fid("f-rt-all")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let login = make_login(flow_id, sub("user-rt"), ts(1000))
+  let states = [
+    kukuri_flow.ParStaged(request_uri_hash: hash(1), expires_at: ts(1060)),
+    kukuri_flow.AwaitingExternalLogin(
+      browser_cookie_hash: hash(2),
+      expires_at: ts(1300),
+    ),
+    kukuri_flow.LoginCompletedPendingReturn(
+      browser_cookie_hash: hash(2),
+      verifier_hash: hash(3),
+      verifier_expires_at: ts(1070),
+      login_result: login,
+    ),
+    kukuri_flow.AwaitingExternalConsent(
+      browser_cookie_hash: hash(2),
+      session_id: sid("sess-rt"),
+      login_result: login,
+      expires_at: ts(1300),
+    ),
+    kukuri_flow.AuthorizationCodeIssued(
+      code_hash: hash(4),
+      code_expires_at: ts(1060),
+      session_id: sid("sess-rt"),
+      login_result: login,
+    ),
+    kukuri_flow.FlowTerminated(
+      terminated_at: ts(1050),
+      reason: kukuri_flow.CodeConsumed(
+        code_hash: hash(4),
+        grant_id: gid("g-rt"),
+      ),
+    ),
+  ]
+  list.each(states, fn(st) {
+    let assert Ok(flow) =
+      kukuri_flow.from_stored(
+        id: flow_id,
+        request: req,
+        created_at: ts(1000),
+        state: st,
+      )
+    assert kukuri_flow.flow_id(flow) == flow_id
+    assert kukuri_flow.flow_request(flow) == req
+    assert kukuri_flow.flow_created_at(flow) == ts(1000)
+    assert kukuri_flow.flow_state(flow) == st
+  })
 }

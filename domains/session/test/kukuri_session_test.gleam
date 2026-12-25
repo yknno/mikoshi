@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import gleeunit
 import kukuri_session
@@ -55,11 +56,19 @@ pub fn idle_and_absolute_expiration_and_touch_test() {
       oidc_sid: oidc_sid("oidc-sid-1"),
       subject: sub("user-1"),
       cookie_hash: hash(9),
+      authenticated_at: ts(950),
+      amr: ["pwd", "hwk"],
+      acr: Some("urn:mikoshi:aal2"),
       created_at: ts(1000),
       idle_timeout_seconds: 600,
       absolute_timeout_seconds: 1000,
     )
 
+  assert kukuri_session.session_authenticated_at(session) == ts(950)
+  assert kukuri_session.session_amr(session) == ["pwd", "hwk"]
+  assert kukuri_session.session_acr(session) == Some("urn:mikoshi:aal2")
+  assert kukuri_session.session_idle_timeout_seconds(session) == 600
+  assert kukuri_session.session_absolute_timeout_seconds(session) == 1000
   assert kukuri_session.idle_expires_at(session) == ts(1600)
   assert kukuri_session.absolute_expires_at(session) == ts(2000)
   assert kukuri_session.effective_expires_at(session) == ts(1600)
@@ -94,6 +103,9 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       oidc_sid: oidc_sid(cookie_hex),
       subject: sub("user-1"),
       cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
       created_at: ts(1000),
       idle_timeout_seconds: 600,
       absolute_timeout_seconds: 1000,
@@ -105,6 +117,9 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       oidc_sid: oidc_sid("sid-ok"),
       subject: sub("user-1"),
       cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
       created_at: ts(1000),
       idle_timeout_seconds: 1200,
       absolute_timeout_seconds: 1000,
@@ -114,11 +129,70 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       absolute_seconds: 1000,
     ))
 
+  assert kukuri_session.new(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid("sid-ok"),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      authenticated_at: ts(0),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+    )
+    == Error(kukuri_session.InvalidAuthenticationTime)
+
+  assert kukuri_session.new(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid("sid-ok"),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      authenticated_at: ts(1001),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+    )
+    == Error(kukuri_session.InvalidAuthenticationTime)
+
+  assert kukuri_session.new(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid("sid-ok"),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: [""],
+      acr: None,
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+    )
+    == Error(kukuri_session.EmptyAmrValue)
+
+  assert kukuri_session.new(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid("sid-ok"),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: Some("   "),
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+    )
+    == Error(kukuri_session.EmptyAcrValue)
+
   assert kukuri_session.from_stored(
       id: sid("sess-1"),
       oidc_sid: oidc_sid("sid-ok"),
       subject: sub("user-1"),
       cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
       created_at: ts(1000),
       last_seen_at: ts(999),
       idle_timeout_seconds: 600,
@@ -132,6 +206,9 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       oidc_sid: oidc_sid(string.uppercase(cookie_hex)),
       subject: sub("user-1"),
       cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
       created_at: ts(1000),
       last_seen_at: ts(1000),
       idle_timeout_seconds: 600,
@@ -146,6 +223,9 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       oidc_sid: oidc_sid("sid-ok"),
       subject: sub("user-1"),
       cookie_hash: cookie_hash,
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
       created_at: ts(1000),
       last_seen_at: ts(1000),
       idle_timeout_seconds: 600,
@@ -162,9 +242,11 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
 pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
   let c1 = cid("client-1")
   let c2 = cid("client-2")
+  let c3 = cid("client-3")
   let u1_old = uri("https://c1.example.com/old-bcl")
   let u1_new = uri("https://c1.example.com/bcl")
   let u2 = uri("https://c2.example.com/bcl")
+  let u3 = uri("https://c3.example.com/bcl")
 
   let assert Ok(session) =
     kukuri_session.new(
@@ -172,28 +254,106 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
       oidc_sid: oidc_sid("oidc-sid-42"),
       subject: sub("user-42"),
       cookie_hash: hash(42),
+      authenticated_at: ts(900),
+      amr: ["pwd", "mfa"],
+      acr: Some("urn:mikoshi:aal2"),
       created_at: ts(1000),
       idle_timeout_seconds: 600,
       absolute_timeout_seconds: 3600,
     )
 
+  // Registering BCL target on an expired session is rejected (R-32).
+  assert kukuri_session.register_bcl_target(
+      session,
+      kukuri_session.BackChannelLogoutTarget(c1, u1_old),
+      ts(1600),
+    )
+    == Error(kukuri_session.SessionExpiredIdle)
+
   let assert Ok(session) =
     kukuri_session.register_bcl_target(
       session,
       kukuri_session.BackChannelLogoutTarget(c1, u1_old),
+      ts(1010),
     )
   let assert Ok(session) =
     kukuri_session.register_bcl_target(
       session,
       kukuri_session.BackChannelLogoutTarget(c2, u2),
+      ts(1020),
+    )
+  let assert Ok(session) =
+    kukuri_session.register_bcl_target(
+      session,
+      kukuri_session.BackChannelLogoutTarget(c3, u3),
+      ts(1030),
     )
   let assert Ok(session) =
     kukuri_session.register_bcl_target(
       session,
       kukuri_session.BackChannelLogoutTarget(c1, u1_new),
+      ts(1040),
     )
 
-  assert list.length(kukuri_session.session_bcl_targets(session)) == 2
+  // R-39: Order is preserved (c2, c3, c1 updated last) and stays identical across round-trips.
+  let expected_targets = [
+    kukuri_session.BackChannelLogoutTarget(c2, u2),
+    kukuri_session.BackChannelLogoutTarget(c3, u3),
+    kukuri_session.BackChannelLogoutTarget(c1, u1_new),
+  ]
+  assert kukuri_session.session_bcl_targets(session) == expected_targets
+
+  let assert Ok(hydrated) =
+    kukuri_session.from_stored(
+      id: kukuri_session.session_id(session),
+      oidc_sid: kukuri_session.session_oidc_sid(session),
+      subject: kukuri_session.session_subject(session),
+      cookie_hash: kukuri_session.session_cookie_hash(session),
+      authenticated_at: kukuri_session.session_authenticated_at(session),
+      amr: kukuri_session.session_amr(session),
+      acr: kukuri_session.session_acr(session),
+      created_at: kukuri_session.session_created_at(session),
+      last_seen_at: kukuri_session.session_last_seen_at(session),
+      idle_timeout_seconds: kukuri_session.session_idle_timeout_seconds(session),
+      absolute_timeout_seconds: kukuri_session.session_absolute_timeout_seconds(
+        session,
+      ),
+      status: kukuri_session.session_status(session),
+      bcl_targets: kukuri_session.session_bcl_targets(session),
+    )
+  assert hydrated == session
+  assert kukuri_session.session_bcl_targets(hydrated) == expected_targets
+
+  // R-32: Clock-skewed terminate (now < created_at) clamps terminated_at & triggered_at to created_at.
+  let assert Ok(#(skew_terminated, skew_jobs)) =
+    kukuri_session.terminate(session, ts(995), kukuri_session.UserLogout)
+  assert kukuri_session.session_status(skew_terminated)
+    == kukuri_session.Terminated(
+      terminated_at: ts(1000),
+      reason: kukuri_session.UserLogout,
+    )
+  assert list.all(skew_jobs, fn(j) { j.triggered_at == ts(1000) })
+  let assert Ok(skew_hydrated) =
+    kukuri_session.from_stored(
+      id: kukuri_session.session_id(skew_terminated),
+      oidc_sid: kukuri_session.session_oidc_sid(skew_terminated),
+      subject: kukuri_session.session_subject(skew_terminated),
+      cookie_hash: kukuri_session.session_cookie_hash(skew_terminated),
+      authenticated_at: kukuri_session.session_authenticated_at(skew_terminated),
+      amr: kukuri_session.session_amr(skew_terminated),
+      acr: kukuri_session.session_acr(skew_terminated),
+      created_at: kukuri_session.session_created_at(skew_terminated),
+      last_seen_at: kukuri_session.session_last_seen_at(skew_terminated),
+      idle_timeout_seconds: kukuri_session.session_idle_timeout_seconds(
+        skew_terminated,
+      ),
+      absolute_timeout_seconds: kukuri_session.session_absolute_timeout_seconds(
+        skew_terminated,
+      ),
+      status: kukuri_session.session_status(skew_terminated),
+      bcl_targets: kukuri_session.session_bcl_targets(skew_terminated),
+    )
+  assert skew_hydrated == skew_terminated
 
   let assert Ok(#(terminated, jobs)) =
     kukuri_session.terminate(session, ts(1100), kukuri_session.SwitchedAccount)
@@ -204,7 +364,7 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
       reason: kukuri_session.SwitchedAccount,
     )
   assert !kukuri_session.is_active_at(terminated, ts(1100))
-  assert list.length(jobs) == 2
+  assert list.length(jobs) == 3
   assert list.contains(
     jobs,
     kukuri_session.BackChannelLogoutJob(
@@ -240,6 +400,7 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
   assert kukuri_session.register_bcl_target(
       terminated,
       kukuri_session.BackChannelLogoutTarget(c1, u1_new),
+      ts(1101),
     )
     == Error(kukuri_session.SessionAlreadyTerminated(sid("sess-42")))
 }

@@ -5,8 +5,8 @@ import gleam/string
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{
-  type ClientId, type GrantId, type ResourceUri, type Scope, type Subject,
-  type Timestamp,
+  type ClientId, type GrantId, type ResourceUri, type Scope, type SessionId,
+  type Subject, type Timestamp,
 }
 
 pub type GrantRevocationReason {
@@ -52,6 +52,7 @@ pub opaque type Grant {
     id: GrantId,
     subject: Subject,
     client_id: ClientId,
+    session_id: SessionId,
     issuer_resource: ResourceUri,
     permissions: List(ScopeGrant),
     auth_context: GrantAuthContext,
@@ -113,6 +114,7 @@ pub fn new(
   id id: GrantId,
   subject subject: Subject,
   client_id client_id: ClientId,
+  session_id session_id: SessionId,
   issuer_resource issuer_resource: ResourceUri,
   scopes scopes: List(Scope),
   resources resources: List(ResourceUri),
@@ -144,6 +146,7 @@ pub fn new(
     id: id,
     subject: subject,
     client_id: client_id,
+    session_id: session_id,
     issuer_resource: issuer_resource,
     permissions: permissions,
     auth_context: auth_context,
@@ -156,6 +159,7 @@ pub fn from_stored(
   id id: GrantId,
   subject subject: Subject,
   client_id client_id: ClientId,
+  session_id session_id: SessionId,
   issuer_resource issuer_resource: ResourceUri,
   permissions permissions: List(ScopeGrant),
   auth_context auth_context: GrantAuthContext,
@@ -192,6 +196,7 @@ pub fn from_stored(
     id: id,
     subject: subject,
     client_id: client_id,
+    session_id: session_id,
     issuer_resource: issuer_resource,
     permissions: scope_math.sort_and_dedupe(permissions),
     auth_context: auth_context,
@@ -384,6 +389,10 @@ pub fn grant_subject(grant: Grant) -> Subject {
 
 pub fn grant_client_id(grant: Grant) -> ClientId {
   grant.client_id
+}
+
+pub fn grant_session_id(grant: Grant) -> SessionId {
+  grant.session_id
 }
 
 pub fn grant_issuer_resource(grant: Grant) -> ResourceUri {

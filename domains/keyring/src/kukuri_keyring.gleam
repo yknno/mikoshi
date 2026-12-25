@@ -1,5 +1,6 @@
 import gleam/bit_array
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
 import gleam/string
@@ -22,6 +23,9 @@ pub type KeyStatus {
   )
   RevokedCompromised(
     published_at: Timestamp,
+    activated_at: Option(Timestamp),
+    retired_at: Option(Timestamp),
+    retain_until: Option(Timestamp),
     revoked_at: Timestamp,
     reason: String,
   )
@@ -58,6 +62,7 @@ pub type KeyringError {
   NoActiveSigningKey
   LastActiveSigningKeyCannotBeRemoved(KeyId)
   InvalidRetainUntil(retired_at: Timestamp, retain_until: Timestamp)
+  InvalidKeyTimestamps(KeyId)
   InvalidKeyTransition(key_id: KeyId, from: KeyStateKind, to: KeyStateKind)
   InvalidRsaPublicKey(String)
 }
@@ -133,17 +138,20 @@ pub fn promote(
 ) -> Result(Keyring, KeyringError) {
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
-    PublishOnly(published_at:) ->
+    PublishOnly(published_at:) -> {
+      let effective_activated_at =
+        mikoshi_kernel.timestamp_max(activated_at, published_at)
       Ok(replace_key(
         keyring,
         KeyRecord(
           ..record,
           status: ActiveSigning(
             published_at: published_at,
-            activated_at: activated_at,
+            activated_at: effective_activated_at,
           ),
         ),
       ))
+    }
     status ->
       Error(InvalidKeyTransition(
         key_id: id,
@@ -163,10 +171,21 @@ pub fn retire(
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
     ActiveSigning(published_at:, activated_at:) -> {
+      let effective_retired_at =
+        mikoshi_kernel.timestamp_max(retired_at, activated_at)
       use _ <- result.try(
-        case mikoshi_kernel.timestamp_is_at_or_after(retain_until, retired_at) {
+        case
+          mikoshi_kernel.timestamp_is_at_or_after(
+            retain_until,
+            effective_retired_at,
+          )
+        {
           True -> Ok(Nil)
-          False -> Error(InvalidRetainUntil(retired_at:, retain_until:))
+          False ->
+            Error(InvalidRetainUntil(
+              retired_at: effective_retired_at,
+              retain_until: retain_until,
+            ))
         },
       )
       use _ <- result.try(ensure_not_last_active(keyring, id))
@@ -177,7 +196,7 @@ pub fn retire(
           status: Retired(
             published_at: published_at,
             activated_at: activated_at,
-            retired_at: retired_at,
+            retired_at: effective_retired_at,
             retain_until: retain_until,
           ),
         ),
@@ -192,8 +211,8 @@ pub fn retire(
   }
 }
 
-/// Immediately revokes a compromised key. If it is the last `ActiveSigning` key,
-/// callers must promote a replacement before revoking.
+/// Immediately revokes a compromised key while preserving prior lifecycle timestamps.
+/// If it is the last `ActiveSigning` key, callers must promote a replacement before revoking.
 pub fn revoke_compromised(
   keyring: Keyring,
   id: KeyId,
@@ -209,32 +228,61 @@ pub fn revoke_compromised(
         from: RevokedCompromisedState,
         to: RevokedCompromisedState,
       ))
-    ActiveSigning(published_at:, ..) -> {
+    ActiveSigning(published_at:, activated_at:) -> {
       use _ <- result.try(ensure_not_last_active(keyring, id))
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, activated_at)
       Ok(replace_key(
         keyring,
         KeyRecord(
           ..record,
           status: RevokedCompromised(
             published_at: published_at,
-            revoked_at: revoked_at,
+            activated_at: Some(activated_at),
+            retired_at: None,
+            retain_until: None,
+            revoked_at: effective_revoked_at,
             reason: reason,
           ),
         ),
       ))
     }
-    PublishOnly(published_at:) | Retired(published_at:, ..) ->
+    PublishOnly(published_at:) -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, published_at)
       Ok(replace_key(
         keyring,
         KeyRecord(
           ..record,
           status: RevokedCompromised(
             published_at: published_at,
-            revoked_at: revoked_at,
+            activated_at: None,
+            retired_at: None,
+            retain_until: None,
+            revoked_at: effective_revoked_at,
             reason: reason,
           ),
         ),
       ))
+    }
+    Retired(published_at:, activated_at:, retired_at:, retain_until:) -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, retired_at)
+      Ok(replace_key(
+        keyring,
+        KeyRecord(
+          ..record,
+          status: RevokedCompromised(
+            published_at: published_at,
+            activated_at: Some(activated_at),
+            retired_at: Some(retired_at),
+            retain_until: Some(retain_until),
+            revoked_at: effective_revoked_at,
+            reason: reason,
+          ),
+        ),
+      ))
+    }
   }
 }
 
@@ -375,13 +423,65 @@ fn validate_unique_ids(
 fn validate_record(record: KeyRecord) -> Result(Nil, KeyringError) {
   use _ <- result.try(validate_public_key(record.public_key))
   case record.status {
-    Retired(retired_at:, retain_until:, ..) ->
+    PublishOnly(..) -> Ok(Nil)
+    ActiveSigning(published_at:, activated_at:) ->
+      case mikoshi_kernel.timestamp_is_at_or_after(activated_at, published_at) {
+        True -> Ok(Nil)
+        False -> Error(InvalidKeyTimestamps(record.id))
+      }
+    Retired(published_at:, activated_at:, retired_at:, retain_until:) -> {
+      use _ <- result.try(
+        case
+          mikoshi_kernel.timestamp_is_at_or_after(activated_at, published_at)
+          && mikoshi_kernel.timestamp_is_at_or_after(retired_at, activated_at)
+        {
+          True -> Ok(Nil)
+          False -> Error(InvalidKeyTimestamps(record.id))
+        },
+      )
       case mikoshi_kernel.timestamp_is_at_or_after(retain_until, retired_at) {
         True -> Ok(Nil)
         False -> Error(InvalidRetainUntil(retired_at:, retain_until:))
       }
-    RevokedCompromised(reason:, ..) -> validate_reason(reason)
-    PublishOnly(..) | ActiveSigning(..) -> Ok(Nil)
+    }
+    RevokedCompromised(
+      published_at:,
+      activated_at:,
+      retired_at:,
+      retain_until:,
+      revoked_at:,
+      reason:,
+    ) -> {
+      use _ <- result.try(validate_reason(reason))
+      case activated_at, retired_at, retain_until {
+        None, None, None ->
+          case
+            mikoshi_kernel.timestamp_is_at_or_after(revoked_at, published_at)
+          {
+            True -> Ok(Nil)
+            False -> Error(InvalidKeyTimestamps(record.id))
+          }
+        Some(act), None, None ->
+          case
+            mikoshi_kernel.timestamp_is_at_or_after(act, published_at)
+            && mikoshi_kernel.timestamp_is_at_or_after(revoked_at, act)
+          {
+            True -> Ok(Nil)
+            False -> Error(InvalidKeyTimestamps(record.id))
+          }
+        Some(act), Some(ret), Some(until) ->
+          case
+            mikoshi_kernel.timestamp_is_at_or_after(act, published_at)
+            && mikoshi_kernel.timestamp_is_at_or_after(ret, act)
+            && mikoshi_kernel.timestamp_is_at_or_after(until, ret)
+            && mikoshi_kernel.timestamp_is_at_or_after(revoked_at, ret)
+          {
+            True -> Ok(Nil)
+            False -> Error(InvalidKeyTimestamps(record.id))
+          }
+        _, _, _ -> Error(InvalidKeyTimestamps(record.id))
+      }
+    }
   }
 }
 

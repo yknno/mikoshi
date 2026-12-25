@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
 import gleam/string
@@ -44,6 +45,9 @@ pub type BackChannelLogoutJob {
 pub type SessionError {
   EmptyOidcSid
   OidcSidMatchesCookieHash
+  EmptyAmrValue
+  EmptyAcrValue
+  InvalidAuthenticationTime
   InvalidTimeoutConfig(idle_seconds: Int, absolute_seconds: Int)
   LastSeenBeforeCreated
   TerminatedBeforeCreated
@@ -58,6 +62,9 @@ pub opaque type Session {
     oidc_sid: OidcSid,
     subject: Subject,
     cookie_hash: TokenHash,
+    authenticated_at: Timestamp,
+    amr: List(String),
+    acr: Option(String),
     created_at: Timestamp,
     last_seen_at: Timestamp,
     idle_timeout_seconds: Int,
@@ -84,6 +91,9 @@ pub fn new(
   oidc_sid oidc_sid: OidcSid,
   subject subject: Subject,
   cookie_hash cookie_hash: TokenHash,
+  authenticated_at authenticated_at: Timestamp,
+  amr amr: List(String),
+  acr acr: Option(String),
   created_at created_at: Timestamp,
   idle_timeout_seconds idle_timeout_seconds: Int,
   absolute_timeout_seconds absolute_timeout_seconds: Int,
@@ -93,6 +103,9 @@ pub fn new(
     oidc_sid: oidc_sid,
     subject: subject,
     cookie_hash: cookie_hash,
+    authenticated_at: authenticated_at,
+    amr: amr,
+    acr: acr,
     created_at: created_at,
     last_seen_at: created_at,
     idle_timeout_seconds: idle_timeout_seconds,
@@ -107,6 +120,9 @@ pub fn from_stored(
   oidc_sid oidc_sid: OidcSid,
   subject subject: Subject,
   cookie_hash cookie_hash: TokenHash,
+  authenticated_at authenticated_at: Timestamp,
+  amr amr: List(String),
+  acr acr: Option(String),
   created_at created_at: Timestamp,
   last_seen_at last_seen_at: Timestamp,
   idle_timeout_seconds idle_timeout_seconds: Int,
@@ -128,6 +144,31 @@ pub fn from_stored(
     },
   )
   use _ <- result.try(
+    case
+      mikoshi_kernel.timestamp_to_unix_seconds(authenticated_at) != 0
+      && !mikoshi_kernel.timestamp_is_after(authenticated_at, created_at)
+    {
+      True -> Ok(Nil)
+      False -> Error(InvalidAuthenticationTime)
+    },
+  )
+  use _ <- result.try(
+    list.try_each(amr, fn(entry) {
+      case entry != "" && string.trim(entry) == entry {
+        True -> Ok(Nil)
+        False -> Error(EmptyAmrValue)
+      }
+    }),
+  )
+  use _ <- result.try(case acr {
+    None -> Ok(Nil)
+    Some(value) ->
+      case value != "" && string.trim(value) == value {
+        True -> Ok(Nil)
+        False -> Error(EmptyAcrValue)
+      }
+  })
+  use _ <- result.try(
     case mikoshi_kernel.timestamp_is_before(last_seen_at, created_at) {
       True -> Error(LastSeenBeforeCreated)
       False -> Ok(Nil)
@@ -146,6 +187,9 @@ pub fn from_stored(
     oidc_sid: oidc_sid,
     subject: subject,
     cookie_hash: cookie_hash,
+    authenticated_at: authenticated_at,
+    amr: amr,
+    acr: acr,
     created_at: created_at,
     last_seen_at: last_seen_at,
     idle_timeout_seconds: idle_timeout_seconds,
@@ -171,12 +215,32 @@ pub fn session_cookie_hash(session: Session) -> TokenHash {
   session.cookie_hash
 }
 
+pub fn session_authenticated_at(session: Session) -> Timestamp {
+  session.authenticated_at
+}
+
+pub fn session_amr(session: Session) -> List(String) {
+  session.amr
+}
+
+pub fn session_acr(session: Session) -> Option(String) {
+  session.acr
+}
+
 pub fn session_created_at(session: Session) -> Timestamp {
   session.created_at
 }
 
 pub fn session_last_seen_at(session: Session) -> Timestamp {
   session.last_seen_at
+}
+
+pub fn session_idle_timeout_seconds(session: Session) -> Int {
+  session.idle_timeout_seconds
+}
+
+pub fn session_absolute_timeout_seconds(session: Session) -> Int {
+  session.absolute_timeout_seconds
 }
 
 pub fn session_status(session: Session) -> SessionStatus {
@@ -238,17 +302,15 @@ pub fn touch(
 pub fn register_bcl_target(
   session: Session,
   target: BackChannelLogoutTarget,
+  now: Timestamp,
 ) -> Result(Session, SessionError) {
-  case session.status {
-    Terminated(..) -> Error(SessionAlreadyTerminated(session.id))
-    Active -> {
-      let filtered =
-        list.filter(session.bcl_targets, fn(existing) {
-          existing.client_id != target.client_id
-        })
-      Ok(Session(..session, bcl_targets: [target, ..filtered]))
-    }
-  }
+  use _ <- result.try(check_active(session, now))
+  Ok(
+    Session(
+      ..session,
+      bcl_targets: dedupe_targets(list.append(session.bcl_targets, [target])),
+    ),
+  )
 }
 
 /// Explicitly terminates the session and emits `BackChannelLogoutJob` entries
@@ -261,10 +323,15 @@ pub fn terminate(
   case session.status {
     Terminated(..) -> Error(SessionAlreadyTerminated(session.id))
     Active -> {
+      let effective_terminated_at =
+        mikoshi_kernel.timestamp_max(now, session.created_at)
       let terminated =
         Session(
           ..session,
-          status: Terminated(terminated_at: now, reason: reason),
+          status: Terminated(
+            terminated_at: effective_terminated_at,
+            reason: reason,
+          ),
         )
       let jobs =
         list.map(session.bcl_targets, fn(target) {
@@ -274,7 +341,7 @@ pub fn terminate(
             subject: session.subject,
             client_id: target.client_id,
             logout_uri: target.logout_uri,
-            triggered_at: now,
+            triggered_at: effective_terminated_at,
             reason: reason,
           )
         })
@@ -334,4 +401,5 @@ fn dedupe_targets(
       })
     [target, ..filtered]
   })
+  |> list.reverse
 }

@@ -1,5 +1,6 @@
 import gleam/bit_array
 import gleam/list
+import gleam/option.{None, Some}
 import gleeunit
 import kukuri_keyring
 import mikoshi_kernel
@@ -98,6 +99,16 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
     == [k2]
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k2
+  let assert Ok(k1_revoked) = kukuri_keyring.get_key(ring, k1)
+  assert k1_revoked.status
+    == kukuri_keyring.RevokedCompromised(
+      published_at: t0,
+      activated_at: Some(t0),
+      retired_at: None,
+      retain_until: None,
+      revoked_at: ts(1100),
+      reason: "leaked",
+    )
 
   // Double revocation is rejected.
   assert kukuri_keyring.revoke_compromised(ring, k1, ts(1101), "again")
@@ -107,7 +118,7 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
       to: kukuri_keyring.RevokedCompromisedState,
     ))
 
-  // Revoking PublishOnly and Retired keys succeeds and hides them from JWKS immediately.
+  // Revoking PublishOnly and Retired keys succeeds, preserves prior timestamps, and hides them from JWKS immediately.
   let k3 = kid("key-3")
   let k4 = kid("key-4")
   let assert Ok(ring) =
@@ -116,6 +127,16 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
     kukuri_keyring.revoke_compromised(ring, k3, ts(1105), "compromised-pre")
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1105)), fn(e) { e.kid })
     == [k2]
+  let assert Ok(k3_revoked) = kukuri_keyring.get_key(ring, k3)
+  assert k3_revoked.status
+    == kukuri_keyring.RevokedCompromised(
+      published_at: ts(1100),
+      activated_at: None,
+      retired_at: None,
+      retain_until: None,
+      revoked_at: ts(1105),
+      reason: "compromised-pre",
+    )
 
   let assert Ok(ring) =
     kukuri_keyring.add_publish_only(ring, k4, jwk("4"), ts(1110))
@@ -125,6 +146,51 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
     kukuri_keyring.revoke_compromised(ring, k2, ts(1140), "compromised-retired")
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1140)), fn(e) { e.kid })
     == [k4]
+  let assert Ok(k2_revoked) = kukuri_keyring.get_key(ring, k2)
+  assert k2_revoked.status
+    == kukuri_keyring.RevokedCompromised(
+      published_at: t0,
+      activated_at: Some(ts(1050)),
+      retired_at: Some(ts(1130)),
+      retain_until: Some(ts(2000)),
+      revoked_at: ts(1140),
+      reason: "compromised-retired",
+    )
+
+  // Round-trip hydration preserves all lifecycle history.
+  let assert Ok(hydrated) =
+    kukuri_keyring.from_stored(kukuri_keyring.to_records(ring))
+  assert kukuri_keyring.to_records(hydrated) == kukuri_keyring.to_records(ring)
+
+  // Invalid mixed/inverted timestamps rejected on hydration.
+  assert kukuri_keyring.from_stored([
+      kukuri_keyring.KeyRecord(
+        k4,
+        jwk("4"),
+        kukuri_keyring.ActiveSigning(ts(1110), ts(1120)),
+      ),
+      kukuri_keyring.KeyRecord(
+        k2,
+        jwk("2"),
+        kukuri_keyring.RevokedCompromised(
+          published_at: t0,
+          activated_at: None,
+          retired_at: Some(ts(1130)),
+          retain_until: Some(ts(2000)),
+          revoked_at: ts(1140),
+          reason: "bad-history",
+        ),
+      ),
+    ])
+    == Error(kukuri_keyring.InvalidKeyTimestamps(k2))
+  assert kukuri_keyring.from_stored([
+      kukuri_keyring.KeyRecord(
+        k4,
+        jwk("4"),
+        kukuri_keyring.ActiveSigning(ts(1120), ts(1110)),
+      ),
+    ])
+    == Error(kukuri_keyring.InvalidKeyTimestamps(k4))
 }
 
 pub fn invalid_transitions_and_hydration_checks_test() {

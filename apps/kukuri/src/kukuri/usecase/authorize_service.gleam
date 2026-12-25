@@ -221,11 +221,18 @@ pub fn verify_login_return(
           Ok(CommittedFlowRejection(error))
         }
         kukuri_flow.LoginReturnAccepted(decision) -> {
+          let login_result = case kukuri_flow.flow_state(flow) {
+            kukuri_flow.LoginCompletedPendingReturn(login_result:, ..) ->
+              Ok(login_result)
+            _ -> Error(types.NotFound("login_result"))
+          }
+          use lr <- result.try(login_result)
           use session_id <- result.try(apply_session_action(
             deps,
             repos,
             decision.session_action,
             new_sid,
+            lr,
             now,
           ))
           use _ <- result.try(
@@ -398,6 +405,7 @@ fn apply_session_action(
   repos: Repositories,
   action: kukuri_flow.SessionAction,
   new_sid: SessionId,
+  login_result: mikoshi_contracts.ExternalLoginResult,
   now: Timestamp,
 ) -> Result(SessionId, UsecaseError) {
   case action {
@@ -415,7 +423,13 @@ fn apply_session_action(
       Ok(session_id)
     }
     kukuri_flow.CreateNewSession(subject:) -> {
-      use sess <- result.try(create_session(deps, new_sid, subject, now))
+      use sess <- result.try(create_session(
+        deps,
+        new_sid,
+        subject,
+        login_result,
+        now,
+      ))
       use _ <- result.try(
         repos.save_session(sess) |> result.map_error(types.Storage),
       )
@@ -440,7 +454,13 @@ fn apply_session_action(
       use _ <- result.try(
         repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
       )
-      use new_sess <- result.try(create_session(deps, new_sid, new_subject, now))
+      use new_sess <- result.try(create_session(
+        deps,
+        new_sid,
+        new_subject,
+        login_result,
+        now,
+      ))
       use _ <- result.try(
         repos.save_session(new_sess) |> result.map_error(types.Storage),
       )
@@ -453,6 +473,7 @@ fn create_session(
   deps: Deps,
   session_id: SessionId,
   subject: Subject,
+  login_result: mikoshi_contracts.ExternalLoginResult,
   now: Timestamp,
 ) -> Result(kukuri_session.Session, UsecaseError) {
   use oidc_sid <- result.try(
@@ -460,11 +481,19 @@ fn create_session(
     |> result.map_error(types.Session),
   )
   let cookie_hash = deps.crypto.sha256_hash(<<deps.crypto.random_token():utf8>>)
+  let authenticated_at =
+    mikoshi_kernel.timestamp_min(
+      mikoshi_contracts.external_login_authenticated_at(login_result),
+      now,
+    )
   kukuri_session.new(
     id: session_id,
     oidc_sid: oidc_sid,
     subject: subject,
     cookie_hash: cookie_hash,
+    authenticated_at: authenticated_at,
+    amr: mikoshi_contracts.external_login_amr(login_result),
+    acr: mikoshi_contracts.external_login_acr(login_result),
     created_at: now,
     idle_timeout_seconds: deps.config.session_idle_ttl_seconds,
     absolute_timeout_seconds: deps.config.session_absolute_ttl_seconds,

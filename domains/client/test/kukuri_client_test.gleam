@@ -242,4 +242,55 @@ pub fn client_rotation_helpers_and_validation_test() {
   let assert Ok(hydrated) =
     kukuri_client.client_secrets_from_stored(s2, Some(s1), Some(ts(200)))
   assert kukuri_client.is_secret_rotation_warning(hydrated)
+  assert kukuri_client.secret_rotation_started_at(hydrated) == Some(ts(200))
+  assert kukuri_client.secret_rotation_started_at(
+      kukuri_client.new_single_secret(s1),
+    )
+    == None
+
+  // Full Client round-trip hydration for PublicClient, SingleSecret, and RotatingSecrets.
+  let assert Ok(pub_hydrated) =
+    kukuri_client.client_from_stored(
+      id: kukuri_client.client_id(pub_client),
+      redirect_uris: kukuri_client.client_redirect_uris(pub_client),
+      allowed_scopes: kukuri_client.client_allowed_scopes(pub_client),
+      allowed_resources: kukuri_client.client_allowed_resources(pub_client),
+      profile: kukuri_client.client_profile(pub_client),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        pub_client,
+      ),
+    )
+  assert pub_hydrated == pub_client
+
+  let assert Ok(conf_single_hydrated) =
+    kukuri_client.client_from_stored(
+      id: kukuri_client.client_id(conf),
+      redirect_uris: kukuri_client.client_redirect_uris(conf),
+      allowed_scopes: kukuri_client.client_allowed_scopes(conf),
+      allowed_resources: kukuri_client.client_allowed_resources(conf),
+      profile: kukuri_client.client_profile(conf),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(conf),
+    )
+  assert conf_single_hydrated == conf
+
+  let assert kukuri_client.ConfidentialClient(rot_secrets) =
+    kukuri_client.client_profile(conf_rot)
+  let assert Ok(rot_secrets_hydrated) =
+    kukuri_client.client_secrets_from_stored(
+      kukuri_client.current_secret(rot_secrets),
+      kukuri_client.previous_secret(rot_secrets),
+      kukuri_client.secret_rotation_started_at(rot_secrets),
+    )
+  let assert Ok(conf_rot_hydrated) =
+    kukuri_client.client_from_stored(
+      id: kukuri_client.client_id(conf_rot),
+      redirect_uris: kukuri_client.client_redirect_uris(conf_rot),
+      allowed_scopes: kukuri_client.client_allowed_scopes(conf_rot),
+      allowed_resources: kukuri_client.client_allowed_resources(conf_rot),
+      profile: kukuri_client.ConfidentialClient(rot_secrets_hydrated),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        conf_rot,
+      ),
+    )
+  assert conf_rot_hydrated == conf_rot
 }

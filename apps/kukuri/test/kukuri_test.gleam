@@ -2481,11 +2481,13 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       amr: ["pwd"],
       acr: None,
     )
+  let assert Ok(nc_sid) = mikoshi_kernel.new_session_id("sess-nc")
   let assert Ok(nc_grant) =
     grant.from_stored(
       id: nc_gid,
       subject: sub("user-nc"),
       client_id: cid("conf-app"),
+      session_id: nc_sid,
       issuer_resource: issuer,
       permissions: [
         ScopeGrant(scope("openid"), issuer),
@@ -2566,7 +2568,11 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
     types.with_tx(deps, fn(repos) {
       let assert Ok(Some(rt2_rec)) = repos.get_refresh_token_by_hash(rt2_hash)
       let assert Ok(Nil) =
-        repos.save_refresh_token(refresh.mark_revoked(rt2_rec))
+        repos.save_refresh_token(refresh.mark_revoked(
+          rt2_rec,
+          deps.clock.now(),
+          refresh.RevokedByAdmin,
+        ))
       Ok(Nil)
     })
 
@@ -2609,6 +2615,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   // 2) Rotated RT whose successor row is missing from store fails closed.
   let now = deps.clock.now()
   let assert Ok(miss_gid) = mikoshi_kernel.new_grant_id("grant-miss")
+  let assert Ok(miss_sid) = mikoshi_kernel.new_session_id("sess-miss")
   let assert Ok(miss_rtid) = mikoshi_kernel.new_refresh_token_id("rt-miss")
   let assert Ok(ghost_id) = mikoshi_kernel.new_refresh_token_id("rt-ghost")
   let miss_raw_rt = "raw-rt-miss"
@@ -2624,6 +2631,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       id: miss_gid,
       subject: sub("user-miss"),
       client_id: cid("conf-app"),
+      session_id: miss_sid,
       issuer_resource: uri("https://id.example.com"),
       scopes: scopes,
       resources: [api],
