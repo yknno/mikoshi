@@ -41,7 +41,6 @@ pub type AuthorizationRequest {
 pub type FlowTerminationReason {
   CodeConsumed(code_hash: TokenHash, grant_id: GrantId)
   FlowExpired
-  LoginCsrfMismatchReason
   VerifierExpiredReason
   InvalidVerifierReason
   UserDeniedConsent
@@ -59,6 +58,14 @@ pub type FlowState {
   )
   AwaitingExternalConsent(
     browser_cookie_hash: TokenHash,
+    consent_csrf_hash: TokenHash,
+    session_id: SessionId,
+    login_result: ExternalLoginResult,
+    expires_at: Timestamp,
+  )
+  ConsentSatisfied(
+    browser_cookie_hash: TokenHash,
+    consent_csrf_hash: TokenHash,
     session_id: SessionId,
     login_result: ExternalLoginResult,
     expires_at: Timestamp,
@@ -77,6 +84,7 @@ pub type FlowStateKind {
   AwaitingExternalLoginState
   LoginCompletedPendingReturnState
   AwaitingExternalConsentState
+  ConsentSatisfiedState
   AuthorizationCodeIssuedState
   FlowTerminatedState
 }
@@ -148,6 +156,8 @@ pub type FlowError {
   InvalidFlowState(expected: FlowStateKind, actual: FlowStateKind)
   FlowIsExpired
   LoginCsrfMismatch
+  ConsentCookieMismatch
+  ConsentCsrfMismatch
   VerifierExpired
   InvalidVerifier
   AuthorizationCodeExpired
@@ -273,19 +283,20 @@ pub fn start_authorization_from_par(
     state ->
       Error(InvalidFlowState(
         expected: ParStagedState,
-        actual: state_kind(state),
+        actual: flow_state_kind(state),
       ))
   }
 }
 
-/// Moves a `ParStaged` flow directly to `AwaitingExternalConsent` using an
-/// already-active browser session (SSO), preserving the session's historical
-/// `authenticated_at`, `amr`, and `acr` values.
+/// Moves a `ParStaged` flow directly to `AwaitingExternalConsent` or
+/// `ConsentSatisfied` using an already-active browser session (SSO), preserving
+/// the session's historical `authenticated_at`, `amr`, and `acr` values.
 pub fn start_authorization_from_par_with_session(
   flow flow: AuthFlow,
   client client: Client,
   presented_request_uri_hash presented_request_uri_hash: TokenHash,
   browser_cookie_hash browser_cookie_hash: TokenHash,
+  consent_csrf_hash consent_csrf_hash: TokenHash,
   session session: Session,
   consent_already_covered consent_already_covered: Bool,
   now now: Timestamp,
@@ -313,38 +324,34 @@ pub fn start_authorization_from_par_with_session(
         effective_now,
         consent_ttl_seconds,
       ))
-      let next_step = case consent_already_covered {
-        True -> SkipConsentReadyToIssueCode
-        False -> RequireConsent
-      }
-      Ok(#(
-        AuthFlow(
-          ..flow,
-          state: AwaitingExternalConsent(
-            browser_cookie_hash: browser_cookie_hash,
-            session_id: kukuri_session.session_id(session),
-            login_result: login_result,
-            expires_at: consent_expires_at,
-          ),
-        ),
-        next_step,
-      ))
+      let #(next_state, next_step) =
+        post_login_consent_state(
+          browser_cookie_hash,
+          consent_csrf_hash,
+          kukuri_session.session_id(session),
+          login_result,
+          consent_expires_at,
+          consent_already_covered,
+        )
+      Ok(#(AuthFlow(..flow, state: next_state), next_step))
     }
     state ->
       Error(InvalidFlowState(
         expected: ParStagedState,
-        actual: state_kind(state),
+        actual: flow_state_kind(state),
       ))
   }
 }
 
 /// Starts authorization directly for a Public client with an already-active
-/// browser session (SSO), transitioning directly to `AwaitingExternalConsent`.
+/// browser session (SSO), transitioning directly to `AwaitingExternalConsent`
+/// or `ConsentSatisfied`.
 pub fn start_public_authorization_with_session(
   id id: AuthFlowId,
   client client: Client,
   request request: AuthorizationRequest,
   browser_cookie_hash browser_cookie_hash: TokenHash,
+  consent_csrf_hash consent_csrf_hash: TokenHash,
   session session: Session,
   consent_already_covered consent_already_covered: Bool,
   now now: Timestamp,
@@ -361,22 +368,17 @@ pub fn start_public_authorization_with_session(
     now,
     consent_ttl_seconds,
   ))
-  let next_step = case consent_already_covered {
-    True -> SkipConsentReadyToIssueCode
-    False -> RequireConsent
-  }
+  let #(next_state, next_step) =
+    post_login_consent_state(
+      browser_cookie_hash,
+      consent_csrf_hash,
+      kukuri_session.session_id(session),
+      login_result,
+      consent_expires_at,
+      consent_already_covered,
+    )
   Ok(#(
-    AuthFlow(
-      id: id,
-      request: request,
-      created_at: now,
-      state: AwaitingExternalConsent(
-        browser_cookie_hash: browser_cookie_hash,
-        session_id: kukuri_session.session_id(session),
-        login_result: login_result,
-        expires_at: consent_expires_at,
-      ),
-    ),
+    AuthFlow(id: id, request: request, created_at: now, state: next_state),
     next_step,
   ))
 }
@@ -464,22 +466,25 @@ pub fn complete_external_login(
     state ->
       Error(InvalidFlowState(
         expected: AwaitingExternalLoginState,
-        actual: state_kind(state),
+        actual: flow_state_kind(state),
       ))
   }
 }
 
 /// Evaluates the browser return from external login:
-/// - checks temporary browser cookie hash (login CSRF protection)
-/// - checks one-time verifier expiration and hash
-/// - on CSRF mismatch, verifier expiration, or invalid verifier, returns
-///   `LoginReturnRejectedAndTerminated` so callers persist the closed flow
+/// - checks temporary browser cookie hash (login CSRF protection); on mismatch,
+///   returns `Error(LoginCsrfMismatch)` without terminating the flow (R-65)
+/// - checks one-time verifier expiration and hash; on verifier expiration or
+///   invalid verifier, returns `LoginReturnRejectedAndTerminated` so callers
+///   persist the closed flow
 /// - decides session action (new session vs quiet reuse vs switch account + BCL)
-/// - transitions to `AwaitingExternalConsent` with the resolved `session_id`
+/// - transitions to `AwaitingExternalConsent` or `ConsentSatisfied` (R-03) with
+///   the resolved `session_id` and `consent_csrf_hash` (R-55)
 pub fn verify_login_return(
   flow flow: AuthFlow,
   presented_cookie_hash presented_cookie_hash: TokenHash,
   presented_verifier_hash presented_verifier_hash: TokenHash,
+  consent_csrf_hash consent_csrf_hash: TokenHash,
   existing_session existing_session: Option(Session),
   new_session_id new_session_id: SessionId,
   consent_already_covered consent_already_covered: Bool,
@@ -495,11 +500,7 @@ pub fn verify_login_return(
       login_result:,
     ) ->
       case hash_equal(presented_cookie_hash, browser_cookie_hash) {
-        False ->
-          Ok(LoginReturnRejectedAndTerminated(
-            flow: terminate_unchecked(flow, now, LoginCsrfMismatchReason),
-            error: LoginCsrfMismatch,
-          ))
+        False -> Error(LoginCsrfMismatch)
         True ->
           case
             mikoshi_kernel.timestamp_is_at_or_after(now, verifier_expires_at)
@@ -536,20 +537,16 @@ pub fn verify_login_return(
                       new_session_id,
                       now,
                     )
-                  let next_step = case consent_already_covered {
-                    True -> SkipConsentReadyToIssueCode
-                    False -> RequireConsent
-                  }
-                  let next_flow =
-                    AuthFlow(
-                      ..flow,
-                      state: AwaitingExternalConsent(
-                        browser_cookie_hash: browser_cookie_hash,
-                        session_id: target_session_id,
-                        login_result: login_result,
-                        expires_at: consent_expires_at,
-                      ),
+                  let #(next_state, next_step) =
+                    post_login_consent_state(
+                      browser_cookie_hash,
+                      consent_csrf_hash,
+                      target_session_id,
+                      login_result,
+                      consent_expires_at,
+                      consent_already_covered,
                     )
+                  let next_flow = AuthFlow(..flow, state: next_state)
                   Ok(
                     LoginReturnAccepted(LoginReturnDecision(
                       flow: next_flow,
@@ -564,27 +561,104 @@ pub fn verify_login_return(
     state ->
       Error(InvalidFlowState(
         expected: LoginCompletedPendingReturnState,
-        actual: state_kind(state),
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+/// Records explicit user consent approval after verifying expiration, the
+/// flow-scoped browser cookie (R-55), the one-time consent CSRF token (R-55),
+/// and the bound session ID. Accepting `ConsentSatisfied` makes duplicate
+/// valid approvals idempotent.
+pub fn record_consent_approval(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  presented_csrf_hash presented_csrf_hash: TokenHash,
+  session_id session_id: SessionId,
+  now now: Timestamp,
+  hash_equal hash_equal: HashEqual,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalConsent(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id: expected_sid,
+      login_result:,
+      expires_at:,
+    )
+    | ConsentSatisfied(
+        browser_cookie_hash:,
+        consent_csrf_hash:,
+        session_id: expected_sid,
+        login_result:,
+        expires_at:,
+      ) -> {
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
+      use _ <- result.try(
+        case hash_equal(presented_csrf_hash, consent_csrf_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCsrfMismatch)
+        },
+      )
+      use _ <- result.try(case session_id == expected_sid {
+        True -> Ok(Nil)
+        False ->
+          Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
+      })
+      Ok(
+        AuthFlow(
+          ..flow,
+          state: ConsentSatisfied(
+            browser_cookie_hash: browser_cookie_hash,
+            consent_csrf_hash: consent_csrf_hash,
+            session_id: expected_sid,
+            login_result: login_result,
+            expires_at: expires_at,
+          ),
+        ),
+      )
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalConsentState,
+        actual: flow_state_kind(state),
       ))
   }
 }
 
 /// Issues a one-time authorization code bound to the authenticated session.
+/// Only `ConsentSatisfied` flows are accepted (R-03), and the flow-scoped
+/// browser cookie must match (R-55).
 pub fn issue_authorization_code(
   flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
   session_id session_id: SessionId,
   code_hash code_hash: TokenHash,
   now now: Timestamp,
   code_ttl_seconds code_ttl_seconds: Int,
+  hash_equal hash_equal: HashEqual,
 ) -> Result(AuthFlow, FlowError) {
   case flow.state {
-    AwaitingExternalConsent(
+    ConsentSatisfied(
+      browser_cookie_hash:,
       session_id: expected_sid,
       login_result:,
       expires_at:,
       ..,
     ) -> {
       use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
       use _ <- result.try(case session_id == expected_sid {
         True -> Ok(Nil)
         False ->
@@ -613,8 +687,8 @@ pub fn issue_authorization_code(
     }
     state ->
       Error(InvalidFlowState(
-        expected: AwaitingExternalConsentState,
-        actual: state_kind(state),
+        expected: ConsentSatisfiedState,
+        actual: flow_state_kind(state),
       ))
   }
 }
@@ -737,7 +811,7 @@ pub fn consume_authorization_code(
     state ->
       Error(InvalidFlowState(
         expected: AuthorizationCodeIssuedState,
-        actual: state_kind(state),
+        actual: flow_state_kind(state),
       ))
   }
 }
@@ -779,7 +853,8 @@ pub fn from_stored(
       ))
       ensure_not_before(verifier_expires_at, created_at)
     }
-    AwaitingExternalConsent(expires_at:, login_result:, ..) -> {
+    AwaitingExternalConsent(expires_at:, login_result:, ..)
+    | ConsentSatisfied(expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
       use _ <- result.try(ensure_login_claims(login_result))
       use _ <- result.try(validate_login_auth_time(login_result, expires_at))
@@ -1012,12 +1087,45 @@ fn add_positive_ttl(
   }
 }
 
-fn state_kind(state: FlowState) -> FlowStateKind {
+fn post_login_consent_state(
+  browser_cookie_hash: TokenHash,
+  consent_csrf_hash: TokenHash,
+  session_id: SessionId,
+  login_result: ExternalLoginResult,
+  expires_at: Timestamp,
+  consent_already_covered: Bool,
+) -> #(FlowState, PostLoginStep) {
+  case consent_already_covered {
+    True -> #(
+      ConsentSatisfied(
+        browser_cookie_hash: browser_cookie_hash,
+        consent_csrf_hash: consent_csrf_hash,
+        session_id: session_id,
+        login_result: login_result,
+        expires_at: expires_at,
+      ),
+      SkipConsentReadyToIssueCode,
+    )
+    False -> #(
+      AwaitingExternalConsent(
+        browser_cookie_hash: browser_cookie_hash,
+        consent_csrf_hash: consent_csrf_hash,
+        session_id: session_id,
+        login_result: login_result,
+        expires_at: expires_at,
+      ),
+      RequireConsent,
+    )
+  }
+}
+
+pub fn flow_state_kind(state: FlowState) -> FlowStateKind {
   case state {
     ParStaged(..) -> ParStagedState
     AwaitingExternalLogin(..) -> AwaitingExternalLoginState
     LoginCompletedPendingReturn(..) -> LoginCompletedPendingReturnState
     AwaitingExternalConsent(..) -> AwaitingExternalConsentState
+    ConsentSatisfied(..) -> ConsentSatisfiedState
     AuthorizationCodeIssued(..) -> AuthorizationCodeIssuedState
     FlowTerminated(..) -> FlowTerminatedState
   }

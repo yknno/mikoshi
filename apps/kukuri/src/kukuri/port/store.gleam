@@ -9,7 +9,7 @@ import kukuri_keyring.{type Keyring}
 import kukuri_session.{type BackChannelLogoutJob, type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject, type Timestamp, type TokenHash,
+  type SessionId, type Subject, type Timestamp,
 }
 
 pub type StoreError {
@@ -65,14 +65,9 @@ pub type Repositories {
     insert_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
     delete_private_key: fn(KeyId) -> Result(Nil, StoreError),
     get_flow: fn(AuthFlowId) -> Result(Option(AuthFlow), StoreError),
-    get_flow_by_request_uri_hash: fn(TokenHash) ->
-      Result(Option(AuthFlow), StoreError),
-    get_flow_by_code_hash: fn(TokenHash) -> Result(Option(AuthFlow), StoreError),
     insert_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     update_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     get_session: fn(SessionId) -> Result(Option(Session), StoreError),
-    get_session_by_cookie_hash: fn(TokenHash) ->
-      Result(Option(Session), StoreError),
     insert_session: fn(Session) -> Result(Nil, StoreError),
     update_session: fn(Session) -> Result(Nil, StoreError),
     get_consent: fn(Subject, ClientId) -> Result(Option(Consent), StoreError),
@@ -82,8 +77,6 @@ pub type Repositories {
     insert_grant: fn(Grant) -> Result(Nil, StoreError),
     update_grant: fn(Grant) -> Result(Nil, StoreError),
     get_refresh_token: fn(RefreshTokenId) ->
-      Result(Option(RefreshTokenRecord), StoreError),
-    get_refresh_token_by_hash: fn(TokenHash) ->
       Result(Option(RefreshTokenRecord), StoreError),
     list_refresh_tokens_by_grant: fn(GrantId) ->
       Result(List(RefreshTokenRecord), StoreError),

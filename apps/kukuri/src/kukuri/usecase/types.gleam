@@ -20,6 +20,10 @@ import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
   type ResourceUri, type SessionId, type Timestamp, type TokenHash,
 }
+import mikoshi_kernel/credential.{
+  type ConsentCsrfToken, type CredentialError, type FlowBrowserCookie,
+  type LoginVerifier, type ParRequestUri, type RefreshToken, type SessionCookie,
+}
 
 pub type Config {
   Config(
@@ -269,34 +273,40 @@ pub type UsecaseError {
   Refresh(RefreshError)
   Claim(ClaimError)
   Flow(FlowError)
+  Credential(CredentialError)
 }
 
 pub type ParResult {
-  ParResult(auth_flow_id: AuthFlowId, request_uri: String)
+  ParResult(auth_flow_id: AuthFlowId, request_uri: ParRequestUri)
 }
 
 pub type AuthStartStep {
   ProceedToExternalLogin
-  ProceedWithActiveSession(session_id: SessionId, next_step: PostLoginStep)
+  ProceedWithActiveSession(
+    session_id: SessionId,
+    next_step: PostLoginStep,
+    consent_csrf_token: ConsentCsrfToken,
+  )
 }
 
 pub type AuthStartResult {
   AuthStartResult(
     auth_flow_id: AuthFlowId,
-    browser_cookie: String,
+    browser_cookie: FlowBrowserCookie,
     step: AuthStartStep,
   )
 }
 
 pub type LoginCompleteResult {
-  LoginCompleteResult(verifier: String)
+  LoginCompleteResult(verifier: LoginVerifier)
 }
 
 pub type LoginReturnResult {
   LoginReturnResult(
     session_id: SessionId,
-    session_cookie: String,
+    session_cookie: SessionCookie,
     next_step: PostLoginStep,
+    consent_csrf_token: ConsentCsrfToken,
   )
 }
 
@@ -304,11 +314,20 @@ pub type TokenResponse {
   TokenResponse(
     access_token: String,
     id_token: Option(String),
-    refresh_token: Option(String),
+    refresh_token: Option(RefreshToken),
     token_type: String,
     expires_in: Int,
     aud: ResourceUri,
   )
+}
+
+/// Performs a dummy SHA-256 + constant-time compare to avoid timing oracles
+/// when credential parsing fails or a looked-up record is absent.
+pub fn dummy_hash_check(deps: Deps, raw_input: String) -> Nil {
+  let presented = deps.crypto.sha256_hash(<<raw_input:utf8>>)
+  let dummy = deps.crypto.sha256_hash(<<"kukuri:dummy:v1":utf8>>)
+  let _ = deps.crypto.hash_equal(presented, dummy)
+  Nil
 }
 
 pub fn verify_client_authentication(

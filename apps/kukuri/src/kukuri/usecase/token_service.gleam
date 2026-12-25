@@ -18,6 +18,7 @@ import mikoshi_kernel.{
   type ClientId, type GrantId, type RedirectUri, type RefreshTokenId,
   type ResourceUri, type Scope, type Timestamp,
 }
+import mikoshi_kernel/credential
 
 type RefreshTxOutcome {
   IssuedTokens(TokenResponse)
@@ -39,7 +40,6 @@ pub fn exchange_authorization_code(
   requested_resource requested_resource: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   let tx_result =
     types.with_tx(deps, fn(repos) {
       let now = deps.clock.now()
@@ -49,9 +49,35 @@ pub fn exchange_authorization_code(
         client,
         raw_client_secret,
       ))
-      use flow <- result.try(case repos.get_flow_by_code_hash(code_hash) {
-        Ok(Some(f)) -> Ok(f)
-        Ok(None) -> Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+      use parsed_code <- result.try(
+        case credential.parse_authorization_code(raw_code) {
+          Ok(c) -> Ok(c)
+          Error(_) -> {
+            types.dummy_hash_check(deps, raw_code)
+            Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+          }
+        },
+      )
+      let flow_id = credential.authorization_code_flow_id(parsed_code)
+      let code_secret = credential.authorization_code_secret(parsed_code)
+      let code_hash = deps.crypto.sha256_hash(<<code_secret:utf8>>)
+      use flow <- result.try(case repos.get_flow(flow_id) {
+        Ok(Some(f)) ->
+          case kukuri_flow.flow_state(f) {
+            kukuri_flow.AuthorizationCodeIssued(..)
+            | kukuri_flow.FlowTerminated(
+                reason: kukuri_flow.CodeConsumed(..),
+                ..,
+              ) -> Ok(f)
+            _ -> {
+              types.dummy_hash_check(deps, code_secret)
+              Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+            }
+          }
+        Ok(None) -> {
+          types.dummy_hash_check(deps, code_secret)
+          Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+        }
         Error(err) -> Error(types.Storage(err))
       })
       use grant_id <- result.try(
@@ -76,7 +102,13 @@ pub fn exchange_authorization_code(
           hash_equal: deps.crypto.hash_equal,
           pkce_verify: deps.crypto.pkce_s256_verify,
         )
-        |> result.map_error(types.Flow),
+        |> result.map_error(fn(err) {
+          case err {
+            kukuri_flow.InvalidFlowState(..) ->
+              types.Flow(kukuri_flow.InvalidAuthorizationCode)
+            other -> types.Flow(other)
+          }
+        }),
       )
       case outcome {
         kukuri_flow.AuthorizationCodeReused(grant_id: reused_gid) -> {
@@ -253,12 +285,16 @@ pub fn exchange_authorization_code(
             {
               False -> Ok(None)
               True -> {
-                let raw_rt = deps.crypto.random_token()
+                let rt_secret = deps.crypto.random_token()
                 use rt_id <- result.try(
                   mikoshi_kernel.new_refresh_token_id(
                     "rt-" <> deps.crypto.random_token(),
                   )
                   |> result.map_error(types.Kernel),
+                )
+                use rt_cred <- result.try(
+                  credential.new_refresh_token(grant_id, rt_id, rt_secret)
+                  |> result.map_error(types.Credential),
                 )
                 use abs_exp <- result.try(
                   mikoshi_kernel.timestamp_add_seconds(
@@ -271,7 +307,7 @@ pub fn exchange_authorization_code(
                   refresh.new(
                     id: rt_id,
                     grant_id: grant_id,
-                    token_hash: deps.crypto.refresh_token_hash(raw_rt),
+                    token_hash: deps.crypto.refresh_token_hash(rt_secret),
                     issued_at: now,
                     idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
                     absolute_expires_at: abs_exp,
@@ -282,7 +318,7 @@ pub fn exchange_authorization_code(
                   repos.insert_refresh_token(rt_record)
                   |> result.map_error(types.Storage),
                 )
-                Ok(Some(raw_rt))
+                Ok(Some(rt_cred))
               }
             },
           )
@@ -310,9 +346,11 @@ pub fn exchange_authorization_code(
 }
 
 /// Rotates a refresh token with a 10-second deterministic HMAC successor grace window.
-/// Enforces owning `client_id` binding before inspecting or revoking the grant.
-/// On compromised replay detection, the grant and tokens are revoked and
-/// **committed** before returning `Error(ReplayDetected(...))`.
+/// Reads/locks `Grant` before `RefreshToken` (top-down order) and verifies both
+/// `grant_id` binding and constant-time secret hash BEFORE inspecting client
+/// mismatch or grant revocation (anti-oracle). On compromised replay detection,
+/// the grant and tokens are revoked and **committed** before returning
+/// `Error(ReplayDetected(...))`.
 pub fn exchange_refresh_token(
   deps deps: Deps,
   raw_refresh_token raw_refresh_token: String,
@@ -323,7 +361,6 @@ pub fn exchange_refresh_token(
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let rt_hash = deps.crypto.refresh_token_hash(raw_refresh_token)
   let tx_result =
     types.with_tx(deps, fn(repos) {
       let now = deps.clock.now()
@@ -333,12 +370,46 @@ pub fn exchange_refresh_token(
         client,
         raw_client_secret,
       ))
-      use record <- result.try(types.require_present(
-        repos.get_refresh_token_by_hash(rt_hash),
-        "refresh_token",
-      ))
-      let gid = refresh.refresh_token_grant_id(record)
-      use g <- result.try(types.require_present(repos.get_grant(gid), "grant"))
+      use parsed_rt <- result.try(
+        case credential.parse_refresh_token(raw_refresh_token) {
+          Ok(rt) -> Ok(rt)
+          Error(_) -> {
+            types.dummy_hash_check(deps, raw_refresh_token)
+            Error(types.NotFound("refresh_token"))
+          }
+        },
+      )
+      let gid = credential.refresh_token_grant_id(parsed_rt)
+      let rt_id = credential.refresh_token_id(parsed_rt)
+      let rt_secret = credential.refresh_token_secret(parsed_rt)
+      let presented_hash = deps.crypto.refresh_token_hash(rt_secret)
+      // Lock/read Grant FIRST, RefreshToken SECOND to prevent deadlocks with cascade revocation.
+      use g <- result.try(case repos.get_grant(gid) {
+        Ok(Some(grant_rec)) -> Ok(grant_rec)
+        Ok(None) -> {
+          types.dummy_hash_check(deps, rt_secret)
+          Error(types.NotFound("refresh_token"))
+        }
+        Error(err) -> Error(types.Storage(err))
+      })
+      use record <- result.try(case repos.get_refresh_token(rt_id) {
+        Ok(Some(rt_rec)) -> Ok(rt_rec)
+        Ok(None) -> {
+          types.dummy_hash_check(deps, rt_secret)
+          Error(types.NotFound("refresh_token"))
+        }
+        Error(err) -> Error(types.Storage(err))
+      })
+      let hash_ok =
+        deps.crypto.hash_equal(
+          presented_hash,
+          refresh.refresh_token_hash(record),
+        )
+      let grant_ok = refresh.refresh_token_grant_id(record) == gid
+      use _ <- result.try(case grant_ok && hash_ok {
+        True -> Ok(Nil)
+        False -> Error(types.NotFound("refresh_token"))
+      })
 
       // Critical: verify owning client BEFORE active/replay evaluation to prevent cross-client theft/DoS.
       let expected_client = grant.grant_client_id(g)
@@ -464,15 +535,11 @@ pub fn exchange_refresh_token(
             },
           )
           let ctx = refresh_context(refresh.refresh_token_id(record), gid)
-          use raw_rt <- result.try(
-            deps.crypto.derive_refresh_successor(
-              raw_refresh_token,
-              ctx,
-              rotation_salt,
-            )
+          use derived_secret <- result.try(
+            deps.crypto.derive_refresh_successor(rt_secret, ctx, rotation_salt)
             |> result.map_error(types.CryptoFailure),
           )
-          let derived_hash = deps.crypto.refresh_token_hash(raw_rt)
+          let derived_hash = deps.crypto.refresh_token_hash(derived_secret)
           use _ <- result.try(
             case
               deps.crypto.hash_equal(
@@ -487,6 +554,14 @@ pub fn exchange_refresh_token(
                 ))
             },
           )
+          use succ_rt <- result.try(
+            credential.new_refresh_token(
+              gid,
+              refresh.refresh_token_id(succ),
+              derived_secret,
+            )
+            |> result.map_error(types.Credential),
+          )
           use signing_key <- result.try(load_active_signing_key(deps, repos))
           use access_token <- result.try(sign_access_token(
             deps,
@@ -500,7 +575,7 @@ pub fn exchange_refresh_token(
             IssuedTokens(TokenResponse(
               access_token: access_token,
               id_token: None,
-              refresh_token: Some(raw_rt),
+              refresh_token: Some(succ_rt),
               token_type: "Bearer",
               expires_in: deps.config.access_token_ttl_seconds,
               aud: aud,
@@ -527,12 +602,8 @@ pub fn exchange_refresh_token(
             )
           let rotation_salt = deps.crypto.random_bytes(32)
           let ctx = refresh_context(refresh.refresh_token_id(record), gid)
-          use raw_next_rt <- result.try(
-            deps.crypto.derive_refresh_successor(
-              raw_refresh_token,
-              ctx,
-              rotation_salt,
-            )
+          use next_secret <- result.try(
+            deps.crypto.derive_refresh_successor(rt_secret, ctx, rotation_salt)
             |> result.map_error(types.CryptoFailure),
           )
           use next_rt_id <- result.try(
@@ -541,11 +612,15 @@ pub fn exchange_refresh_token(
             )
             |> result.map_error(types.Kernel),
           )
+          use next_rt <- result.try(
+            credential.new_refresh_token(gid, next_rt_id, next_secret)
+            |> result.map_error(types.Credential),
+          )
           use next_record <- result.try(
             refresh.new(
               id: next_rt_id,
               grant_id: gid,
-              token_hash: deps.crypto.refresh_token_hash(raw_next_rt),
+              token_hash: deps.crypto.refresh_token_hash(next_secret),
               issued_at: effective_rotated_at,
               idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
               absolute_expires_at: refresh.refresh_token_absolute_expires_at(
@@ -588,7 +663,7 @@ pub fn exchange_refresh_token(
             IssuedTokens(TokenResponse(
               access_token: access_token,
               id_token: None,
-              refresh_token: Some(raw_next_rt),
+              refresh_token: Some(next_rt),
               token_type: "Bearer",
               expires_in: deps.config.access_token_ttl_seconds,
               aud: aud,

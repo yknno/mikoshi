@@ -30,6 +30,7 @@ import kukuri_keyring
 import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel
+import mikoshi_kernel/credential
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -252,7 +253,7 @@ fn complete_par_to_code_with_cookie(
   scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
-) -> #(mikoshi_kernel.SessionId, String, String) {
+) -> #(mikoshi_kernel.SessionId, credential.SessionCookie, String) {
   let req = make_auth_request(client_id, cb, scopes, resources, pkce_verifier)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(par) = authorize_service.submit_par(deps, req, Some(raw_secret))
@@ -260,7 +261,7 @@ fn complete_par_to_code_with_cookie(
     authorize_service.start_authorization_from_par(
       deps,
       client_id,
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(login) =
@@ -278,7 +279,6 @@ fn complete_par_to_code_with_cookie(
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       start.browser_cookie,
       login.verifier,
       None,
@@ -286,10 +286,15 @@ fn complete_par_to_code_with_cookie(
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      start.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
-  #(ret.session_id, ret.session_cookie, code)
+  #(
+    ret.session_id,
+    ret.session_cookie,
+    credential.authorization_code_to_string(code),
+  )
 }
 
 fn complete_par_to_code(
@@ -328,7 +333,7 @@ fn complete_par_to_tokens_with_cookie(
   scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
-) -> #(mikoshi_kernel.SessionId, String, types.TokenResponse) {
+) -> #(mikoshi_kernel.SessionId, credential.SessionCookie, types.TokenResponse) {
   let #(session_id, session_cookie, code) =
     complete_par_to_code_with_cookie(
       deps,
@@ -582,7 +587,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par1.request_uri,
+      credential.par_request_uri_to_string(par1.request_uri),
       None,
     )
   let assert Ok(login1) =
@@ -600,7 +605,6 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   let assert Ok(ret1) =
     authorize_service.verify_login_return(
       deps,
-      par1.auth_flow_id,
       start1.browser_cookie,
       login1.verifier,
       None,
@@ -610,14 +614,15 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   let assert Ok(code1) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par1.auth_flow_id,
+      start1.browser_cookie,
       ret1.session_cookie,
+      ret1.consent_csrf_token,
     )
 
   // Wrong PKCE verifier is rejected inside kukuri_flow.consume_authorization_code.
   assert token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code1,
+      raw_code: credential.authorization_code_to_string(code1),
       pkce_verifier: "wrong-pkce-verifier",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -629,7 +634,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   let assert Ok(tokens1) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code1,
+      raw_code: credential.authorization_code_to_string(code1),
       pkce_verifier: pkce_verifier,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -696,7 +701,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par2.request_uri,
+      credential.par_request_uri_to_string(par2.request_uri),
       None,
     )
   let assert Ok(login2) =
@@ -714,7 +719,6 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   let assert Ok(ret2) =
     authorize_service.verify_login_return(
       deps,
-      par2.auth_flow_id,
       start2.browser_cookie,
       login2.verifier,
       Some(ret1.session_cookie),
@@ -724,13 +728,13 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   let assert Ok(code2) =
     authorize_service.issue_code_with_skipped_consent(
       deps,
-      par2.auth_flow_id,
+      start2.browser_cookie,
       ret2.session_cookie,
     )
   let assert Ok(tokens2) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code2,
+      raw_code: credential.authorization_code_to_string(code2),
       pkce_verifier: pkce_verifier,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -768,7 +772,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -782,7 +786,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let _ = fake_clock.advance_seconds(clock, 5)
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -795,7 +799,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let assert Ok(replay_grace) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -808,7 +812,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let assert Ok(rot2) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -822,7 +826,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -833,7 +837,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   // Both successor RT2 and RT3 are now rejected because the Grant revocation COMMITTED.
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -843,7 +847,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
     == Error(types.GrantRevoked(revoked_gid))
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt3,
+      raw_refresh_token: credential.refresh_token_to_string(rt3),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -875,7 +879,7 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -889,7 +893,7 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -898,7 +902,7 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -942,7 +946,7 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
   // Client B presents Client A's refresh token -> rejected with GrantClientMismatch.
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("other-pub"),
       raw_client_secret: None,
       requested_scopes: Some(scopes),
@@ -958,7 +962,7 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
   let assert Ok(rot) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(secret_a),
       requested_scopes: Some(scopes),
@@ -992,7 +996,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(login) =
@@ -1010,7 +1014,6 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       start.browser_cookie,
       login.verifier,
       None,
@@ -1018,13 +1021,14 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      start.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let assert Ok(initial_multi) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-r64-multi-verifier-0123456789abcdef",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -1037,7 +1041,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1048,7 +1052,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Ok(rot2) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1062,7 +1066,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1071,7 +1075,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt3,
+      raw_refresh_token: credential.refresh_token_to_string(rt3),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1097,7 +1101,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Ok(rot1b) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1b,
+      raw_refresh_token: credential.refresh_token_to_string(rt1b),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1109,7 +1113,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid2, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1b,
+      raw_refresh_token: credential.refresh_token_to_string(rt1b),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1118,7 +1122,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2b,
+      raw_refresh_token: credential.refresh_token_to_string(rt2b),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1156,7 +1160,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1170,7 +1174,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let assert Ok(replay_skew) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1183,7 +1187,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let _ = fake_clock.advance_seconds(clock, -4)
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1197,7 +1201,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let assert Ok(rot2) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1210,7 +1214,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1219,7 +1223,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt3,
+      raw_refresh_token: credential.refresh_token_to_string(rt3),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1260,7 +1264,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let assert Ok(rot_abs) =
     token_service.exchange_refresh_token(
       deps: deps_abs,
-      raw_refresh_token: rt1b,
+      raw_refresh_token: credential.refresh_token_to_string(rt1b),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1271,7 +1275,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let _ = fake_clock.advance_seconds(clock, 2)
   assert token_service.exchange_refresh_token(
       deps: deps_abs,
-      raw_refresh_token: rt1b,
+      raw_refresh_token: credential.refresh_token_to_string(rt1b),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1438,7 +1442,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par_b.request_uri,
+      credential.par_request_uri_to_string(par_b.request_uri),
       None,
     )
   let assert Ok(login_b) =
@@ -1456,7 +1460,6 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
   let assert Ok(ret_b) =
     authorize_service.verify_login_return(
       deps,
-      par_b.auth_flow_id,
       start_b.browser_cookie,
       login_b.verifier,
       Some(sess_a_cookie),
@@ -1472,8 +1475,9 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
   let assert Ok(code_b) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par_b.auth_flow_id,
+      start_b.browser_cookie,
       ret_b.session_cookie,
+      ret_b.consent_csrf_token,
     )
   let assert Ok(_) =
     admin_service.force_terminate_session(
@@ -1483,7 +1487,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
     )
   assert token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code_b,
+      raw_code: credential.authorization_code_to_string(code_b),
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -1493,7 +1497,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
     == Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
 }
 
-/// Scenario 6: CSRF mismatch & verifier expiry commit FlowTerminated (no retry allowed).
+/// Scenario 6: R-65 cookie mismatch does NOT terminate flow; invalid/expired verifier commits FlowTerminated.
 pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
@@ -1507,14 +1511,14 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     )
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
 
-  // CSRF mismatch terminates flow.
+  // R-65: CSRF cookie mismatch rejects without terminating the flow.
   let assert Ok(par1) =
     authorize_service.submit_par(deps, req, Some(raw_secret))
   let assert Ok(start1) =
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par1.request_uri,
+      credential.par_request_uri_to_string(par1.request_uri),
       None,
     )
   let assert Ok(login1) =
@@ -1529,20 +1533,59 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
         claim_material: material,
       ),
     )
+  let assert Ok(wrong_cookie) =
+    credential.new_flow_browser_cookie(par1.auth_flow_id, "wrong-cookie")
   assert authorize_service.verify_login_return(
       deps,
-      par1.auth_flow_id,
-      "wrong-cookie",
+      wrong_cookie,
       login1.verifier,
       None,
     )
     == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
-  // Retrying with the real cookie now fails because the flow was terminated & committed.
-  assert authorize_service.verify_login_return(
+  // Retrying with the real cookie succeeds because the flow was NOT terminated.
+  let assert Ok(_) =
+    authorize_service.verify_login_return(
       deps,
-      par1.auth_flow_id,
       start1.browser_cookie,
       login1.verifier,
+      None,
+    )
+
+  // Invalid verifier secret with matching browser cookie commits FlowTerminated.
+  let assert Ok(par_inv) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_inv) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_inv.request_uri),
+      None,
+    )
+  let assert Ok(login_inv) =
+    authorize_service.complete_external_login(
+      deps,
+      par_inv.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-1"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+      ),
+    )
+  let assert Ok(wrong_verifier) =
+    credential.new_login_verifier(par_inv.auth_flow_id, "wrong-verifier")
+  assert authorize_service.verify_login_return(
+      deps,
+      start_inv.browser_cookie,
+      wrong_verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidVerifier))
+  assert authorize_service.verify_login_return(
+      deps,
+      start_inv.browser_cookie,
+      login_inv.verifier,
       None,
     )
     == Error(
@@ -1559,7 +1602,7 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par2.request_uri,
+      credential.par_request_uri_to_string(par2.request_uri),
       None,
     )
   let assert Ok(login2) =
@@ -1577,7 +1620,6 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
   let _ = fake_clock.advance_seconds(clock, 60)
   assert authorize_service.verify_login_return(
       deps,
-      par2.auth_flow_id,
       start2.browser_cookie,
       login2.verifier,
       None,
@@ -1635,7 +1677,6 @@ pub fn scenario_public_client_flow_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      start.auth_flow_id,
       start.browser_cookie,
       login.verifier,
       None,
@@ -1643,13 +1684,14 @@ pub fn scenario_public_client_flow_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      start.auth_flow_id,
+      start.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: pkce,
       client_id: cid("spa"),
       redirect_uri: cb,
@@ -1764,7 +1806,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(empty_claims) =
@@ -1789,7 +1831,6 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     })
   assert authorize_service.verify_login_return(
       types.Deps(..deps, store: bad_consent_store),
-      par.auth_flow_id,
       started.browser_cookie,
       login.verifier,
       None,
@@ -1800,7 +1841,6 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       started.browser_cookie,
       login.verifier,
       None,
@@ -1808,8 +1848,9 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      started.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let bad_grant_store =
     wrap_store(deps.store, fn(r) {
@@ -1819,7 +1860,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     })
   assert token_service.exchange_authorization_code(
       deps: types.Deps(..deps, store: bad_grant_store),
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-r50",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -1832,7 +1873,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-r50",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -1843,7 +1884,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let assert Ok(_) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -1861,7 +1902,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     })
   assert token_service.exchange_refresh_token(
       deps: types.Deps(..deps, store: bad_succ_store),
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2056,7 +2097,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
 
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: None,
       requested_scopes: Some(scopes),
@@ -2068,7 +2109,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   // 4) Refresh token scope escalation and audience-scope mismatch rejected on RotateNew without consuming RT1.
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid"), scope("items:write")]),
@@ -2081,7 +2122,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
 
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([
@@ -2096,7 +2137,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
 
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("items:read")]),
@@ -2109,7 +2150,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let ungranted_api = uri("https://api-b.example.com")
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -2119,7 +2160,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     == Error(types.Grant(grant.ResourceNotGranted(ungranted_api)))
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid"), scope("items:read")]),
@@ -2131,7 +2172,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let assert Ok(rot_ok) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid"), scope("items:read")]),
@@ -2172,7 +2213,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid"), scope("items:read")]),
@@ -2198,7 +2239,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par_nc.request_uri,
+      credential.par_request_uri_to_string(par_nc.request_uri),
       None,
     )
   let assert Ok(login_nc) =
@@ -2216,7 +2257,6 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let assert Ok(ret_nc) =
     authorize_service.verify_login_return(
       deps,
-      par_nc.auth_flow_id,
       start_nc.browser_cookie,
       login_nc.verifier,
       None,
@@ -2224,15 +2264,21 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   assert ret_nc.next_step == kukuri_flow.RequireConsent
   assert authorize_service.issue_code_with_skipped_consent(
       deps,
-      par_nc.auth_flow_id,
+      start_nc.browser_cookie,
       ret_nc.session_cookie,
     )
-    == Error(types.ConsentNotCovered)
+    == Error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.ConsentSatisfiedState,
+        actual: kukuri_flow.AwaitingExternalConsentState,
+      )),
+    )
   let assert Ok(_) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par_nc.auth_flow_id,
+      start_nc.browser_cookie,
       ret_nc.session_cookie,
+      ret_nc.consent_csrf_token,
     )
 
   // 6) Mismatched redirect_uri at token exchange rejected even when both URIs are registered.
@@ -2309,7 +2355,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2328,7 +2374,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(grace1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2342,7 +2388,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   // Explicit empty scope is still rejected (does NOT default to granted scopes).
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([]),
@@ -2355,7 +2401,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot_self_from_api) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2371,7 +2417,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot3) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt3,
+      raw_refresh_token: credential.refresh_token_to_string(rt3),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([
@@ -2402,7 +2448,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot_self) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_self,
+      raw_refresh_token: credential.refresh_token_to_string(rt_self),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2415,7 +2461,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(grace_self) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_self,
+      raw_refresh_token: credential.refresh_token_to_string(rt_self),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2450,7 +2496,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Some(rt_m) = init_m.refresh_token
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_m,
+      raw_refresh_token: credential.refresh_token_to_string(rt_m),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2461,7 +2507,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot_m) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_m,
+      raw_refresh_token: credential.refresh_token_to_string(rt_m),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2477,7 +2523,9 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let now = deps.clock.now()
   let assert Ok(nc_gid) = mikoshi_kernel.new_grant_id("grant-nc")
   let assert Ok(nc_rtid) = mikoshi_kernel.new_refresh_token_id("rt-nc")
-  let nc_raw_rt = "raw-rt-nc"
+  let nc_rt_secret = "raw-rt-nc-secret"
+  let assert Ok(nc_rt_cred) =
+    credential.new_refresh_token(nc_gid, nc_rtid, nc_rt_secret)
   let assert Ok(nc_auth_ctx) =
     grant.new_auth_context(
       sid: "sid-nc",
@@ -2508,7 +2556,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     refresh.new(
       id: nc_rtid,
       grant_id: nc_gid,
-      token_hash: deps.crypto.refresh_token_hash(nc_raw_rt),
+      token_hash: deps.crypto.refresh_token_hash(nc_rt_secret),
       issued_at: now,
       idle_ttl_seconds: 1800,
       absolute_expires_at: nc_abs,
@@ -2522,7 +2570,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(rot_nc) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: nc_raw_rt,
+      raw_refresh_token: credential.refresh_token_to_string(nc_rt_cred),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2559,7 +2607,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2567,10 +2615,10 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       requested_aud: None,
     )
   let assert Some(rt2) = rot1.refresh_token
-  let rt2_hash = deps.crypto.refresh_token_hash(rt2)
   let assert Ok(Nil) =
     types.with_tx(deps, fn(repos) {
-      let assert Ok(Some(rt2_rec)) = repos.get_refresh_token_by_hash(rt2_hash)
+      let assert Ok(Some(rt2_rec)) =
+        repos.get_refresh_token(credential.refresh_token_id(rt2))
       let assert Ok(Nil) =
         repos.update_refresh_token(refresh.mark_revoked(
           rt2_rec,
@@ -2584,7 +2632,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let _ = fake_clock.advance_seconds(clock, 3)
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2598,7 +2646,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2607,7 +2655,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2622,7 +2670,9 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let assert Ok(miss_sid) = mikoshi_kernel.new_session_id("sess-miss")
   let assert Ok(miss_rtid) = mikoshi_kernel.new_refresh_token_id("rt-miss")
   let assert Ok(ghost_id) = mikoshi_kernel.new_refresh_token_id("rt-ghost")
-  let miss_raw_rt = "raw-rt-miss"
+  let miss_rt_secret = "raw-rt-miss-secret"
+  let assert Ok(miss_rt_cred) =
+    credential.new_refresh_token(miss_gid, miss_rtid, miss_rt_secret)
   let assert Ok(miss_auth_ctx) =
     grant.new_auth_context(
       sid: "sid-miss",
@@ -2647,7 +2697,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
     refresh.new(
       id: miss_rtid,
       grant_id: miss_gid,
-      token_hash: deps.crypto.refresh_token_hash(miss_raw_rt),
+      token_hash: deps.crypto.refresh_token_hash(miss_rt_secret),
       issued_at: now,
       idle_ttl_seconds: 1800,
       absolute_expires_at: miss_abs,
@@ -2671,7 +2721,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
 
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: miss_raw_rt,
+      raw_refresh_token: credential.refresh_token_to_string(miss_rt_cred),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2754,7 +2804,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Some(rt_r11) = r11_init.refresh_token
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_r11,
+      raw_refresh_token: credential.refresh_token_to_string(rt_r11),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -2764,7 +2814,7 @@ pub fn scenario_stage3_review_fixes_test() {
     == Error(types.ConsentNotCovered)
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_r11,
+      raw_refresh_token: credential.refresh_token_to_string(rt_r11),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -2799,7 +2849,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Some(rt_multi) = multi_init.refresh_token
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_multi,
+      raw_refresh_token: credential.refresh_token_to_string(rt_multi),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2810,7 +2860,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Ok(multi_rot) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_multi,
+      raw_refresh_token: credential.refresh_token_to_string(rt_multi),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -2836,7 +2886,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Ok(self_rot) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_self,
+      raw_refresh_token: credential.refresh_token_to_string(rt_self),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -2846,7 +2896,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Ok(self_grace) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_self,
+      raw_refresh_token: credential.refresh_token_to_string(rt_self),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some([scope("openid")]),
@@ -2873,7 +2923,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Ok(rt_tight_rot) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_tight,
+      raw_refresh_token: credential.refresh_token_to_string(rt_tight),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2926,7 +2976,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let _ = fake_clock.advance_seconds(clock, 3)
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_tight,
+      raw_refresh_token: credential.refresh_token_to_string(rt_tight),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2938,7 +2988,7 @@ pub fn scenario_stage3_review_fixes_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_tight_2,
+      raw_refresh_token: credential.refresh_token_to_string(rt_tight_2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2954,7 +3004,7 @@ pub fn scenario_stage3_review_fixes_test() {
   let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_tight,
+      raw_refresh_token: credential.refresh_token_to_string(rt_tight),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -2963,7 +3013,7 @@ pub fn scenario_stage3_review_fixes_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_tight_2,
+      raw_refresh_token: credential.refresh_token_to_string(rt_tight_2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(scopes),
@@ -3038,7 +3088,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("claims-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(login) =
@@ -3056,7 +3106,6 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       start.browser_cookie,
       login.verifier,
       None,
@@ -3064,13 +3113,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      start.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let assert Ok(initial) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: pkce_verifier,
       client_id: cid("claims-app"),
       redirect_uri: cb,
@@ -3100,7 +3150,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let assert Ok(refreshed) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("claims-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3120,7 +3170,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("claims-app"),
-      par_iss.request_uri,
+      credential.par_request_uri_to_string(par_iss.request_uri),
       None,
     )
   let assert Ok(login_iss) =
@@ -3138,7 +3188,6 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let assert Ok(ret_iss) =
     authorize_service.verify_login_return(
       deps,
-      par_iss.auth_flow_id,
       start_iss.browser_cookie,
       login_iss.verifier,
       Some(ret.session_cookie),
@@ -3146,13 +3195,13 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let assert Ok(code_iss) =
     authorize_service.issue_code_with_skipped_consent(
       deps,
-      par_iss.auth_flow_id,
+      start_iss.browser_cookie,
       ret_iss.session_cookie,
     )
   let assert Ok(iss_tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code_iss,
+      raw_code: credential.authorization_code_to_string(code_iss),
       pkce_verifier: pkce_verifier,
       client_id: cid("claims-app"),
       redirect_uri: cb,
@@ -3170,7 +3219,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("claims-app"),
-      par_bad.request_uri,
+      credential.par_request_uri_to_string(par_bad.request_uri),
       None,
     )
   let assert Ok(acr_mat) =
@@ -3380,7 +3429,16 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       "pkce-bad-cfg-verifier-0123456789abcdef",
     )
   let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
-  let dummy_session_cookie = "dummy-session-cookie"
+  let assert Ok(dummy_fid) = mikoshi_kernel.new_auth_flow_id("f-bad-cfg")
+  let assert Ok(dummy_sid) = mikoshi_kernel.new_session_id("s-bad-cfg")
+  let assert Ok(dummy_flow_cookie) =
+    credential.new_flow_browser_cookie(dummy_fid, "dummy-flow-cookie")
+  let assert Ok(dummy_verifier) =
+    credential.new_login_verifier(dummy_fid, "dummy-verifier")
+  let assert Ok(dummy_session_cookie) =
+    credential.new_session_cookie(dummy_sid, "dummy-session-cookie")
+  let assert Ok(dummy_consent_csrf) =
+    credential.new_consent_csrf_token(dummy_fid, "dummy-consent-csrf")
   let expected_err =
     types.InvalidConfig(types.NonPositiveTtl("access_token_ttl_seconds", 0))
   assert authorize_service.submit_par(bad_deps, req, Some(raw_secret))
@@ -3396,7 +3454,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
     |> result_error_eq(expected_err)
   assert authorize_service.complete_external_login(
       bad_deps,
-      fid("f-bad-cfg"),
+      dummy_fid,
       authn.TrustedDirectLogin(
         subject: sub("u-bad"),
         authenticated_at: bad_deps.clock.now(),
@@ -3408,21 +3466,21 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
     |> result_error_eq(expected_err)
   assert authorize_service.verify_login_return(
       bad_deps,
-      fid("f-bad-cfg"),
-      "cookie",
-      "verifier",
+      dummy_flow_cookie,
+      dummy_verifier,
       None,
     )
     |> result_error_eq(expected_err)
   assert authorize_service.approve_consent_and_issue_code(
       bad_deps,
-      fid("f-bad-cfg"),
+      dummy_flow_cookie,
       dummy_session_cookie,
+      dummy_consent_csrf,
     )
     |> result_error_eq(expected_err)
   assert authorize_service.issue_code_with_skipped_consent(
       bad_deps,
-      fid("f-bad-cfg"),
+      dummy_flow_cookie,
       dummy_session_cookie,
     )
     |> result_error_eq(expected_err)
@@ -3525,7 +3583,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("di-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(login) =
@@ -3543,7 +3601,6 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       start.browser_cookie,
       login.verifier,
       None,
@@ -3551,13 +3608,14 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      start.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: pkce_verifier,
       client_id: cid("di-app"),
       redirect_uri: cb,
@@ -3583,7 +3641,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
     authorize_service.start_authorization_from_par(
       buggy_deps,
       cid("di-app"),
-      par2.request_uri,
+      credential.par_request_uri_to_string(par2.request_uri),
       None,
     )
   let assert Ok(login2) =
@@ -3601,7 +3659,6 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let assert Ok(ret2) =
     authorize_service.verify_login_return(
       buggy_deps,
-      par2.auth_flow_id,
       start2.browser_cookie,
       login2.verifier,
       Some(ret.session_cookie),
@@ -3609,12 +3666,12 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let assert Ok(code2) =
     authorize_service.issue_code_with_skipped_consent(
       buggy_deps,
-      par2.auth_flow_id,
+      start2.browser_cookie,
       ret2.session_cookie,
     )
   assert token_service.exchange_authorization_code(
       deps: buggy_deps,
-      raw_code: code2,
+      raw_code: credential.authorization_code_to_string(code2),
       pkce_verifier: pkce_verifier,
       client_id: cid("di-app"),
       redirect_uri: cb,
@@ -3676,7 +3733,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let assert Some(rt1) = ttl_tokens.refresh_token
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3688,7 +3745,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let assert Ok(rot_empty_res) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3710,7 +3767,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let assert Ok(grace_empty_res) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3739,7 +3796,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let assert Ok(rot_s1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_s1,
+      raw_refresh_token: credential.refresh_token_to_string(rt_s1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3749,7 +3806,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let assert Ok(grace_s1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt_s1,
+      raw_refresh_token: credential.refresh_token_to_string(rt_s1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -3931,7 +3988,7 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
 
@@ -4008,7 +4065,6 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       started.browser_cookie,
       login.verifier,
       None,
@@ -4016,13 +4072,14 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      started.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-authn-di-0123456789abcdef",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4041,7 +4098,7 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par2.request_uri,
+      credential.par_request_uri_to_string(par2.request_uri),
       None,
     )
   let assert Ok(login2) =
@@ -4053,7 +4110,6 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
   let assert Ok(ret2) =
     authorize_service.verify_login_return(
       deps,
-      par2.auth_flow_id,
       started2.browser_cookie,
       login2.verifier,
       Some(ret.session_cookie),
@@ -4061,13 +4117,14 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
   let assert Ok(code2) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par2.auth_flow_id,
+      started2.browser_cookie,
       ret2.session_cookie,
+      ret2.consent_csrf_token,
     )
   let assert Ok(tokens2) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code2,
+      raw_code: credential.authorization_code_to_string(code2),
       pkce_verifier: "pkce-authn-di-0123456789abcdef",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4115,12 +4172,9 @@ fn dummy_repositories() -> store.Repositories {
     insert_private_key: fn(_, _) { Error(err) },
     delete_private_key: fn(_) { Error(err) },
     get_flow: fn(_) { Error(err) },
-    get_flow_by_request_uri_hash: fn(_) { Error(err) },
-    get_flow_by_code_hash: fn(_) { Error(err) },
     insert_flow: fn(_) { Error(err) },
     update_flow: fn(_) { Error(err) },
     get_session: fn(_) { Error(err) },
-    get_session_by_cookie_hash: fn(_) { Error(err) },
     insert_session: fn(_) { Error(err) },
     update_session: fn(_) { Error(err) },
     get_consent: fn(_, _) { Error(err) },
@@ -4130,7 +4184,6 @@ fn dummy_repositories() -> store.Repositories {
     insert_grant: fn(_) { Error(err) },
     update_grant: fn(_) { Error(err) },
     get_refresh_token: fn(_) { Error(err) },
-    get_refresh_token_by_hash: fn(_) { Error(err) },
     list_refresh_tokens_by_grant: fn(_) { Error(err) },
     insert_refresh_token: fn(_) { Error(err) },
     update_refresh_token: fn(_) { Error(err) },
@@ -4299,22 +4352,13 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   assert reentrant
     == Error(store.StorageFailure("reentrant_transaction_not_supported"))
 
-  // 2e. Duplicate refresh token hash across distinct IDs is rejected, and hash update cleans old index.
+  // 2e. Refresh token persistence enforces primary-key uniqueness and updates in place.
   let c = adapter.default_crypto()
   let old_hash = c.refresh_token_hash("rt-dup-old")
   let new_hash = c.refresh_token_hash("rt-dup-new")
   let assert Ok(rt_a) =
     refresh.new(
       id: rtid("rt-dup-1"),
-      grant_id: gid("g-dup"),
-      token_hash: old_hash,
-      issued_at: ts(1_700_000_000),
-      idle_ttl_seconds: 3600,
-      absolute_expires_at: ts(1_700_086_400),
-    )
-  let assert Ok(rt_b_dup) =
-    refresh.new(
-      id: rtid("rt-dup-2"),
       grant_id: gid("g-dup"),
       token_hash: old_hash,
       issued_at: ts(1_700_000_000),
@@ -4333,12 +4377,12 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       let assert Ok(Nil) = repos.insert_refresh_token(rt_a)
-      assert repos.insert_refresh_token(rt_b_dup)
-        == Error(store.Conflict("duplicate_refresh_token_hash"))
+      assert repos.insert_refresh_token(rt_a)
+        == Error(store.Conflict("duplicate_refresh_token_id"))
       let assert Ok(Nil) = repos.update_refresh_token(rt_a_updated)
-      assert repos.get_refresh_token_by_hash(old_hash) == Ok(None)
-      let assert Ok(Some(found)) = repos.get_refresh_token_by_hash(new_hash)
+      let assert Ok(Some(found)) = repos.get_refresh_token(rtid("rt-dup-1"))
       assert refresh.refresh_token_id(found) == rtid("rt-dup-1")
+      assert refresh.refresh_token_hash(found) == new_hash
       Ok(Nil)
     })
 
@@ -4432,7 +4476,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par.request_uri,
+      credential.par_request_uri_to_string(par.request_uri),
       None,
     )
   let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
@@ -4451,7 +4495,6 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(ret) =
     authorize_service.verify_login_return(
       deps,
-      par.auth_flow_id,
       started.browser_cookie,
       login.verifier,
       None,
@@ -4459,8 +4502,9 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(code) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      par.auth_flow_id,
+      started.browser_cookie,
       ret.session_cookie,
+      ret.consent_csrf_token,
     )
 
   let failing_sign_deps =
@@ -4472,7 +4516,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
     )
   assert token_service.exchange_authorization_code(
       deps: failing_sign_deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-rollback-0123456789abcdef",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4484,7 +4528,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code,
+      raw_code: credential.authorization_code_to_string(code),
       pkce_verifier: "pkce-rollback-0123456789abcdef",
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4499,7 +4543,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4519,7 +4563,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
     )
   assert token_service.exchange_refresh_token(
       deps: corrupted_derive_deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4531,7 +4575,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(replay1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4544,7 +4588,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(replay2) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4557,7 +4601,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   let assert Ok(rot2) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4839,8 +4883,10 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par1.request_uri,
-      Some("stale-nonexistent-session-cookie"),
+      credential.par_request_uri_to_string(par1.request_uri),
+      credential.parse_optional_session_cookie(Some(
+        "stale-nonexistent-session-cookie",
+      )),
     )
   assert start1.step == types.ProceedToExternalLogin
   let assert Ok(login1) =
@@ -4858,7 +4904,6 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Ok(ret1) =
     authorize_service.verify_login_return(
       deps,
-      start1.auth_flow_id,
       start1.browser_cookie,
       login1.verifier,
       None,
@@ -4866,13 +4911,14 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Ok(code1) =
     authorize_service.approve_consent_and_issue_code(
       deps,
-      start1.auth_flow_id,
+      start1.browser_cookie,
       ret1.session_cookie,
+      ret1.consent_csrf_token,
     )
   let assert Ok(tokens1) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code1,
+      raw_code: credential.authorization_code_to_string(code1),
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4891,24 +4937,25 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      par_sso.request_uri,
+      credential.par_request_uri_to_string(par_sso.request_uri),
       Some(ret1.session_cookie),
     )
-  assert start_sso.step
-    == types.ProceedWithActiveSession(
-      session_id: ret1.session_id,
-      next_step: kukuri_flow.SkipConsentReadyToIssueCode,
-    )
+  let assert types.ProceedWithActiveSession(
+    session_id: sso_sid,
+    next_step: kukuri_flow.SkipConsentReadyToIssueCode,
+    ..,
+  ) = start_sso.step
+  assert sso_sid == ret1.session_id
   let assert Ok(code_sso) =
     authorize_service.issue_code_with_skipped_consent(
       deps,
-      start_sso.auth_flow_id,
+      start_sso.browser_cookie,
       ret1.session_cookie,
     )
   let assert Ok(tokens_sso) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code_sso,
+      raw_code: credential.authorization_code_to_string(code_sso),
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -4931,17 +4978,18 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
       pub_req,
       Some(ret1.session_cookie),
     )
-  assert start_pub_sso.step
-    == types.ProceedWithActiveSession(
-      session_id: ret1.session_id,
-      next_step: kukuri_flow.RequireConsent,
-    )
+  let assert types.ProceedWithActiveSession(
+    session_id: pub_sso_sid,
+    next_step: kukuri_flow.RequireConsent,
+    consent_csrf_token: pub_sso_csrf,
+  ) = start_pub_sso.step
+  assert pub_sso_sid == ret1.session_id
 
   // Rotate rt1 -> rt2 so we have both a Rotated and an Unused refresh token under the session grant.
   let assert Ok(rot1) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt1,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4974,13 +5022,13 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
       requested_resource: Some(api),
     )
   let assert Some(keep_rt) = keep_tokens.refresh_token
-  assert keep_cookie != ""
+  assert credential.session_cookie_to_string(keep_cookie) != ""
 
   // Rotate keep_rt -> keep_rt2 so a live Rotated -> Unused chain exists across purge_expired.
   let assert Ok(keep_rot) =
     token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: keep_rt,
+      raw_refresh_token: credential.refresh_token_to_string(keep_rt),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -4992,8 +5040,9 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   // Mismatched session cookie on consent approval fails closed before persisting consent.
   assert authorize_service.approve_consent_and_issue_code(
       deps,
-      start_pub_sso.auth_flow_id,
+      start_pub_sso.browser_cookie,
       keep_cookie,
+      pub_sso_csrf,
     )
     == Error(
       types.Flow(kukuri_flow.SessionIdMismatch(
@@ -5006,7 +5055,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
       repos.get_consent(sub("user-s5"), cid("spa-s5"))
     })
 
-  // Create an expired PAR flow that should be purged (with its request_uri_hash index removed).
+  // Create an expired PAR flow that should be purged.
   let assert Ok(expired_par) =
     authorize_service.submit_par(deps, req1, Some(raw_secret))
 
@@ -5020,7 +5069,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   assert list.length(bcl_jobs) == 1
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: rt2,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -5033,8 +5082,6 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
         _ -> False
       }
     }
-  let rt1_hash = deps.crypto.refresh_token_hash(rt1)
-  let rt2_hash = deps.crypto.refresh_token_hash(rt2)
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       let assert Ok(grants) = repos.list_grants_by_session(ret1.session_id)
@@ -5044,8 +5091,10 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
           grant.grant_status(g)
         Nil
       })
-      let assert Ok(Some(r1)) = repos.get_refresh_token_by_hash(rt1_hash)
-      let assert Ok(Some(r2)) = repos.get_refresh_token_by_hash(rt2_hash)
+      let assert Ok(Some(r1)) =
+        repos.get_refresh_token(credential.refresh_token_id(rt1))
+      let assert Ok(Some(r2)) =
+        repos.get_refresh_token(credential.refresh_token_id(rt2))
       let assert refresh.Revoked(
         reason: refresh.RevokedBySessionTermination,
         ..,
@@ -5077,7 +5126,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     authorize_service.start_authorization_from_par(
       deps,
       cid("conf-app"),
-      sw_par.request_uri,
+      credential.par_request_uri_to_string(sw_par.request_uri),
       None,
     )
   let assert Ok(sw_login) =
@@ -5095,7 +5144,6 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Ok(sw_ret) =
     authorize_service.verify_login_return(
       deps,
-      sw_start.auth_flow_id,
       sw_start.browser_cookie,
       sw_login.verifier,
       Some(sw_old_cookie),
@@ -5103,7 +5151,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   assert sw_ret.session_id != sw_old_sid
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: sw_old_rt,
+      raw_refresh_token: credential.refresh_token_to_string(sw_old_rt),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -5187,20 +5235,20 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   assert stats.flows_deleted >= 1
   assert stats.sessions_deleted == 0
 
-  let expired_uri_hash =
-    deps.crypto.sha256_hash(<<expired_par.request_uri:utf8>>)
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
-      assert repos.get_flow_by_request_uri_hash(expired_uri_hash) == Ok(None)
+      assert repos.get_flow(expired_par.auth_flow_id) == Ok(None)
       let assert Ok(Some(_)) = repos.get_session(ret1.session_id)
-      assert repos.get_refresh_token_by_hash(rt1_hash) == Ok(None)
-      assert repos.get_refresh_token_by_hash(rt2_hash) == Ok(None)
+      assert repos.get_refresh_token(credential.refresh_token_id(rt1))
+        == Ok(None)
+      assert repos.get_refresh_token(credential.refresh_token_id(rt2))
+        == Ok(None)
       let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
       let assert Ok(Some(_)) = repos.get_session(keep_sid)
       let assert Ok(Some(_)) =
-        repos.get_refresh_token_by_hash(deps.crypto.refresh_token_hash(keep_rt))
+        repos.get_refresh_token(credential.refresh_token_id(keep_rt))
       let assert Ok(Some(_)) =
-        repos.get_refresh_token_by_hash(deps.crypto.refresh_token_hash(keep_rt2))
+        repos.get_refresh_token(credential.refresh_token_id(keep_rt2))
       Ok(Nil)
     })
 
@@ -5213,10 +5261,6 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       assert repos.get_session(ret1.session_id) == Ok(None)
-      assert repos.get_session_by_cookie_hash(
-          deps.crypto.sha256_hash(<<ret1.session_cookie:utf8>>),
-        )
-        == Ok(None)
       let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
       let assert Ok(Some(_)) = repos.get_session(keep_sid)
       Ok(Nil)
@@ -5240,7 +5284,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     }
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: keep_rt2,
+      raw_refresh_token: credential.refresh_token_to_string(keep_rt2),
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,
@@ -5253,4 +5297,266 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
         _ -> False
       }
     }
+}
+
+/// Composite credentials integration test:
+/// - concurrent multi-tab per-flow cookie isolation & R-65 non-terminating cross-flow cookie rejection
+/// - R-03/R-55 consent guards on both explicit approval and skipped-consent SSO paths
+/// - anti-oracle guarantees for forged SessionCookie, RefreshToken, and AuthorizationCode
+pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
+  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let pkce = "pkce-composite-verifier-0123456789abcdef"
+  let req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // Register a second confidential client for cross-client anti-oracle checks.
+  let other_secret = "other-secret-v1"
+  let assert Ok(other_cs) =
+    kukuri_client.new_client_secret(
+      "os1",
+      deps.crypto.sha256_hash(<<other_secret:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(other_client) =
+    kukuri_client.new_client(
+      id: cid("other-conf"),
+      redirect_uris: [cb_uri("https://other.example.com/cb")],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        other_cs,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, other_client)
+
+  // 1. Concurrent multi-tab flows have distinct per-flow cookie names distinct from session cookie.
+  let assert Ok(par_a) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(par_b) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(cookie_name_a) =
+    credential.flow_browser_cookie_name(par_a.auth_flow_id)
+  let assert Ok(cookie_name_b) =
+    credential.flow_browser_cookie_name(par_b.auth_flow_id)
+  assert cookie_name_a != cookie_name_b
+  assert cookie_name_a != credential.session_cookie_name
+  assert cookie_name_b != credential.session_cookie_name
+
+  let assert Ok(start_a) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_a.request_uri),
+      None,
+    )
+  let assert Ok(start_b) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_b.request_uri),
+      None,
+    )
+  let assert Ok(login_a) =
+    authorize_service.complete_external_login(
+      deps,
+      start_a.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-a"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(login_b) =
+    authorize_service.complete_external_login(
+      deps,
+      start_b.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-b"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+
+  // R-65: Presenting tab B's FlowBrowserCookie to tab A fails without killing tab A.
+  assert authorize_service.verify_login_return(
+      deps,
+      start_b.browser_cookie,
+      login_a.verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+
+  // Anti-oracle: Forged AuthorizationCode referencing an active ParStaged flow returns InvalidAuthorizationCode.
+  let assert Ok(par_staged) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(forged_staged_code) =
+    credential.new_authorization_code(par_staged.auth_flow_id, "forged-secret")
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(forged_staged_code),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+
+  // Tab A still succeeds after the rejected cross-tab cookie attempt.
+  let assert Ok(ret_a) =
+    authorize_service.verify_login_return(
+      deps,
+      start_a.browser_cookie,
+      login_a.verifier,
+      None,
+    )
+
+  // Anti-oracle: Forged AuthorizationCode referencing an AwaitingExternalConsent flow returns InvalidAuthorizationCode.
+  let assert Ok(forged_consent_code) =
+    credential.new_authorization_code(start_a.auth_flow_id, "forged-secret")
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(forged_consent_code),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+
+  // R-03 & R-55: unapproved flow cannot skip consent; wrong cookie or CSRF token rejected on approval.
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_a.browser_cookie,
+      ret_a.session_cookie,
+    )
+    == Error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.ConsentSatisfiedState,
+        actual: kukuri_flow.AwaitingExternalConsentState,
+      )),
+    )
+  let assert Ok(wrong_csrf_a) =
+    credential.new_consent_csrf_token(start_a.auth_flow_id, "wrong-csrf")
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_b.browser_cookie,
+      ret_a.session_cookie,
+      ret_a.consent_csrf_token,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_a.browser_cookie,
+      ret_a.session_cookie,
+      wrong_csrf_a,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCsrfMismatch))
+
+  let assert Ok(code_a) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_a.browser_cookie,
+      ret_a.session_cookie,
+      ret_a.consent_csrf_token,
+    )
+  let assert Ok(tokens_a) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_a),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt_a) = tokens_a.refresh_token
+
+  // Anti-oracle: Forged SessionCookie with victim A's session_id & wrong secret passed by user B
+  // does NOT trigger SwitchAccountTerminateOld — victim A's session remains active!
+  let assert Ok(forged_sess_cookie) =
+    credential.new_session_cookie(ret_a.session_id, "forged-session-secret")
+  let assert Ok(ret_b) =
+    authorize_service.verify_login_return(
+      deps,
+      start_b.browser_cookie,
+      login_b.verifier,
+      Some(forged_sess_cookie),
+    )
+  assert ret_b.session_id != ret_a.session_id
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Some(sess_a)) = repos.get_session(ret_a.session_id)
+      assert kukuri_session.is_active_at(sess_a, deps.clock.now())
+      Ok(Nil)
+    })
+
+  // R-55: SSO skip-consent flow rejects wrong FlowBrowserCookie with ConsentCookieMismatch.
+  let assert Ok(par_sso) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_sso) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_sso.request_uri),
+      Some(ret_a.session_cookie),
+    )
+  let assert Ok(wrong_sso_cookie) =
+    credential.new_flow_browser_cookie(
+      start_sso.auth_flow_id,
+      "wrong-sso-cookie",
+    )
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      wrong_sso_cookie,
+      ret_a.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+
+  // Anti-oracle: Forged RefreshToken with victim's grant_id + rt_id & wrong secret presented by
+  // another client returns NotFound("refresh_token") (never GrantClientMismatch).
+  let assert Ok(forged_rt) =
+    credential.new_refresh_token(
+      credential.refresh_token_grant_id(rt_a),
+      credential.refresh_token_id(rt_a),
+      "wrong-rt-secret",
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(forged_rt),
+      client_id: cid("other-conf"),
+      raw_client_secret: Some(other_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.NotFound("refresh_token"))
+
+  // Anti-oracle: Even after victim's grant is revoked, forged RefreshToken still returns
+  // NotFound("refresh_token") (never GrantRevoked).
+  let assert Ok(_) =
+    admin_service.force_terminate_session(
+      deps,
+      ret_a.session_id,
+      kukuri_session.AdminRevoked,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(forged_rt),
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.NotFound("refresh_token"))
 }
