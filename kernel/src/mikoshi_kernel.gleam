@@ -347,7 +347,8 @@ pub fn redirect_uri_matches_registered(
 
 /// Validates an OpenID Connect Back-Channel Logout URI:
 /// - must use `https://`
-/// - must have a valid non-empty non-loopback host authority
+/// - must have a valid non-empty public host authority (rejects loopback, private,
+///   link-local, metadata, multicast, reserved, and `.localhost`/`.invalid` hosts)
 /// - must not contain userinfo, fragment, whitespace, or control chars
 pub fn new_backchannel_logout_uri(
   value: String,
@@ -362,9 +363,7 @@ pub fn new_backchannel_logout_uri(
       case is_disallowed_bcl_host(host) {
         False -> Ok(BackChannelLogoutUri(value))
         True ->
-          Error(InvalidBackChannelLogoutUri(
-            "must include a valid non-loopback host",
-          ))
+          Error(InvalidBackChannelLogoutUri("must include a valid public host"))
       }
     }
     _ -> Error(InvalidBackChannelLogoutUri("must use https scheme"))
@@ -803,25 +802,109 @@ fn is_redirect_loopback_host(host: String) -> Bool {
 
 fn is_disallowed_bcl_host(host: String) -> Bool {
   let lower = string.lowercase(host)
-  case lower == "localhost" || string.ends_with(lower, ".localhost") {
+  case
+    lower == "localhost"
+    || string.ends_with(lower, ".localhost")
+    || lower == "invalid"
+    || string.ends_with(lower, ".invalid")
+  {
     True -> True
     False ->
       case parse_ipv4(host) {
-        Ok(#(a, _, _, _)) -> a == 127 || a == 0
+        Ok(#(a, b, c, d)) -> is_non_public_ipv4(a, b, c, d)
         Error(_) ->
           case parse_ipv6(host) {
-            Ok(#(0, 0, 0, 0, 0, 0, 0, 1)) -> True
-            Ok(#(0, 0, 0, 0, 0, 0, 0, 0)) -> True
-            Ok(#(0, 0, 0, 0, 0, 0xffff, hi, _)) -> {
-              let first_octet = int.bitwise_shift_right(hi, 8)
-              first_octet == 127 || first_octet == 0
-            }
-            Ok(#(0, 0, 0, 0, 0, 0, hi, _)) ->
-              int.bitwise_shift_right(hi, 8) == 127
-            _ -> False
+            Ok(#(g0, g1, g2, g3, g4, g5, g6, g7)) ->
+              is_non_public_ipv6(g0, g1, g2, g3, g4, g5, g6, g7)
+            Error(_) -> False
           }
       }
   }
+}
+
+fn is_non_public_ipv4(a: Int, b: Int, c: Int, _d: Int) -> Bool {
+  // 0.0.0.0/8 (this network)
+  a == 0
+  // 10.0.0.0/8 (RFC 1918)
+  || a == 10
+  // 100.64.0.0/10 (RFC 6598 Shared/CGNAT)
+  || { a == 100 && b >= 64 && b <= 127 }
+  // 127.0.0.0/8 (loopback)
+  || a == 127
+  // 169.254.0.0/16 (link-local & cloud metadata)
+  || { a == 169 && b == 254 }
+  // 172.16.0.0/12 (RFC 1918)
+  || { a == 172 && b >= 16 && b <= 31 }
+  // 192.0.0.0/24 (IETF protocol assignments)
+  || { a == 192 && b == 0 && c == 0 }
+  // 192.0.2.0/24 (TEST-NET-1)
+  || { a == 192 && b == 0 && c == 2 }
+  // 192.168.0.0/16 (RFC 1918)
+  || { a == 192 && b == 168 }
+  // 198.18.0.0/15 (benchmarking)
+  || { a == 198 && { b == 18 || b == 19 } }
+  // 198.51.100.0/24 (TEST-NET-2)
+  || { a == 198 && b == 51 && c == 100 }
+  // 203.0.113.0/24 (TEST-NET-3)
+  || { a == 203 && b == 0 && c == 113 }
+  // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved), 255.255.255.255 (broadcast)
+  || a >= 224
+}
+
+fn ipv4_from_hextets_is_non_public(hi: Int, lo: Int) -> Bool {
+  let a = int.bitwise_shift_right(hi, 8)
+  let b = int.bitwise_and(hi, 0xff)
+  let c = int.bitwise_shift_right(lo, 8)
+  let d = int.bitwise_and(lo, 0xff)
+  is_non_public_ipv4(a, b, c, d)
+}
+
+fn is_non_public_ipv6(
+  g0: Int,
+  g1: Int,
+  g2: Int,
+  g3: Int,
+  g4: Int,
+  g5: Int,
+  g6: Int,
+  g7: Int,
+) -> Bool {
+  // ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible)
+  { g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0 && g5 == 0 }
+  // ::ffff:0:0/96 (IPv4-mapped) targeting non-public IPv4
+  || {
+    g0 == 0
+    && g1 == 0
+    && g2 == 0
+    && g3 == 0
+    && g4 == 0
+    && g5 == 0xffff
+    && ipv4_from_hextets_is_non_public(g6, g7)
+  }
+  // 64:ff9b::/96 (NAT64 Well-Known Prefix) targeting non-public IPv4
+  || {
+    g0 == 0x0064
+    && g1 == 0xff9b
+    && g2 == 0
+    && g3 == 0
+    && g4 == 0
+    && g5 == 0
+    && ipv4_from_hextets_is_non_public(g6, g7)
+  }
+  // 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+  || { g0 == 0x0064 && g1 == 0xff9b && g2 == 1 }
+  // 100::/64 (discard-only)
+  || { g0 == 0x0100 && g1 == 0 && g2 == 0 && g3 == 0 }
+  // 2001:db8::/32 (documentation)
+  || { g0 == 0x2001 && g1 == 0x0db8 }
+  // fc00::/7 (ULA, including cloud metadata fd00:ec2::254)
+  || int.bitwise_and(g0, 0xfe00) == 0xfc00
+  // fe80::/10 (link-local)
+  || int.bitwise_and(g0, 0xffc0) == 0xfe80
+  // fec0::/10 (deprecated site-local)
+  || int.bitwise_and(g0, 0xffc0) == 0xfec0
+  // ff00::/8 (multicast)
+  || int.bitwise_and(g0, 0xff00) == 0xff00
 }
 
 fn is_native_reverse_dns_scheme(scheme: String) -> Bool {
