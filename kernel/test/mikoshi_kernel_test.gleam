@@ -508,6 +508,11 @@ pub fn token_hash_round_trip_and_validation_test() {
       expected_bytes: 32,
       actual_bytes: 3,
     ))
+  assert mikoshi_kernel.token_hash_from_bytes(<<0:255>>)
+    == Error(mikoshi_kernel.InvalidTokenHashLength(
+      expected_bytes: 32,
+      actual_bytes: 32,
+    ))
   assert mikoshi_kernel.token_hash_from_hex("abcd")
     == Error(mikoshi_kernel.InvalidTokenHashHex)
   assert mikoshi_kernel.token_hash_from_hex(string.repeat("z", 64))

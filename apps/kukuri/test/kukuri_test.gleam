@@ -10,7 +10,6 @@ import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
-import kukuri/port/crypto
 import kukuri/port/id_token_claims
 import kukuri/port/store
 import kukuri/usecase/admin_service
@@ -90,7 +89,7 @@ fn setup_env() -> #(
 ) {
   let issuer = iss_uri("https://id.example.com")
   let clock = fake_clock.new(ts(1_700_000_000))
-  let c = crypto.default_crypto()
+  let c = adapter.default_crypto()
   let s = memory_store.new_store()
   let assert Ok(deps) =
     types.new_deps(
@@ -154,24 +153,8 @@ fn make_auth_request(
   )
 }
 
-/// Verifies a JWT by matching its header `kid` strictly against JWKS entries.
-fn verify_jwt_with_jwks(deps: types.Deps, jwt: String) -> Bool {
-  case adapter.extract_jws_kid(jwt) {
-    Error(_) -> False
-    Ok(jwt_kid) -> {
-      let assert Ok(jwks) = admin_service.public_jwks(deps)
-      case
-        list.find(jwks, fn(entry: kukuri_keyring.JwkEntry) {
-          mikoshi_kernel.key_id_to_string(entry.kid) == jwt_kid
-        })
-      {
-        Error(_) -> False
-        Ok(entry) -> adapter.verify_rs256_jws(jwt, entry.n, entry.e)
-      }
-    }
-  }
-}
-
+/// Verifies a JWT by matching its header `kid` strictly against JWKS entries
+/// and enforcing the expected `typ` header (`JWT` or `at+jwt`).
 fn verify_typed_jwt_with_jwks(
   deps: types.Deps,
   jwt: String,
@@ -188,7 +171,7 @@ fn verify_typed_jwt_with_jwks(
       {
         Error(_) -> False
         Ok(entry) ->
-          adapter.verify_rs256_jws_typed(jwt, expected_typ, entry.n, entry.e)
+          adapter.verify_rs256_jws(jwt, expected_typ, entry.n, entry.e)
       }
     }
   }
@@ -385,33 +368,50 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
   // Compact RS256 JWS sign/verify round-trip + wrong key + tamper + alg/typ header rejection.
   let assert Ok(pair) = adapter.generate_rsa_keypair()
   let assert Ok(other_pair) = adapter.generate_rsa_keypair()
+  let pub_jwk =
+    kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
+  let other_pub_jwk =
+    kukuri_keyring.RsaPublicKey(
+      n: other_pair.public_key_n,
+      e: other_pair.public_key_e,
+    )
   let jws_claims =
     dict.from_list([
       #("sub", mikoshi_contracts.StringClaim("alice")),
       #("exp", mikoshi_contracts.IntClaim(1_700_000_300)),
     ])
+  // Signing rejects mismatched keyring public key vs private DER key.
+  let assert Error(_) =
+    adapter.sign_rs256_jws(
+      kid("k1"),
+      other_pub_jwk,
+      claims.IdTokenJwt,
+      pair.private_key_der,
+      jws_claims,
+    )
   let assert Ok(jws) =
     adapter.sign_rs256_jws(
       kid("k1"),
+      pub_jwk,
       claims.IdTokenJwt,
       pair.private_key_der,
       jws_claims,
     )
   assert adapter.extract_jws_kid(jws) == Ok("k1")
   assert adapter.extract_jws_typ(jws) == Ok("JWT")
-  assert adapter.verify_rs256_jws(jws, pair.public_key_n, pair.public_key_e)
-  assert !adapter.verify_rs256_jws(
-    jws,
-    other_pair.public_key_n,
-    other_pair.public_key_e,
-  )
-  assert adapter.verify_rs256_jws_typed(
+  assert adapter.verify_rs256_jws(
     jws,
     claims.IdTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
-  assert !adapter.verify_rs256_jws_typed(
+  assert !adapter.verify_rs256_jws(
+    jws,
+    claims.IdTokenJwt,
+    other_pair.public_key_n,
+    other_pair.public_key_e,
+  )
+  assert !adapter.verify_rs256_jws(
     jws,
     claims.AccessTokenJwt,
     pair.public_key_n,
@@ -420,19 +420,19 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
   let assert Ok(at_jws) =
     adapter.sign_rs256_jws(
       kid("k1"),
+      pub_jwk,
       claims.AccessTokenJwt,
       pair.private_key_der,
       jws_claims,
     )
   assert adapter.extract_jws_typ(at_jws) == Ok("at+jwt")
-  assert adapter.verify_rs256_jws(at_jws, pair.public_key_n, pair.public_key_e)
-  assert adapter.verify_rs256_jws_typed(
+  assert adapter.verify_rs256_jws(
     at_jws,
     claims.AccessTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
-  assert !adapter.verify_rs256_jws_typed(
+  assert !adapter.verify_rs256_jws(
     at_jws,
     claims.IdTokenJwt,
     pair.public_key_n,
@@ -447,6 +447,7 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
     <> s
   assert !adapter.verify_rs256_jws(
     tampered,
+    claims.IdTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
@@ -454,6 +455,7 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
     adapter.base64url_encode(<<"{\"alg\":\"none\",\"kid\":\"k1\"}":utf8>>)
   assert !adapter.verify_rs256_jws(
     bad_alg_header <> "." <> p <> "." <> s,
+    claims.IdTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
@@ -463,6 +465,7 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
     >>)
   assert !adapter.verify_rs256_jws(
     bad_typ_header <> "." <> p <> "." <> s,
+    claims.IdTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
@@ -471,6 +474,7 @@ pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
     adapter.base64url_encode(<<"{\"alg\":\"RS256\",\"kid\":\"k1\"}":utf8>>)
   assert !adapter.verify_rs256_jws(
     no_typ_header <> "." <> p <> "." <> s,
+    claims.IdTokenJwt,
     pair.public_key_n,
     pair.public_key_e,
   )
@@ -577,7 +581,11 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       requested_resource: None,
     )
   assert tokens1.aud == api
-  assert verify_jwt_with_jwks(deps, tokens1.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.AccessTokenJwt,
+  )
   assert adapter.extract_jws_typ(tokens1.access_token) == Ok("at+jwt")
   assert verify_typed_jwt_with_jwks(
     deps,
@@ -597,7 +605,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   assert decode_jws_string_claim(tokens1.access_token, "sid") == Ok(None)
   assert decode_jws_string_claim(tokens1.access_token, "nonce") == Ok(None)
   let assert Some(id_token) = tokens1.id_token
-  assert verify_jwt_with_jwks(deps, id_token)
+  assert verify_typed_jwt_with_jwks(deps, id_token, claims.IdTokenJwt)
   assert adapter.extract_jws_typ(id_token) == Ok("JWT")
   assert verify_typed_jwt_with_jwks(deps, id_token, claims.IdTokenJwt)
   assert !verify_typed_jwt_with_jwks(deps, id_token, claims.AccessTokenJwt)
@@ -675,7 +683,11 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       raw_client_secret: Some(raw_secret),
       requested_resource: Some(api),
     )
-  assert verify_jwt_with_jwks(deps, tokens2.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens2.access_token,
+    claims.AccessTokenJwt,
+  )
 }
 
 /// Scenario 2 (10秒猶予と盗難検知: 後継使用済み + パラメータ不一致).
@@ -1240,7 +1252,11 @@ pub fn scenario_zero_downtime_key_rotation_test() {
       "pkce-k1-verifier-0123456789abcdef01234567",
     )
   assert adapter.extract_jws_kid(old_tokens.access_token) == Ok("key-1")
-  assert verify_jwt_with_jwks(deps, old_tokens.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    old_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-2"))
@@ -1265,7 +1281,11 @@ pub fn scenario_zero_downtime_key_rotation_test() {
       "pkce-k2-verifier-0123456789abcdef01234567",
     )
   assert adapter.extract_jws_kid(new_tokens.access_token) == Ok("key-2")
-  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    new_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 
   let retire_now = fake_clock.advance_seconds(clock, 10)
   let assert Ok(retain_until) =
@@ -1275,15 +1295,31 @@ pub fn scenario_zero_downtime_key_rotation_test() {
 
   // Before retain_until: both old key-1 JWT and new key-2 JWT verify.
   let _ = fake_clock.advance_seconds(clock, 3599)
-  assert verify_jwt_with_jwks(deps, old_tokens.access_token)
-  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    old_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    new_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 
   // At retain_until: key-1 drops from JWKS; old JWT fails, new JWT still verifies.
   let _ = fake_clock.advance_seconds(clock, 1)
   let assert Ok(jwks4) = admin_service.public_jwks(deps)
   assert list.map(jwks4, fn(e) { e.kid }) == [kid("key-2")]
-  assert !verify_jwt_with_jwks(deps, old_tokens.access_token)
-  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
+  assert !verify_typed_jwt_with_jwks(
+    deps,
+    old_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    new_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 }
 
 /// Scenario 4: 2-generation client_secret rotation (old & new accepted, old rejected after finish).
@@ -1588,7 +1624,11 @@ pub fn scenario_public_client_flow_test() {
       requested_resource: None,
     )
   assert tokens.refresh_token == None
-  assert verify_jwt_with_jwks(deps, tokens.access_token)
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 }
 
 /// Scenario 8: Returning Error mid-transaction rolls back prior mutations cleanly.
@@ -3429,7 +3469,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let api = uri("https://api.example.com")
   let cb = cb_uri("https://di-app.example.com/cb")
   let clock = fake_clock.new(ts(1_700_000_000))
-  let c = crypto.default_crypto()
+  let c = adapter.default_crypto()
   let s = memory_store.new_store()
 
   let custom_port =
@@ -3783,7 +3823,7 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
   let api = uri("https://api.example.com")
   let cb = cb_uri("https://app.example.com/cb")
   let clock = fake_clock.new(ts(1_700_000_000))
-  let c = crypto.default_crypto()
+  let c = adapter.default_crypto()
   let s = memory_store.new_store()
 
   let custom_authn =

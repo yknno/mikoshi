@@ -155,6 +155,7 @@ pub type FlowError {
   SessionNotActiveForCodeExchange
   FlowAlreadyTerminated
   InvalidLoginClaims(ClaimError)
+  InvalidAuthenticationTime
   FutureAuthenticationTime(authenticated_at: Timestamp, now: Timestamp)
 }
 
@@ -296,18 +297,7 @@ pub fn complete_external_login(
         )
         |> result.map_error(InvalidLoginClaims),
       )
-      let auth_at =
-        mikoshi_contracts.external_login_authenticated_at(login_result)
-      use _ <- result.try(
-        case
-          mikoshi_kernel.timestamp_diff_seconds(auth_at, now)
-          > max_auth_time_future_skew_seconds
-        {
-          True ->
-            Error(FutureAuthenticationTime(authenticated_at: auth_at, now: now))
-          False -> Ok(Nil)
-        },
-      )
+      use _ <- result.try(validate_login_auth_time(login_result, now))
       use verifier_expires_at <- result.try(add_positive_ttl(
         now,
         verifier_ttl_seconds,
@@ -622,16 +612,25 @@ pub fn from_stored(
     LoginCompletedPendingReturn(verifier_expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
       use _ <- result.try(ensure_login_claims(login_result))
+      use _ <- result.try(validate_login_auth_time(
+        login_result,
+        verifier_expires_at,
+      ))
       ensure_not_before(verifier_expires_at, created_at)
     }
     AwaitingExternalConsent(expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
       use _ <- result.try(ensure_login_claims(login_result))
+      use _ <- result.try(validate_login_auth_time(login_result, expires_at))
       ensure_not_before(expires_at, created_at)
     }
     AuthorizationCodeIssued(code_expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
       use _ <- result.try(ensure_login_claims(login_result))
+      use _ <- result.try(validate_login_auth_time(
+        login_result,
+        code_expires_at,
+      ))
       ensure_not_before(code_expires_at, created_at)
     }
     FlowTerminated(terminated_at:, ..) ->
@@ -795,6 +794,28 @@ fn ensure_login_claims(
     mikoshi_contracts.external_login_claim_material(login_result),
   )
   |> result.map_error(InvalidLoginClaims)
+}
+
+fn validate_login_auth_time(
+  login_result: ExternalLoginResult,
+  reference_upper: Timestamp,
+) -> Result(Nil, FlowError) {
+  let auth_at = mikoshi_contracts.external_login_authenticated_at(login_result)
+  case mikoshi_kernel.timestamp_to_unix_seconds(auth_at) {
+    0 -> Error(InvalidAuthenticationTime)
+    _ ->
+      case
+        mikoshi_kernel.timestamp_diff_seconds(auth_at, reference_upper)
+        > max_auth_time_future_skew_seconds
+      {
+        True ->
+          Error(FutureAuthenticationTime(
+            authenticated_at: auth_at,
+            now: reference_upper,
+          ))
+        False -> Ok(Nil)
+      }
+  }
 }
 
 fn ensure_not_expired(

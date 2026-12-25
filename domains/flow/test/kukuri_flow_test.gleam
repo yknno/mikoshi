@@ -1346,4 +1346,56 @@ pub fn external_auth_time_skew_guard_test() {
       authenticated_at: ts(1016),
       now: ts(1010),
     ))
+
+  // Epoch 0 sentinel is rejected in complete_external_login.
+  assert kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-1"), ts(0)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+    == Error(kukuri_flow.InvalidAuthenticationTime)
+
+  // AuthFlowIdMismatch is rejected directly in complete_external_login.
+  assert kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(fid("other-flow"), sub("user-1"), ts(1000)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+    == Error(kukuri_flow.AuthFlowIdMismatch(
+      expected: flow_id,
+      actual: fid("other-flow"),
+    ))
+
+  // from_stored rejects far-future authenticated_at and epoch 0 sentinel.
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.LoginCompletedPendingReturn(
+        browser_cookie_hash: hash(2),
+        verifier_hash: hash(3),
+        verifier_expires_at: ts(1070),
+        login_result: make_login(flow_id, sub("user-1"), ts(1076)),
+      ),
+    )
+    == Error(kukuri_flow.FutureAuthenticationTime(
+      authenticated_at: ts(1076),
+      now: ts(1070),
+    ))
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.LoginCompletedPendingReturn(
+        browser_cookie_hash: hash(2),
+        verifier_hash: hash(3),
+        verifier_expires_at: ts(1070),
+        login_result: make_login(flow_id, sub("user-1"), ts(0)),
+      ),
+    )
+    == Error(kukuri_flow.InvalidAuthenticationTime)
 }

@@ -8,7 +8,7 @@ import mikoshi_kernel.{
 }
 
 /// Window in seconds during which an unused successor refresh token can be
-/// safely replayed from the encrypted cache to handle lost network responses.
+/// safely re-derived via deterministic HMAC derivation to handle lost network responses.
 pub const grace_period_seconds = 10
 
 /// Maximum negative clock skew (seconds) treated as 0s elapsed during grace replay
@@ -376,7 +376,7 @@ fn validate_rotation_invariants(
     True -> Ok(Nil)
     False -> Error(InvalidSuccessorId)
   })
-  case bit_array.byte_size(rotation_salt) == 32 {
+  case bit_array.bit_size(rotation_salt) == 256 {
     True -> Ok(Nil)
     False -> Error(InvalidRotationSalt)
   }

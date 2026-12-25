@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/order
 import gleam/result
@@ -58,6 +59,7 @@ pub type KeyringError {
   LastActiveSigningKeyCannotBeRemoved(KeyId)
   InvalidRetainUntil(retired_at: Timestamp, retain_until: Timestamp)
   InvalidKeyTransition(key_id: KeyId, from: KeyStateKind, to: KeyStateKind)
+  InvalidRsaPublicKey(String)
 }
 
 /// Signing keyring guaranteeing at least one `ActiveSigning` key and unique key IDs.
@@ -383,11 +385,87 @@ fn validate_record(record: KeyRecord) -> Result(Nil, KeyringError) {
   }
 }
 
-fn validate_public_key(public_key: PublicKeyJwk) -> Result(Nil, KeyringError) {
+pub fn validate_public_key(
+  public_key: PublicKeyJwk,
+) -> Result(Nil, KeyringError) {
   let RsaPublicKey(n:, e:) = public_key
-  case n != "" && string.trim(n) == n && e != "" && string.trim(e) == e {
+  use _ <- result.try(
+    case n != "" && string.trim(n) == n && e != "" && string.trim(e) == e {
+      True -> Ok(Nil)
+      False -> Error(EmptyKeyMaterial)
+    },
+  )
+  use n_bytes <- result.try(decode_base64url_uint(n, "n"))
+  use e_bytes <- result.try(decode_base64url_uint(e, "e"))
+  let modulus_bits = uint_bit_length(n_bytes)
+  use _ <- result.try(case modulus_bits >= 2048 && modulus_bits <= 16_384 {
     True -> Ok(Nil)
-    False -> Error(EmptyKeyMaterial)
+    False ->
+      Error(InvalidRsaPublicKey(
+        "rsa modulus must be between 2048 and 16384 bits",
+      ))
+  })
+  let e_size = bit_array.byte_size(e_bytes)
+  use _ <- result.try(
+    case e_size >= 3 && e_size <= 32 && is_odd_big_endian(e_bytes) {
+      True -> Ok(Nil)
+      False -> Error(InvalidRsaPublicKey("rsa exponent must be odd >= 65537"))
+    },
+  )
+  Ok(Nil)
+}
+
+fn decode_base64url_uint(
+  raw: String,
+  field: String,
+) -> Result(BitArray, KeyringError) {
+  case bit_array.base64_url_decode(raw) {
+    Error(_) -> Error(InvalidRsaPublicKey("invalid base64url in " <> field))
+    Ok(bytes) ->
+      case
+        bit_array.bit_size(bytes) % 8 == 0
+        && bit_array.base64_url_encode(bytes, False) == raw
+      {
+        False ->
+          Error(InvalidRsaPublicKey("non-canonical base64url in " <> field))
+        True ->
+          case bytes {
+            <<0, _:bytes>> | <<>> ->
+              Error(InvalidRsaPublicKey(
+                "non-minimal unsigned integer in " <> field,
+              ))
+            _ -> Ok(bytes)
+          }
+      }
+  }
+}
+
+fn uint_bit_length(bytes: BitArray) -> Int {
+  case bytes {
+    <<first:int, rest:bytes>> ->
+      bit_array.byte_size(rest) * 8 + byte_bit_length(first)
+    _ -> 0
+  }
+}
+
+fn byte_bit_length(b: Int) -> Int {
+  case b {
+    0 -> 0
+    _ -> 1 + byte_bit_length(b / 2)
+  }
+}
+
+fn is_odd_big_endian(bytes: BitArray) -> Bool {
+  let size = bit_array.byte_size(bytes)
+  case size >= 1 {
+    False -> False
+    True -> {
+      let skip_bits = { size - 1 } * 8
+      case bytes {
+        <<_:size(skip_bits), last:int>> -> last % 2 == 1
+        _ -> False
+      }
+    }
   }
 }
 

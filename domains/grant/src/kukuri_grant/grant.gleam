@@ -66,6 +66,10 @@ pub fn new_auth_context(
   amr amr: List(String),
   acr acr: Option(String),
 ) -> Result(GrantAuthContext, GrantError) {
+  use _ <- result.try(case mikoshi_kernel.timestamp_to_unix_seconds(auth_time) {
+    0 -> Error(InvalidGrantTimestamps)
+    _ -> Ok(Nil)
+  })
   use _ <- result.try(case sid != "" && string.trim(sid) == sid {
     True -> Ok(Nil)
     False -> Error(EmptyGrantSid)
@@ -128,6 +132,12 @@ pub fn new(
       False -> Ok(Nil)
     },
   )
+  use _ <- result.try(
+    case mikoshi_kernel.timestamp_is_after(auth_context.auth_time, created_at) {
+      True -> Error(InvalidGrantTimestamps)
+      False -> Ok(Nil)
+    },
+  )
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
   Ok(Grant(
@@ -163,6 +173,12 @@ pub fn from_stored(
           InvalidScopeResourceBinding
       }
     }),
+  )
+  use _ <- result.try(
+    case mikoshi_kernel.timestamp_is_after(auth_context.auth_time, created_at) {
+      True -> Error(InvalidGrantTimestamps)
+      False -> Ok(Nil)
+    },
   )
   use _ <- result.try(case status {
     GrantActive -> Ok(Nil)

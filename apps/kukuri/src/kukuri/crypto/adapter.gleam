@@ -8,18 +8,29 @@ import gleam/string
 import gose
 import gose/jose/jwk
 import gose/jose/jws
+import kukuri/port/crypto.{type Crypto, type RsaKeyPair, Crypto, RsaKeyPair} as _
 import kukuri_flow.{type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
+import kukuri_keyring.{type PublicKeyJwk, RsaPublicKey}
 import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type KeyId, type TokenHash}
 
 const rsa_modulus_bits = 2048
 
-pub type RsaKeyPair {
-  RsaKeyPair(
-    private_key_der: BitArray,
-    public_key_n: String,
-    public_key_e: String,
+const max_context_bytes = 0xffffffff
+
+pub fn default_crypto() -> Crypto {
+  Crypto(
+    sha256_hash: sha256_hash,
+    hash_equal: constant_time_hash_equal,
+    random_token: random_token,
+    random_bytes: random_bytes,
+    refresh_token_hash: refresh_token_lookup_hash,
+    derive_refresh_successor: derive_successor_refresh_token,
+    pkce_s256_verify: pkce_s256_verify,
+    generate_rsa_keypair: generate_rsa_keypair,
+    sign_rs256_jws: sign_rs256_jws,
+    verify_rs256_jws: verify_rs256_jws,
   )
 }
 
@@ -77,20 +88,26 @@ pub fn refresh_token_lookup_hash(raw_token: String) -> TokenHash {
 }
 
 /// Deterministically derives the successor refresh token from the presented
-/// raw refresh token, binding context, and a 32-byte random `rotation_salt`.
+/// raw refresh token, byte-aligned binding context, and a 256-bit random `rotation_salt`.
 /// Uses a domain-separated SHA-256 key so the stored lookup hash cannot derive successors.
 pub fn derive_successor_refresh_token(
   raw_current_token: String,
   context: BitArray,
   rotation_salt: BitArray,
 ) -> Result(String, String) {
-  case raw_current_token != "", bit_array.byte_size(rotation_salt) == 32 {
-    False, _ -> Error("empty refresh token for derivation")
-    _, False -> Error("invalid rotation salt length (expected 32 bytes)")
-    True, True -> {
+  let ctx_len = bit_array.byte_size(context)
+  let ctx_aligned = bit_array.bit_size(context) % 8 == 0
+  case
+    raw_current_token != "",
+    bit_array.bit_size(rotation_salt) == 256,
+    ctx_aligned && ctx_len <= max_context_bytes
+  {
+    False, _, _ -> Error("empty refresh token for derivation")
+    _, False, _ -> Error("invalid rotation salt length (expected 256 bits)")
+    _, _, False -> Error("invalid derivation context alignment or length")
+    True, True, True -> {
       let derive_key =
         sha256_bytes(<<"kukuri:rt-derive:v1:":utf8, raw_current_token:utf8>>)
-      let ctx_len = bit_array.byte_size(context)
       let msg = <<
         "kukuri:rt-successor:v1:":utf8,
         ctx_len:32-big,
@@ -103,7 +120,7 @@ pub fn derive_successor_refresh_token(
   }
 }
 
-/// Generates a 2048-bit RSA keypair and exports PKCS#8 DER private key plus JWK `(n, e)`.
+/// Generates a 2048-bit RSA keypair and exports PKCS#8 DER private key plus validated JWK `(n, e)`.
 pub fn generate_rsa_keypair() -> Result(RsaKeyPair, String) {
   use priv_key <- result.try(
     gose.generate_rsa(rsa_modulus_bits) |> result.map_error(gose.error_message),
@@ -111,25 +128,19 @@ pub fn generate_rsa_keypair() -> Result(RsaKeyPair, String) {
   use der <- result.try(
     gose.to_der(priv_key) |> result.map_error(gose.error_message),
   )
-  use pub_key <- result.try(
-    gose.public_key(priv_key) |> result.map_error(gose.error_message),
-  )
-  let pub_json = jwk.to_json(pub_key) |> json.to_string
-  let ne_decoder = {
-    use n <- decode.field("n", decode.string)
-    use e <- decode.field("e", decode.string)
-    decode.success(#(n, e))
-  }
-  use #(n, e) <- result.try(
-    json.parse(from: pub_json, using: ne_decoder)
-    |> result.replace_error("failed to decode RSA public JWK parameters"),
+  use #(n, e) <- result.try(extract_rsa_ne(priv_key))
+  use _ <- result.try(
+    kukuri_keyring.validate_public_key(RsaPublicKey(n: n, e: e))
+    |> result.replace_error("generated RSA public key failed validation"),
   )
   Ok(RsaKeyPair(private_key_der: der, public_key_n: n, public_key_e: e))
 }
 
-/// Signs a compact RS256 JWS (`base64url(header).base64url(payload).base64url(sig)`).
+/// Signs a compact RS256 JWS after verifying the DER private key satisfies RFC 7518
+/// key-size/exponent constraints and matches `expected_public_key` from the keyring.
 pub fn sign_rs256_jws(
   kid: KeyId,
+  expected_public_key: PublicKeyJwk,
   typ: JwtTyp,
   private_key_der: BitArray,
   claims_map: Dict(String, ClaimValue),
@@ -137,6 +148,16 @@ pub fn sign_rs256_jws(
   use raw_key <- result.try(
     gose.from_der(private_key_der) |> result.map_error(gose.error_message),
   )
+  use #(n, e) <- result.try(extract_rsa_ne(raw_key))
+  let actual_pub = RsaPublicKey(n: n, e: e)
+  use _ <- result.try(
+    kukuri_keyring.validate_public_key(actual_pub)
+    |> result.replace_error("signing RSA key failed RFC 7518 validation"),
+  )
+  use _ <- result.try(case actual_pub == expected_public_key {
+    True -> Ok(Nil)
+    False -> Error("private key does not match keyring public key")
+  })
   let kid_str = mikoshi_kernel.key_id_to_string(kid)
   let key = gose.with_kid(raw_key, kid_str)
   let payload = claims_to_json_string(claims_map)
@@ -150,44 +171,16 @@ pub fn sign_rs256_jws(
   jws.serialize_compact(signed) |> result.map_error(gose.error_message)
 }
 
-/// Verifies a compact RS256 JWS header (`alg == "RS256"` and `typ` in `["JWT", "at+jwt"]`)
-/// and signature against the given RSA public JWK `(n, e)`.
+/// Verifies a compact RS256 JWS against an RFC 7518-validated RSA public JWK `(n, e)`,
+/// strictly pinning `alg == "RS256"`, exact `typ`, and base64url-encoded payloads
+/// (rejecting RFC 7797 `b64: false`).
 pub fn verify_rs256_jws(
-  token: String,
-  public_key_n: String,
-  public_key_e: String,
-) -> Bool {
-  verify_rs256_jws_with_typ_check(
-    token,
-    fn(typ) { typ == "JWT" || typ == "at+jwt" },
-    public_key_n,
-    public_key_e,
-  )
-}
-
-/// Verifies a compact RS256 JWS header (`alg == "RS256"` and exact `typ` match)
-/// and signature against the given RSA public JWK `(n, e)`.
-pub fn verify_rs256_jws_typed(
   token: String,
   expected_typ: JwtTyp,
   public_key_n: String,
   public_key_e: String,
 ) -> Bool {
   let expected = claims.jwt_typ_header(expected_typ)
-  verify_rs256_jws_with_typ_check(
-    token,
-    fn(typ) { typ == expected },
-    public_key_n,
-    public_key_e,
-  )
-}
-
-fn verify_rs256_jws_with_typ_check(
-  token: String,
-  typ_ok: fn(String) -> Bool,
-  public_key_n: String,
-  public_key_e: String,
-) -> Bool {
   let pub_json =
     json.object([
       #("kty", json.string("RSA")),
@@ -196,6 +189,13 @@ fn verify_rs256_jws_with_typ_check(
     ])
     |> json.to_string
   let verified = {
+    use _ <- result.try(
+      kukuri_keyring.validate_public_key(RsaPublicKey(
+        n: public_key_n,
+        e: public_key_e,
+      ))
+      |> result.replace_error(Nil),
+    )
     use pub_key <- result.try(
       jwk.from_json(pub_json) |> result.replace_error(Nil),
     )
@@ -205,13 +205,31 @@ fn verify_rs256_jws_with_typ_check(
     use parsed <- result.try(
       jws.parse_compact(token) |> result.replace_error(Nil),
     )
+    use _ <- result.try(case jws.has_unencoded_payload(parsed) {
+      True -> Error(Nil)
+      False -> Ok(Nil)
+    })
     use typ <- result.try(jws.typ(parsed))
-    case typ_ok(typ) {
+    case typ == expected {
       True -> jws.verify(verifier, parsed) |> result.replace_error(Nil)
       False -> Error(Nil)
     }
   }
   verified == Ok(Nil)
+}
+
+fn extract_rsa_ne(key: gose.Key(String)) -> Result(#(String, String), String) {
+  use pub_key <- result.try(
+    gose.public_key(key) |> result.map_error(gose.error_message),
+  )
+  let pub_json = jwk.to_json(pub_key) |> json.to_string
+  let ne_decoder = {
+    use n <- decode.field("n", decode.string)
+    use e <- decode.field("e", decode.string)
+    decode.success(#(n, e))
+  }
+  json.parse(from: pub_json, using: ne_decoder)
+  |> result.replace_error("failed to decode RSA public JWK parameters")
 }
 
 /// Extracts the `typ` header field from a compact JWS string.
