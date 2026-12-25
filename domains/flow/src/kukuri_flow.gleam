@@ -71,6 +71,7 @@ pub type FlowState {
     expires_at: Timestamp,
   )
   AuthorizationCodeIssued(
+    browser_cookie_hash: TokenHash,
     code_hash: TokenHash,
     code_expires_at: Timestamp,
     session_id: SessionId,
@@ -165,6 +166,7 @@ pub type FlowError {
   InvalidPkceVerifier
   SessionNotActiveForCodeExchange
   FlowAlreadyTerminated
+  AuthorizationCodeAlreadyIssued
   InvalidLoginClaims(ClaimError)
   InvalidAuthenticationTime
   FutureAuthenticationTime(authenticated_at: Timestamp, now: Timestamp)
@@ -680,6 +682,7 @@ pub fn issue_authorization_code(
         AuthFlow(
           ..flow,
           state: AuthorizationCodeIssued(
+            browser_cookie_hash: browser_cookie_hash,
             code_hash: code_hash,
             code_expires_at: code_expires_at,
             session_id: expected_sid,
@@ -694,6 +697,265 @@ pub fn issue_authorization_code(
         actual: flow_state_kind(state),
       ))
   }
+}
+
+/// Records explicit user consent denial on an `AwaitingExternalConsent` flow (R-58).
+/// Checks secrets before session and expiry (anti-oracle).
+pub fn deny_consent(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  presented_csrf_hash presented_csrf_hash: TokenHash,
+  session_id session_id: SessionId,
+  now now: Timestamp,
+  hash_equal hash_equal: HashEqual,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalConsent(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id: expected_sid,
+      expires_at:,
+      ..,
+    ) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
+      use _ <- result.try(
+        case hash_equal(presented_csrf_hash, consent_csrf_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCsrfMismatch)
+        },
+      )
+      use _ <- result.try(case session_id == expected_sid {
+        True -> Ok(Nil)
+        False ->
+          Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
+      })
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      Ok(terminate_unchecked(flow, now, UserDeniedConsent))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalConsentState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+/// Cancels an active login or consent flow after verifying the flow-scoped
+/// browser cookie and (for consent states) the bound session ID (R-58).
+/// Checks secrets before session and expiry (anti-oracle).
+pub fn cancel_flow(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  session_id session_id: Option(SessionId),
+  now now: Timestamp,
+  hash_equal hash_equal: HashEqual,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(LoginCsrfMismatch)
+        },
+      )
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      Ok(terminate_unchecked(flow, now, Cancelled))
+    }
+    AwaitingExternalConsent(
+      browser_cookie_hash:,
+      session_id: expected_sid,
+      expires_at:,
+      ..,
+    )
+    | ConsentSatisfied(
+        browser_cookie_hash:,
+        session_id: expected_sid,
+        expires_at:,
+        ..,
+      ) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
+      use _ <- result.try(ensure_matching_session_opt(expected_sid, session_id))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      Ok(terminate_unchecked(flow, now, Cancelled))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalConsentState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+/// Extends the expiration deadline of an active login or consent flow, capped at
+/// `flow.created_at + max_flow_lifetime_seconds` and never moving backwards (R-57).
+/// Checks secrets before session and expiry (anti-oracle).
+pub fn extend_deadline(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  session_id session_id: Option(SessionId),
+  now now: Timestamp,
+  extension_seconds extension_seconds: Int,
+  max_flow_lifetime_seconds max_flow_lifetime_seconds: Int,
+  hash_equal hash_equal: HashEqual,
+) -> Result(#(AuthFlow, Timestamp), FlowError) {
+  use _ <- result.try(case extension_seconds > 0 {
+    True -> Ok(Nil)
+    False -> Error(InvalidTtlSeconds(extension_seconds))
+  })
+  use max_cap <- result.try(add_positive_ttl(
+    flow.created_at,
+    max_flow_lifetime_seconds,
+  ))
+  case flow.state {
+    AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(LoginCsrfMismatch)
+        },
+      )
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use next_expires_at <- result.try(compute_extended_deadline(
+        flow.created_at,
+        expires_at,
+        now,
+        extension_seconds,
+        max_cap,
+      ))
+      Ok(#(
+        AuthFlow(
+          ..flow,
+          state: AwaitingExternalLogin(
+            browser_cookie_hash: browser_cookie_hash,
+            expires_at: next_expires_at,
+          ),
+        ),
+        next_expires_at,
+      ))
+    }
+    AwaitingExternalConsent(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id: expected_sid,
+      login_result:,
+      expires_at:,
+    ) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
+      use _ <- result.try(ensure_matching_session_opt(expected_sid, session_id))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use next_expires_at <- result.try(compute_extended_deadline(
+        flow.created_at,
+        expires_at,
+        now,
+        extension_seconds,
+        max_cap,
+      ))
+      use _ <- result.try(validate_login_auth_time(
+        login_result,
+        next_expires_at,
+      ))
+      Ok(#(
+        AuthFlow(
+          ..flow,
+          state: AwaitingExternalConsent(
+            browser_cookie_hash: browser_cookie_hash,
+            consent_csrf_hash: consent_csrf_hash,
+            session_id: expected_sid,
+            login_result: login_result,
+            expires_at: next_expires_at,
+          ),
+        ),
+        next_expires_at,
+      ))
+    }
+    ConsentSatisfied(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id: expected_sid,
+      login_result:,
+      expires_at:,
+    ) -> {
+      use _ <- result.try(
+        case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(ConsentCookieMismatch)
+        },
+      )
+      use _ <- result.try(ensure_matching_session_opt(expected_sid, session_id))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use next_expires_at <- result.try(compute_extended_deadline(
+        flow.created_at,
+        expires_at,
+        now,
+        extension_seconds,
+        max_cap,
+      ))
+      use _ <- result.try(validate_login_auth_time(
+        login_result,
+        next_expires_at,
+      ))
+      Ok(#(
+        AuthFlow(
+          ..flow,
+          state: ConsentSatisfied(
+            browser_cookie_hash: browser_cookie_hash,
+            consent_csrf_hash: consent_csrf_hash,
+            session_id: expected_sid,
+            login_result: login_result,
+            expires_at: next_expires_at,
+          ),
+        ),
+        next_expires_at,
+      ))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalConsentState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+fn ensure_matching_session_opt(
+  expected: SessionId,
+  actual: Option(SessionId),
+) -> Result(Nil, FlowError) {
+  case actual {
+    None -> Error(SessionNotActiveForCodeExchange)
+    Some(sid) ->
+      case sid == expected {
+        True -> Ok(Nil)
+        False -> Error(SessionIdMismatch(expected: expected, actual: sid))
+      }
+  }
+}
+
+fn compute_extended_deadline(
+  created_at: Timestamp,
+  current_expires_at: Timestamp,
+  now: Timestamp,
+  extension_seconds: Int,
+  max_cap: Timestamp,
+) -> Result(Timestamp, FlowError) {
+  let effective_now = mikoshi_kernel.timestamp_max(now, created_at)
+  use candidate <- result.try(add_positive_ttl(effective_now, extension_seconds))
+  let capped = mikoshi_kernel.timestamp_min(candidate, max_cap)
+  Ok(mikoshi_kernel.timestamp_max(current_expires_at, capped))
 }
 
 /// Consumes an unused authorization code after enforcing ALL invariants inside
@@ -725,6 +987,7 @@ pub fn consume_authorization_code(
 ) -> Result(ConsumeCodeOutcome, FlowError) {
   case flow.state {
     AuthorizationCodeIssued(
+      browser_cookie_hash: _,
       code_hash:,
       code_expires_at:,
       session_id: expected_sid,

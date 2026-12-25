@@ -70,7 +70,7 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
   let api_b = uri("https://api-b.example.com")
 
   // Empty scope lists are rejected.
-  assert consent.new(sub("u1"), cid("c1"), issuer, [], [api_a], ts(1000))
+  assert consent.new(sub("u1"), cid("c1"), issuer, [], [api_a], ts(1000), None)
     == Error(consent.EmptyScope)
 
   let assert Ok(c) =
@@ -86,35 +86,65 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       ],
       resources: [api_a],
       granted_at: ts(1000),
+      expires_at: None,
     )
 
   // Subset requests skip consent even when requested resources differ for identity scopes.
-  assert consent.should_skip_consent(c, [scope("openid"), scope("items:read")], [
-      api_a,
-    ])
+  assert consent.should_skip_consent(
+      c,
+      [scope("openid"), scope("items:read")],
+      [api_a],
+      ts(1050),
+    )
     == Ok(True)
-  assert consent.should_skip_consent(c, [scope("openid"), scope("profile")], [
-      api_b,
-    ])
+  assert consent.should_skip_consent(
+      c,
+      [scope("openid"), scope("profile")],
+      [api_b],
+      ts(1050),
+    )
     == Ok(True)
-  assert consent.should_skip_consent(c, [scope("openid")], []) == Ok(True)
-  assert consent.should_skip_consent(c, [], []) == Error(consent.EmptyScope)
+  assert consent.should_skip_consent(c, [scope("openid")], [], ts(1050))
+    == Ok(True)
+  assert consent.should_skip_consent(c, [], [], ts(1050))
+    == Error(consent.EmptyScope)
 
   // Unapproved scope or external resource requires consent.
-  assert consent.should_skip_consent(c, [scope("items:write")], [api_a])
+  assert consent.should_skip_consent(
+      c,
+      [scope("items:write")],
+      [api_a],
+      ts(1050),
+    )
     == Ok(False)
-  assert consent.should_skip_consent(c, [scope("items:read")], [api_b])
+  assert consent.should_skip_consent(
+      c,
+      [scope("items:read")],
+      [api_b],
+      ts(1050),
+    )
     == Ok(False)
 
   // Recording additional approval expands the stored subset.
   let assert Ok(c2) =
-    consent.record_approval(c, [scope("items:write")], [api_a, api_b], ts(1100))
-  assert consent.should_skip_consent(c2, [scope("items:write")], [api_b])
+    consent.record_approval(
+      c,
+      [scope("items:write")],
+      [api_a, api_b],
+      ts(1100),
+      None,
+    )
+  assert consent.should_skip_consent(
+      c2,
+      [scope("items:write")],
+      [api_b],
+      ts(1150),
+    )
     == Ok(True)
   assert consent.consent_updated_at(c2) == ts(1100)
 
   // Cannot rewind approval timestamp or pass empty scope.
-  assert consent.record_approval(c2, [scope("openid")], [], ts(1050))
+  assert consent.record_approval(c2, [scope("openid")], [], ts(1050), None)
     == Error(consent.InvalidConsentTimestamp)
 
   // Hydration works purely via public kukuri_grant/scope.ScopeGrant.
@@ -129,8 +159,14 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       ],
       granted_at: ts(1000),
       updated_at: ts(1050),
+      expires_at: None,
     )
-  assert consent.should_skip_consent(hydrated, [scope("items:read")], [api_a])
+  assert consent.should_skip_consent(
+      hydrated,
+      [scope("items:read")],
+      [api_a],
+      ts(1060),
+    )
     == Ok(True)
 
   // R-11 & hydration: external resources require an API scope; empty permissions rejected.
@@ -141,9 +177,10 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       scopes: [scope("openid"), scope("offline_access")],
       resources: [api_a],
       granted_at: ts(1000),
+      expires_at: None,
     )
     == Error(consent.ResourceRequiresApiScope)
-  assert consent.record_approval(c2, [scope("openid")], [api_a], ts(1200))
+  assert consent.record_approval(c2, [scope("openid")], [api_a], ts(1200), None)
     == Error(consent.ResourceRequiresApiScope)
   assert consent.from_stored(
       subject: sub("u1"),
@@ -152,6 +189,7 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       permissions: [],
       granted_at: ts(1000),
       updated_at: ts(1050),
+      expires_at: None,
     )
     == Error(consent.EmptyScope)
   assert consent.new(
@@ -161,9 +199,16 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       scopes: [scope("offline_access")],
       resources: [],
       granted_at: ts(1000),
+      expires_at: None,
     )
     == Error(consent.OfflineAccessRequiresPrimaryScope)
-  assert consent.record_approval(c2, [scope("offline_access")], [], ts(1200))
+  assert consent.record_approval(
+      c2,
+      [scope("offline_access")],
+      [],
+      ts(1200),
+      None,
+    )
     == Error(consent.OfflineAccessRequiresPrimaryScope)
   assert consent.from_stored(
       subject: sub("u1"),
@@ -172,8 +217,128 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       permissions: [ScopeGrant(scope("openid"), api_a)],
       granted_at: ts(1000),
       updated_at: ts(1050),
+      expires_at: None,
     )
     == Error(consent.InvalidScopeResourceBinding)
+}
+
+pub fn consent_expiry_and_missing_permissions_r22_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+
+  // Expiry must be strictly after reference timestamp.
+  assert consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      granted_at: ts(1000),
+      expires_at: Some(ts(1000)),
+    )
+    == Error(consent.InvalidConsentTimestamp)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), issuer)],
+      granted_at: ts(1000),
+      updated_at: ts(1200),
+      expires_at: Some(ts(999)),
+    )
+    == Error(consent.InvalidConsentTimestamp)
+
+  let assert Ok(c) =
+    consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("items:read")],
+      resources: [api_a],
+      granted_at: ts(1000),
+      expires_at: Some(ts(1600)),
+    )
+  assert consent.consent_expires_at(c) == Some(ts(1600))
+  assert consent.is_active_at(c, ts(1599)) == True
+  assert consent.is_active_at(c, ts(1600)) == False
+  assert consent.should_skip_consent(c, [scope("openid")], [], ts(1599))
+    == Ok(True)
+  assert consent.should_skip_consent(c, [scope("openid")], [], ts(1600))
+    == Ok(False)
+
+  // Missing permissions: absent, partial, complete, and expired consents.
+  assert consent.missing_permissions(
+      None,
+      issuer,
+      [scope("openid"), scope("items:read")],
+      [api_a],
+      ts(1200),
+    )
+    == Ok([
+      ScopeGrant(scope("items:read"), api_a),
+      ScopeGrant(scope("openid"), issuer),
+    ])
+  assert consent.missing_permissions(
+      Some(c),
+      issuer,
+      [scope("openid"), scope("items:read"), scope("items:write")],
+      [api_a],
+      ts(1200),
+    )
+    == Ok([ScopeGrant(scope("items:write"), api_a)])
+  assert consent.missing_permissions(
+      Some(c),
+      issuer,
+      [scope("openid"), scope("items:read")],
+      [api_a],
+      ts(1200),
+    )
+    == Ok([])
+  assert consent.missing_permissions(
+      Some(c),
+      issuer,
+      [scope("openid"), scope("items:read")],
+      [api_a],
+      ts(1600),
+    )
+    == Ok([
+      ScopeGrant(scope("items:read"), api_a),
+      ScopeGrant(scope("openid"), issuer),
+    ])
+
+  // Re-approving an expired consent replaces stale permissions instead of reviving them.
+  assert consent.record_approval(
+      c,
+      [scope("openid")],
+      [],
+      ts(1700),
+      Some(ts(1700)),
+    )
+    == Error(consent.InvalidConsentTimestamp)
+  let assert Ok(renewed) =
+    consent.record_approval(
+      c,
+      [scope("openid"), scope("items:write")],
+      [api_b],
+      ts(1700),
+      Some(ts(2300)),
+    )
+  assert consent.consent_expires_at(renewed) == Some(ts(2300))
+  assert consent.should_skip_consent(
+      renewed,
+      [scope("items:write")],
+      [api_b],
+      ts(1800),
+    )
+    == Ok(True)
+  assert consent.should_skip_consent(
+      renewed,
+      [scope("items:read")],
+      [api_a],
+      ts(1800),
+    )
+    == Ok(False)
 }
 
 fn default_auth_ctx() -> grant.GrantAuthContext {
@@ -1358,6 +1523,7 @@ pub fn stage5_hydration_and_revocation_history_test() {
       scopes: [scope("openid"), scope("items:read")],
       resources: [api_a],
       granted_at: ts(1000),
+      expires_at: Some(ts(2000)),
     )
   let assert Ok(c_hydrated) =
     consent.from_stored(
@@ -1367,6 +1533,7 @@ pub fn stage5_hydration_and_revocation_history_test() {
       permissions: consent.consent_permissions(c),
       granted_at: consent.consent_granted_at(c),
       updated_at: consent.consent_updated_at(c),
+      expires_at: consent.consent_expires_at(c),
     )
   assert c_hydrated == c
 
