@@ -869,6 +869,159 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
     == Error(types.GrantRevoked(revoked_gid2))
 }
 
+/// Scenario 2e (R-12 / R-13): Minor negative clock skew succeeds without revoking,
+/// larger negative skew returns GraceClockSkew, replay revocation succeeds even when
+/// clock lags behind grant.created_at, and grace replay stops at absolute_expires_at.
+pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+
+  let #(_sid, initial) =
+    complete_par_to_tokens(
+      deps,
+      "flow-skew",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-skew"),
+      scopes,
+      [api],
+      "pkce-skew-verifier-0123456789abcdef01234",
+    )
+  let assert Some(rt1) = initial.refresh_token
+
+  // 1) Rewind 1s immediately after issue: rotating RT1 -> RT2 still succeeds.
+  let _ = fake_clock.advance_seconds(clock, -1)
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(rt2) = rot1.refresh_token
+
+  // 2) Rewind 1s more (-2s vs effective_rotated_at): grace replay returns exact cached RT2.
+  let _ = fake_clock.advance_seconds(clock, -1)
+  let assert Ok(replay_skew) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  assert replay_skew.refresh_token == Some(rt2)
+
+  // 3) Rewind 4s more (-6s vs effective_rotated_at): GraceClockSkew without revoking grant.
+  let _ = fake_clock.advance_seconds(clock, -4)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.GraceClockSkew)
+
+  // 4) Grant is still active: use RT2 -> RT3, then rewind before grant.created_at and replay RT1.
+  let _ = fake_clock.advance_seconds(clock, 6)
+  let assert Ok(rot2) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(rt3) = rot2.refresh_token
+
+  let _ = fake_clock.advance_seconds(clock, -10)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid))
+
+  // 5) R-13: Grace replay at absolute_expires_at returns RefreshTokenExpired.
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let deps_abs =
+    types.Deps(
+      ..deps,
+      config: types.Config(
+        ..deps.config,
+        refresh_idle_ttl_seconds: 120,
+        refresh_absolute_ttl_seconds: 120,
+      ),
+    )
+  let #(_sid2, initial_abs) =
+    complete_par_to_tokens(
+      deps_abs,
+      "flow-abs",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-abs"),
+      scopes,
+      [api],
+      "pkce-abs-verifier-0123456789abcdef012345",
+    )
+  let assert Some(rt1b) = initial_abs.refresh_token
+  let _ =
+    fake_clock.advance_seconds(
+      clock,
+      deps_abs.config.refresh_absolute_ttl_seconds - 2,
+    )
+  let assert Ok(rot_abs) =
+    token_service.exchange_refresh_token(
+      deps: deps_abs,
+      raw_refresh_token: rt1b,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(_) = rot_abs.refresh_token
+  let _ = fake_clock.advance_seconds(clock, 2)
+  assert token_service.exchange_refresh_token(
+      deps: deps_abs,
+      raw_refresh_token: rt1b,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.RefreshTokenExpired)
+}
+
 /// Scenario 3 (鍵の無停止遷宮):
 /// Sign JWT with key-1 -> publish key-2 (JWKS=2, sign=k1) -> promote key-2 (sign=k2)
 /// -> retire key-1 (old JWT still verifies via key-1!) -> advance past retain_until

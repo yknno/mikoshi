@@ -201,7 +201,12 @@ pub fn grant_single_audience_resolution_test() {
     == Error(grant.AmbiguousAudience([api_a, api_b]))
   assert grant.resolve_audience(multi_api, Some(api_b)) == Ok(api_b)
 
-  // Revoked grant rejects audience resolution and scope checks.
+  // Revoked grant clamps clock-skewed revoked_at to created_at and rejects audience resolution.
+  let assert Ok(revoked_skew) =
+    grant.revoke(single_api, ts(999), grant.ReplayDetected)
+  assert grant.grant_status(revoked_skew)
+    == grant.GrantRevoked(revoked_at: ts(1000), reason: grant.ReplayDetected)
+
   let assert Ok(revoked) =
     grant.revoke(single_api, ts(1050), grant.ReplayDetected)
   assert !grant.is_active(revoked)
@@ -243,14 +248,24 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolve_aud: fn() { Ok(api_a) },
+      resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.RejectedExpired)
 
-  // Rotation invariants enforced.
+  // Rotation invariants enforced (including rotated_at < absolute_expires_at).
   assert refresh.mark_rotated(
       record: rt1,
       rotated_at: ts(999),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationTimestamp)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1500),
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
       requested_scopes: ["openid"],
@@ -312,7 +327,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Error(refresh.InvalidRotationState)
 
-  // Negative clock skew does not revoke grant.
+  // Small negative clock skew (-1s and -5s) is treated as 0s elapsed -> cache hit.
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1099),
@@ -320,6 +335,34 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.ReplayWithinGrace(
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      resolved_aud: api_a,
+    ))
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1095),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.ReplayWithinGrace(
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      resolved_aud: api_a,
+    ))
+
+  // Larger negative clock skew (-6s) returns GraceClockSkew without revoking grant.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1094),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.GraceClockSkew)
 
@@ -345,7 +388,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:write"],
       requested_resources: [api_a],
-      resolve_aud: fn() { Ok(api_a) },
+      resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
@@ -358,7 +401,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_b],
-      resolve_aud: fn() { Ok(api_a) },
+      resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
@@ -405,6 +448,27 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
   assert detected_gid2 == gid("g-1")
 
+  // R-13: Even within 10s grace, replay at/after absolute_expires_at is rejected as expired.
+  let assert Ok(rt_near_abs) =
+    refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1498),
+      successor_id: rtid("rt-near-abs"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+  assert refresh.evaluate_presentation(
+      record: rt_near_abs,
+      now: ts(1500),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
+    )
+    == Ok(refresh.RejectedExpired)
+
   // Revoked token is always rejected.
   let rt1_revoked = refresh.mark_revoked(rt1)
   assert refresh.evaluate_presentation(
@@ -413,7 +477,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid"],
       requested_resources: [],
-      resolve_aud: fn() { Ok(api_a) },
+      resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.RejectedRevoked)
 }

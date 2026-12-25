@@ -1,6 +1,7 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
@@ -10,6 +11,7 @@ import mikoshi_kernel.{
 pub type GrantRevocationReason {
   UserRevoked
   ReplayDetected
+  CodeReuseDetected
   AdminRevoked
   SessionTerminated
 }
@@ -100,17 +102,16 @@ pub fn revoke(
 ) -> Result(Grant, GrantError) {
   case grant.status {
     GrantRevoked(..) -> Error(GrantAlreadyRevoked(grant.id))
-    GrantActive ->
-      case mikoshi_kernel.timestamp_is_before(revoked_at, grant.created_at) {
-        True -> Error(InvalidGrantTimestamps)
-        False ->
-          Ok(
-            Grant(
-              ..grant,
-              status: GrantRevoked(revoked_at: revoked_at, reason: reason),
-            ),
-          )
-      }
+    GrantActive -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, grant.created_at)
+      Ok(
+        Grant(
+          ..grant,
+          status: GrantRevoked(revoked_at: effective_revoked_at, reason: reason),
+        ),
+      )
+    }
   }
 }
 

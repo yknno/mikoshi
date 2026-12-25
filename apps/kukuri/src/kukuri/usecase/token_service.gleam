@@ -26,6 +26,12 @@ type RefreshTxOutcome {
   CommittedReplayRevocation(grant_id: GrantId, reason: String)
 }
 
+type SuccessorStatus {
+  SuccessorUnused
+  SuccessorUsed
+  SuccessorRevoked
+}
+
 pub fn exchange_authorization_code(
   deps deps: Deps,
   auth_flow_id auth_flow_id: AuthFlowId,
@@ -255,12 +261,16 @@ pub fn exchange_refresh_token(
         False -> Error(types.GrantRevoked(gid))
       })
 
-      let successor_used = check_successor_used(repos, record)
+      let successor_status = check_successor_status(repos, record)
+      use _ <- result.try(case successor_status {
+        SuccessorRevoked -> Error(types.RefreshTokenRevoked)
+        SuccessorUnused | SuccessorUsed -> Ok(Nil)
+      })
       use outcome <- result.try(
         refresh.evaluate_presentation(
           record: record,
           now: now,
-          successor_used: successor_used,
+          successor_used: successor_status == SuccessorUsed,
           requested_scopes: requested_scopes,
           requested_resources: requested_resources,
           resolve_aud: fn() {
@@ -352,6 +362,22 @@ pub fn exchange_refresh_token(
             True -> Ok(Nil)
             False -> Error(types.ConsentNotCovered)
           })
+          let effective_rotated_at =
+            mikoshi_kernel.timestamp_max(
+              now,
+              refresh.refresh_token_issued_at(record),
+            )
+          use _ <- result.try(
+            case
+              mikoshi_kernel.timestamp_is_at_or_after(
+                effective_rotated_at,
+                refresh.refresh_token_absolute_expires_at(record),
+              )
+            {
+              True -> Error(types.RefreshTokenExpired)
+              False -> Ok(Nil)
+            },
+          )
           let raw_next_rt = deps.crypto.random_token()
           use next_rt_id <- result.try(
             mikoshi_kernel.new_refresh_token_id(
@@ -364,7 +390,7 @@ pub fn exchange_refresh_token(
               id: next_rt_id,
               grant_id: gid,
               token_hash: deps.crypto.sha256_hash(<<raw_next_rt:utf8>>),
-              issued_at: now,
+              issued_at: effective_rotated_at,
               idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
               absolute_expires_at: refresh.refresh_token_absolute_expires_at(
                 record,
@@ -380,7 +406,7 @@ pub fn exchange_refresh_token(
           use rotated_current <- result.try(
             refresh.mark_rotated(
               record: record,
-              rotated_at: now,
+              rotated_at: effective_rotated_at,
               successor_id: next_rt_id,
               encrypted_successor_cache: sealed,
               requested_scopes: requested_scopes,
@@ -430,21 +456,23 @@ pub fn exchange_refresh_token(
   }
 }
 
-fn check_successor_used(
+fn check_successor_status(
   repos: Repositories,
   record: RefreshTokenRecord,
-) -> Bool {
+) -> SuccessorStatus {
   case refresh.refresh_token_state(record) {
     refresh.Rotated(successor_id:, ..) ->
       case repos.get_refresh_token(successor_id) {
         Ok(succ) ->
           case refresh.refresh_token_state(succ) {
-            refresh.Unused -> False
-            refresh.Rotated(..) | refresh.Revoked -> True
+            refresh.Unused -> SuccessorUnused
+            refresh.Rotated(..) -> SuccessorUsed
+            refresh.Revoked -> SuccessorRevoked
           }
-        Error(_) -> False
+        // Stage 5 StoreError will distinguish I/O failure from missing row.
+        Error(_) -> SuccessorUnused
       }
-    refresh.Unused | refresh.Revoked -> False
+    refresh.Unused | refresh.Revoked -> SuccessorUnused
   }
 }
 

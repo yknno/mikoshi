@@ -11,6 +11,10 @@ import mikoshi_kernel.{
 /// safely replayed from the encrypted cache to handle lost network responses.
 pub const grace_period_seconds = 10
 
+/// Maximum negative clock skew (seconds) treated as 0s elapsed during grace replay
+/// so minor NTP drift between servers does not reject legitimate retries.
+pub const max_negative_clock_skew_seconds = 5
+
 pub type RefreshTokenState {
   Unused
   Rotated(
@@ -120,6 +124,7 @@ pub fn from_stored(
         id,
         issued_at,
         rotated_at,
+        absolute_expires_at,
         successor_id,
         encrypted_successor_cache,
       ))
@@ -150,10 +155,11 @@ pub fn from_stored(
 
 /// Evaluates a presented refresh token against its current lifecycle state,
 /// clock `now`, whether its successor has already been used, and the requested parameters
-/// including the resolved audience.
+/// including the lazy audience resolver.
 ///
-/// Negative clock skew (`now < rotated_at`) returns `GraceClockSkew` instead of
-/// revoking the entire grant, protecting legitimate retries from minor NTP drift.
+/// Minor negative clock skew (within `max_negative_clock_skew_seconds`) is treated as
+/// 0s elapsed so NTP drift does not break legitimate grace retries. Larger negative skew
+/// returns `GraceClockSkew` without revoking the grant.
 pub fn evaluate_presentation(
   record record: RefreshTokenRecord,
   now now: Timestamp,
@@ -188,7 +194,7 @@ pub fn evaluate_presentation(
           ))
         False -> {
           let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
-          case elapsed < 0 {
+          case elapsed < -max_negative_clock_skew_seconds {
             True -> Ok(GraceClockSkew)
             False ->
               case elapsed <= grace_period_seconds {
@@ -197,40 +203,44 @@ pub fn evaluate_presentation(
                     grant_id: record.grant_id,
                     reason: "refresh token replayed outside 10s grace period",
                   ))
-                True -> {
-                  let clean_req_scopes =
-                    scope_math.normalize_scopes(requested_scopes)
-                  let clean_req_resources =
-                    scope_math.normalize_resources(requested_resources)
-                  case
-                    clean_req_scopes == Ok(expected_scopes)
-                    && clean_req_resources == expected_resources
-                  {
-                    False ->
-                      Ok(GraceParameterMismatch(
-                        expected_scopes: expected_scopes,
-                        expected_resources: expected_resources,
-                        expected_aud: expected_aud,
-                      ))
-                    True -> {
-                      use resolved_aud <- result.try(resolve_aud())
-                      case resolved_aud == expected_aud {
-                        True ->
-                          Ok(ReplayWithinGrace(
-                            successor_id: successor_id,
-                            encrypted_successor_cache: encrypted_successor_cache,
-                            resolved_aud: resolved_aud,
-                          ))
+                True ->
+                  case ttl.is_expired(record.absolute_expires_at, now) {
+                    True -> Ok(RejectedExpired)
+                    False -> {
+                      let clean_req_scopes =
+                        scope_math.normalize_scopes(requested_scopes)
+                      let clean_req_resources =
+                        scope_math.normalize_resources(requested_resources)
+                      case
+                        clean_req_scopes == Ok(expected_scopes)
+                        && clean_req_resources == expected_resources
+                      {
                         False ->
                           Ok(GraceParameterMismatch(
                             expected_scopes: expected_scopes,
                             expected_resources: expected_resources,
                             expected_aud: expected_aud,
                           ))
+                        True -> {
+                          use resolved_aud <- result.try(resolve_aud())
+                          case resolved_aud == expected_aud {
+                            True ->
+                              Ok(ReplayWithinGrace(
+                                successor_id: successor_id,
+                                encrypted_successor_cache: encrypted_successor_cache,
+                                resolved_aud: resolved_aud,
+                              ))
+                            False ->
+                              Ok(GraceParameterMismatch(
+                                expected_scopes: expected_scopes,
+                                expected_resources: expected_resources,
+                                expected_aud: expected_aud,
+                              ))
+                          }
+                        }
                       }
                     }
                   }
-                }
               }
           }
         }
@@ -256,6 +266,7 @@ pub fn mark_rotated(
         record.id,
         record.issued_at,
         rotated_at,
+        record.absolute_expires_at,
         successor_id,
         encrypted_successor_cache,
       ))
@@ -327,11 +338,15 @@ fn validate_rotation_invariants(
   id: RefreshTokenId,
   issued_at: Timestamp,
   rotated_at: Timestamp,
+  absolute_expires_at: Timestamp,
   successor_id: RefreshTokenId,
   encrypted_successor_cache: BitArray,
 ) -> Result(Nil, RefreshError) {
   use _ <- result.try(
-    case mikoshi_kernel.timestamp_is_at_or_after(rotated_at, issued_at) {
+    case
+      mikoshi_kernel.timestamp_is_at_or_after(rotated_at, issued_at)
+      && mikoshi_kernel.timestamp_is_before(rotated_at, absolute_expires_at)
+    {
       True -> Ok(Nil)
       False -> Error(InvalidRotationTimestamp)
     },
