@@ -9,6 +9,7 @@ import gleeunit
 import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
+import kukuri/port/authn
 import kukuri/port/crypto
 import kukuri/port/id_token_claims
 import kukuri/port/store
@@ -274,10 +275,14 @@ fn complete_par_to_code(
     authorize_service.complete_external_login(
       deps,
       fid(flow_name),
-      subject,
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: subject,
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret) =
     authorize_service.verify_login_return(
@@ -521,10 +526,14 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-1"),
-      sub("user-alice"),
-      ["pwd", "mfa"],
-      Some("urn:mikoshi:aal2"),
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-alice"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd", "mfa"],
+        acr: Some("urn:mikoshi:aal2"),
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret1) =
     authorize_service.verify_login_return(
@@ -630,10 +639,14 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-2"),
-      sub("user-alice"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-alice"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret2) =
     authorize_service.verify_login_return(
@@ -921,10 +934,14 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-r64-m"),
-      sub("user-r64-a"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-r64-a"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret) =
     authorize_service.verify_login_return(
@@ -1349,10 +1366,14 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-b"),
-      sub("user-b"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-b"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret_b) =
     authorize_service.verify_login_return(
@@ -1423,10 +1444,14 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-csrf"),
-      sub("user-1"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-1"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   assert authorize_service.verify_login_return(
       deps,
@@ -1465,10 +1490,14 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     authorize_service.complete_external_login(
       deps,
       fid("flow-vexp"),
-      sub("user-1"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-1"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let _ = fake_clock.advance_seconds(clock, 60)
   assert authorize_service.verify_login_return(
@@ -1524,10 +1553,14 @@ pub fn scenario_public_client_flow_test() {
     authorize_service.complete_external_login(
       deps,
       fid("spa-ok"),
-      sub("user-spa"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-spa"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret) =
     authorize_service.verify_login_return(
@@ -1668,10 +1701,14 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     authorize_service.complete_external_login(
       deps,
       par.auth_flow_id,
-      sub("user-r50"),
-      ["pwd"],
-      None,
-      empty_claims,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-r50"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_claims,
+        assertion: None,
+      ),
     )
   let bad_consent_store =
     wrap_store(deps.store, fn(r) {
@@ -2128,10 +2165,14 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     authorize_service.complete_external_login(
       deps,
       fid("f-no-consent"),
-      sub("user-noconsent"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-noconsent"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret_nc) =
     authorize_service.verify_login_return(
@@ -2963,10 +3004,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     authorize_service.complete_external_login(
       deps,
       fid("f-s4-1"),
-      sub("user-s4"),
-      ["pwd"],
-      Some("urn:mikoshi:aal1"),
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-s4"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: Some("urn:mikoshi:aal1"),
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret) =
     authorize_service.verify_login_return(
@@ -3043,10 +3088,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     authorize_service.complete_external_login(
       deps,
       fid("f-s4-iss"),
-      sub("user-s4"),
-      ["pwd"],
-      None,
-      material,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-s4"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+        assertion: None,
+      ),
     )
   let assert Ok(ret_iss) =
     authorize_service.verify_login_return(
@@ -3105,10 +3154,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   assert authorize_service.complete_external_login(
       deps,
       fid("f-s4-bad"),
-      sub("user-s4"),
-      ["pwd"],
-      None,
-      acr_mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-s4"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: acr_mat,
+        assertion: None,
+      ),
     )
     == Error(
       types.Flow(
@@ -3118,10 +3171,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   assert authorize_service.complete_external_login(
       deps,
       fid("f-s4-bad"),
-      sub("user-s4"),
-      ["pwd"],
-      None,
-      cnf_mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-s4"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: cnf_mat,
+        assertion: None,
+      ),
     )
     == Error(
       types.Flow(
@@ -3131,10 +3188,14 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   assert authorize_service.complete_external_login(
       deps,
       fid("f-s4-bad"),
-      sub("user-s4"),
-      ["pwd"],
-      None,
-      unmapped_mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-s4"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: unmapped_mat,
+        assertion: None,
+      ),
     )
     == Error(
       types.Flow(
@@ -3307,10 +3368,14 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
   assert authorize_service.complete_external_login(
       bad_deps,
       fid("f-bad-cfg"),
-      sub("u-bad"),
-      ["pwd"],
-      None,
-      empty_mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("u-bad"),
+        authenticated_at: bad_deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+        assertion: None,
+      ),
     )
     |> result_error_eq(expected_err)
   assert authorize_service.verify_login_return(
@@ -3440,10 +3505,14 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
     authorize_service.complete_external_login(
       deps,
       fid("f-di-1"),
-      sub("user-di"),
-      ["pwd"],
-      Some("urn:mikoshi:aal2"),
-      mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-di"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: Some("urn:mikoshi:aal2"),
+        claim_material: mat,
+        assertion: None,
+      ),
     )
   let assert Ok(ret) =
     authorize_service.verify_login_return(
@@ -3501,10 +3570,14 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
     authorize_service.complete_external_login(
       buggy_deps,
       fid("f-di-bug"),
-      sub("user-di"),
-      ["pwd"],
-      None,
-      mat,
+      authn.ExternalLoginSubmission(
+        subject: sub("user-di"),
+        authenticated_at: buggy_deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: mat,
+        assertion: None,
+      ),
     )
   let assert Ok(ret2) =
     authorize_service.verify_login_return(
@@ -3698,5 +3771,178 @@ fn result_error_eq(
   case value {
     Error(actual) -> actual == expected
     Ok(_) -> False
+  }
+}
+
+/// Verifies R-31 + AuthnPort DI boundary:
+/// 1. Historical `authenticated_at` (600s earlier) is preserved in `id_token`'s `auth_time` (`auth_time != iat`).
+/// 2. Future `authenticated_at` (+6s) is rejected by `kukuri_flow.FutureAuthenticationTime`.
+/// 3. Custom `AuthnPort` injected via `new_deps_with_ports` enforces assertion trust before transitioning the flow.
+pub fn authn_port_di_and_auth_time_preservation_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let api = uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = crypto.default_crypto()
+  let s = memory_store.new_store()
+
+  let custom_authn =
+    authn.AuthnPort(verify_login: fn(flow_id, submission, _now) {
+      case submission.assertion {
+        Some("signed-by-yata-ok") ->
+          mikoshi_contracts.new_external_login_result(
+            auth_flow_id: flow_id,
+            subject: submission.subject,
+            authenticated_at: submission.authenticated_at,
+            amr: submission.amr,
+            acr: submission.acr,
+            claim_material: submission.claim_material,
+          )
+          |> result_map_authn_contract
+        _ ->
+          Error(authn.UntrustedLoginAssertion("missing_or_invalid_assertion"))
+      }
+    })
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: custom_authn,
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-authn"))
+  let raw_secret = "authn-secret"
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret(
+      "s1",
+      c.sha256_hash(<<raw_secret:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(client) =
+    kukuri_client.new_client(
+      id: cid("conf-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, client)
+
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb,
+      [scope("openid"), scope("items:read")],
+      [api],
+      "pkce-authn-di-0123456789abcdef",
+    )
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid("f-authn-1"), req, Some(raw_secret))
+  let assert Ok(started) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-authn-1"),
+      cid("conf-app"),
+      par.request_uri,
+    )
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // Missing or invalid assertion is rejected by injected AuthnPort.
+  assert authorize_service.complete_external_login(
+      deps,
+      fid("f-authn-1"),
+      authn.ExternalLoginSubmission(
+        subject: sub("user-authn"),
+        authenticated_at: ts(1_699_999_400),
+        amr: ["pwd", "hwk"],
+        acr: Some("urn:mikoshi:aal2"),
+        claim_material: empty_mat,
+        assertion: None,
+      ),
+    )
+    == Error(
+      types.Authn(authn.UntrustedLoginAssertion("missing_or_invalid_assertion")),
+    )
+
+  // Future authenticated_at (+6s) is rejected by flow guard even with valid assertion.
+  assert authorize_service.complete_external_login(
+      deps,
+      fid("f-authn-1"),
+      authn.ExternalLoginSubmission(
+        subject: sub("user-authn"),
+        authenticated_at: ts(1_700_000_006),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+        assertion: Some("signed-by-yata-ok"),
+      ),
+    )
+    == Error(
+      types.Flow(kukuri_flow.FutureAuthenticationTime(
+        authenticated_at: ts(1_700_000_006),
+        now: ts(1_700_000_000),
+      )),
+    )
+
+  // Valid assertion with historical authenticated_at (600s earlier) succeeds and preserves auth_time.
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("f-authn-1"),
+      authn.ExternalLoginSubmission(
+        subject: sub("user-authn"),
+        authenticated_at: ts(1_699_999_400),
+        amr: ["pwd", "hwk"],
+        acr: Some("urn:mikoshi:aal2"),
+        claim_material: empty_mat,
+        assertion: Some("signed-by-yata-ok"),
+      ),
+    )
+  let _ = fake_clock.advance_seconds(clock, 30)
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("f-authn-1"),
+      started.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("f-authn-1"),
+      ret.session_id,
+    )
+  let assert Ok(tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-authn-1"),
+      raw_code: code,
+      pkce_verifier: "pkce-authn-di-0123456789abcdef",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(id_token) = tokens.id_token
+  assert verify_typed_jwt_with_jwks(deps, id_token, claims.IdTokenJwt)
+  assert decode_jws_int_claim(id_token, "auth_time") == Ok(Some(1_699_999_400))
+  assert decode_jws_int_claim(id_token, "iat") == Ok(Some(1_700_000_030))
+}
+
+fn result_map_authn_contract(
+  res: Result(
+    mikoshi_contracts.ExternalLoginResult,
+    mikoshi_contracts.ContractError,
+  ),
+) -> Result(mikoshi_contracts.ExternalLoginResult, authn.AuthnError) {
+  case res {
+    Ok(v) -> Ok(v)
+    Error(err) -> Error(authn.InvalidAuthnContract(err))
   }
 }

@@ -1287,3 +1287,63 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
     )
     == Error(kukuri_flow.EmptyNonce)
 }
+
+pub fn external_auth_time_skew_guard_test() {
+  let client = conf_client()
+  let req =
+    make_request(
+      cid("conf-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid")],
+      [],
+    )
+  let flow_id = fid("flow-auth-time")
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(awaiting) =
+    kukuri_flow.start_authorization_from_par(
+      staged,
+      client,
+      hash(1),
+      hash(2),
+      ts(1005),
+      300,
+      eq_hash,
+    )
+
+  // Historical SSO authenticated_at (600s earlier) is accepted and preserved.
+  let assert Ok(past_flow) =
+    kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-1"), ts(410)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+  let assert kukuri_flow.LoginCompletedPendingReturn(login_result: past_res, ..) =
+    kukuri_flow.flow_state(past_flow)
+  assert mikoshi_contracts.external_login_authenticated_at(past_res) == ts(410)
+
+  // +5s future clock skew is accepted.
+  let assert Ok(_) =
+    kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-1"), ts(1015)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+
+  // +6s future timestamp is rejected.
+  assert kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-1"), ts(1016)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+    == Error(kukuri_flow.FutureAuthenticationTime(
+      authenticated_at: ts(1016),
+      now: ts(1010),
+    ))
+}

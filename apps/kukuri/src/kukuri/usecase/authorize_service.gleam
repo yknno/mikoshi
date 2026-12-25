@@ -1,5 +1,6 @@
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import kukuri/port/authn.{type ExternalLoginSubmission}
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type AuthStartResult, type Deps, type LoginCompleteResult,
@@ -9,7 +10,7 @@ import kukuri/usecase/types.{
 import kukuri_flow.{type AuthorizationRequest}
 import kukuri_grant/consent
 import kukuri_session
-import mikoshi_contracts.{type ClaimMaterial}
+import mikoshi_contracts
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type SessionId, type Subject, type Timestamp,
 }
@@ -123,10 +124,7 @@ pub fn start_public_authorization(
 pub fn complete_external_login(
   deps: Deps,
   auth_flow_id: AuthFlowId,
-  subject: Subject,
-  amr: List(String),
-  acr: Option(String),
-  claim_material: ClaimMaterial,
+  submission: ExternalLoginSubmission,
 ) -> Result(LoginCompleteResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   let raw_verifier = deps.crypto.random_token()
@@ -138,15 +136,8 @@ pub fn complete_external_login(
       "auth_flow",
     ))
     use login_result <- result.try(
-      mikoshi_contracts.new_external_login_result(
-        auth_flow_id: auth_flow_id,
-        subject: subject,
-        authenticated_at: now,
-        amr: amr,
-        acr: acr,
-        claim_material: claim_material,
-      )
-      |> result.map_error(types.Contract),
+      deps.authn.verify_login(auth_flow_id, submission, now)
+      |> result.map_error(types.Authn),
     )
     use next <- result.try(
       kukuri_flow.complete_external_login(
@@ -158,6 +149,8 @@ pub fn complete_external_login(
       )
       |> result.map_error(types.Flow),
     )
+    let claim_material =
+      mikoshi_contracts.external_login_claim_material(login_result)
     use _ <- result.try(
       deps.id_token_claims.validate_login_claims(claim_material)
       |> result.map_error(fn(err) {

@@ -155,7 +155,11 @@ pub type FlowError {
   SessionNotActiveForCodeExchange
   FlowAlreadyTerminated
   InvalidLoginClaims(ClaimError)
+  FutureAuthenticationTime(authenticated_at: Timestamp, now: Timestamp)
 }
+
+/// Maximum allowed future clock skew for external `authenticated_at` timestamps.
+pub const max_auth_time_future_skew_seconds = 5
 
 pub opaque type AuthFlow {
   AuthFlow(
@@ -291,6 +295,18 @@ pub fn complete_external_login(
           mikoshi_contracts.external_login_claim_material(login_result),
         )
         |> result.map_error(InvalidLoginClaims),
+      )
+      let auth_at =
+        mikoshi_contracts.external_login_authenticated_at(login_result)
+      use _ <- result.try(
+        case
+          mikoshi_kernel.timestamp_diff_seconds(auth_at, now)
+          > max_auth_time_future_skew_seconds
+        {
+          True ->
+            Error(FutureAuthenticationTime(authenticated_at: auth_at, now: now))
+          False -> Ok(Nil)
+        },
       )
       use verifier_expires_at <- result.try(add_positive_ttl(
         now,
