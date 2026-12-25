@@ -419,13 +419,14 @@ pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
     claims.StandardClaims(
       iss: uri("https://id.example.com"),
       sub: sub("user-1"),
-      aud: uri("https://api.example.com"),
+      aud: claims.ResourceAudience(uri("https://api.example.com")),
       iat: ts(1000),
       exp: ts(1300),
       jti: "jti-123",
       client_id: cid("client-1"),
       scope: "openid items:read",
       sid: Some("oidc-sid-1"),
+      nonce: None,
     )
 
   let assert Ok(bad_material) =
@@ -434,11 +435,12 @@ pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
       dict.from_list([
         #("sub", mikoshi_contracts.StringClaim("attacker")),
         #("aud", mikoshi_contracts.StringClaim("https://evil.example.com")),
+        #("nonce", mikoshi_contracts.StringClaim("evil-nonce")),
         #("role", mikoshi_contracts.StringClaim("member")),
       ]),
     )
   assert claims.build_token_claims(standard, bad_material)
-    == Error(claims.ReservedClaimCollision(["aud", "sub"]))
+    == Error(claims.ReservedClaimCollision(["aud", "nonce", "sub"]))
 
   let assert Ok(good_material) =
     mikoshi_contracts.new_claim_material(
@@ -463,8 +465,22 @@ pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
     == Ok(mikoshi_contracts.StringClaim("openid items:read"))
   assert dict.get(built, "sid")
     == Ok(mikoshi_contracts.StringClaim("oidc-sid-1"))
+  assert dict.get(built, "nonce") == Error(Nil)
   assert dict.get(built, "email")
     == Ok(mikoshi_contracts.StringClaim("alice@example.com"))
   assert dict.get(built, "email_verified")
     == Ok(mikoshi_contracts.BoolClaim(True))
+
+  let id_standard =
+    claims.StandardClaims(
+      ..standard,
+      aud: claims.ClientAudience(cid("client-1")),
+      nonce: Some("nonce-123"),
+    )
+  let assert Ok(id_built) =
+    claims.build_token_claims(id_standard, good_material)
+  assert dict.get(id_built, "aud")
+    == Ok(mikoshi_contracts.StringClaim("client-1"))
+  assert dict.get(id_built, "nonce")
+    == Ok(mikoshi_contracts.StringClaim("nonce-123"))
 }

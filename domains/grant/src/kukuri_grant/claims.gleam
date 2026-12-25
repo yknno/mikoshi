@@ -11,18 +11,26 @@ pub type ClaimError {
   ReservedClaimCollision(List(String))
 }
 
+/// Typed JWT `aud` claim distinguishing Access Token resource audiences
+/// from OIDC ID Token client audiences.
+pub type TokenAudience {
+  ResourceAudience(ResourceUri)
+  ClientAudience(ClientId)
+}
+
 /// Authoritative OAuth/OIDC claims controlled exclusively by `kukuri`.
 pub type StandardClaims {
   StandardClaims(
     iss: ResourceUri,
     sub: Subject,
-    aud: ResourceUri,
+    aud: TokenAudience,
     iat: Timestamp,
     exp: Timestamp,
     jti: String,
     client_id: ClientId,
     scope: String,
     sid: Option(String),
+    nonce: Option(String),
   )
 }
 
@@ -65,6 +73,12 @@ pub fn build_token_claims(
   case collisions {
     [_, ..] -> Error(ReservedClaimCollision(collisions))
     [] -> {
+      let aud_value = case standard.aud {
+        ResourceAudience(resource) ->
+          mikoshi_kernel.resource_uri_to_string(resource)
+        ClientAudience(client_id) ->
+          mikoshi_kernel.client_id_to_string(client_id)
+      }
       let base =
         dict.from_list([
           #(
@@ -79,12 +93,7 @@ pub fn build_token_claims(
               standard.sub,
             )),
           ),
-          #(
-            "aud",
-            mikoshi_contracts.StringClaim(mikoshi_kernel.resource_uri_to_string(
-              standard.aud,
-            )),
-          ),
+          #("aud", mikoshi_contracts.StringClaim(aud_value)),
           #(
             "iat",
             mikoshi_contracts.IntClaim(mikoshi_kernel.timestamp_to_unix_seconds(
@@ -111,7 +120,12 @@ pub fn build_token_claims(
         Some(sid) ->
           dict.insert(base, "sid", mikoshi_contracts.StringClaim(sid))
       }
-      Ok(dict.merge(custom, with_sid))
+      let with_nonce = case standard.nonce {
+        None -> with_sid
+        Some(nonce) ->
+          dict.insert(with_sid, "nonce", mikoshi_contracts.StringClaim(nonce))
+      }
+      Ok(dict.merge(custom, with_nonce))
     }
   }
 }
