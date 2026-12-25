@@ -1,3 +1,4 @@
+import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -271,6 +272,146 @@ pub fn start_authorization_from_par(
         actual: state_kind(state),
       ))
   }
+}
+
+/// Moves a `ParStaged` flow directly to `AwaitingExternalConsent` using an
+/// already-active browser session (SSO), preserving the session's historical
+/// `authenticated_at`, `amr`, and `acr` values.
+pub fn start_authorization_from_par_with_session(
+  flow flow: AuthFlow,
+  client client: Client,
+  presented_request_uri_hash presented_request_uri_hash: TokenHash,
+  browser_cookie_hash browser_cookie_hash: TokenHash,
+  session session: Session,
+  consent_already_covered consent_already_covered: Bool,
+  now now: Timestamp,
+  consent_ttl_seconds consent_ttl_seconds: Int,
+  hash_equal hash_equal: HashEqual,
+) -> Result(#(AuthFlow, PostLoginStep), FlowError) {
+  case flow.state {
+    ParStaged(request_uri_hash:, expires_at:) -> {
+      use _ <- result.try(ensure_client_matches(flow.request, client))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(
+        case hash_equal(presented_request_uri_hash, request_uri_hash) {
+          True -> Ok(Nil)
+          False -> Error(InvalidRequestUri)
+        },
+      )
+      use _ <- result.try(validate_request(client, flow.request))
+      use login_result <- result.try(login_result_from_session(
+        flow.id,
+        session,
+        now,
+      ))
+      use consent_expires_at <- result.try(add_positive_ttl(
+        now,
+        consent_ttl_seconds,
+      ))
+      let next_step = case consent_already_covered {
+        True -> SkipConsentReadyToIssueCode
+        False -> RequireConsent
+      }
+      Ok(#(
+        AuthFlow(
+          ..flow,
+          state: AwaitingExternalConsent(
+            browser_cookie_hash: browser_cookie_hash,
+            session_id: kukuri_session.session_id(session),
+            login_result: login_result,
+            expires_at: consent_expires_at,
+          ),
+        ),
+        next_step,
+      ))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: ParStagedState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Starts authorization directly for a Public client with an already-active
+/// browser session (SSO), transitioning directly to `AwaitingExternalConsent`.
+pub fn start_public_authorization_with_session(
+  id id: AuthFlowId,
+  client client: Client,
+  request request: AuthorizationRequest,
+  browser_cookie_hash browser_cookie_hash: TokenHash,
+  session session: Session,
+  consent_already_covered consent_already_covered: Bool,
+  now now: Timestamp,
+  consent_ttl_seconds consent_ttl_seconds: Int,
+) -> Result(#(AuthFlow, PostLoginStep), FlowError) {
+  use _ <- result.try(case kukuri_client.requires_par(client) {
+    True ->
+      Error(ParRequiredForConfidentialClient(kukuri_client.client_id(client)))
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(validate_request(client, request))
+  use login_result <- result.try(login_result_from_session(id, session, now))
+  use consent_expires_at <- result.try(add_positive_ttl(
+    now,
+    consent_ttl_seconds,
+  ))
+  let next_step = case consent_already_covered {
+    True -> SkipConsentReadyToIssueCode
+    False -> RequireConsent
+  }
+  Ok(#(
+    AuthFlow(
+      id: id,
+      request: request,
+      created_at: now,
+      state: AwaitingExternalConsent(
+        browser_cookie_hash: browser_cookie_hash,
+        session_id: kukuri_session.session_id(session),
+        login_result: login_result,
+        expires_at: consent_expires_at,
+      ),
+    ),
+    next_step,
+  ))
+}
+
+fn login_result_from_session(
+  flow_id: AuthFlowId,
+  session: Session,
+  now: Timestamp,
+) -> Result(ExternalLoginResult, FlowError) {
+  use _ <- result.try(case kukuri_session.is_active_at(session, now) {
+    True -> Ok(Nil)
+    False -> Error(SessionNotActiveForCodeExchange)
+  })
+  use empty_claims <- result.try(
+    mikoshi_contracts.new_claim_material(1, dict.new())
+    |> result.map_error(fn(_) {
+      InvalidLoginClaims(claims.InvalidUserClaimValue(
+        key: "claim_material",
+        expected: "empty_dict",
+      ))
+    }),
+  )
+  use login_result <- result.try(
+    mikoshi_contracts.new_external_login_result(
+      auth_flow_id: flow_id,
+      subject: kukuri_session.session_subject(session),
+      authenticated_at: kukuri_session.session_authenticated_at(session),
+      amr: kukuri_session.session_amr(session),
+      acr: kukuri_session.session_acr(session),
+      claim_material: empty_claims,
+    )
+    |> result.map_error(fn(_) {
+      InvalidLoginClaims(claims.InvalidUserClaimValue(
+        key: "session_auth_metadata",
+        expected: "valid_amr_acr",
+      ))
+    }),
+  )
+  use _ <- result.try(validate_login_auth_time(login_result, now))
+  Ok(login_result)
 }
 
 /// Records completion of external login (e.g., from `vault`) and arms a one-time verifier.

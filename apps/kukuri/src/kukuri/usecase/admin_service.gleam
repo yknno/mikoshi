@@ -1,6 +1,7 @@
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
-import kukuri/port/store
+import kukuri/port/store.{type BclOutboxRecord, type PurgeStats}
 import kukuri/usecase/types.{type Deps, type UsecaseError}
 import kukuri_client.{type Client}
 import kukuri_keyring.{type JwkEntry}
@@ -144,7 +145,13 @@ pub fn register_client(
   client: Client,
 ) -> Result(Nil, UsecaseError) {
   types.with_tx(deps, fn(repos) {
-    repos.save_client(client) |> result.map_error(types.Storage)
+    repos.insert_client(client) |> result.map_error(types.Storage)
+  })
+}
+
+pub fn update_client(deps: Deps, client: Client) -> Result(Nil, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    repos.update_client(client) |> result.map_error(types.Storage)
   })
 }
 
@@ -166,7 +173,7 @@ pub fn start_client_secret_rotation(
       kukuri_client.start_client_secret_rotation(client, secret, now)
       |> result.map_error(types.ClientPolicy),
     )
-    repos.save_client(updated) |> result.map_error(types.Storage)
+    repos.update_client(updated) |> result.map_error(types.Storage)
   })
 }
 
@@ -180,11 +187,12 @@ pub fn complete_client_secret_rotation(
       kukuri_client.finish_client_secret_rotation(client)
       |> result.map_error(types.ClientPolicy),
     )
-    repos.save_client(updated) |> result.map_error(types.Storage)
+    repos.update_client(updated) |> result.map_error(types.Storage)
   })
 }
 
-/// Atomically terminates a session and enqueues all Back-Channel Logout jobs.
+/// Atomically terminates a session, revokes all grants and refresh tokens bound
+/// to that session (R-21), and enqueues all Back-Channel Logout jobs.
 pub fn force_terminate_session(
   deps: Deps,
   session_id: SessionId,
@@ -201,8 +209,13 @@ pub fn force_terminate_session(
       |> result.map_error(types.Session),
     )
     use _ <- result.try(
-      repos.save_session(terminated) |> result.map_error(types.Storage),
+      repos.update_session(terminated) |> result.map_error(types.Storage),
     )
+    use _ <- result.try(types.revoke_session_grants_and_tokens(
+      repos,
+      session_id,
+      now,
+    ))
     use _ <- result.try(
       repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
     )
@@ -214,6 +227,69 @@ pub fn list_bcl_jobs(
   deps: Deps,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
   types.with_tx(deps, fn(repos) {
+    repos.list_bcl_jobs()
+    |> result.map(fn(records) { list.map(records, fn(r) { r.job }) })
+    |> result.map_error(types.Storage)
+  })
+}
+
+pub fn list_bcl_outbox(
+  deps: Deps,
+) -> Result(List(BclOutboxRecord), UsecaseError) {
+  types.with_tx(deps, fn(repos) {
     repos.list_bcl_jobs() |> result.map_error(types.Storage)
+  })
+}
+
+pub fn list_due_bcl_jobs(
+  deps: Deps,
+  limit: Int,
+) -> Result(List(BclOutboxRecord), UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    repos.list_due_bcl_jobs(now, limit) |> result.map_error(types.Storage)
+  })
+}
+
+pub fn complete_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+) -> Result(Nil, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    repos.complete_bcl_job(session_id, client_id, now)
+    |> result.map_error(types.Storage)
+  })
+}
+
+pub fn retry_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  backoff_seconds: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    let effective_backoff = case backoff_seconds < 0 {
+      True -> 0
+      False -> backoff_seconds
+    }
+    use retry_at <- result.try(
+      mikoshi_kernel.timestamp_add_seconds(now, effective_backoff)
+      |> result.map_error(types.Kernel),
+    )
+    repos.retry_bcl_job(session_id, client_id, retry_at, error_message)
+    |> result.map_error(types.Storage)
+  })
+}
+
+pub fn purge_expired(
+  deps: Deps,
+  cutoff: Timestamp,
+) -> Result(PurgeStats, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    repos.purge_expired(cutoff) |> result.map_error(types.Storage)
   })
 }

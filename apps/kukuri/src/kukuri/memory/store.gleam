@@ -3,9 +3,12 @@ import gleam/erlang/process.{type Pid, type Subject}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
+import gleam/result
+import gleam/set
 import kukuri/port/store.{
-  type Store, type StoreError, AbortedByCallback, Conflict, Repositories,
-  StorageFailure, Store, TransactionStoreError,
+  type BclOutboxRecord, type PurgeStats, type Store, type StoreError,
+  AbortedByCallback, BclDelivered, BclOutboxRecord, BclPending, Conflict,
+  PurgeStats, Repositories, StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -13,10 +16,10 @@ import kukuri_grant/consent.{type Consent}
 import kukuri_grant/grant.{type Grant}
 import kukuri_grant/refresh.{type RefreshTokenRecord}
 import kukuri_keyring.{type Keyring}
-import kukuri_session.{type BackChannelLogoutJob, type Session}
+import kukuri_session.{type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject as UserSubject, type TokenHash,
+  type SessionId, type Subject as UserSubject, type Timestamp, type TokenHash,
 }
 
 const actor_timeout_ms = 5000
@@ -27,12 +30,16 @@ pub type MemoryDb {
     keyring: Option(Keyring),
     private_keys: Dict(KeyId, BitArray),
     flows: Dict(AuthFlowId, AuthFlow),
+    flow_ids_by_request_uri_hash: Dict(TokenHash, AuthFlowId),
+    flow_ids_by_code_hash: Dict(TokenHash, AuthFlowId),
     sessions: Dict(SessionId, Session),
+    session_ids_by_cookie_hash: Dict(TokenHash, SessionId),
     consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
     refresh_tokens: Dict(RefreshTokenId, RefreshTokenRecord),
     refresh_token_ids_by_hash: Dict(TokenHash, RefreshTokenId),
-    bcl_jobs: List(BackChannelLogoutJob),
+    bcl_outbox: Dict(#(SessionId, ClientId), BclOutboxRecord),
+    bcl_order: List(#(SessionId, ClientId)),
   )
 }
 
@@ -66,12 +73,16 @@ fn empty_db() -> MemoryDb {
     keyring: None,
     private_keys: dict.new(),
     flows: dict.new(),
+    flow_ids_by_request_uri_hash: dict.new(),
+    flow_ids_by_code_hash: dict.new(),
     sessions: dict.new(),
+    session_ids_by_cookie_hash: dict.new(),
     consents: dict.new(),
     grants: dict.new(),
     refresh_tokens: dict.new(),
     refresh_token_ids_by_hash: dict.new(),
-    bcl_jobs: [],
+    bcl_outbox: dict.new(),
+    bcl_order: [],
   )
 }
 
@@ -153,6 +164,323 @@ fn lookup(dict_val: Dict(k, v), key: k) -> Result(Option(v), StoreError) {
   Ok(option.from_result(dict.get(dict_val, key)))
 }
 
+fn flow_request_uri_hash(flow: AuthFlow) -> Option(TokenHash) {
+  case kukuri_flow.flow_state(flow) {
+    kukuri_flow.ParStaged(request_uri_hash:, ..) -> Some(request_uri_hash)
+    _ -> None
+  }
+}
+
+fn flow_code_hash(flow: AuthFlow) -> Option(TokenHash) {
+  case kukuri_flow.flow_state(flow) {
+    kukuri_flow.AuthorizationCodeIssued(code_hash:, ..) -> Some(code_hash)
+    kukuri_flow.FlowTerminated(
+      reason: kukuri_flow.CodeConsumed(code_hash:, ..),
+      ..,
+    ) -> Some(code_hash)
+    _ -> None
+  }
+}
+
+fn put_flow_indexes(
+  db: MemoryDb,
+  id: AuthFlowId,
+  prev: Option(AuthFlow),
+  next: AuthFlow,
+) -> Result(
+  #(Dict(TokenHash, AuthFlowId), Dict(TokenHash, AuthFlowId)),
+  StoreError,
+) {
+  let uri_idx = case prev {
+    Some(p) ->
+      case flow_request_uri_hash(p) {
+        Some(h) -> dict.delete(db.flow_ids_by_request_uri_hash, h)
+        None -> db.flow_ids_by_request_uri_hash
+      }
+    None -> db.flow_ids_by_request_uri_hash
+  }
+  let code_idx = case prev {
+    Some(p) ->
+      case flow_code_hash(p) {
+        Some(h) -> dict.delete(db.flow_ids_by_code_hash, h)
+        None -> db.flow_ids_by_code_hash
+      }
+    None -> db.flow_ids_by_code_hash
+  }
+  use next_uri_idx <- result.try(case flow_request_uri_hash(next) {
+    None -> Ok(uri_idx)
+    Some(h) ->
+      case dict.get(uri_idx, h) {
+        Ok(existing_id) if existing_id != id ->
+          Error(Conflict("duplicate_flow_request_uri_hash"))
+        _ -> Ok(dict.insert(uri_idx, h, id))
+      }
+  })
+  use next_code_idx <- result.try(case flow_code_hash(next) {
+    None -> Ok(code_idx)
+    Some(h) ->
+      case dict.get(code_idx, h) {
+        Ok(existing_id) if existing_id != id ->
+          Error(Conflict("duplicate_flow_code_hash"))
+        _ -> Ok(dict.insert(code_idx, h, id))
+      }
+  })
+  Ok(#(next_uri_idx, next_code_idx))
+}
+
+fn ordered_bcl_records(db: MemoryDb) -> List(BclOutboxRecord) {
+  list.filter_map(db.bcl_order, fn(key) { dict.get(db.bcl_outbox, key) })
+}
+
+fn close_rotated_successors(
+  tokens: Dict(RefreshTokenId, RefreshTokenRecord),
+  kept: set.Set(RefreshTokenId),
+  frontier: List(RefreshTokenId),
+) -> set.Set(RefreshTokenId) {
+  case frontier {
+    [] -> kept
+    [rt_id, ..rest] ->
+      case dict.get(tokens, rt_id) {
+        Ok(rt) ->
+          case refresh.refresh_token_state(rt) {
+            refresh.Rotated(successor_id:, ..) ->
+              case set.contains(kept, successor_id) {
+                True -> close_rotated_successors(tokens, kept, rest)
+                False ->
+                  close_rotated_successors(
+                    tokens,
+                    set.insert(kept, successor_id),
+                    [successor_id, ..rest],
+                  )
+              }
+            refresh.Unused | refresh.Revoked(..) ->
+              close_rotated_successors(tokens, kept, rest)
+          }
+        Error(_) -> close_rotated_successors(tokens, kept, rest)
+      }
+  }
+}
+
+fn do_purge_expired(
+  db: MemoryDb,
+  cutoff: Timestamp,
+) -> #(MemoryDb, PurgeStats) {
+  // 1. Purge delivered BCL outbox jobs whose delivered_at <= cutoff.
+  let #(kept_bcl_entries, purged_bcl_count) =
+    list.fold(dict.to_list(db.bcl_outbox), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
+      let #(_key, rec) = entry
+      let should_purge = case rec.state {
+        BclDelivered(delivered_at:) ->
+          mikoshi_kernel.timestamp_is_at_or_before(delivered_at, cutoff)
+        BclPending(..) -> False
+      }
+      case should_purge {
+        True -> #(kept, count + 1)
+        False -> #([entry, ..kept], count)
+      }
+    })
+  let next_bcl_outbox = dict.from_list(kept_bcl_entries)
+  let next_bcl_order =
+    list.filter(db.bcl_order, fn(k) { dict.has_key(next_bcl_outbox, k) })
+
+  // 2. Compute per-token base eligibility, then keep any token transitively
+  //    referenced via `Rotated(successor_id:)` from a kept token.
+  //    (`Revoked(prior_successor_id:)` is audit history and never dereferenced.)
+  let rt_entries = dict.to_list(db.refresh_tokens)
+  let base_kept_ids =
+    list.fold(rt_entries, set.new(), fn(acc, entry) {
+      let #(rt_id, rt) = entry
+      let parent_revoked_and_old = case
+        dict.get(db.grants, refresh.refresh_token_grant_id(rt))
+      {
+        Error(_) -> True
+        Ok(g) ->
+          case grant.grant_status(g) {
+            grant.GrantActive -> False
+            grant.GrantRevoked(revoked_at:, ..) ->
+              mikoshi_kernel.timestamp_is_at_or_before(revoked_at, cutoff)
+          }
+      }
+      let eligible =
+        mikoshi_kernel.timestamp_is_at_or_before(
+          refresh.refresh_token_absolute_expires_at(rt),
+          cutoff,
+        )
+        || case refresh.refresh_token_state(rt) {
+          refresh.Revoked(revoked_at:, ..) ->
+            mikoshi_kernel.timestamp_is_at_or_before(revoked_at, cutoff)
+            && parent_revoked_and_old
+          refresh.Unused | refresh.Rotated(..) -> False
+        }
+      case eligible {
+        True -> acc
+        False -> set.insert(acc, rt_id)
+      }
+    })
+  let kept_rt_ids =
+    close_rotated_successors(
+      db.refresh_tokens,
+      base_kept_ids,
+      set.to_list(base_kept_ids),
+    )
+  let #(kept_rts, purged_rt_hashes, purged_rt_count) =
+    list.fold(rt_entries, #([], [], 0), fn(acc, entry) {
+      let #(kept, hashes, count) = acc
+      let #(rt_id, rt) = entry
+      case set.contains(kept_rt_ids, rt_id) {
+        False -> #(kept, [refresh.refresh_token_hash(rt), ..hashes], count + 1)
+        True -> #([entry, ..kept], hashes, count)
+      }
+    })
+  let next_refresh_tokens = dict.from_list(kept_rts)
+  let next_rt_hash_idx =
+    list.fold(purged_rt_hashes, db.refresh_token_ids_by_hash, dict.delete)
+
+  // 3. Purge revoked grants at or before cutoff that have zero remaining refresh tokens.
+  let active_rt_grant_ids =
+    dict.values(next_refresh_tokens)
+    |> list.fold(set.new(), fn(acc, rt) {
+      set.insert(acc, refresh.refresh_token_grant_id(rt))
+    })
+  let #(kept_grants, purged_grant_count) =
+    list.fold(dict.to_list(db.grants), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
+      let #(gid, g) = entry
+      let eligible = case grant.grant_status(g) {
+        grant.GrantActive -> False
+        grant.GrantRevoked(revoked_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(revoked_at, cutoff)
+          && !set.contains(active_rt_grant_ids, gid)
+      }
+      case eligible {
+        True -> #(kept, count + 1)
+        False -> #([entry, ..kept], count)
+      }
+    })
+  let next_grants = dict.from_list(kept_grants)
+
+  // 4. Purge expired/terminated flows while keeping CodeConsumed tombstones for active grants (R-29).
+  let #(kept_flows, purged_uri_hashes, purged_code_hashes, purged_flow_count) =
+    list.fold(dict.to_list(db.flows), #([], [], [], 0), fn(acc, entry) {
+      let #(kept, uri_hashes, code_hashes, count) = acc
+      let #(_fid, flow) = entry
+      let eligible = case kukuri_flow.flow_state(flow) {
+        kukuri_flow.ParStaged(expires_at:, ..)
+        | kukuri_flow.AwaitingExternalLogin(expires_at:, ..)
+        | kukuri_flow.AwaitingExternalConsent(expires_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(expires_at, cutoff)
+        kukuri_flow.LoginCompletedPendingReturn(verifier_expires_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(verifier_expires_at, cutoff)
+        kukuri_flow.AuthorizationCodeIssued(code_expires_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(code_expires_at, cutoff)
+        kukuri_flow.FlowTerminated(
+          terminated_at:,
+          reason: kukuri_flow.CodeConsumed(grant_id:, ..),
+        ) -> {
+          let grant_active = case dict.get(next_grants, grant_id) {
+            Ok(g) -> grant.is_active(g)
+            Error(_) -> False
+          }
+          !grant_active
+          && mikoshi_kernel.timestamp_is_at_or_before(terminated_at, cutoff)
+        }
+        kukuri_flow.FlowTerminated(terminated_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(terminated_at, cutoff)
+      }
+      case eligible {
+        False -> #([entry, ..kept], uri_hashes, code_hashes, count)
+        True -> {
+          let next_uris = case flow_request_uri_hash(flow) {
+            Some(h) -> [h, ..uri_hashes]
+            None -> uri_hashes
+          }
+          let next_codes = case flow_code_hash(flow) {
+            Some(h) -> [h, ..code_hashes]
+            None -> code_hashes
+          }
+          #(kept, next_uris, next_codes, count + 1)
+        }
+      }
+    })
+  let next_flows = dict.from_list(kept_flows)
+  let next_flow_uri_idx =
+    list.fold(purged_uri_hashes, db.flow_ids_by_request_uri_hash, dict.delete)
+  let next_flow_code_idx =
+    list.fold(purged_code_hashes, db.flow_ids_by_code_hash, dict.delete)
+
+  // 5. Purge terminated or targetless expired sessions with no pending BCL jobs or active grants.
+  let pending_bcl_session_ids =
+    dict.values(next_bcl_outbox)
+    |> list.fold(set.new(), fn(acc, rec) {
+      case rec.state {
+        BclPending(..) -> set.insert(acc, rec.job.session_id)
+        BclDelivered(..) -> acc
+      }
+    })
+  let active_grant_session_ids =
+    dict.values(next_grants)
+    |> list.fold(set.new(), fn(acc, g) {
+      case grant.is_active(g) {
+        True -> set.insert(acc, grant.grant_session_id(g))
+        False -> acc
+      }
+    })
+  let #(kept_sessions, purged_cookie_hashes, purged_session_count) =
+    list.fold(dict.to_list(db.sessions), #([], [], 0), fn(acc, entry) {
+      let #(kept, hashes, count) = acc
+      let #(sid, sess) = entry
+      let status_eligible = case kukuri_session.session_status(sess) {
+        kukuri_session.Terminated(terminated_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(terminated_at, cutoff)
+        kukuri_session.Active ->
+          mikoshi_kernel.timestamp_is_at_or_before(
+            kukuri_session.effective_expires_at(sess),
+            cutoff,
+          )
+          && kukuri_session.session_bcl_targets(sess) == []
+      }
+      let eligible =
+        status_eligible
+        && !set.contains(pending_bcl_session_ids, sid)
+        && !set.contains(active_grant_session_ids, sid)
+      case eligible {
+        True -> #(
+          kept,
+          [kukuri_session.session_cookie_hash(sess), ..hashes],
+          count + 1,
+        )
+        False -> #([entry, ..kept], hashes, count)
+      }
+    })
+  let next_sessions = dict.from_list(kept_sessions)
+  let next_session_cookie_idx =
+    list.fold(purged_cookie_hashes, db.session_ids_by_cookie_hash, dict.delete)
+
+  #(
+    MemoryDb(
+      ..db,
+      flows: next_flows,
+      flow_ids_by_request_uri_hash: next_flow_uri_idx,
+      flow_ids_by_code_hash: next_flow_code_idx,
+      sessions: next_sessions,
+      session_ids_by_cookie_hash: next_session_cookie_idx,
+      grants: next_grants,
+      refresh_tokens: next_refresh_tokens,
+      refresh_token_ids_by_hash: next_rt_hash_idx,
+      bcl_outbox: next_bcl_outbox,
+      bcl_order: next_bcl_order,
+    ),
+    PurgeStats(
+      flows_deleted: purged_flow_count,
+      sessions_deleted: purged_session_count,
+      grants_deleted: purged_grant_count,
+      refresh_tokens_deleted: purged_rt_count,
+      bcl_jobs_deleted: purged_bcl_count,
+    ),
+  )
+}
+
 /// Starts an isolated in-memory store backed by pure-Gleam OTP actors (zero FFI).
 /// Intended as a lightweight unit-test fake implementing the callback `Store` port;
 /// real row-level locking and concurrency guarantees are tested against PostgreSQL.
@@ -202,16 +530,34 @@ pub fn new_store() -> Store {
         let repos =
           Repositories(
             get_client: fn(id) { lookup(read().clients, id) },
-            save_client: fn(client) {
-              write(fn(db) {
-                MemoryDb(
-                  ..db,
-                  clients: dict.insert(
-                    db.clients,
-                    kukuri_client.client_id(client),
-                    client,
-                  ),
-                )
+            insert_client: fn(client) {
+              try_write(fn(db) {
+                let id = kukuri_client.client_id(client)
+                case dict.has_key(db.clients, id) {
+                  True -> Error(Conflict("duplicate_client_id"))
+                  False ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        clients: dict.insert(db.clients, id, client),
+                      ),
+                    )
+                }
+              })
+            },
+            update_client: fn(client) {
+              try_write(fn(db) {
+                let id = kukuri_client.client_id(client)
+                case dict.has_key(db.clients, id) {
+                  False -> Error(StorageFailure("client_not_found"))
+                  True ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        clients: dict.insert(db.clients, id, client),
+                      ),
+                    )
+                }
               })
             },
             get_keyring: fn() { Ok(read().keyring) },
@@ -246,25 +592,135 @@ pub fn new_store() -> Store {
               })
             },
             get_flow: fn(id) { lookup(read().flows, id) },
-            save_flow: fn(flow) {
-              write(fn(db) {
-                MemoryDb(
-                  ..db,
-                  flows: dict.insert(db.flows, kukuri_flow.flow_id(flow), flow),
-                )
+            get_flow_by_request_uri_hash: fn(request_uri_hash) {
+              let db = read()
+              case dict.get(db.flow_ids_by_request_uri_hash, request_uri_hash) {
+                Ok(id) -> lookup(db.flows, id)
+                Error(_) -> Ok(None)
+              }
+            },
+            get_flow_by_code_hash: fn(code_hash) {
+              let db = read()
+              case dict.get(db.flow_ids_by_code_hash, code_hash) {
+                Ok(id) -> lookup(db.flows, id)
+                Error(_) -> Ok(None)
+              }
+            },
+            insert_flow: fn(flow) {
+              try_write(fn(db) {
+                let id = kukuri_flow.flow_id(flow)
+                case dict.has_key(db.flows, id) {
+                  True -> Error(Conflict("duplicate_flow_id"))
+                  False -> {
+                    use #(uri_idx, code_idx) <- result.try(put_flow_indexes(
+                      db,
+                      id,
+                      None,
+                      flow,
+                    ))
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        flows: dict.insert(db.flows, id, flow),
+                        flow_ids_by_request_uri_hash: uri_idx,
+                        flow_ids_by_code_hash: code_idx,
+                      ),
+                    )
+                  }
+                }
+              })
+            },
+            update_flow: fn(flow) {
+              try_write(fn(db) {
+                let id = kukuri_flow.flow_id(flow)
+                case dict.get(db.flows, id) {
+                  Error(_) -> Error(StorageFailure("flow_not_found"))
+                  Ok(prev) -> {
+                    use #(uri_idx, code_idx) <- result.try(put_flow_indexes(
+                      db,
+                      id,
+                      Some(prev),
+                      flow,
+                    ))
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        flows: dict.insert(db.flows, id, flow),
+                        flow_ids_by_request_uri_hash: uri_idx,
+                        flow_ids_by_code_hash: code_idx,
+                      ),
+                    )
+                  }
+                }
               })
             },
             get_session: fn(id) { lookup(read().sessions, id) },
-            save_session: fn(session) {
-              write(fn(db) {
-                MemoryDb(
-                  ..db,
-                  sessions: dict.insert(
-                    db.sessions,
-                    kukuri_session.session_id(session),
-                    session,
-                  ),
-                )
+            get_session_by_cookie_hash: fn(cookie_hash) {
+              let db = read()
+              case dict.get(db.session_ids_by_cookie_hash, cookie_hash) {
+                Ok(id) -> lookup(db.sessions, id)
+                Error(_) -> Ok(None)
+              }
+            },
+            insert_session: fn(session) {
+              try_write(fn(db) {
+                let id = kukuri_session.session_id(session)
+                let cookie_hash = kukuri_session.session_cookie_hash(session)
+                case
+                  dict.has_key(db.sessions, id),
+                  dict.has_key(db.session_ids_by_cookie_hash, cookie_hash)
+                {
+                  True, _ -> Error(Conflict("duplicate_session_id"))
+                  _, True -> Error(Conflict("duplicate_session_cookie_hash"))
+                  False, False ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        sessions: dict.insert(db.sessions, id, session),
+                        session_ids_by_cookie_hash: dict.insert(
+                          db.session_ids_by_cookie_hash,
+                          cookie_hash,
+                          id,
+                        ),
+                      ),
+                    )
+                }
+              })
+            },
+            update_session: fn(session) {
+              try_write(fn(db) {
+                let id = kukuri_session.session_id(session)
+                let cookie_hash = kukuri_session.session_cookie_hash(session)
+                case dict.get(db.sessions, id) {
+                  Error(_) -> Error(StorageFailure("session_not_found"))
+                  Ok(prev) ->
+                    case dict.get(db.session_ids_by_cookie_hash, cookie_hash) {
+                      Ok(existing_id) if existing_id != id ->
+                        Error(Conflict("duplicate_session_cookie_hash"))
+                      _ -> {
+                        let prev_hash = kukuri_session.session_cookie_hash(prev)
+                        let idx_without_old = case prev_hash == cookie_hash {
+                          True -> db.session_ids_by_cookie_hash
+                          False ->
+                            dict.delete(
+                              db.session_ids_by_cookie_hash,
+                              prev_hash,
+                            )
+                        }
+                        Ok(
+                          MemoryDb(
+                            ..db,
+                            sessions: dict.insert(db.sessions, id, session),
+                            session_ids_by_cookie_hash: dict.insert(
+                              idx_without_old,
+                              cookie_hash,
+                              id,
+                            ),
+                          ),
+                        )
+                      }
+                    }
+                }
               })
             },
             get_consent: fn(subject, client_id) {
@@ -280,12 +736,30 @@ pub fn new_store() -> Store {
               })
             },
             get_grant: fn(id) { lookup(read().grants, id) },
-            save_grant: fn(g) {
-              write(fn(db) {
-                MemoryDb(
-                  ..db,
-                  grants: dict.insert(db.grants, grant.grant_id(g), g),
-                )
+            list_grants_by_session: fn(session_id) {
+              Ok(
+                dict.values(read().grants)
+                |> list.filter(fn(g) { grant.grant_session_id(g) == session_id }),
+              )
+            },
+            insert_grant: fn(g) {
+              try_write(fn(db) {
+                let id = grant.grant_id(g)
+                case dict.has_key(db.grants, id) {
+                  True -> Error(Conflict("duplicate_grant_id"))
+                  False ->
+                    Ok(MemoryDb(..db, grants: dict.insert(db.grants, id, g)))
+                }
+              })
+            },
+            update_grant: fn(g) {
+              try_write(fn(db) {
+                let id = grant.grant_id(g)
+                case dict.has_key(db.grants, id) {
+                  False -> Error(StorageFailure("grant_not_found"))
+                  True ->
+                    Ok(MemoryDb(..db, grants: dict.insert(db.grants, id, g)))
+                }
               })
             },
             get_refresh_token: fn(id) { lookup(read().refresh_tokens, id) },
@@ -296,48 +770,199 @@ pub fn new_store() -> Store {
                 Error(_) -> Ok(None)
               }
             },
-            save_refresh_token: fn(rt) {
+            list_refresh_tokens_by_grant: fn(grant_id) {
+              Ok(
+                dict.values(read().refresh_tokens)
+                |> list.filter(fn(rt) {
+                  refresh.refresh_token_grant_id(rt) == grant_id
+                }),
+              )
+            },
+            insert_refresh_token: fn(rt) {
               try_write(fn(db) {
                 let id = refresh.refresh_token_id(rt)
                 let token_hash = refresh.refresh_token_hash(rt)
-                case dict.get(db.refresh_token_ids_by_hash, token_hash) {
-                  Ok(existing_id) if existing_id != id ->
-                    Error(Conflict("duplicate_refresh_token_hash"))
-                  _ -> {
-                    let index_without_old = case
-                      dict.get(db.refresh_tokens, id)
-                    {
-                      Ok(prev) -> {
-                        let prev_hash = refresh.refresh_token_hash(prev)
-                        case prev_hash == token_hash {
-                          True -> db.refresh_token_ids_by_hash
-                          False ->
-                            dict.delete(db.refresh_token_ids_by_hash, prev_hash)
-                        }
-                      }
-                      Error(_) -> db.refresh_token_ids_by_hash
-                    }
+                case
+                  dict.has_key(db.refresh_tokens, id),
+                  dict.has_key(db.refresh_token_ids_by_hash, token_hash)
+                {
+                  True, _ -> Error(Conflict("duplicate_refresh_token_id"))
+                  _, True -> Error(Conflict("duplicate_refresh_token_hash"))
+                  False, False ->
                     Ok(
                       MemoryDb(
                         ..db,
                         refresh_tokens: dict.insert(db.refresh_tokens, id, rt),
                         refresh_token_ids_by_hash: dict.insert(
-                          index_without_old,
+                          db.refresh_token_ids_by_hash,
                           token_hash,
                           id,
                         ),
+                      ),
+                    )
+                }
+              })
+            },
+            update_refresh_token: fn(rt) {
+              try_write(fn(db) {
+                let id = refresh.refresh_token_id(rt)
+                let token_hash = refresh.refresh_token_hash(rt)
+                case dict.get(db.refresh_tokens, id) {
+                  Error(_) -> Error(StorageFailure("refresh_token_not_found"))
+                  Ok(prev) ->
+                    case dict.get(db.refresh_token_ids_by_hash, token_hash) {
+                      Ok(existing_id) if existing_id != id ->
+                        Error(Conflict("duplicate_refresh_token_hash"))
+                      _ -> {
+                        let prev_hash = refresh.refresh_token_hash(prev)
+                        let index_without_old = case prev_hash == token_hash {
+                          True -> db.refresh_token_ids_by_hash
+                          False ->
+                            dict.delete(db.refresh_token_ids_by_hash, prev_hash)
+                        }
+                        Ok(
+                          MemoryDb(
+                            ..db,
+                            refresh_tokens: dict.insert(
+                              db.refresh_tokens,
+                              id,
+                              rt,
+                            ),
+                            refresh_token_ids_by_hash: dict.insert(
+                              index_without_old,
+                              token_hash,
+                              id,
+                            ),
+                          ),
+                        )
+                      }
+                    }
+                }
+              })
+            },
+            enqueue_bcl_jobs: fn(jobs) {
+              try_write(fn(db) {
+                list.try_fold(jobs, db, fn(acc, job) {
+                  let key = #(job.session_id, job.client_id)
+                  case dict.has_key(acc.bcl_outbox, key) {
+                    True -> Error(Conflict("duplicate_bcl_job"))
+                    False -> {
+                      let rec =
+                        BclOutboxRecord(
+                          job: job,
+                          attempts: 0,
+                          last_error: None,
+                          state: BclPending(next_attempt_at: job.triggered_at),
+                        )
+                      Ok(
+                        MemoryDb(
+                          ..acc,
+                          bcl_outbox: dict.insert(acc.bcl_outbox, key, rec),
+                          bcl_order: list.append(acc.bcl_order, [key]),
+                        ),
+                      )
+                    }
+                  }
+                })
+              })
+            },
+            list_bcl_jobs: fn() { Ok(ordered_bcl_records(read())) },
+            list_due_bcl_jobs: fn(now, limit) {
+              case limit <= 0 {
+                True -> Ok([])
+                False ->
+                  Ok(
+                    ordered_bcl_records(read())
+                    |> list.filter(fn(rec) {
+                      case rec.state {
+                        BclPending(next_attempt_at:) ->
+                          mikoshi_kernel.timestamp_is_at_or_before(
+                            next_attempt_at,
+                            now,
+                          )
+                        BclDelivered(..) -> False
+                      }
+                    })
+                    |> list.sort(fn(a, b) {
+                      case a.state, b.state {
+                        BclPending(next_attempt_at: ta),
+                          BclPending(next_attempt_at: tb)
+                        -> mikoshi_kernel.timestamp_compare(ta, tb)
+                        _, _ ->
+                          mikoshi_kernel.timestamp_compare(
+                            a.job.triggered_at,
+                            b.job.triggered_at,
+                          )
+                      }
+                    })
+                    |> list.take(limit),
+                  )
+              }
+            },
+            complete_bcl_job: fn(session_id, client_id, delivered_at) {
+              try_write(fn(db) {
+                let key = #(session_id, client_id)
+                case dict.get(db.bcl_outbox, key) {
+                  Error(_) -> Error(StorageFailure("bcl_job_not_found"))
+                  Ok(rec) -> {
+                    let updated =
+                      BclOutboxRecord(
+                        ..rec,
+                        state: BclDelivered(delivered_at: delivered_at),
+                      )
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
                       ),
                     )
                   }
                 }
               })
             },
-            enqueue_bcl_jobs: fn(jobs) {
-              write(fn(db) {
-                MemoryDb(..db, bcl_jobs: list.append(db.bcl_jobs, jobs))
+            retry_bcl_job: fn(session_id, client_id, retry_at, error_message) {
+              try_write(fn(db) {
+                let key = #(session_id, client_id)
+                case dict.get(db.bcl_outbox, key) {
+                  Error(_) -> Error(StorageFailure("bcl_job_not_found"))
+                  Ok(rec) ->
+                    case rec.state {
+                      BclDelivered(..) ->
+                        Error(Conflict("bcl_job_already_delivered"))
+                      BclPending(..) -> {
+                        let updated =
+                          BclOutboxRecord(
+                            ..rec,
+                            attempts: rec.attempts + 1,
+                            last_error: Some(error_message),
+                            state: BclPending(next_attempt_at: retry_at),
+                          )
+                        Ok(
+                          MemoryDb(
+                            ..db,
+                            bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                          ),
+                        )
+                      }
+                    }
+                }
               })
             },
-            list_bcl_jobs: fn() { Ok(read().bcl_jobs) },
+            purge_expired: fn(cutoff) {
+              let result_box = process.new_subject()
+              let res =
+                try_write(fn(db) {
+                  let #(next_db, stats) = do_purge_expired(db, cutoff)
+                  process.send(result_box, stats)
+                  Ok(next_db)
+                })
+              case res, process.receive(result_box, within: 0) {
+                Ok(Nil), Ok(stats) -> Ok(stats)
+                Error(err), _ -> Error(err)
+                Ok(Nil), Error(Nil) ->
+                  Error(StorageFailure("missing_purge_stats"))
+              }
+            },
           )
         // If `callback` panics, the linked working actor exits and `CommitSnapshot`
         // is never sent, preserving the store actor's committed state untouched.

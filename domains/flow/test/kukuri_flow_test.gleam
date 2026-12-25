@@ -1459,3 +1459,95 @@ pub fn flow_from_stored_round_trip_all_states_test() {
     assert kukuri_flow.flow_state(flow) == st
   })
 }
+
+pub fn start_authorization_with_session_sso_test() {
+  let conf = conf_client()
+  let pub_c = pub_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let pub_cb = cb_uri("https://spa.example.com/cb")
+  let api = uri("https://api.example.com")
+  let conf_req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let pub_req = make_request(cid("pub-1"), pub_cb, [scope("openid")], [])
+  let active_sess = make_session(sid("sess-sso"), sub("user-sso"), ts(1000))
+  let assert Ok(#(terminated_sess, _)) =
+    kukuri_session.terminate(active_sess, ts(1010), kukuri_session.UserLogout)
+
+  // PAR SSO with consent covered -> SkipConsentReadyToIssueCode and preserves session auth metadata
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: fid("f-par-sso"),
+      client: conf,
+      request: conf_req,
+      request_uri_hash: hash(11),
+      now: ts(1020),
+      ttl_seconds: 60,
+    )
+  let assert Ok(#(sso_flow, next_step)) =
+    kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(11),
+      browser_cookie_hash: hash(12),
+      session: active_sess,
+      consent_already_covered: True,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+  assert next_step == kukuri_flow.SkipConsentReadyToIssueCode
+  let assert kukuri_flow.AwaitingExternalConsent(
+    session_id: got_sid,
+    login_result: got_lr,
+    ..,
+  ) = kukuri_flow.flow_state(sso_flow)
+  assert got_sid == sid("sess-sso")
+  assert mikoshi_contracts.external_login_subject(got_lr) == sub("user-sso")
+  assert mikoshi_contracts.external_login_authenticated_at(got_lr) == ts(1000)
+
+  // PAR SSO with terminated session -> SessionNotActiveForCodeExchange
+  assert kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(11),
+      browser_cookie_hash: hash(12),
+      session: terminated_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.SessionNotActiveForCodeExchange)
+
+  // Public client SSO with consent not covered -> RequireConsent
+  let assert Ok(#(pub_flow, pub_step)) =
+    kukuri_flow.start_public_authorization_with_session(
+      id: fid("f-pub-sso"),
+      client: pub_c,
+      request: pub_req,
+      browser_cookie_hash: hash(13),
+      session: active_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+    )
+  assert pub_step == kukuri_flow.RequireConsent
+  let assert kukuri_flow.AwaitingExternalConsent(session_id: pub_sid, ..) =
+    kukuri_flow.flow_state(pub_flow)
+  assert pub_sid == sid("sess-sso")
+
+  // Confidential client rejected on public SSO entry
+  assert kukuri_flow.start_public_authorization_with_session(
+      id: fid("f-conf-pub-sso"),
+      client: conf,
+      request: conf_req,
+      browser_cookie_hash: hash(13),
+      session: active_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ParRequiredForConfidentialClient(cid("conf-1")))
+}

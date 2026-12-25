@@ -413,6 +413,10 @@ pub fn timestamp_is_after(a: Timestamp, b: Timestamp) -> Bool {
   a.unix_seconds > b.unix_seconds
 }
 
+pub fn timestamp_is_at_or_before(a: Timestamp, b: Timestamp) -> Bool {
+  a.unix_seconds <= b.unix_seconds
+}
+
 pub fn timestamp_is_at_or_after(a: Timestamp, b: Timestamp) -> Bool {
   a.unix_seconds >= b.unix_seconds
 }

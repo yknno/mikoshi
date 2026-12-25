@@ -324,7 +324,7 @@ pub fn terminate(
     Terminated(..) -> Error(SessionAlreadyTerminated(session.id))
     Active -> {
       let effective_terminated_at =
-        mikoshi_kernel.timestamp_max(now, session.created_at)
+        mikoshi_kernel.timestamp_max(now, session.last_seen_at)
       let terminated =
         Session(
           ..session,
