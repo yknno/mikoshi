@@ -45,21 +45,19 @@ pub type Store {
   Store(begin_transaction: fn() -> Transaction)
 }
 
+@external(erlang, "kukuri_store_ffi", "run_with_rollback")
+fn run_with_rollback(
+  body: fn() -> Result(a, e),
+  on_commit: fn() -> Nil,
+  on_rollback: fn() -> Nil,
+) -> Result(a, e)
+
 /// Executes `body` inside a serialized transaction, committing on `Ok` and
-/// rolling back all mutations on `Error`.
+/// rolling back all mutations on `Error` or raised exceptions.
 pub fn with_transaction(
   store: Store,
   body: fn(Repositories) -> Result(a, e),
 ) -> Result(a, e) {
   let tx = store.begin_transaction()
-  case body(tx.repos) {
-    Ok(value) -> {
-      tx.commit()
-      Ok(value)
-    }
-    Error(err) -> {
-      tx.rollback()
-      Error(err)
-    }
-  }
+  run_with_rollback(fn() { body(tx.repos) }, tx.commit, tx.rollback)
 }

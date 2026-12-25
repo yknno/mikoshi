@@ -1,5 +1,6 @@
 import gleam/bit_array
 import gleam/dict.{type Dict}
+import gleam/dynamic/decode
 import gleam/json
 import gleam/result
 import gleam/string
@@ -104,7 +105,7 @@ pub fn aead_decrypt_with_aad(
   aad: BitArray,
 ) -> Result(BitArray, String) {
   case sealed {
-    <<iv:bytes-size(12), tag:bytes-size(16), ciphertext:bits>> ->
+    <<iv:bytes-size(12), tag:bytes-size(16), ciphertext:bytes>> ->
       ffi_aead_decrypt(key, iv, ciphertext, tag, aad)
     _ -> Error("malformed aead envelope")
   }
@@ -137,16 +138,21 @@ pub fn sign_es256_jws(
   signing_input <> "." <> base64url_encode(raw_sig)
 }
 
-/// Verifies a compact ES256 JWS against the given raw P-256 public coordinates.
+/// Verifies a compact ES256 JWS header (`alg == "ES256"`) and raw 64B signature
+/// against the given P-256 public coordinates.
 pub fn verify_es256_jws(
   jws: String,
   public_key_x: BitArray,
   public_key_y: BitArray,
 ) -> Bool {
   case string.split(jws, ".") {
-    [header_b64, payload_b64, sig_b64] ->
-      case base64url_decode(sig_b64) {
-        Ok(sig) -> {
+    [header_b64, payload_b64, sig_b64] -> {
+      let header_ok = case decode_header_field(header_b64, "alg") {
+        Ok("ES256") -> True
+        _ -> False
+      }
+      case header_ok, base64url_decode(sig_b64) {
+        True, Ok(sig) -> {
           let signing_input = header_b64 <> "." <> payload_b64
           verify_es256_raw(
             public_key_x,
@@ -155,10 +161,29 @@ pub fn verify_es256_jws(
             sig,
           )
         }
-        Error(_) -> False
+        _, _ -> False
       }
+    }
     _ -> False
   }
+}
+
+/// Extracts the `kid` header field from a compact JWS string.
+pub fn extract_jws_kid(jws: String) -> Result(String, Nil) {
+  case string.split(jws, ".") {
+    [header_b64, _, _] -> decode_header_field(header_b64, "kid")
+    _ -> Error(Nil)
+  }
+}
+
+fn decode_header_field(
+  header_b64: String,
+  field: String,
+) -> Result(String, Nil) {
+  use header_bytes <- result.try(base64url_decode(header_b64))
+  let decoder = decode.at([field], decode.string)
+  json.parse_bits(from: header_bytes, using: decoder)
+  |> result.replace_error(Nil)
 }
 
 pub fn claims_to_json_string(claims: Dict(String, ClaimValue)) -> String {
