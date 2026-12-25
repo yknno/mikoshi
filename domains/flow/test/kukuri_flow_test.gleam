@@ -1551,3 +1551,91 @@ pub fn start_authorization_with_session_sso_test() {
     )
     == Error(kukuri_flow.ParRequiredForConfidentialClient(cid("conf-1")))
 }
+
+pub fn flow_backward_clock_skew_round_trips_from_stored_test() {
+  let conf = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let flow_id = fid("f-skew")
+  let created = ts(1000)
+  let skewed_now = ts(950)
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: flow_id,
+      client: conf,
+      request: req,
+      request_uri_hash: hash(21),
+      now: created,
+      ttl_seconds: 60,
+    )
+  let assert Ok(await_login) =
+    kukuri_flow.start_authorization_from_par(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(21),
+      browser_cookie_hash: hash(22),
+      now: skewed_now,
+      ttl_seconds: 10,
+      hash_equal: eq_hash,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(await_login),
+      request: kukuri_flow.flow_request(await_login),
+      created_at: kukuri_flow.flow_created_at(await_login),
+      state: kukuri_flow.flow_state(await_login),
+    )
+  let assert Ok(pending_ret) =
+    kukuri_flow.complete_external_login(
+      flow: await_login,
+      login_result: make_login(flow_id, sub("user-skew"), ts(954)),
+      verifier_hash: hash(23),
+      now: skewed_now,
+      verifier_ttl_seconds: 10,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(pending_ret),
+      request: kukuri_flow.flow_request(pending_ret),
+      created_at: kukuri_flow.flow_created_at(pending_ret),
+      state: kukuri_flow.flow_state(pending_ret),
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow: pending_ret,
+      presented_cookie_hash: hash(22),
+      presented_verifier_hash: hash(23),
+      existing_session: None,
+      new_session_id: sid("sess-skew"),
+      consent_already_covered: False,
+      now: skewed_now,
+      consent_ttl_seconds: 10,
+      hash_equal: eq_hash,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(decision.flow),
+      request: kukuri_flow.flow_request(decision.flow),
+      created_at: kukuri_flow.flow_created_at(decision.flow),
+      state: kukuri_flow.flow_state(decision.flow),
+    )
+  let assert Ok(code_issued) =
+    kukuri_flow.issue_authorization_code(
+      flow: decision.flow,
+      session_id: sid("sess-skew"),
+      code_hash: hash(24),
+      now: skewed_now,
+      code_ttl_seconds: 10,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(code_issued),
+      request: kukuri_flow.flow_request(code_issued),
+      created_at: kukuri_flow.flow_created_at(code_issued),
+      state: kukuri_flow.flow_state(code_issued),
+    )
+}

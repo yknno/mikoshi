@@ -1,7 +1,6 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import kukuri/crypto/adapter
 import kukuri/port/authn.{type AuthnError, type AuthnPort}
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
@@ -162,6 +161,7 @@ pub fn new_deps(
   store store: Store,
   clock clock: Clock,
   crypto crypto: Crypto,
+  key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
   new_deps_with_ports(
     config: config,
@@ -170,6 +170,7 @@ pub fn new_deps(
     crypto: crypto,
     id_token_claims: id_token_claims.default_oidc_id_token_claims(),
     authn: authn.default_direct_authn(),
+    key_protector: key_protector,
   )
 }
 
@@ -179,6 +180,7 @@ pub fn new_deps_with_id_token_claims(
   clock clock: Clock,
   crypto crypto: Crypto,
   id_token_claims id_token_claims: IdTokenClaimsPort,
+  key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
   new_deps_with_ports(
     config: config,
@@ -187,36 +189,11 @@ pub fn new_deps_with_id_token_claims(
     crypto: crypto,
     id_token_claims: id_token_claims,
     authn: authn.default_direct_authn(),
-  )
-}
-
-/// Convenience constructor that mints a fresh ephemeral 256-bit AES-GCM KEK.
-/// Persistent or restarted deployments MUST use `new_deps_with_all_ports` with
-/// a stable KMS/external `KeyProtectorPort` so previously wrapped keys stay readable.
-pub fn new_deps_with_ports(
-  config config: Config,
-  store store: Store,
-  clock clock: Clock,
-  crypto crypto: Crypto,
-  id_token_claims id_token_claims: IdTokenClaimsPort,
-  authn authn: AuthnPort,
-) -> Result(Deps, UsecaseError) {
-  use key_protector <- result.try(
-    adapter.jwe_aes256_gcm_key_protector(crypto.random_bytes(32))
-    |> result.map_error(CryptoFailure),
-  )
-  new_deps_with_all_ports(
-    config: config,
-    store: store,
-    clock: clock,
-    crypto: crypto,
-    id_token_claims: id_token_claims,
-    authn: authn,
     key_protector: key_protector,
   )
 }
 
-pub fn new_deps_with_all_ports(
+pub fn new_deps_with_ports(
   config config: Config,
   store store: Store,
   clock clock: Clock,
@@ -237,6 +214,26 @@ pub fn new_deps_with_all_ports(
     authn: authn,
     key_protector: key_protector,
   ))
+}
+
+pub fn new_deps_with_all_ports(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  authn authn: AuthnPort,
+  key_protector key_protector: KeyProtectorPort,
+) -> Result(Deps, UsecaseError) {
+  new_deps_with_ports(
+    config: config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+    authn: authn,
+    key_protector: key_protector,
+  )
 }
 
 pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {

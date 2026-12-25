@@ -85,6 +85,11 @@ fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
   t
 }
 
+fn test_key_protector(c: crypto.Crypto) -> key_protector.KeyProtectorPort {
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  kp
+}
+
 fn setup_env() -> #(
   types.Deps,
   fake_clock.FakeClock,
@@ -101,6 +106,7 @@ fn setup_env() -> #(
       store: s,
       clock: fake_clock.as_clock(clock),
       crypto: c,
+      key_protector: test_key_protector(c),
     )
 
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-1"))
@@ -3303,6 +3309,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
         store: deps.store,
         clock: deps.clock,
         crypto: deps.crypto,
+        key_protector: deps.key_protector,
       )
       |> result_error_eq(types.InvalidConfig(expected_cfg_err))
   })
@@ -3318,6 +3325,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       store: deps.store,
       clock: deps.clock,
       crypto: deps.crypto,
+      key_protector: deps.key_protector,
     )
   assert types.new_deps(
       config: types.Config(
@@ -3328,6 +3336,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       store: deps.store,
       clock: deps.clock,
       crypto: deps.crypto,
+      key_protector: deps.key_protector,
     )
     |> result_error_eq(
       types.InvalidConfig(types.IdleExceedsAbsoluteTtl(
@@ -3345,6 +3354,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       store: deps.store,
       clock: deps.clock,
       crypto: deps.crypto,
+      key_protector: deps.key_protector,
     )
     |> result_error_eq(
       types.InvalidConfig(types.IdleExceedsAbsoluteTtl(
@@ -3471,6 +3481,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
       clock: fake_clock.as_clock(clock),
       crypto: c,
       id_token_claims: custom_port,
+      key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("di-key-1"))
   let raw_secret = "di-secret"
@@ -3884,6 +3895,7 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       crypto: c,
       id_token_claims: id_token_claims.default_oidc_id_token_claims(),
       authn: custom_authn,
+      key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-authn"))
   let raw_secret = "authn-secret"
@@ -4100,7 +4112,7 @@ fn dummy_repositories() -> store.Repositories {
     init_keyring: fn(_) { Error(err) },
     update_keyring: fn(_) { Error(err) },
     get_private_key: fn(_) { Error(err) },
-    save_private_key: fn(_, _) { Error(err) },
+    insert_private_key: fn(_, _) { Error(err) },
     delete_private_key: fn(_) { Error(err) },
     get_flow: fn(_) { Error(err) },
     get_flow_by_request_uri_hash: fn(_) { Error(err) },
@@ -4597,11 +4609,24 @@ pub fn key_protection_double_init_and_emergency_revocation_test() {
     claims.AccessTokenJwt,
   )
 
+  // R-61: Revoking the sole active signing key fails closed and preserves its wrapped private key.
+  assert admin_service.revoke_key_compromised(deps, kid("key-1"), "drill")
+    == Error(
+      types.Keyring(
+        kukuri_keyring.LastActiveSigningKeyCannotBeRemoved(kid("key-1")),
+      ),
+    )
+
   // R-54: Persisted private key is encrypted JWE ciphertext, not raw DER, and bound to KeyId & KEK.
   let assert Ok(Some(wrapped_k1)) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       repos.get_private_key(kid("key-1"))
     })
+  // R-52: insert_private_key rejects overwriting an existing key_id.
+  assert store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.insert_private_key(kid("key-1"), <<"overwrite":utf8>>)
+    })
+    == Error(store.Conflict("duplicate_private_key_id"))
   assert case gose.from_der(wrapped_k1) {
     Error(_) -> True
     Ok(_) -> False
@@ -4951,8 +4976,38 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Some(keep_rt) = keep_tokens.refresh_token
   assert keep_cookie != ""
 
-  // Create an expired PAR flow that should be purged.
-  let assert Ok(_expired_par) =
+  // Rotate keep_rt -> keep_rt2 so a live Rotated -> Unused chain exists across purge_expired.
+  let assert Ok(keep_rot) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: keep_rt,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  let assert Some(keep_rt2) = keep_rot.refresh_token
+
+  // Mismatched session cookie on consent approval fails closed before persisting consent.
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_pub_sso.auth_flow_id,
+      keep_cookie,
+    )
+    == Error(
+      types.Flow(kukuri_flow.SessionIdMismatch(
+        expected: ret1.session_id,
+        actual: keep_sid,
+      )),
+    )
+  let assert Ok(None) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_consent(sub("user-s5"), cid("spa-s5"))
+    })
+
+  // Create an expired PAR flow that should be purged (with its request_uri_hash index removed).
+  let assert Ok(expired_par) =
     authorize_service.submit_par(deps, req1, Some(raw_secret))
 
   // 4a. R-21: force_terminate_session cascades to grants & all refresh tokens + enqueues BCL job.
@@ -5107,18 +5162,54 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     )
     == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
 
-  // 5b. R-59 purge_expired cleans expired flows, terminated ret1 session, its revoked grants &
-  //     rotated refresh token chain, and delivered BCL job in ONE pass, while keeping:
-  //     - pending BCL job for sw_old_sid (and sw_old_sid session)
-  //     - active keep_sid session, grant, refresh token, and CodeConsumed tombstone (R-29)
+  // 5b. R-59 purge_expired FK safety: before delivered_at, ret1's revoked grants & RTs are purged
+  //     (revoked at t0+30 <= early_cutoff), while ret1 session MUST be retained (BCL job not yet old).
+  let assert Ok(early_cutoff) =
+    mikoshi_kernel.timestamp_add_seconds(first_delivered_at, -1)
+  let assert Ok(early_stats) = admin_service.purge_expired(deps, early_cutoff)
+  assert early_stats.bcl_jobs_deleted == 0
+  assert early_stats.sessions_deleted == 0
+  assert early_stats.grants_deleted >= 2
+  assert early_stats.refresh_tokens_deleted >= 2
+  let assert Ok(Some(_)) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_session(ret1.session_id)
+    })
+
+  // At cutoff >= delivered_at (while start_pub_sso AwaitingExternalConsent is still unexpired),
+  // purge_expired cleans expired PAR flows and delivered BCL job, while still retaining:
+  // - ret1.session_id (still referenced by unexpired start_pub_sso flow!)
+  // - pending BCL job for sw_old_sid (and sw_old_sid session)
+  // - active keep_sid session, grant, live Rotated->Unused chain (keep_rt -> keep_rt2), and CodeConsumed tombstone (R-29)
   let cutoff = deps.clock.now()
   let assert Ok(stats) = admin_service.purge_expired(deps, cutoff)
   assert stats.bcl_jobs_deleted == 1
   assert stats.flows_deleted >= 1
-  assert stats.sessions_deleted >= 1
-  assert stats.grants_deleted >= 2
-  assert stats.refresh_tokens_deleted >= 2
+  assert stats.sessions_deleted == 0
 
+  let expired_uri_hash =
+    deps.crypto.sha256_hash(<<expired_par.request_uri:utf8>>)
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      assert repos.get_flow_by_request_uri_hash(expired_uri_hash) == Ok(None)
+      let assert Ok(Some(_)) = repos.get_session(ret1.session_id)
+      assert repos.get_refresh_token_by_hash(rt1_hash) == Ok(None)
+      assert repos.get_refresh_token_by_hash(rt2_hash) == Ok(None)
+      let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
+      let assert Ok(Some(_)) = repos.get_session(keep_sid)
+      let assert Ok(Some(_)) =
+        repos.get_refresh_token_by_hash(deps.crypto.refresh_token_hash(keep_rt))
+      let assert Ok(Some(_)) =
+        repos.get_refresh_token_by_hash(deps.crypto.refresh_token_hash(keep_rt2))
+      Ok(Nil)
+    })
+
+  // Once start_pub_sso expires (consent_ttl_seconds = 300), both the flow and ret1.session_id are purged.
+  let _ = fake_clock.advance_seconds(clock, 300)
+  let assert Ok(final_stats) =
+    admin_service.purge_expired(deps, deps.clock.now())
+  assert final_stats.flows_deleted >= 1
+  assert final_stats.sessions_deleted >= 1
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       assert repos.get_session(ret1.session_id) == Ok(None)
@@ -5126,12 +5217,8 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
           deps.crypto.sha256_hash(<<ret1.session_cookie:utf8>>),
         )
         == Ok(None)
-      assert repos.get_refresh_token_by_hash(rt1_hash) == Ok(None)
-      assert repos.get_refresh_token_by_hash(rt2_hash) == Ok(None)
       let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
       let assert Ok(Some(_)) = repos.get_session(keep_sid)
-      let assert Ok(Some(_)) =
-        repos.get_refresh_token_by_hash(deps.crypto.refresh_token_hash(keep_rt))
       Ok(Nil)
     })
 
@@ -5153,7 +5240,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     }
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: keep_rt,
+      raw_refresh_token: keep_rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: None,

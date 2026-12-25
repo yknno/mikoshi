@@ -36,10 +36,10 @@ pub fn init_signing_key(
       |> result.map_error(types.CryptoFailure),
     )
     use _ <- result.try(
-      repos.save_private_key(key_id, wrapped)
-      |> result.map_error(types.Storage),
+      repos.init_keyring(ring) |> result.map_error(types.Storage),
     )
-    repos.init_keyring(ring) |> result.map_error(types.Storage)
+    repos.insert_private_key(key_id, wrapped)
+    |> result.map_error(types.Storage)
   })
 }
 
@@ -64,10 +64,10 @@ pub fn add_publish_only_key(
       |> result.map_error(types.CryptoFailure),
     )
     use _ <- result.try(
-      repos.save_private_key(key_id, wrapped)
-      |> result.map_error(types.Storage),
+      repos.update_keyring(next) |> result.map_error(types.Storage),
     )
-    repos.update_keyring(next) |> result.map_error(types.Storage)
+    repos.insert_private_key(key_id, wrapped)
+    |> result.map_error(types.Storage)
   })
 }
 

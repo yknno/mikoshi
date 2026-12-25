@@ -148,6 +148,7 @@ pub fn from_stored(
           use _ <- result.try(
             case
               mikoshi_kernel.timestamp_is_at_or_after(rot, issued_at)
+              && mikoshi_kernel.timestamp_is_before(rot, idle_expires_at)
               && mikoshi_kernel.timestamp_is_at_or_after(revoked_at, rot)
             {
               True -> Ok(Nil)

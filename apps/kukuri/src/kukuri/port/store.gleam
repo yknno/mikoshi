@@ -62,7 +62,7 @@ pub type Repositories {
     init_keyring: fn(Keyring) -> Result(Nil, StoreError),
     update_keyring: fn(Keyring) -> Result(Nil, StoreError),
     get_private_key: fn(KeyId) -> Result(Option(BitArray), StoreError),
-    save_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
+    insert_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
     delete_private_key: fn(KeyId) -> Result(Nil, StoreError),
     get_flow: fn(AuthFlowId) -> Result(Option(AuthFlow), StoreError),
     get_flow_by_request_uri_hash: fn(TokenHash) ->
@@ -97,6 +97,11 @@ pub type Repositories {
       Result(Nil, StoreError),
     retry_bcl_job: fn(SessionId, ClientId, Timestamp, String) ->
       Result(Nil, StoreError),
+    /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
+    /// `flows`, `grants`, `sessions`) while preserving active grants'
+    /// `CodeConsumed` tombstones (R-29) and any referenced parent rows.
+    /// Note: `Revoked.prior_successor_id` is historical audit metadata and must
+    /// NOT carry `ON DELETE RESTRICT` in PostgreSQL.
     purge_expired: fn(Timestamp) -> Result(PurgeStats, StoreError),
   )
 }

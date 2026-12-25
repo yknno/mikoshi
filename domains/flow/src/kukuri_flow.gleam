@@ -255,7 +255,11 @@ pub fn start_authorization_from_par(
         },
       )
       use _ <- result.try(validate_request(client, flow.request))
-      use login_expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
+      let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
+      use login_expires_at <- result.try(add_positive_ttl(
+        effective_now,
+        ttl_seconds,
+      ))
       Ok(
         AuthFlow(
           ..flow,
@@ -304,8 +308,9 @@ pub fn start_authorization_from_par_with_session(
         session,
         now,
       ))
+      let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use consent_expires_at <- result.try(add_positive_ttl(
-        now,
+        effective_now,
         consent_ttl_seconds,
       ))
       let next_step = case consent_already_covered {
@@ -439,8 +444,9 @@ pub fn complete_external_login(
         |> result.map_error(InvalidLoginClaims),
       )
       use _ <- result.try(validate_login_auth_time(login_result, now))
+      let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use verifier_expires_at <- result.try(add_positive_ttl(
-        now,
+        effective_now,
         verifier_ttl_seconds,
       ))
       Ok(
@@ -511,9 +517,15 @@ pub fn verify_login_return(
                     error: InvalidVerifier,
                   ))
                 True -> {
+                  let effective_now =
+                    mikoshi_kernel.timestamp_max(now, flow.created_at)
                   use consent_expires_at <- result.try(add_positive_ttl(
-                    now,
+                    effective_now,
                     consent_ttl_seconds,
+                  ))
+                  use _ <- result.try(validate_login_auth_time(
+                    login_result,
+                    consent_expires_at,
                   ))
                   let login_subject =
                     mikoshi_contracts.external_login_subject(login_result)
@@ -578,7 +590,15 @@ pub fn issue_authorization_code(
         False ->
           Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
       })
-      use code_expires_at <- result.try(add_positive_ttl(now, code_ttl_seconds))
+      let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
+      use code_expires_at <- result.try(add_positive_ttl(
+        effective_now,
+        code_ttl_seconds,
+      ))
+      use _ <- result.try(validate_login_auth_time(
+        login_result,
+        code_expires_at,
+      ))
       Ok(
         AuthFlow(
           ..flow,

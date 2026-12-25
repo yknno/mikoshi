@@ -337,30 +337,7 @@ fn do_purge_expired(
   let next_rt_hash_idx =
     list.fold(purged_rt_hashes, db.refresh_token_ids_by_hash, dict.delete)
 
-  // 3. Purge revoked grants at or before cutoff that have zero remaining refresh tokens.
-  let active_rt_grant_ids =
-    dict.values(next_refresh_tokens)
-    |> list.fold(set.new(), fn(acc, rt) {
-      set.insert(acc, refresh.refresh_token_grant_id(rt))
-    })
-  let #(kept_grants, purged_grant_count) =
-    list.fold(dict.to_list(db.grants), #([], 0), fn(acc, entry) {
-      let #(kept, count) = acc
-      let #(gid, g) = entry
-      let eligible = case grant.grant_status(g) {
-        grant.GrantActive -> False
-        grant.GrantRevoked(revoked_at:, ..) ->
-          mikoshi_kernel.timestamp_is_at_or_before(revoked_at, cutoff)
-          && !set.contains(active_rt_grant_ids, gid)
-      }
-      case eligible {
-        True -> #(kept, count + 1)
-        False -> #([entry, ..kept], count)
-      }
-    })
-  let next_grants = dict.from_list(kept_grants)
-
-  // 4. Purge expired/terminated flows while keeping CodeConsumed tombstones for active grants (R-29).
+  // 3. Purge expired/terminated flows while keeping CodeConsumed tombstones for active grants (R-29).
   let #(kept_flows, purged_uri_hashes, purged_code_hashes, purged_flow_count) =
     list.fold(dict.to_list(db.flows), #([], [], [], 0), fn(acc, entry) {
       let #(kept, uri_hashes, code_hashes, count) = acc
@@ -378,7 +355,7 @@ fn do_purge_expired(
           terminated_at:,
           reason: kukuri_flow.CodeConsumed(grant_id:, ..),
         ) -> {
-          let grant_active = case dict.get(next_grants, grant_id) {
+          let grant_active = case dict.get(db.grants, grant_id) {
             Ok(g) -> grant.is_active(g)
             Error(_) -> False
           }
@@ -409,21 +386,58 @@ fn do_purge_expired(
   let next_flow_code_idx =
     list.fold(purged_code_hashes, db.flow_ids_by_code_hash, dict.delete)
 
-  // 5. Purge terminated or targetless expired sessions with no pending BCL jobs or active grants.
-  let pending_bcl_session_ids =
-    dict.values(next_bcl_outbox)
-    |> list.fold(set.new(), fn(acc, rec) {
-      case rec.state {
-        BclPending(..) -> set.insert(acc, rec.job.session_id)
-        BclDelivered(..) -> acc
+  // 4. Purge revoked grants at or before cutoff that have zero surviving refresh tokens or flows.
+  let surviving_rt_grant_ids =
+    dict.values(next_refresh_tokens)
+    |> list.fold(set.new(), fn(acc, rt) {
+      set.insert(acc, refresh.refresh_token_grant_id(rt))
+    })
+  let surviving_flow_grant_ids =
+    dict.values(next_flows)
+    |> list.fold(set.new(), fn(acc, flow) {
+      case kukuri_flow.flow_state(flow) {
+        kukuri_flow.FlowTerminated(
+          reason: kukuri_flow.CodeConsumed(grant_id:, ..),
+          ..,
+        ) -> set.insert(acc, grant_id)
+        _ -> acc
       }
     })
-  let active_grant_session_ids =
+  let #(kept_grants, purged_grant_count) =
+    list.fold(dict.to_list(db.grants), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
+      let #(gid, g) = entry
+      let eligible = case grant.grant_status(g) {
+        grant.GrantActive -> False
+        grant.GrantRevoked(revoked_at:, ..) ->
+          mikoshi_kernel.timestamp_is_at_or_before(revoked_at, cutoff)
+          && !set.contains(surviving_rt_grant_ids, gid)
+          && !set.contains(surviving_flow_grant_ids, gid)
+      }
+      case eligible {
+        True -> #(kept, count + 1)
+        False -> #([entry, ..kept], count)
+      }
+    })
+  let next_grants = dict.from_list(kept_grants)
+
+  // 5. Purge terminated or targetless expired sessions unreferenced by surviving BCL jobs, grants, or flows.
+  let surviving_bcl_session_ids =
+    dict.values(next_bcl_outbox)
+    |> list.fold(set.new(), fn(acc, rec) { set.insert(acc, rec.job.session_id) })
+  let surviving_grant_session_ids =
     dict.values(next_grants)
     |> list.fold(set.new(), fn(acc, g) {
-      case grant.is_active(g) {
-        True -> set.insert(acc, grant.grant_session_id(g))
-        False -> acc
+      set.insert(acc, grant.grant_session_id(g))
+    })
+  let surviving_flow_session_ids =
+    dict.values(next_flows)
+    |> list.fold(set.new(), fn(acc, flow) {
+      case kukuri_flow.flow_state(flow) {
+        kukuri_flow.AwaitingExternalConsent(session_id:, ..)
+        | kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
+          set.insert(acc, session_id)
+        _ -> acc
       }
     })
   let #(kept_sessions, purged_cookie_hashes, purged_session_count) =
@@ -442,8 +456,9 @@ fn do_purge_expired(
       }
       let eligible =
         status_eligible
-        && !set.contains(pending_bcl_session_ids, sid)
-        && !set.contains(active_grant_session_ids, sid)
+        && !set.contains(surviving_bcl_session_ids, sid)
+        && !set.contains(surviving_grant_session_ids, sid)
+        && !set.contains(surviving_flow_session_ids, sid)
       case eligible {
         True -> #(
           kept,
@@ -578,12 +593,18 @@ pub fn new_store() -> Store {
               })
             },
             get_private_key: fn(kid) { lookup(read().private_keys, kid) },
-            save_private_key: fn(kid, priv) {
-              write(fn(db) {
-                MemoryDb(
-                  ..db,
-                  private_keys: dict.insert(db.private_keys, kid, priv),
-                )
+            insert_private_key: fn(kid, priv) {
+              try_write(fn(db) {
+                case dict.has_key(db.private_keys, kid) {
+                  True -> Error(Conflict("duplicate_private_key_id"))
+                  False ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        private_keys: dict.insert(db.private_keys, kid, priv),
+                      ),
+                    )
+                }
               })
             },
             delete_private_key: fn(kid) {

@@ -1514,4 +1514,19 @@ pub fn stage5_hydration_and_revocation_history_test() {
       ),
     )
     == Error(refresh.InvalidSuccessorId)
+  assert refresh.from_stored(
+      id: rtid("rt-bad-rev"),
+      grant_id: gid("g-h"),
+      token_hash: hash(22),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.Revoked(
+        revoked_at: ts(1700),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: Some(ts(1600)),
+        prior_successor_id: Some(rtid("rt-succ")),
+      ),
+    )
+    == Error(refresh.InvalidRotationTimestamp)
 }
