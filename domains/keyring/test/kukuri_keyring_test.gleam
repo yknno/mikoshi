@@ -88,6 +88,33 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
     == [k2]
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k2
+
+  // Double revocation is rejected.
+  assert kukuri_keyring.revoke_compromised(ring, k1, ts(1101), "again")
+    == Error(kukuri_keyring.InvalidKeyTransition(
+      key_id: k1,
+      from: kukuri_keyring.RevokedCompromisedState,
+      to: kukuri_keyring.RevokedCompromisedState,
+    ))
+
+  // Revoking PublishOnly and Retired keys succeeds and hides them from JWKS immediately.
+  let k3 = kid("key-3")
+  let k4 = kid("key-4")
+  let assert Ok(ring) =
+    kukuri_keyring.add_publish_only(ring, k3, jwk("3"), ts(1100))
+  let assert Ok(ring) =
+    kukuri_keyring.revoke_compromised(ring, k3, ts(1105), "compromised-pre")
+  assert list.map(kukuri_keyring.public_jwks(ring, ts(1105)), fn(e) { e.kid })
+    == [k2]
+
+  let assert Ok(ring) =
+    kukuri_keyring.add_publish_only(ring, k4, jwk("4"), ts(1110))
+  let assert Ok(ring) = kukuri_keyring.promote(ring, k4, ts(1120))
+  let assert Ok(ring) = kukuri_keyring.retire(ring, k2, ts(1130), ts(2000))
+  let assert Ok(ring) =
+    kukuri_keyring.revoke_compromised(ring, k2, ts(1140), "compromised-retired")
+  assert list.map(kukuri_keyring.public_jwks(ring, ts(1140)), fn(e) { e.kid })
+    == [k4]
 }
 
 pub fn invalid_transitions_and_hydration_checks_test() {

@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/string
 import gleeunit
 import kukuri_session
 import mikoshi_kernel
@@ -126,6 +127,36 @@ pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() 
       bcl_targets: [],
     )
     == Error(kukuri_session.LastSeenBeforeCreated)
+  assert kukuri_session.from_stored(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid(string.uppercase(cookie_hex)),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      created_at: ts(1000),
+      last_seen_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+      status: kukuri_session.Active,
+      bcl_targets: [],
+    )
+    == Error(kukuri_session.OidcSidMatchesCookieHash)
+
+  assert kukuri_session.from_stored(
+      id: sid("sess-1"),
+      oidc_sid: oidc_sid("sid-ok"),
+      subject: sub("user-1"),
+      cookie_hash: cookie_hash,
+      created_at: ts(1000),
+      last_seen_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 1000,
+      status: kukuri_session.Terminated(
+        terminated_at: ts(999),
+        reason: kukuri_session.UserLogout,
+      ),
+      bcl_targets: [],
+    )
+    == Error(kukuri_session.TerminatedBeforeCreated)
 }
 
 pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {

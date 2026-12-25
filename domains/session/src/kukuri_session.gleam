@@ -46,6 +46,7 @@ pub type SessionError {
   OidcSidMatchesCookieHash
   InvalidTimeoutConfig(idle_seconds: Int, absolute_seconds: Int)
   LastSeenBeforeCreated
+  TerminatedBeforeCreated
   SessionAlreadyTerminated(SessionId)
   SessionExpiredIdle
   SessionExpiredAbsolute
@@ -119,7 +120,7 @@ pub fn from_stored(
   ))
   use _ <- result.try(
     case
-      oidc_sid_to_string(oidc_sid)
+      string.lowercase(oidc_sid_to_string(oidc_sid))
       == mikoshi_kernel.token_hash_to_hex(cookie_hash)
     {
       True -> Error(OidcSidMatchesCookieHash)
@@ -132,6 +133,14 @@ pub fn from_stored(
       False -> Ok(Nil)
     },
   )
+  use _ <- result.try(case status {
+    Active -> Ok(Nil)
+    Terminated(terminated_at:, ..) ->
+      case mikoshi_kernel.timestamp_is_before(terminated_at, created_at) {
+        True -> Error(TerminatedBeforeCreated)
+        False -> Ok(Nil)
+      }
+  })
   Ok(Session(
     id: id,
     oidc_sid: oidc_sid,
