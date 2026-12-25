@@ -3,6 +3,7 @@ import gleam/option.{None, Some}
 import gleeunit
 import kukuri_client
 import kukuri_flow
+import kukuri_grant/claims as kukuri_grant_claims
 import kukuri_grant/consent
 import kukuri_session
 import mikoshi_contracts
@@ -1092,5 +1093,134 @@ pub fn loopback_dynamic_port_exact_exchange_match_test() {
       now: ts(1030),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
+    )
+}
+
+pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("flow-r66")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+
+  let make_bad_login = fn(claims_list) {
+    let assert Ok(mat) =
+      mikoshi_contracts.new_claim_material(1, dict.from_list(claims_list))
+    let assert Ok(login) =
+      mikoshi_contracts.new_external_login_result(
+        auth_flow_id: flow_id,
+        subject: sub("user-r66"),
+        authenticated_at: ts(1020),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: mat,
+      )
+    login
+  }
+
+  let acr_login =
+    make_bad_login([#("acr", mikoshi_contracts.StringClaim("aal3"))])
+  let cnf_login =
+    make_bad_login([#("cnf", mikoshi_contracts.StringClaim("jkt"))])
+  let unmapped_login =
+    make_bad_login([#("custom_role", mikoshi_contracts.StringClaim("admin"))])
+
+  assert kukuri_flow.complete_external_login(
+      flow,
+      acr_login,
+      hash(3),
+      ts(1020),
+      60,
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.ReservedClaimCollision(["acr"]),
+      ),
+    )
+  assert kukuri_flow.complete_external_login(
+      flow,
+      cnf_login,
+      hash(3),
+      ts(1020),
+      60,
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.ReservedClaimCollision(["cnf"]),
+      ),
+    )
+  assert kukuri_flow.complete_external_login(
+      flow,
+      unmapped_login,
+      hash(3),
+      ts(1020),
+      60,
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.UnsupportedUserClaims(["custom_role"]),
+      ),
+    )
+
+  // from_stored rejects persisted flows carrying invalid claim material.
+  assert kukuri_flow.from_stored(
+      flow_id,
+      req,
+      ts(1000),
+      kukuri_flow.LoginCompletedPendingReturn(
+        hash(2),
+        hash(3),
+        ts(1080),
+        acr_login,
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.ReservedClaimCollision(["acr"]),
+      ),
+    )
+  assert kukuri_flow.from_stored(
+      flow_id,
+      req,
+      ts(1000),
+      kukuri_flow.AwaitingExternalConsent(
+        hash(2),
+        sid("s-r66"),
+        cnf_login,
+        ts(1320),
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.ReservedClaimCollision(["cnf"]),
+      ),
+    )
+  assert kukuri_flow.from_stored(
+      flow_id,
+      req,
+      ts(1000),
+      kukuri_flow.AuthorizationCodeIssued(
+        hash(4),
+        ts(1080),
+        sid("s-r66"),
+        unmapped_login,
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.UnsupportedUserClaims(["custom_role"]),
+      ),
     )
 }

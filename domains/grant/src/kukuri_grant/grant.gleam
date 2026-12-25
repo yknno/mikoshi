@@ -2,7 +2,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri_grant/internal/scope_math
-import kukuri_grant/scope.{type ScopeGrant}
+import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{
   type ClientId, type GrantId, type ResourceUri, type Scope, type Subject,
   type Timestamp,
@@ -238,6 +238,22 @@ pub fn granted_scopes_for_resources(
         clean_resources,
       )
     scope_math.is_subset(required, grant.permissions)
+  })
+}
+
+/// Returns only the normalized, sorted scopes bound directly to `audience`.
+/// Excludes `issuer_resource`-bound scopes when `audience` is an external API,
+/// and excludes external-API scopes when `audience` is `issuer_resource`.
+pub fn scopes_for_audience(
+  grant: Grant,
+  candidate_scopes: List(Scope),
+  audience: ResourceUri,
+) -> List(Scope) {
+  candidate_scopes
+  |> list.unique
+  |> list.sort(mikoshi_kernel.scope_compare)
+  |> list.filter(fn(s) {
+    list.contains(grant.permissions, ScopeGrant(scope: s, resource: audience))
   })
 }
 

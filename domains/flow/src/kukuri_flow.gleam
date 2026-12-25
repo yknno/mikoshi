@@ -2,6 +2,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kukuri_client.{type Client}
+import kukuri_grant/claims.{type ClaimError}
 import kukuri_session.{type Session, type TerminationReason}
 import mikoshi_contracts.{type ExternalLoginResult}
 import mikoshi_kernel.{
@@ -150,6 +151,7 @@ pub type FlowError {
   InvalidPkceVerifier
   SessionNotActiveForCodeExchange
   FlowAlreadyTerminated
+  InvalidLoginClaims(ClaimError)
 }
 
 pub opaque type AuthFlow {
@@ -281,6 +283,12 @@ pub fn complete_external_login(
         False ->
           Error(AuthFlowIdMismatch(expected: flow.id, actual: result_flow_id))
       })
+      use _ <- result.try(
+        claims.validate_login_claim_material(
+          mikoshi_contracts.external_login_claim_material(login_result),
+        )
+        |> result.map_error(InvalidLoginClaims),
+      )
       use verifier_expires_at <- result.try(add_positive_ttl(
         now,
         verifier_ttl_seconds,
@@ -593,14 +601,17 @@ pub fn from_stored(
       ensure_not_before(expires_at, created_at)
     LoginCompletedPendingReturn(verifier_expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
+      use _ <- result.try(ensure_login_claims(login_result))
       ensure_not_before(verifier_expires_at, created_at)
     }
     AwaitingExternalConsent(expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
+      use _ <- result.try(ensure_login_claims(login_result))
       ensure_not_before(expires_at, created_at)
     }
     AuthorizationCodeIssued(code_expires_at:, login_result:, ..) -> {
       use _ <- result.try(ensure_login_flow_id(id, login_result))
+      use _ <- result.try(ensure_login_claims(login_result))
       ensure_not_before(code_expires_at, created_at)
     }
     FlowTerminated(terminated_at:, ..) ->
@@ -737,6 +748,15 @@ fn ensure_login_flow_id(
     True -> Ok(Nil)
     False -> Error(AuthFlowIdMismatch(expected: expected, actual: actual))
   }
+}
+
+fn ensure_login_claims(
+  login_result: ExternalLoginResult,
+) -> Result(Nil, FlowError) {
+  claims.validate_login_claim_material(
+    mikoshi_contracts.external_login_claim_material(login_result),
+  )
+  |> result.map_error(InvalidLoginClaims)
 }
 
 fn ensure_not_expired(

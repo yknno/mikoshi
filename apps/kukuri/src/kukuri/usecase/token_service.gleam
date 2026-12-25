@@ -1,9 +1,7 @@
 import gleam/bit_array
-import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import gleam/string
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type Deps, type TokenResponse, type UsecaseError, TokenResponse,
@@ -15,7 +13,7 @@ import kukuri_grant/grant.{type Grant}
 import kukuri_grant/refresh.{type RefreshTokenRecord}
 import kukuri_keyring
 import kukuri_session
-import mikoshi_contracts.{type ClaimMaterial}
+import mikoshi_contracts
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
   type RefreshTokenId, type ResourceUri, type Scope, type Timestamp,
@@ -180,41 +178,31 @@ pub fn exchange_authorization_code(
           )
           let all_granted_scopes = grant.granted_scopes(new_grant)
           let access_scopes =
-            grant.granted_scopes_for_resources(new_grant, [aud])
-          let material =
-            mikoshi_contracts.external_login_claim_material(
-              consumed.login_result,
-            )
+            grant.scopes_for_audience(new_grant, all_granted_scopes, aud)
           let sid_str =
             kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(
               session,
             ))
-          use access_token <- result.try(sign_jwt(
+          use access_token <- result.try(sign_access_token(
             deps,
             repos,
             new_grant,
-            claims.ResourceAudience(aud),
+            aud,
             access_scopes,
-            Some(sid_str),
-            None,
-            material,
-            deps.config.access_token_ttl_seconds,
             now,
           ))
           use id_token <- result.try(
             case list.any(all_granted_scopes, mikoshi_kernel.is_openid_scope) {
               False -> Ok(None)
               True ->
-                sign_jwt(
+                sign_id_token(
                   deps,
                   repos,
                   new_grant,
-                  claims.ClientAudience(client_id),
-                  all_granted_scopes,
-                  Some(sid_str),
+                  consumed.login_result,
+                  sid_str,
                   consumed.request.nonce,
-                  material,
-                  deps.config.id_token_ttl_seconds,
+                  all_granted_scopes,
                   now,
                 )
                 |> result.map(Some)
@@ -420,20 +408,13 @@ pub fn exchange_refresh_token(
               "invalid utf8 in cached refresh token",
             )),
           )
-          use material <- result.try(
-            mikoshi_contracts.new_claim_material(1, dict.new())
-            |> result.map_error(types.Contract),
-          )
-          use access_token <- result.try(sign_jwt(
+          let access_scopes = grant.scopes_for_audience(g, clean_scopes, aud)
+          use access_token <- result.try(sign_access_token(
             deps,
             repos,
             g,
-            claims.ResourceAudience(aud),
-            clean_scopes,
-            None,
-            None,
-            material,
-            deps.config.access_token_ttl_seconds,
+            aud,
+            access_scopes,
             now,
           ))
           Ok(
@@ -518,20 +499,13 @@ pub fn exchange_refresh_token(
           repos.save_refresh_token(next_record)
           repos.save_refresh_token(rotated_current)
 
-          use material <- result.try(
-            mikoshi_contracts.new_claim_material(1, dict.new())
-            |> result.map_error(types.Contract),
-          )
-          use access_token <- result.try(sign_jwt(
+          let access_scopes = grant.scopes_for_audience(g, clean_scopes, aud)
+          use access_token <- result.try(sign_access_token(
             deps,
             repos,
             g,
-            claims.ResourceAudience(aud),
-            clean_scopes,
-            None,
-            None,
-            material,
-            deps.config.access_token_ttl_seconds,
+            aud,
+            access_scopes,
             now,
           ))
           Ok(
@@ -657,18 +631,9 @@ fn refresh_aad(rt_id: RefreshTokenId, grant_id: GrantId) -> BitArray {
   <<raw:utf8>>
 }
 
-fn sign_jwt(
-  deps: Deps,
+fn load_active_signing_key(
   repos: Repositories,
-  g: Grant,
-  aud: claims.TokenAudience,
-  scopes: List(Scope),
-  sid: Option(String),
-  nonce: Option(String),
-  material: ClaimMaterial,
-  ttl_seconds: Int,
-  now: Timestamp,
-) -> Result(String, UsecaseError) {
+) -> Result(#(mikoshi_kernel.KeyId, BitArray), UsecaseError) {
   use ring <- result.try(
     repos.get_keyring()
     |> result.replace_error(types.NotFound("keyring")),
@@ -681,12 +646,27 @@ fn sign_jwt(
     repos.get_private_key(active.id)
     |> result.replace_error(types.NotFound("private_key")),
   )
+  Ok(#(active.id, priv))
+}
+
+fn sign_access_token(
+  deps: Deps,
+  repos: Repositories,
+  g: Grant,
+  aud: ResourceUri,
+  scopes: List(Scope),
+  now: Timestamp,
+) -> Result(String, UsecaseError) {
+  use #(kid, priv) <- result.try(load_active_signing_key(repos))
   use exp <- result.try(
-    mikoshi_kernel.timestamp_add_seconds(now, ttl_seconds)
+    mikoshi_kernel.timestamp_add_seconds(
+      now,
+      deps.config.access_token_ttl_seconds,
+    )
     |> result.map_error(types.Kernel),
   )
-  let standard =
-    claims.StandardClaims(
+  let token_claims =
+    claims.AccessTokenClaims(
       iss: deps.config.issuer,
       sub: grant.grant_subject(g),
       aud: aud,
@@ -694,15 +674,48 @@ fn sign_jwt(
       exp: exp,
       jti: "jti-" <> deps.crypto.random_token(),
       client_id: grant.grant_client_id(g),
-      scope: scopes
-        |> list.map(mikoshi_kernel.scope_to_string)
-        |> string.join(" "),
-      sid: sid,
-      nonce: nonce,
+      scopes: scopes,
     )
   use claim_map <- result.try(
-    claims.build_token_claims(standard, material)
+    claims.build_access_token_claims(token_claims)
     |> result.map_error(types.Claim),
   )
-  Ok(deps.crypto.sign_es256_jws(active.id, priv, claim_map))
+  Ok(deps.crypto.sign_es256_jws(kid, claims.AccessTokenJwt, priv, claim_map))
+}
+
+fn sign_id_token(
+  deps: Deps,
+  repos: Repositories,
+  g: Grant,
+  login_result: mikoshi_contracts.ExternalLoginResult,
+  sid: String,
+  nonce: Option(String),
+  granted_scopes: List(Scope),
+  now: Timestamp,
+) -> Result(String, UsecaseError) {
+  use #(kid, priv) <- result.try(load_active_signing_key(repos))
+  use exp <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(now, deps.config.id_token_ttl_seconds)
+    |> result.map_error(types.Kernel),
+  )
+  let token_claims =
+    claims.IdTokenClaims(
+      iss: deps.config.issuer,
+      sub: grant.grant_subject(g),
+      aud: grant.grant_client_id(g),
+      iat: now,
+      exp: exp,
+      jti: "jti-" <> deps.crypto.random_token(),
+      auth_time: mikoshi_contracts.external_login_authenticated_at(login_result),
+      amr: mikoshi_contracts.external_login_amr(login_result),
+      acr: mikoshi_contracts.external_login_acr(login_result),
+      sid: Some(sid),
+      nonce: nonce,
+    )
+  let material = mikoshi_contracts.external_login_claim_material(login_result)
+  use claim_map <- result.try(
+    claims.build_id_token_claims(token_claims, granted_scopes, material)
+    |> result.map_error(types.Claim),
+  )
+  Ok(deps.crypto.sign_es256_jws(kid, claims.IdTokenJwt, priv, claim_map))
 }

@@ -17,6 +17,7 @@ import kukuri/usecase/token_service
 import kukuri/usecase/types
 import kukuri_client
 import kukuri_flow
+import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_grant/refresh
 import kukuri_grant/scope.{ScopeGrant}
@@ -177,6 +178,35 @@ fn verify_jwt_with_jwks(deps: types.Deps, jwt: String) -> Bool {
   }
 }
 
+fn verify_typed_jwt_with_jwks(
+  deps: types.Deps,
+  jwt: String,
+  expected_typ: claims.JwtTyp,
+) -> Bool {
+  case adapter.extract_jws_kid(jwt) {
+    Error(_) -> False
+    Ok(jwt_kid) -> {
+      let assert Ok(jwks) = admin_service.public_jwks(deps)
+      case
+        list.find(jwks, fn(entry: kukuri_keyring.JwkEntry) {
+          mikoshi_kernel.key_id_to_string(entry.kid) == jwt_kid
+        })
+      {
+        Error(_) -> False
+        Ok(entry) ->
+          case
+            adapter.base64url_decode(entry.x),
+            adapter.base64url_decode(entry.y)
+          {
+            Ok(x), Ok(y) ->
+              adapter.verify_es256_jws_typed(jwt, expected_typ, x, y)
+            _, _ -> False
+          }
+      }
+    }
+  }
+}
+
 fn decode_jws_string_claim(
   jwt: String,
   field: String,
@@ -192,6 +222,44 @@ fn decode_jws_string_claim(
     decode.success(value)
   }
   json.parse_bits(payload_bytes, decoder)
+}
+
+fn decode_jws_int_claim(
+  jwt: String,
+  field: String,
+) -> Result(Option(Int), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(field, None, decode.optional(decode.int))
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
+}
+
+fn decode_jws_string_list_claim(
+  jwt: String,
+  field: String,
+) -> Result(Option(List(String)), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(
+      field,
+      None,
+      decode.optional(decode.list(decode.string)),
+    )
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
+}
+
+fn decode_jws_claim_keys(jwt: String) -> List(String) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let assert Ok(entries) =
+    json.parse_bits(payload_bytes, decode.dict(decode.string, decode.dynamic))
+  dict.keys(entries) |> list.sort(string.compare)
 }
 
 fn complete_par_to_code(
@@ -324,15 +392,55 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     raw_sig,
   )
 
-  // Compact JWS sign/verify round-trip + tamper + alg header rejection.
-  let claims =
+  // Compact JWS sign/verify round-trip + tamper + alg/typ header rejection.
+  let jws_claims =
     dict.from_list([
       #("sub", mikoshi_contracts.StringClaim("alice")),
       #("exp", mikoshi_contracts.IntClaim(1_700_000_300)),
     ])
-  let jws = adapter.sign_es256_jws(kid("k1"), pair.private_key, claims)
+  let jws =
+    adapter.sign_es256_jws(
+      kid("k1"),
+      claims.IdTokenJwt,
+      pair.private_key,
+      jws_claims,
+    )
   assert adapter.extract_jws_kid(jws) == Ok("k1")
+  assert adapter.extract_jws_typ(jws) == Ok("JWT")
   assert adapter.verify_es256_jws(jws, pair.public_key_x, pair.public_key_y)
+  assert adapter.verify_es256_jws_typed(
+    jws,
+    claims.IdTokenJwt,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
+  assert !adapter.verify_es256_jws_typed(
+    jws,
+    claims.AccessTokenJwt,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
+  let at_jws =
+    adapter.sign_es256_jws(
+      kid("k1"),
+      claims.AccessTokenJwt,
+      pair.private_key,
+      jws_claims,
+    )
+  assert adapter.extract_jws_typ(at_jws) == Ok("at+jwt")
+  assert adapter.verify_es256_jws(at_jws, pair.public_key_x, pair.public_key_y)
+  assert adapter.verify_es256_jws_typed(
+    at_jws,
+    claims.AccessTokenJwt,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
+  assert !adapter.verify_es256_jws_typed(
+    at_jws,
+    claims.IdTokenJwt,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
   let assert [h, p, s] = string.split(jws, ".")
   let tampered =
     h
@@ -354,6 +462,20 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     )
   assert !adapter.verify_es256_jws(
     bad_alg_input <> "." <> bad_alg_sig,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
+  let bad_typ_header =
+    adapter.base64url_encode(<<
+      "{\"alg\":\"ES256\",\"typ\":\"secevent+jwt\",\"kid\":\"k1\"}":utf8,
+    >>)
+  let bad_typ_input = bad_typ_header <> "." <> p
+  let bad_typ_sig =
+    adapter.base64url_encode(
+      adapter.sign_es256_raw(pair.private_key, <<bad_typ_input:utf8>>),
+    )
+  assert !adapter.verify_es256_jws(
+    bad_typ_input <> "." <> bad_typ_sig,
     pair.public_key_x,
     pair.public_key_y,
   )
@@ -457,15 +579,42 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     )
   assert tokens1.aud == api
   assert verify_jwt_with_jwks(deps, tokens1.access_token)
+  assert adapter.extract_jws_typ(tokens1.access_token) == Ok("at+jwt")
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.AccessTokenJwt,
+  )
+  assert !verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.IdTokenJwt,
+  )
   assert decode_jws_string_claim(tokens1.access_token, "aud")
     == Ok(Some("https://api.example.com"))
+  assert decode_jws_string_claim(tokens1.access_token, "scope")
+    == Ok(Some("items:read"))
+  assert decode_jws_string_claim(tokens1.access_token, "email") == Ok(None)
+  assert decode_jws_string_claim(tokens1.access_token, "sid") == Ok(None)
   assert decode_jws_string_claim(tokens1.access_token, "nonce") == Ok(None)
   let assert Some(id_token) = tokens1.id_token
   assert verify_jwt_with_jwks(deps, id_token)
+  assert adapter.extract_jws_typ(id_token) == Ok("JWT")
+  assert verify_typed_jwt_with_jwks(deps, id_token, claims.IdTokenJwt)
+  assert !verify_typed_jwt_with_jwks(deps, id_token, claims.AccessTokenJwt)
   assert decode_jws_string_claim(id_token, "iss")
     == Ok(Some("https://id.example.com"))
   assert decode_jws_string_claim(id_token, "aud") == Ok(Some("conf-app"))
   assert decode_jws_string_claim(id_token, "nonce") == Ok(Some("nonce-1"))
+  assert decode_jws_int_claim(id_token, "auth_time") == Ok(Some(1_700_000_000))
+  assert decode_jws_string_list_claim(id_token, "amr")
+    == Ok(Some(["pwd", "mfa"]))
+  assert decode_jws_string_claim(id_token, "acr")
+    == Ok(Some("urn:mikoshi:aal2"))
+  let assert Ok(Some(_)) = decode_jws_string_claim(id_token, "sid")
+  assert decode_jws_string_claim(id_token, "scope") == Ok(None)
+  assert decode_jws_string_claim(id_token, "client_id") == Ok(None)
+  assert decode_jws_string_claim(id_token, "email") == Ok(None)
   let assert Some(_) = tokens1.refresh_token
 
   // 2nd authorization with subset scope skips consent automatically.
@@ -1922,7 +2071,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   assert decode_jws_string_claim(rot1.access_token, "aud")
     == Ok(Some("https://api.example.com"))
   assert decode_jws_string_claim(rot1.access_token, "scope")
-    == Ok(Some("items:read offline_access openid"))
+    == Ok(Some("items:read"))
 
   // Grace retry with (None, None, None) returns the exact cached RT2.
   let _ = fake_clock.advance_seconds(clock, 3)
@@ -1938,7 +2087,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     )
   assert grace1.refresh_token == Some(rt2)
   assert decode_jws_string_claim(grace1.access_token, "scope")
-    == Ok(Some("items:read offline_access openid"))
+    == Ok(Some("items:read"))
 
   // Explicit empty scope is still rejected (does NOT default to granted scopes).
   assert token_service.exchange_refresh_token(
@@ -1968,7 +2117,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   assert decode_jws_string_claim(rot_self_from_api.access_token, "scope")
     == Ok(Some("offline_access openid"))
 
-  // Duplicate/unsorted scopes normalize cleanly in the issued JWT.
+  // Duplicate/unsorted scopes normalize cleanly and omit issuer-bound openid on external API tokens.
   let assert Ok(rot3) =
     token_service.exchange_refresh_token(
       deps: deps,
@@ -1984,7 +2133,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       requested_aud: None,
     )
   assert decode_jws_string_claim(rot3.access_token, "scope")
-    == Ok(Some("items:read openid"))
+    == Ok(Some("items:read"))
 
   // 2) Self-only grant: (None, None, None) and grace retry with (None, None, Some(issuer)) match symmetrically.
   let #(_sid2, initial_self) =
@@ -2075,7 +2224,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     == Ok(Some("https://api.example.com"))
 
   // 4) Non-Cartesian grant: omitted scope/resource with requested_aud: Some(api)
-  // selects only scopes granted for `api` (plus issuer-bound identity/offline scopes).
+  // selects only scopes bound directly to `api` (excluding issuer-bound identity/offline scopes).
   let now = deps.clock.now()
   let assert Ok(nc_gid) = mikoshi_kernel.new_grant_id("grant-nc")
   let assert Ok(nc_rtid) = mikoshi_kernel.new_refresh_token_id("rt-nc")
@@ -2123,7 +2272,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     )
   assert rot_nc.aud == api
   assert decode_jws_string_claim(rot_nc.access_token, "scope")
-    == Ok(Some("items:read offline_access openid"))
+    == Ok(Some("items:read"))
 }
 
 /// Scenario 11: Individually revoked or missing successor refresh tokens fail closed
@@ -2551,4 +2700,259 @@ pub fn scenario_stage3_review_fixes_test() {
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid))
+}
+
+/// Scenario 14 (Stage 4): Verifies R-04 scope-filtered ID Token user claims and PII-free
+/// Access Tokens, R-05 issuer-audience code exchange excluding API scopes, R-51 identical
+/// Access Token claim sets across initial exchange and refresh, and R-66 early rejection
+/// of reserved/unmapped login claims before consent.
+pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
+  let #(deps, clock, _conf_client, _raw_secret) = setup_env()
+  let issuer = mikoshi_kernel.issuer_uri_to_resource_uri(deps.config.issuer)
+  let api = uri("https://api.example.com")
+  let cb = cb_uri("https://claims-app.example.com/cb")
+  let raw_secret = "claims-app-secret"
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret(
+      "s-claims",
+      deps.crypto.sha256_hash(<<raw_secret:utf8>>),
+      deps.clock.now(),
+    )
+  let assert Ok(claims_client) =
+    kukuri_client.new_client(
+      id: cid("claims-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, claims_client)
+
+  // R-04: email scope consented, profile/phone NOT consented.
+  let pkce_verifier = "pkce-stage4-verifier-0123456789abcdef01"
+  let req =
+    make_auth_request(
+      cid("claims-app"),
+      cb,
+      [
+        scope("openid"),
+        scope("email"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      [api],
+      pkce_verifier,
+    )
+  let assert Ok(material) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("email", mikoshi_contracts.StringClaim("alice@example.com")),
+        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+        #("name", mikoshi_contracts.StringClaim("Alice")),
+        #("phone_number", mikoshi_contracts.StringClaim("+81-90-1111-2222")),
+      ]),
+    )
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid("f-s4-1"), req, Some(raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-s4-1"),
+      cid("claims-app"),
+      par.request_uri,
+    )
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("f-s4-1"),
+      sub("user-s4"),
+      ["pwd"],
+      Some("urn:mikoshi:aal1"),
+      material,
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("f-s4-1"),
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("f-s4-1"),
+      ret.session_id,
+    )
+  let assert Ok(initial) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-s4-1"),
+      raw_code: code,
+      pkce_verifier: pkce_verifier,
+      client_id: cid("claims-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+
+  let assert Some(id_token) = initial.id_token
+  assert adapter.extract_jws_typ(id_token) == Ok("JWT")
+  assert decode_jws_string_claim(id_token, "email")
+    == Ok(Some("alice@example.com"))
+  assert decode_jws_string_claim(id_token, "name") == Ok(None)
+  assert decode_jws_string_claim(id_token, "phone_number") == Ok(None)
+  assert decode_jws_string_claim(id_token, "scope") == Ok(None)
+  assert decode_jws_string_claim(id_token, "client_id") == Ok(None)
+
+  // Access token has NO user PII, NO sid, and ONLY API scopes.
+  assert adapter.extract_jws_typ(initial.access_token) == Ok("at+jwt")
+  assert decode_jws_string_claim(initial.access_token, "scope")
+    == Ok(Some("items:read"))
+  assert decode_jws_string_claim(initial.access_token, "email") == Ok(None)
+  assert decode_jws_string_claim(initial.access_token, "sid") == Ok(None)
+
+  // R-51: Initial and refreshed access tokens carry the exact same 8 claim keys.
+  let assert Some(rt1) = initial.refresh_token
+  let _ = fake_clock.advance_seconds(clock, 301)
+  let assert Ok(refreshed) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("claims-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  let expected_at_keys = [
+    "aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub",
+  ]
+  assert decode_jws_claim_keys(initial.access_token) == expected_at_keys
+  assert decode_jws_claim_keys(refreshed.access_token) == expected_at_keys
+
+  // R-05: Code exchange with requested_resource: Some(issuer) excludes external API scopes.
+  let assert Ok(par_iss) =
+    authorize_service.submit_par(deps, fid("f-s4-iss"), req, Some(raw_secret))
+  let assert Ok(start_iss) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-s4-iss"),
+      cid("claims-app"),
+      par_iss.request_uri,
+    )
+  let assert Ok(login_iss) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("f-s4-iss"),
+      sub("user-s4"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret_iss) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("f-s4-iss"),
+      start_iss.browser_cookie,
+      login_iss.verifier,
+      Some(ret.session_id),
+    )
+  let assert Ok(code_iss) =
+    authorize_service.issue_code_with_skipped_consent(
+      deps,
+      fid("f-s4-iss"),
+      ret_iss.session_id,
+    )
+  let assert Ok(iss_tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-s4-iss"),
+      raw_code: code_iss,
+      pkce_verifier: pkce_verifier,
+      client_id: cid("claims-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(issuer),
+    )
+  assert iss_tokens.aud == issuer
+  assert decode_jws_string_claim(iss_tokens.access_token, "scope")
+    == Ok(Some("email offline_access openid"))
+
+  // R-66: complete_external_login rejects reserved/unmapped claims immediately before consent.
+  let assert Ok(par_bad) =
+    authorize_service.submit_par(deps, fid("f-s4-bad"), req, Some(raw_secret))
+  let assert Ok(_) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-s4-bad"),
+      cid("claims-app"),
+      par_bad.request_uri,
+    )
+  let assert Ok(acr_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([#("acr", mikoshi_contracts.StringClaim("aal3"))]),
+    )
+  let assert Ok(cnf_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([#("cnf", mikoshi_contracts.StringClaim("x"))]),
+    )
+  let assert Ok(unmapped_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([#("unmapped_claim", mikoshi_contracts.StringClaim("v"))]),
+    )
+  assert authorize_service.complete_external_login(
+      deps,
+      fid("f-s4-bad"),
+      sub("user-s4"),
+      ["pwd"],
+      None,
+      acr_mat,
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.InvalidLoginClaims(claims.ReservedClaimCollision(["acr"])),
+      ),
+    )
+  assert authorize_service.complete_external_login(
+      deps,
+      fid("f-s4-bad"),
+      sub("user-s4"),
+      ["pwd"],
+      None,
+      cnf_mat,
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.InvalidLoginClaims(claims.ReservedClaimCollision(["cnf"])),
+      ),
+    )
+  assert authorize_service.complete_external_login(
+      deps,
+      fid("f-s4-bad"),
+      sub("user-s4"),
+      ["pwd"],
+      None,
+      unmapped_mat,
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.InvalidLoginClaims(
+          claims.UnsupportedUserClaims(["unmapped_claim"]),
+        ),
+      ),
+    )
 }
