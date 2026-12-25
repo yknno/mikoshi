@@ -224,6 +224,17 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       hash_equal: eq_hash,
     )
     == Error(kukuri_flow.InvalidRequestUri)
+  // Hash check runs before client mismatch and expiry (anti-oracle).
+  assert kukuri_flow.start_authorization_from_par(
+      flow: flow,
+      client: pub_client(),
+      presented_request_uri_hash: hash(99),
+      browser_cookie_hash: hash(2),
+      now: ts(1060),
+      ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.InvalidRequestUri)
 
   let assert Ok(flow) =
     kukuri_flow.start_authorization_from_par(
@@ -249,6 +260,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       flow: flow,
       presented_cookie_hash: hash(2),
       presented_verifier_hash: hash(3),
+      consent_csrf_hash: hash(5),
       existing_session: None,
       new_session_id: sid("sess-1"),
       consent_already_covered: covered,
@@ -263,10 +275,12 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   let assert Ok(issued) =
     kukuri_flow.issue_authorization_code(
       flow: decision.flow,
+      presented_cookie_hash: hash(2),
       session_id: sid("sess-1"),
       code_hash: hash(4),
       now: ts(1031),
       code_ttl_seconds: 60,
+      hash_equal: eq_hash,
     )
 
   // Invalid PKCE verifier is rejected inside consume_authorization_code.
@@ -333,6 +347,21 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       pkce_verify: pkce_match,
     )
     == Error(kukuri_flow.RedirectUriNotAllowed(other_cb))
+
+  // Hash check runs before client mismatch, redirect_uri check, and expiry (anti-oracle).
+  assert kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(99),
+      pkce_verifier: "valid-verifier",
+      session: Some(session),
+      client_id: cid("pub-1"),
+      redirect_uri: other_cb,
+      grant_id: gid("g-1"),
+      now: ts(1091),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.InvalidAuthorizationCode)
 
   // Missing session on an unused code returns SessionNotActiveForCodeExchange.
   assert kukuri_flow.consume_authorization_code(
@@ -403,7 +432,8 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
     )
     == Ok(kukuri_flow.AuthorizationCodeReused(grant_id: gid("g-1")))
 
-  // Presenting a different code hash against a consumed flow returns InvalidFlowState.
+  // Presenting a different code hash against a consumed flow returns InvalidAuthorizationCode
+  // (no flow-state or owning-client oracle for callers without the real code secret).
   assert kukuri_flow.consume_authorization_code(
       flow: consumed.flow,
       presented_code_hash: hash(99),
@@ -416,10 +446,20 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
     )
-    == Error(kukuri_flow.InvalidFlowState(
-      expected: kukuri_flow.AuthorizationCodeIssuedState,
-      actual: kukuri_flow.FlowTerminatedState,
-    ))
+    == Error(kukuri_flow.InvalidAuthorizationCode)
+  assert kukuri_flow.consume_authorization_code(
+      flow: consumed.flow,
+      presented_code_hash: hash(99),
+      pkce_verifier: "valid-verifier",
+      session: None,
+      client_id: cid("pub-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-new"),
+      now: ts(1041),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.InvalidAuthorizationCode)
 }
 
 pub fn public_and_confidential_entry_rules_test() {
@@ -772,15 +812,13 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       60,
     )
 
-  // Login CSRF returns a terminated flow.
-  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
-    flow: csrf_term,
-    error: kukuri_flow.LoginCsrfMismatch,
-  )) =
-    kukuri_flow.verify_login_return(
+  // R-65: Login CSRF mismatch returns Error(LoginCsrfMismatch) without terminating the flow,
+  // even when the verifier is also expired or invalid.
+  assert kukuri_flow.verify_login_return(
       flow,
       hash(9),
       hash(3),
+      hash(5),
       None,
       sid("sess-new"),
       False,
@@ -788,11 +826,35 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       300,
       eq_hash,
     )
-  assert kukuri_flow.flow_state(csrf_term)
-    == kukuri_flow.FlowTerminated(
-      terminated_at: ts(1030),
-      reason: kukuri_flow.LoginCsrfMismatchReason,
+    == Error(kukuri_flow.LoginCsrfMismatch)
+  assert kukuri_flow.verify_login_return(
+      flow,
+      hash(9),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1080),
+      300,
+      eq_hash,
     )
+    == Error(kukuri_flow.LoginCsrfMismatch)
+  assert kukuri_flow.verify_login_return(
+      flow,
+      hash(9),
+      hash(8),
+      hash(5),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+    == Error(kukuri_flow.LoginCsrfMismatch)
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(flow))
+    == kukuri_flow.LoginCompletedPendingReturnState
 
   // Expired verifier at +60s returns a terminated flow.
   let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
@@ -803,6 +865,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       flow,
       hash(2),
       hash(3),
+      hash(5),
       None,
       sid("sess-new"),
       False,
@@ -816,6 +879,29 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       reason: kukuri_flow.VerifierExpiredReason,
     )
 
+  // Verifier hash check runs before verifier expiry (anti-oracle).
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
+    flow: inv_exp_term,
+    error: kukuri_flow.InvalidVerifier,
+  )) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(8),
+      hash(5),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1080),
+      300,
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(inv_exp_term)
+    == kukuri_flow.FlowTerminated(
+      terminated_at: ts(1080),
+      reason: kukuri_flow.InvalidVerifierReason,
+    )
+
   // Invalid verifier inside window returns a terminated flow.
   let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
     flow: inv_term,
@@ -825,6 +911,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       flow,
       hash(2),
       hash(8),
+      hash(5),
       None,
       sid("sess-new"),
       False,
@@ -845,6 +932,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       flow,
       hash(2),
       hash(3),
+      hash(5),
       Some(same_user_sess),
       sid("sess-new"),
       False,
@@ -863,6 +951,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       flow,
       hash(2),
       hash(3),
+      hash(5),
       Some(other_user_sess),
       sid("sess-new"),
       False,
@@ -909,6 +998,7 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
       flow,
       hash(2),
       hash(3),
+      hash(5),
       None,
       sid("sess-1"),
       True,
@@ -919,10 +1009,12 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
   let assert Ok(issued) =
     kukuri_flow.issue_authorization_code(
       decision.flow,
+      hash(2),
       sid("sess-1"),
       hash(4),
       ts(1031),
       60,
+      eq_hash,
     )
 
   let session = make_session(sid("sess-1"), sub("user-1"), ts(1030))
@@ -1054,6 +1146,7 @@ pub fn loopback_dynamic_port_exact_exchange_match_test() {
       flow,
       hash(2),
       hash(3),
+      hash(5),
       None,
       sid("sess-loop"),
       False,
@@ -1061,13 +1154,24 @@ pub fn loopback_dynamic_port_exact_exchange_match_test() {
       300,
       eq_hash,
     )
+  let assert Ok(consented) =
+    kukuri_flow.record_consent_approval(
+      flow: decision.flow,
+      presented_cookie_hash: hash(2),
+      presented_csrf_hash: hash(5),
+      session_id: sid("sess-loop"),
+      now: ts(1021),
+      hash_equal: eq_hash,
+    )
   let assert Ok(issued) =
     kukuri_flow.issue_authorization_code(
-      decision.flow,
+      consented,
+      hash(2),
       sid("sess-loop"),
       hash(4),
       ts(1021),
       60,
+      eq_hash,
     )
   let session = make_session(sid("sess-loop"), sub("user-1"), ts(1020))
 
@@ -1216,6 +1320,24 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
       ts(1000),
       kukuri_flow.AwaitingExternalConsent(
         hash(2),
+        hash(5),
+        sid("s-r66"),
+        cnf_login,
+        ts(1320),
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(
+        kukuri_grant_claims.ReservedClaimCollision(["cnf"]),
+      ),
+    )
+  assert kukuri_flow.from_stored(
+      flow_id,
+      req,
+      ts(1000),
+      kukuri_flow.ConsentSatisfied(
+        hash(2),
+        hash(5),
         sid("s-r66"),
         cnf_login,
         ts(1320),
@@ -1427,6 +1549,14 @@ pub fn flow_from_stored_round_trip_all_states_test() {
     ),
     kukuri_flow.AwaitingExternalConsent(
       browser_cookie_hash: hash(2),
+      consent_csrf_hash: hash(5),
+      session_id: sid("sess-rt"),
+      login_result: login,
+      expires_at: ts(1300),
+    ),
+    kukuri_flow.ConsentSatisfied(
+      browser_cookie_hash: hash(2),
+      consent_csrf_hash: hash(5),
       session_id: sid("sess-rt"),
       login_result: login,
       expires_at: ts(1300),
@@ -1491,6 +1621,7 @@ pub fn start_authorization_with_session_sso_test() {
       client: conf,
       presented_request_uri_hash: hash(11),
       browser_cookie_hash: hash(12),
+      consent_csrf_hash: hash(15),
       session: active_sess,
       consent_already_covered: True,
       now: ts(1030),
@@ -1498,7 +1629,7 @@ pub fn start_authorization_with_session_sso_test() {
       hash_equal: eq_hash,
     )
   assert next_step == kukuri_flow.SkipConsentReadyToIssueCode
-  let assert kukuri_flow.AwaitingExternalConsent(
+  let assert kukuri_flow.ConsentSatisfied(
     session_id: got_sid,
     login_result: got_lr,
     ..,
@@ -1513,6 +1644,7 @@ pub fn start_authorization_with_session_sso_test() {
       client: conf,
       presented_request_uri_hash: hash(11),
       browser_cookie_hash: hash(12),
+      consent_csrf_hash: hash(15),
       session: terminated_sess,
       consent_already_covered: False,
       now: ts(1030),
@@ -1521,6 +1653,21 @@ pub fn start_authorization_with_session_sso_test() {
     )
     == Error(kukuri_flow.SessionNotActiveForCodeExchange)
 
+  // Hash check runs before client mismatch and expiry (anti-oracle).
+  assert kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: pub_c,
+      presented_request_uri_hash: hash(99),
+      browser_cookie_hash: hash(12),
+      consent_csrf_hash: hash(15),
+      session: terminated_sess,
+      consent_already_covered: False,
+      now: ts(1080),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.InvalidRequestUri)
+
   // Public client SSO with consent not covered -> RequireConsent
   let assert Ok(#(pub_flow, pub_step)) =
     kukuri_flow.start_public_authorization_with_session(
@@ -1528,6 +1675,7 @@ pub fn start_authorization_with_session_sso_test() {
       client: pub_c,
       request: pub_req,
       browser_cookie_hash: hash(13),
+      consent_csrf_hash: hash(16),
       session: active_sess,
       consent_already_covered: False,
       now: ts(1030),
@@ -1538,12 +1686,28 @@ pub fn start_authorization_with_session_sso_test() {
     kukuri_flow.flow_state(pub_flow)
   assert pub_sid == sid("sess-sso")
 
+  // R-03: Public client SSO with uncovered consent (AwaitingExternalConsent) cannot issue code directly.
+  assert kukuri_flow.issue_authorization_code(
+      pub_flow,
+      hash(13),
+      sid("sess-sso"),
+      hash(14),
+      ts(1031),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.ConsentSatisfiedState,
+      actual: kukuri_flow.AwaitingExternalConsentState,
+    ))
+
   // Confidential client rejected on public SSO entry
   assert kukuri_flow.start_public_authorization_with_session(
       id: fid("f-conf-pub-sso"),
       client: conf,
       request: conf_req,
       browser_cookie_hash: hash(13),
+      consent_csrf_hash: hash(16),
       session: active_sess,
       consent_already_covered: False,
       now: ts(1030),
@@ -1609,6 +1773,7 @@ pub fn flow_backward_clock_skew_round_trips_from_stored_test() {
       flow: pending_ret,
       presented_cookie_hash: hash(22),
       presented_verifier_hash: hash(23),
+      consent_csrf_hash: hash(25),
       existing_session: None,
       new_session_id: sid("sess-skew"),
       consent_already_covered: False,
@@ -1623,13 +1788,31 @@ pub fn flow_backward_clock_skew_round_trips_from_stored_test() {
       created_at: kukuri_flow.flow_created_at(decision.flow),
       state: kukuri_flow.flow_state(decision.flow),
     )
+  let assert Ok(consented) =
+    kukuri_flow.record_consent_approval(
+      flow: decision.flow,
+      presented_cookie_hash: hash(22),
+      presented_csrf_hash: hash(25),
+      session_id: sid("sess-skew"),
+      now: skewed_now,
+      hash_equal: eq_hash,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(consented),
+      request: kukuri_flow.flow_request(consented),
+      created_at: kukuri_flow.flow_created_at(consented),
+      state: kukuri_flow.flow_state(consented),
+    )
   let assert Ok(code_issued) =
     kukuri_flow.issue_authorization_code(
-      flow: decision.flow,
+      flow: consented,
+      presented_cookie_hash: hash(22),
       session_id: sid("sess-skew"),
       code_hash: hash(24),
       now: skewed_now,
       code_ttl_seconds: 10,
+      hash_equal: eq_hash,
     )
   let assert Ok(_) =
     kukuri_flow.from_stored(
@@ -1638,4 +1821,279 @@ pub fn flow_backward_clock_skew_round_trips_from_stored_test() {
       created_at: kukuri_flow.flow_created_at(code_issued),
       state: kukuri_flow.flow_state(code_issued),
     )
+}
+
+pub fn consent_approval_and_csrf_guards_r03_r55_test() {
+  let client = conf_client()
+  let req =
+    make_request(
+      cid("conf-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid")],
+      [],
+    )
+  let flow_id = fid("flow-r03-r55")
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-1"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+
+  // R-03: Cannot issue authorization code directly from AwaitingExternalConsent.
+  assert kukuri_flow.issue_authorization_code(
+      decision.flow,
+      hash(2),
+      sid("sess-1"),
+      hash(4),
+      ts(1031),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.ConsentSatisfiedState,
+      actual: kukuri_flow.AwaitingExternalConsentState,
+    ))
+
+  // R-55: record_consent_approval enforces cookie, CSRF token, session ID, and expiry.
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(99),
+      hash(5),
+      sid("sess-1"),
+      ts(1031),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(2),
+      hash(99),
+      sid("sess-1"),
+      ts(1031),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCsrfMismatch)
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(2),
+      hash(5),
+      sid("sess-other"),
+      ts(1031),
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionIdMismatch(
+      expected: sid("sess-1"),
+      actual: sid("sess-other"),
+    ))
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(2),
+      hash(5),
+      sid("sess-1"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.FlowIsExpired)
+  // Hash checks run before expiry (anti-oracle).
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(99),
+      hash(5),
+      sid("sess-other"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(2),
+      hash(99),
+      sid("sess-other"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCsrfMismatch)
+
+  // Valid approval transitions to ConsentSatisfied and is idempotent on repeat.
+  let assert Ok(consented) =
+    kukuri_flow.record_consent_approval(
+      decision.flow,
+      hash(2),
+      hash(5),
+      sid("sess-1"),
+      ts(1031),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(consented))
+    == kukuri_flow.ConsentSatisfiedState
+  let assert Ok(consented_again) =
+    kukuri_flow.record_consent_approval(
+      consented,
+      hash(2),
+      hash(5),
+      sid("sess-1"),
+      ts(1032),
+      eq_hash,
+    )
+  assert consented_again == consented
+
+  // R-55: Idempotent branch on ConsentSatisfied still enforces cookie, CSRF, session ID, and expiry.
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(99),
+      hash(5),
+      sid("sess-1"),
+      ts(1032),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(2),
+      hash(99),
+      sid("sess-1"),
+      ts(1032),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCsrfMismatch)
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(2),
+      hash(5),
+      sid("sess-other"),
+      ts(1032),
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionIdMismatch(
+      expected: sid("sess-1"),
+      actual: sid("sess-other"),
+    ))
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(2),
+      hash(5),
+      sid("sess-1"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.FlowIsExpired)
+  // Hash checks run before expiry (anti-oracle) on idempotent ConsentSatisfied path.
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(99),
+      hash(5),
+      sid("sess-other"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.record_consent_approval(
+      consented,
+      hash(2),
+      hash(99),
+      sid("sess-other"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCsrfMismatch)
+
+  // R-55: issue_authorization_code checks browser cookie hash, session ID, and expiry on ConsentSatisfied.
+  assert kukuri_flow.issue_authorization_code(
+      consented,
+      hash(99),
+      sid("sess-1"),
+      hash(4),
+      ts(1032),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.issue_authorization_code(
+      consented,
+      hash(2),
+      sid("sess-other"),
+      hash(4),
+      ts(1032),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionIdMismatch(
+      expected: sid("sess-1"),
+      actual: sid("sess-other"),
+    ))
+  assert kukuri_flow.issue_authorization_code(
+      consented,
+      hash(2),
+      sid("sess-1"),
+      hash(4),
+      ts(1330),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.FlowIsExpired)
+  // Hash check runs before session ID mismatch and expiry (anti-oracle).
+  assert kukuri_flow.issue_authorization_code(
+      consented,
+      hash(99),
+      sid("sess-other"),
+      hash(4),
+      ts(1330),
+      60,
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  let assert Ok(issued) =
+    kukuri_flow.issue_authorization_code(
+      consented,
+      hash(2),
+      sid("sess-1"),
+      hash(4),
+      ts(1032),
+      60,
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(issued))
+    == kukuri_flow.AuthorizationCodeIssuedState
+
+  // record_consent_approval rejects non-consent states such as AuthorizationCodeIssued.
+  assert kukuri_flow.record_consent_approval(
+      issued,
+      hash(2),
+      hash(5),
+      sid("sess-1"),
+      ts(1033),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
 }

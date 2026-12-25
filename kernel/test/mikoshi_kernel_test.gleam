@@ -1,8 +1,10 @@
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/order
 import gleam/string
 import gleeunit
 import mikoshi_kernel
+import mikoshi_kernel/credential
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -517,4 +519,154 @@ pub fn token_hash_round_trip_and_validation_test() {
     == Error(mikoshi_kernel.InvalidTokenHashHex)
   assert mikoshi_kernel.token_hash_from_hex(string.repeat("z", 64))
     == Error(mikoshi_kernel.InvalidTokenHashHex)
+}
+
+pub fn composite_credentials_round_trip_and_isolation_test() {
+  let assert Ok(fid) = mikoshi_kernel.new_auth_flow_id("flow-abc_123")
+  let assert Ok(sid) = mikoshi_kernel.new_session_id("sess-xyz_456")
+  let assert Ok(gid) = mikoshi_kernel.new_grant_id("grant-g_789")
+  let assert Ok(rtid) = mikoshi_kernel.new_refresh_token_id("rt-r_012")
+  let sec = "AbCdEf0123456789-_XYZ"
+
+  // Cookie names
+  assert credential.session_cookie_name == "__Host-kukuri_session"
+  assert credential.flow_browser_cookie_name(fid)
+    == Ok("__Host-kukuri_flow_flow-abc_123")
+
+  // Round-trip all 7 composite credential types
+  let assert Ok(fc) = credential.new_flow_browser_cookie(fid, sec)
+  let fc_raw = credential.flow_browser_cookie_to_string(fc)
+  assert fc_raw == "kfc1.flow-abc_123." <> sec
+  assert credential.parse_flow_browser_cookie(fc_raw) == Ok(fc)
+  assert credential.flow_browser_cookie_flow_id(fc) == fid
+  assert credential.flow_browser_cookie_secret(fc) == sec
+
+  let assert Ok(sc) = credential.new_session_cookie(sid, sec)
+  let sc_raw = credential.session_cookie_to_string(sc)
+  assert sc_raw == "ksc1.sess-xyz_456." <> sec
+  assert credential.parse_session_cookie(sc_raw) == Ok(sc)
+  assert credential.parse_optional_session_cookie(Some(sc_raw)) == Some(sc)
+  assert credential.parse_optional_session_cookie(None) == None
+  assert credential.parse_optional_session_cookie(Some(fc_raw)) == None
+  assert credential.session_cookie_session_id(sc) == sid
+  assert credential.session_cookie_secret(sc) == sec
+
+  let assert Ok(pu) = credential.new_par_request_uri(fid, sec)
+  let pu_raw = credential.par_request_uri_to_string(pu)
+  assert pu_raw == "urn:ietf:params:oauth:request_uri:kpr1.flow-abc_123." <> sec
+  assert credential.parse_par_request_uri(pu_raw) == Ok(pu)
+  assert credential.par_request_uri_flow_id(pu) == fid
+  assert credential.par_request_uri_secret(pu) == sec
+
+  let assert Ok(lv) = credential.new_login_verifier(fid, sec)
+  let lv_raw = credential.login_verifier_to_string(lv)
+  assert lv_raw == "klv1.flow-abc_123." <> sec
+  assert credential.parse_login_verifier(lv_raw) == Ok(lv)
+  assert credential.login_verifier_flow_id(lv) == fid
+  assert credential.login_verifier_secret(lv) == sec
+
+  let assert Ok(cc) = credential.new_consent_csrf_token(fid, sec)
+  let cc_raw = credential.consent_csrf_token_to_string(cc)
+  assert cc_raw == "kcc1.flow-abc_123." <> sec
+  assert credential.parse_consent_csrf_token(cc_raw) == Ok(cc)
+  assert credential.consent_csrf_token_flow_id(cc) == fid
+  assert credential.consent_csrf_token_secret(cc) == sec
+
+  let assert Ok(ac) = credential.new_authorization_code(fid, sec)
+  let ac_raw = credential.authorization_code_to_string(ac)
+  assert ac_raw == "kac1.flow-abc_123." <> sec
+  assert credential.parse_authorization_code(ac_raw) == Ok(ac)
+  assert credential.authorization_code_flow_id(ac) == fid
+  assert credential.authorization_code_secret(ac) == sec
+
+  let assert Ok(rt) = credential.new_refresh_token(gid, rtid, sec)
+  let rt_raw = credential.refresh_token_to_string(rt)
+  assert rt_raw == "krt1.grant-g_789.rt-r_012." <> sec
+  assert credential.parse_refresh_token(rt_raw) == Ok(rt)
+  assert credential.refresh_token_grant_id(rt) == gid
+  assert credential.refresh_token_id(rt) == rtid
+  assert credential.refresh_token_secret(rt) == sec
+
+  // Cross-prefix confusion is strictly rejected across all parsers
+  assert credential.parse_flow_browser_cookie(sc_raw)
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
+  assert credential.parse_session_cookie(fc_raw)
+    == Error(credential.InvalidCredentialFormat("session_cookie"))
+  assert credential.parse_par_request_uri(ac_raw)
+    == Error(credential.InvalidCredentialFormat("par_request_uri"))
+  assert credential.parse_login_verifier(cc_raw)
+    == Error(credential.InvalidCredentialFormat("login_verifier"))
+  assert credential.parse_consent_csrf_token(lv_raw)
+    == Error(credential.InvalidCredentialFormat("consent_csrf_token"))
+  assert credential.parse_authorization_code(pu_raw)
+    == Error(credential.InvalidCredentialFormat("authorization_code"))
+  assert credential.parse_refresh_token(fc_raw)
+    == Error(credential.InvalidCredentialFormat("refresh_token"))
+
+  // Invalid segments: dot, empty, space, semicolon, quote, non-ASCII, >128 bytes
+  let assert Ok(dot_fid) = mikoshi_kernel.new_auth_flow_id("flow.bad")
+  assert credential.flow_browser_cookie_name(dot_fid)
+    == Error(credential.InvalidCredentialSegment("auth_flow_id"))
+  assert credential.new_flow_browser_cookie(dot_fid, sec)
+    == Error(credential.InvalidCredentialSegment("auth_flow_id"))
+  assert credential.new_flow_browser_cookie(fid, "bad.secret")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, "")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, "bad secret")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, "bad;secret")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, "bad\"secret")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, "日本語")
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_flow_browser_cookie(fid, string.repeat("a", 129))
+    == Error(credential.InvalidCredentialSegment("secret"))
+  let assert Ok(_) =
+    credential.new_flow_browser_cookie(fid, string.repeat("a", 128))
+  assert credential.parse_flow_browser_cookie(fc_raw <> ".extra")
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
+  assert credential.parse_refresh_token("krt1.grant-g_789.rt-r_012")
+    == Error(credential.InvalidCredentialFormat("refresh_token"))
+
+  // Wave 1 review additions: invalid IDs, parse-time segment chars, segment counts, bare prefix, empty optional, oversized raw
+  let assert Ok(bad_gid) = mikoshi_kernel.new_grant_id("grant.bad")
+  let assert Ok(bad_rtid) = mikoshi_kernel.new_refresh_token_id("rt;bad")
+  assert credential.new_refresh_token(bad_gid, rtid, sec)
+    == Error(credential.InvalidCredentialSegment("grant_id"))
+  assert credential.new_refresh_token(gid, bad_rtid, sec)
+    == Error(credential.InvalidCredentialSegment("refresh_token_id"))
+  assert credential.parse_session_cookie("ksc1.bad;id." <> sec)
+    == Error(credential.InvalidCredentialSegment("session_id"))
+  assert credential.parse_refresh_token("krt1.g1.rt;1." <> sec)
+    == Error(credential.InvalidCredentialSegment("refresh_token_id"))
+  assert credential.parse_refresh_token("krt1.g1.rt1." <> sec <> ".extra")
+    == Error(credential.InvalidCredentialFormat("refresh_token"))
+  assert credential.parse_flow_browser_cookie(rt_raw)
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
+  assert credential.parse_par_request_uri("kpr1.flow-1." <> sec)
+    == Error(credential.InvalidCredentialFormat("par_request_uri"))
+  assert credential.parse_optional_session_cookie(Some("")) == None
+  assert credential.parse_flow_browser_cookie(
+      "kfc1.flow-1." <> string.repeat("a", 505),
+    )
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
+  assert credential.parse_session_cookie(
+      "ksc1.sess-1." <> string.repeat("a", 505),
+    )
+    == Error(credential.InvalidCredentialFormat("session_cookie"))
+  assert credential.parse_refresh_token(
+      "krt1.g1.rt1." <> string.repeat("a", 505),
+    )
+    == Error(credential.InvalidCredentialFormat("refresh_token"))
+  // Exact max_raw_bytes boundary: 512 bytes passes length cap (fails segment length), 513 fails format cap.
+  assert credential.parse_flow_browser_cookie(
+      "kfc1.flow-1." <> string.repeat("a", 500),
+    )
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.parse_flow_browser_cookie(
+      "kfc1.flow-1." <> string.repeat("a", 501),
+    )
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
 }

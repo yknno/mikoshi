@@ -9,7 +9,7 @@ import kukuri_keyring.{type Keyring}
 import kukuri_session.{type BackChannelLogoutJob, type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject, type Timestamp, type TokenHash,
+  type SessionId, type Subject, type Timestamp,
 }
 
 pub type StoreError {
@@ -53,6 +53,18 @@ pub type PurgeStats {
 /// Repository operations scoped to a single transaction boundary.
 /// In Phase 1 PostgreSQL, `run_transaction` maps directly to `pog.transaction`
 /// (callback-scoped commit/rollback with no FFI inside the port).
+///
+/// PostgreSQL locking & FK contract:
+/// - Live transactions lock existing rows strictly along the DAG:
+///   `Client -> Flow -> Session -> Grant -> RefreshToken -> Keyring -> PrivateKey`
+///   (inserts of brand-new rows such as `insert_session` / `insert_grant` run
+///   before FK-referencing updates and lock no pre-existing rows).
+/// - `get_flow`, `get_session`, `get_grant`, and `get_refresh_token` acquire
+///   row locks (`SELECT ... FOR UPDATE`) inside write transactions.
+/// - `list_grants_by_session` and `list_refresh_tokens_by_grant` lock rows in
+///   deterministic `ORDER BY id` order.
+/// - `purge_expired` deletes child-to-parent and should use `FOR UPDATE SKIP LOCKED`
+///   (or `40P01` deadlock retry) in PostgreSQL to avoid contending with live traffic.
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
@@ -65,14 +77,9 @@ pub type Repositories {
     insert_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
     delete_private_key: fn(KeyId) -> Result(Nil, StoreError),
     get_flow: fn(AuthFlowId) -> Result(Option(AuthFlow), StoreError),
-    get_flow_by_request_uri_hash: fn(TokenHash) ->
-      Result(Option(AuthFlow), StoreError),
-    get_flow_by_code_hash: fn(TokenHash) -> Result(Option(AuthFlow), StoreError),
     insert_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     update_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     get_session: fn(SessionId) -> Result(Option(Session), StoreError),
-    get_session_by_cookie_hash: fn(TokenHash) ->
-      Result(Option(Session), StoreError),
     insert_session: fn(Session) -> Result(Nil, StoreError),
     update_session: fn(Session) -> Result(Nil, StoreError),
     get_consent: fn(Subject, ClientId) -> Result(Option(Consent), StoreError),
@@ -82,8 +89,6 @@ pub type Repositories {
     insert_grant: fn(Grant) -> Result(Nil, StoreError),
     update_grant: fn(Grant) -> Result(Nil, StoreError),
     get_refresh_token: fn(RefreshTokenId) ->
-      Result(Option(RefreshTokenRecord), StoreError),
-    get_refresh_token_by_hash: fn(TokenHash) ->
       Result(Option(RefreshTokenRecord), StoreError),
     list_refresh_tokens_by_grant: fn(GrantId) ->
       Result(List(RefreshTokenRecord), StoreError),

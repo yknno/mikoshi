@@ -3,7 +3,6 @@ import gleam/erlang/process.{type Pid, type Subject}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
-import gleam/result
 import gleam/set
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Store, type StoreError,
@@ -19,7 +18,7 @@ import kukuri_keyring.{type Keyring}
 import kukuri_session.{type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject as UserSubject, type Timestamp, type TokenHash,
+  type SessionId, type Subject as UserSubject, type Timestamp,
 }
 
 const actor_timeout_ms = 5000
@@ -30,14 +29,10 @@ pub type MemoryDb {
     keyring: Option(Keyring),
     private_keys: Dict(KeyId, BitArray),
     flows: Dict(AuthFlowId, AuthFlow),
-    flow_ids_by_request_uri_hash: Dict(TokenHash, AuthFlowId),
-    flow_ids_by_code_hash: Dict(TokenHash, AuthFlowId),
     sessions: Dict(SessionId, Session),
-    session_ids_by_cookie_hash: Dict(TokenHash, SessionId),
     consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
     refresh_tokens: Dict(RefreshTokenId, RefreshTokenRecord),
-    refresh_token_ids_by_hash: Dict(TokenHash, RefreshTokenId),
     bcl_outbox: Dict(#(SessionId, ClientId), BclOutboxRecord),
     bcl_order: List(#(SessionId, ClientId)),
   )
@@ -73,14 +68,10 @@ fn empty_db() -> MemoryDb {
     keyring: None,
     private_keys: dict.new(),
     flows: dict.new(),
-    flow_ids_by_request_uri_hash: dict.new(),
-    flow_ids_by_code_hash: dict.new(),
     sessions: dict.new(),
-    session_ids_by_cookie_hash: dict.new(),
     consents: dict.new(),
     grants: dict.new(),
     refresh_tokens: dict.new(),
-    refresh_token_ids_by_hash: dict.new(),
     bcl_outbox: dict.new(),
     bcl_order: [],
   )
@@ -162,70 +153,6 @@ fn handle_working_message(
 
 fn lookup(dict_val: Dict(k, v), key: k) -> Result(Option(v), StoreError) {
   Ok(option.from_result(dict.get(dict_val, key)))
-}
-
-fn flow_request_uri_hash(flow: AuthFlow) -> Option(TokenHash) {
-  case kukuri_flow.flow_state(flow) {
-    kukuri_flow.ParStaged(request_uri_hash:, ..) -> Some(request_uri_hash)
-    _ -> None
-  }
-}
-
-fn flow_code_hash(flow: AuthFlow) -> Option(TokenHash) {
-  case kukuri_flow.flow_state(flow) {
-    kukuri_flow.AuthorizationCodeIssued(code_hash:, ..) -> Some(code_hash)
-    kukuri_flow.FlowTerminated(
-      reason: kukuri_flow.CodeConsumed(code_hash:, ..),
-      ..,
-    ) -> Some(code_hash)
-    _ -> None
-  }
-}
-
-fn put_flow_indexes(
-  db: MemoryDb,
-  id: AuthFlowId,
-  prev: Option(AuthFlow),
-  next: AuthFlow,
-) -> Result(
-  #(Dict(TokenHash, AuthFlowId), Dict(TokenHash, AuthFlowId)),
-  StoreError,
-) {
-  let uri_idx = case prev {
-    Some(p) ->
-      case flow_request_uri_hash(p) {
-        Some(h) -> dict.delete(db.flow_ids_by_request_uri_hash, h)
-        None -> db.flow_ids_by_request_uri_hash
-      }
-    None -> db.flow_ids_by_request_uri_hash
-  }
-  let code_idx = case prev {
-    Some(p) ->
-      case flow_code_hash(p) {
-        Some(h) -> dict.delete(db.flow_ids_by_code_hash, h)
-        None -> db.flow_ids_by_code_hash
-      }
-    None -> db.flow_ids_by_code_hash
-  }
-  use next_uri_idx <- result.try(case flow_request_uri_hash(next) {
-    None -> Ok(uri_idx)
-    Some(h) ->
-      case dict.get(uri_idx, h) {
-        Ok(existing_id) if existing_id != id ->
-          Error(Conflict("duplicate_flow_request_uri_hash"))
-        _ -> Ok(dict.insert(uri_idx, h, id))
-      }
-  })
-  use next_code_idx <- result.try(case flow_code_hash(next) {
-    None -> Ok(code_idx)
-    Some(h) ->
-      case dict.get(code_idx, h) {
-        Ok(existing_id) if existing_id != id ->
-          Error(Conflict("duplicate_flow_code_hash"))
-        _ -> Ok(dict.insert(code_idx, h, id))
-      }
-  })
-  Ok(#(next_uri_idx, next_code_idx))
 }
 
 fn ordered_bcl_records(db: MemoryDb) -> List(BclOutboxRecord) {
@@ -324,28 +251,27 @@ fn do_purge_expired(
       base_kept_ids,
       set.to_list(base_kept_ids),
     )
-  let #(kept_rts, purged_rt_hashes, purged_rt_count) =
-    list.fold(rt_entries, #([], [], 0), fn(acc, entry) {
-      let #(kept, hashes, count) = acc
-      let #(rt_id, rt) = entry
+  let #(kept_rts, purged_rt_count) =
+    list.fold(rt_entries, #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
+      let #(rt_id, _rt) = entry
       case set.contains(kept_rt_ids, rt_id) {
-        False -> #(kept, [refresh.refresh_token_hash(rt), ..hashes], count + 1)
-        True -> #([entry, ..kept], hashes, count)
+        False -> #(kept, count + 1)
+        True -> #([entry, ..kept], count)
       }
     })
   let next_refresh_tokens = dict.from_list(kept_rts)
-  let next_rt_hash_idx =
-    list.fold(purged_rt_hashes, db.refresh_token_ids_by_hash, dict.delete)
 
   // 3. Purge expired/terminated flows while keeping CodeConsumed tombstones for active grants (R-29).
-  let #(kept_flows, purged_uri_hashes, purged_code_hashes, purged_flow_count) =
-    list.fold(dict.to_list(db.flows), #([], [], [], 0), fn(acc, entry) {
-      let #(kept, uri_hashes, code_hashes, count) = acc
+  let #(kept_flows, purged_flow_count) =
+    list.fold(dict.to_list(db.flows), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
       let #(_fid, flow) = entry
       let eligible = case kukuri_flow.flow_state(flow) {
         kukuri_flow.ParStaged(expires_at:, ..)
         | kukuri_flow.AwaitingExternalLogin(expires_at:, ..)
-        | kukuri_flow.AwaitingExternalConsent(expires_at:, ..) ->
+        | kukuri_flow.AwaitingExternalConsent(expires_at:, ..)
+        | kukuri_flow.ConsentSatisfied(expires_at:, ..) ->
           mikoshi_kernel.timestamp_is_at_or_before(expires_at, cutoff)
         kukuri_flow.LoginCompletedPendingReturn(verifier_expires_at:, ..) ->
           mikoshi_kernel.timestamp_is_at_or_before(verifier_expires_at, cutoff)
@@ -366,25 +292,11 @@ fn do_purge_expired(
           mikoshi_kernel.timestamp_is_at_or_before(terminated_at, cutoff)
       }
       case eligible {
-        False -> #([entry, ..kept], uri_hashes, code_hashes, count)
-        True -> {
-          let next_uris = case flow_request_uri_hash(flow) {
-            Some(h) -> [h, ..uri_hashes]
-            None -> uri_hashes
-          }
-          let next_codes = case flow_code_hash(flow) {
-            Some(h) -> [h, ..code_hashes]
-            None -> code_hashes
-          }
-          #(kept, next_uris, next_codes, count + 1)
-        }
+        False -> #([entry, ..kept], count)
+        True -> #(kept, count + 1)
       }
     })
   let next_flows = dict.from_list(kept_flows)
-  let next_flow_uri_idx =
-    list.fold(purged_uri_hashes, db.flow_ids_by_request_uri_hash, dict.delete)
-  let next_flow_code_idx =
-    list.fold(purged_code_hashes, db.flow_ids_by_code_hash, dict.delete)
 
   // 4. Purge revoked grants at or before cutoff that have zero surviving refresh tokens or flows.
   let surviving_rt_grant_ids =
@@ -435,14 +347,15 @@ fn do_purge_expired(
     |> list.fold(set.new(), fn(acc, flow) {
       case kukuri_flow.flow_state(flow) {
         kukuri_flow.AwaitingExternalConsent(session_id:, ..)
+        | kukuri_flow.ConsentSatisfied(session_id:, ..)
         | kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
           set.insert(acc, session_id)
         _ -> acc
       }
     })
-  let #(kept_sessions, purged_cookie_hashes, purged_session_count) =
-    list.fold(dict.to_list(db.sessions), #([], [], 0), fn(acc, entry) {
-      let #(kept, hashes, count) = acc
+  let #(kept_sessions, purged_session_count) =
+    list.fold(dict.to_list(db.sessions), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
       let #(sid, sess) = entry
       let status_eligible = case kukuri_session.session_status(sess) {
         kukuri_session.Terminated(terminated_at:, ..) ->
@@ -460,29 +373,19 @@ fn do_purge_expired(
         && !set.contains(surviving_grant_session_ids, sid)
         && !set.contains(surviving_flow_session_ids, sid)
       case eligible {
-        True -> #(
-          kept,
-          [kukuri_session.session_cookie_hash(sess), ..hashes],
-          count + 1,
-        )
-        False -> #([entry, ..kept], hashes, count)
+        True -> #(kept, count + 1)
+        False -> #([entry, ..kept], count)
       }
     })
   let next_sessions = dict.from_list(kept_sessions)
-  let next_session_cookie_idx =
-    list.fold(purged_cookie_hashes, db.session_ids_by_cookie_hash, dict.delete)
 
   #(
     MemoryDb(
       ..db,
       flows: next_flows,
-      flow_ids_by_request_uri_hash: next_flow_uri_idx,
-      flow_ids_by_code_hash: next_flow_code_idx,
       sessions: next_sessions,
-      session_ids_by_cookie_hash: next_session_cookie_idx,
       grants: next_grants,
       refresh_tokens: next_refresh_tokens,
-      refresh_token_ids_by_hash: next_rt_hash_idx,
       bcl_outbox: next_bcl_outbox,
       bcl_order: next_bcl_order,
     ),
@@ -613,96 +516,37 @@ pub fn new_store() -> Store {
               })
             },
             get_flow: fn(id) { lookup(read().flows, id) },
-            get_flow_by_request_uri_hash: fn(request_uri_hash) {
-              let db = read()
-              case dict.get(db.flow_ids_by_request_uri_hash, request_uri_hash) {
-                Ok(id) -> lookup(db.flows, id)
-                Error(_) -> Ok(None)
-              }
-            },
-            get_flow_by_code_hash: fn(code_hash) {
-              let db = read()
-              case dict.get(db.flow_ids_by_code_hash, code_hash) {
-                Ok(id) -> lookup(db.flows, id)
-                Error(_) -> Ok(None)
-              }
-            },
             insert_flow: fn(flow) {
               try_write(fn(db) {
                 let id = kukuri_flow.flow_id(flow)
                 case dict.has_key(db.flows, id) {
                   True -> Error(Conflict("duplicate_flow_id"))
-                  False -> {
-                    use #(uri_idx, code_idx) <- result.try(put_flow_indexes(
-                      db,
-                      id,
-                      None,
-                      flow,
-                    ))
-                    Ok(
-                      MemoryDb(
-                        ..db,
-                        flows: dict.insert(db.flows, id, flow),
-                        flow_ids_by_request_uri_hash: uri_idx,
-                        flow_ids_by_code_hash: code_idx,
-                      ),
-                    )
-                  }
+                  False ->
+                    Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
                 }
               })
             },
             update_flow: fn(flow) {
               try_write(fn(db) {
                 let id = kukuri_flow.flow_id(flow)
-                case dict.get(db.flows, id) {
-                  Error(_) -> Error(StorageFailure("flow_not_found"))
-                  Ok(prev) -> {
-                    use #(uri_idx, code_idx) <- result.try(put_flow_indexes(
-                      db,
-                      id,
-                      Some(prev),
-                      flow,
-                    ))
-                    Ok(
-                      MemoryDb(
-                        ..db,
-                        flows: dict.insert(db.flows, id, flow),
-                        flow_ids_by_request_uri_hash: uri_idx,
-                        flow_ids_by_code_hash: code_idx,
-                      ),
-                    )
-                  }
+                case dict.has_key(db.flows, id) {
+                  False -> Error(StorageFailure("flow_not_found"))
+                  True ->
+                    Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
                 }
               })
             },
             get_session: fn(id) { lookup(read().sessions, id) },
-            get_session_by_cookie_hash: fn(cookie_hash) {
-              let db = read()
-              case dict.get(db.session_ids_by_cookie_hash, cookie_hash) {
-                Ok(id) -> lookup(db.sessions, id)
-                Error(_) -> Ok(None)
-              }
-            },
             insert_session: fn(session) {
               try_write(fn(db) {
                 let id = kukuri_session.session_id(session)
-                let cookie_hash = kukuri_session.session_cookie_hash(session)
-                case
-                  dict.has_key(db.sessions, id),
-                  dict.has_key(db.session_ids_by_cookie_hash, cookie_hash)
-                {
-                  True, _ -> Error(Conflict("duplicate_session_id"))
-                  _, True -> Error(Conflict("duplicate_session_cookie_hash"))
-                  False, False ->
+                case dict.has_key(db.sessions, id) {
+                  True -> Error(Conflict("duplicate_session_id"))
+                  False ->
                     Ok(
                       MemoryDb(
                         ..db,
                         sessions: dict.insert(db.sessions, id, session),
-                        session_ids_by_cookie_hash: dict.insert(
-                          db.session_ids_by_cookie_hash,
-                          cookie_hash,
-                          id,
-                        ),
                       ),
                     )
                 }
@@ -711,36 +555,15 @@ pub fn new_store() -> Store {
             update_session: fn(session) {
               try_write(fn(db) {
                 let id = kukuri_session.session_id(session)
-                let cookie_hash = kukuri_session.session_cookie_hash(session)
-                case dict.get(db.sessions, id) {
-                  Error(_) -> Error(StorageFailure("session_not_found"))
-                  Ok(prev) ->
-                    case dict.get(db.session_ids_by_cookie_hash, cookie_hash) {
-                      Ok(existing_id) if existing_id != id ->
-                        Error(Conflict("duplicate_session_cookie_hash"))
-                      _ -> {
-                        let prev_hash = kukuri_session.session_cookie_hash(prev)
-                        let idx_without_old = case prev_hash == cookie_hash {
-                          True -> db.session_ids_by_cookie_hash
-                          False ->
-                            dict.delete(
-                              db.session_ids_by_cookie_hash,
-                              prev_hash,
-                            )
-                        }
-                        Ok(
-                          MemoryDb(
-                            ..db,
-                            sessions: dict.insert(db.sessions, id, session),
-                            session_ids_by_cookie_hash: dict.insert(
-                              idx_without_old,
-                              cookie_hash,
-                              id,
-                            ),
-                          ),
-                        )
-                      }
-                    }
+                case dict.has_key(db.sessions, id) {
+                  False -> Error(StorageFailure("session_not_found"))
+                  True ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        sessions: dict.insert(db.sessions, id, session),
+                      ),
+                    )
                 }
               })
             },
@@ -784,13 +607,6 @@ pub fn new_store() -> Store {
               })
             },
             get_refresh_token: fn(id) { lookup(read().refresh_tokens, id) },
-            get_refresh_token_by_hash: fn(token_hash) {
-              let db = read()
-              case dict.get(db.refresh_token_ids_by_hash, token_hash) {
-                Ok(id) -> lookup(db.refresh_tokens, id)
-                Error(_) -> Ok(None)
-              }
-            },
             list_refresh_tokens_by_grant: fn(grant_id) {
               Ok(
                 dict.values(read().refresh_tokens)
@@ -802,23 +618,13 @@ pub fn new_store() -> Store {
             insert_refresh_token: fn(rt) {
               try_write(fn(db) {
                 let id = refresh.refresh_token_id(rt)
-                let token_hash = refresh.refresh_token_hash(rt)
-                case
-                  dict.has_key(db.refresh_tokens, id),
-                  dict.has_key(db.refresh_token_ids_by_hash, token_hash)
-                {
-                  True, _ -> Error(Conflict("duplicate_refresh_token_id"))
-                  _, True -> Error(Conflict("duplicate_refresh_token_hash"))
-                  False, False ->
+                case dict.has_key(db.refresh_tokens, id) {
+                  True -> Error(Conflict("duplicate_refresh_token_id"))
+                  False ->
                     Ok(
                       MemoryDb(
                         ..db,
                         refresh_tokens: dict.insert(db.refresh_tokens, id, rt),
-                        refresh_token_ids_by_hash: dict.insert(
-                          db.refresh_token_ids_by_hash,
-                          token_hash,
-                          id,
-                        ),
                       ),
                     )
                 }
@@ -827,37 +633,15 @@ pub fn new_store() -> Store {
             update_refresh_token: fn(rt) {
               try_write(fn(db) {
                 let id = refresh.refresh_token_id(rt)
-                let token_hash = refresh.refresh_token_hash(rt)
-                case dict.get(db.refresh_tokens, id) {
-                  Error(_) -> Error(StorageFailure("refresh_token_not_found"))
-                  Ok(prev) ->
-                    case dict.get(db.refresh_token_ids_by_hash, token_hash) {
-                      Ok(existing_id) if existing_id != id ->
-                        Error(Conflict("duplicate_refresh_token_hash"))
-                      _ -> {
-                        let prev_hash = refresh.refresh_token_hash(prev)
-                        let index_without_old = case prev_hash == token_hash {
-                          True -> db.refresh_token_ids_by_hash
-                          False ->
-                            dict.delete(db.refresh_token_ids_by_hash, prev_hash)
-                        }
-                        Ok(
-                          MemoryDb(
-                            ..db,
-                            refresh_tokens: dict.insert(
-                              db.refresh_tokens,
-                              id,
-                              rt,
-                            ),
-                            refresh_token_ids_by_hash: dict.insert(
-                              index_without_old,
-                              token_hash,
-                              id,
-                            ),
-                          ),
-                        )
-                      }
-                    }
+                case dict.has_key(db.refresh_tokens, id) {
+                  False -> Error(StorageFailure("refresh_token_not_found"))
+                  True ->
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        refresh_tokens: dict.insert(db.refresh_tokens, id, rt),
+                      ),
+                    )
                 }
               })
             },
