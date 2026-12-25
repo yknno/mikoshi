@@ -1494,10 +1494,11 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     )
   let assert Some(rt1) = tokens1.refresh_token
 
+  // Presenting a different code against a consumed flow fails without revoking the grant.
   assert token_service.exchange_authorization_code(
       deps: deps,
       auth_flow_id: fid("f-guard-code"),
-      raw_code: code1,
+      raw_code: "wrong-after-consume",
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -1555,7 +1556,41 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       requested_resources: Some([api]),
       requested_aud: None,
     )
-  let assert Some(_) = rot_ok.refresh_token
+  let assert Some(rt2) = rot_ok.refresh_token
+
+  // R-29: Reusing the real consumed code revokes the issued grant permanently and is idempotent.
+  let assert Error(types.AuthorizationCodeReused(grant_id: revoked_gid)) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(["openid", "items:read"]),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid))
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(types.AuthorizationCodeReused(grant_id: revoked_gid))
 
   // 5) Skipping consent without prior coverage is rejected; approving still succeeds afterward.
   let assert Ok(par_nc) =
