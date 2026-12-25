@@ -162,6 +162,28 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.resolve_audience(self_only, Some(api_a))
     == Error(grant.ResourceNotGranted(api_a))
 
+  // R-11: External resources require at least one API scope; self-resource is allowed.
+  assert grant.new(
+      id: gid("g-no-api"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("profile"), scope("offline_access")],
+      resources: [api_a],
+      created_at: ts(1000),
+    )
+    == Error(grant.ResourceRequiresApiScope)
+  let assert Ok(_) =
+    grant.new(
+      id: gid("g-self-explicit"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [issuer],
+      created_at: ts(1000),
+    )
+
   // 1 external API -> auto-selected when omitted.
   let assert Ok(single_api) =
     grant.new(
@@ -179,6 +201,15 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.allows_scope_resource(single_api, [scope("items:read")], [api_a])
     == Ok(True)
   assert grant.allows_scope_resource(single_api, [scope("items:write")], [api_a])
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("openid")], [api_b])
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("items:read")], [
+      api_a,
+      api_b,
+    ])
+    == Ok(False)
+  assert grant.allows_scope_resource(self_only, [scope("openid")], [api_a])
     == Ok(False)
   assert grant.allows_scope_resource(single_api, [], [])
     == Error(grant.EmptyScope)

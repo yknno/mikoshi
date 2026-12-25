@@ -1,3 +1,4 @@
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -136,6 +137,7 @@ pub type FlowError {
   InvalidRequestUri
   ScopePolicyRejected(kukuri_client.ClientError)
   ResourcePolicyRejected(kukuri_client.ClientError)
+  ResourceRequiresApiScope
   AuthFlowIdMismatch(expected: AuthFlowId, actual: AuthFlowId)
   SessionIdMismatch(expected: SessionId, actual: SessionId)
   SubjectMismatch(expected: Subject, actual: Subject)
@@ -582,6 +584,10 @@ pub fn from_stored(
   state state: FlowState,
 ) -> Result(AuthFlow, FlowError) {
   use _ <- result.try(validate_scopes(request.scopes))
+  use _ <- result.try(validate_resource_scope_binding(
+    request.scopes,
+    request.resources,
+  ))
   use _ <- result.try(case state {
     ParStaged(expires_at:, ..) | AwaitingExternalLogin(expires_at:, ..) ->
       ensure_not_before(expires_at, created_at)
@@ -683,14 +689,44 @@ fn validate_request(
     kukuri_client.validate_requested_scopes(client, request.scopes)
     |> result.map_error(ScopePolicyRejected),
   )
-  kukuri_client.validate_requested_resources(client, request.resources)
-  |> result.map_error(ResourcePolicyRejected)
+  use _ <- result.try(
+    kukuri_client.validate_requested_resources(client, request.resources)
+    |> result.map_error(ResourcePolicyRejected),
+  )
+  validate_resource_scope_binding(request.scopes, request.resources)
 }
 
 fn validate_scopes(scopes: List(Scope)) -> Result(Nil, FlowError) {
   case scopes {
     [] -> Error(EmptyScope)
     _ -> Ok(Nil)
+  }
+}
+
+fn validate_resource_scope_binding(
+  scopes: List(Scope),
+  resources: List(ResourceUri),
+) -> Result(Nil, FlowError) {
+  case resources {
+    [] -> Ok(Nil)
+    _ -> {
+      let has_api_scope =
+        list.any(scopes, fn(scope) {
+          case mikoshi_kernel.scope_to_string(scope) {
+            "openid"
+            | "profile"
+            | "email"
+            | "address"
+            | "phone"
+            | "offline_access" -> False
+            _ -> True
+          }
+        })
+      case has_api_scope {
+        True -> Ok(Nil)
+        False -> Error(ResourceRequiresApiScope)
+      }
+    }
   }
 }
 

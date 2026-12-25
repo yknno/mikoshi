@@ -1134,13 +1134,12 @@ pub fn scenario_zero_downtime_key_rotation_test() {
 pub fn scenario_client_secret_two_generation_rotation_test() {
   let #(deps, _clock, _client, secret_v1) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
-  let api = uri("https://api.example.com")
   let req =
     make_auth_request(
       cid("conf-app"),
       cb,
       [scope("openid")],
-      [api],
+      [],
       "pkce-secret-rot-0123456789abcdef012345678",
     )
 
@@ -1178,7 +1177,6 @@ pub fn scenario_client_secret_two_generation_rotation_test() {
 pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
   let #(deps, _clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
-  let api = uri("https://api.example.com")
   let pkce = "pkce-bcl-verifier-0123456789abcdef0123456"
 
   // Establish session for user-a and register BCL target via code exchange.
@@ -1191,13 +1189,13 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
       raw_secret,
       sub("user-a"),
       [scope("openid")],
-      [api],
+      [],
       pkce,
     )
 
   // Switch account to user-b using existing sess_a -> terminates sess_a + enqueues BCL job.
   let req_b =
-    make_auth_request(cid("conf-app"), cb, [scope("openid")], [api], pkce)
+    make_auth_request(cid("conf-app"), cb, [scope("openid")], [], pkce)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(par_b) =
     authorize_service.submit_par(deps, fid("flow-b"), req_b, Some(raw_secret))
@@ -1568,6 +1566,15 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       ),
     )
 
+  // 1c) R-11: External resource without an API scope is rejected at PAR before login/consent.
+  assert authorize_service.submit_par(
+      deps,
+      fid("f-par-no-api"),
+      make_auth_request(cid("conf-app"), cb, [scope("openid")], [api], pkce),
+      Some(raw_secret),
+    )
+    == Error(types.Flow(kukuri_flow.ResourceRequiresApiScope))
+
   // 2) Missing client_secret rejected for confidential client on PAR, code exchange, and refresh.
   let valid_req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
   assert authorize_service.submit_par(deps, fid("f-no-secret"), valid_req, None)
@@ -1673,6 +1680,29 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       requested_scopes: Some([scope("items:read")]),
       requested_resources: Some([api]),
       requested_aud: Some(issuer),
+    )
+    == Error(types.ConsentNotCovered)
+
+  // R-11: Ungranted resource on refresh is rejected even with identity-only scopes.
+  let ungranted_api = uri("https://api-b.example.com")
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: Some([ungranted_api]),
+      requested_aud: None,
+    )
+    == Error(types.ConsentNotCovered)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid"), scope("items:read")]),
+      requested_resources: Some([api, ungranted_api]),
+      requested_aud: Some(api),
     )
     == Error(types.ConsentNotCovered)
 

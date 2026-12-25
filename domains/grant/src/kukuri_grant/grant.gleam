@@ -23,6 +23,7 @@ pub type GrantStatus {
 
 pub type GrantError {
   EmptyScope
+  ResourceRequiresApiScope
   GrantAlreadyRevoked(GrantId)
   GrantIsRevoked(GrantId)
   ResourceNotGranted(ResourceUri)
@@ -52,6 +53,14 @@ pub fn new(
   created_at created_at: Timestamp,
 ) -> Result(Grant, GrantError) {
   use clean_scopes <- result.try(normalize_scopes(scopes))
+  let has_external_resource =
+    list.any(resources, fn(r) { r != issuer_resource })
+  use _ <- result.try(
+    case has_external_resource && !scope_math.has_api_scope(clean_scopes) {
+      True -> Error(ResourceRequiresApiScope)
+      False -> Ok(Nil)
+    },
+  )
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
   Ok(Grant(
@@ -166,13 +175,23 @@ pub fn allows_scope_resource(
     GrantRevoked(..) -> Error(GrantIsRevoked(grant.id))
   })
   use clean_scopes <- result.try(normalize_scopes(requested_scopes))
-  let required =
-    scope_math.expand_permissions(
-      grant.issuer_resource,
-      clean_scopes,
-      requested_resources,
-    )
-  Ok(scope_math.is_subset(required, grant.permissions))
+  let clean_resources = scope_math.normalize_resources(requested_resources)
+  let all_resources_granted =
+    list.all(clean_resources, fn(r) {
+      list.any(grant.permissions, fn(p) { p.resource == r })
+    })
+  case all_resources_granted {
+    False -> Ok(False)
+    True -> {
+      let required =
+        scope_math.expand_permissions(
+          grant.issuer_resource,
+          clean_scopes,
+          clean_resources,
+        )
+      Ok(scope_math.is_subset(required, grant.permissions))
+    }
+  }
 }
 
 /// Checks whether non-identity API scopes requested with `requested_scopes` are

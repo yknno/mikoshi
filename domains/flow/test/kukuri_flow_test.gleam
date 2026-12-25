@@ -564,6 +564,46 @@ pub fn public_and_confidential_entry_rules_test() {
         disallowed_resource,
       )),
     )
+
+  // R-11: Resources require at least one API scope (identity/offline-only rejected).
+  let api = uri("https://api.example.com")
+  let no_api_conf_req =
+    make_request(
+      cid("conf-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid"), scope("offline_access")],
+      [api],
+    )
+  assert kukuri_flow.stage_par(
+      id: fid("f-conf-no-api"),
+      client: conf,
+      request: no_api_conf_req,
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-no-api"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid")],
+        [api],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+  assert kukuri_flow.from_stored(
+      fid("f-stored-no-api"),
+      no_api_conf_req,
+      ts(1000),
+      kukuri_flow.ParStaged(hash(1), ts(1060)),
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
 }
 
 pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
