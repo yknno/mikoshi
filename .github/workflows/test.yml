@@ -1,5 +1,8 @@
 name: test
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -35,3 +38,13 @@ jobs:
       - run: gleam build --warnings-as-errors
       - run: gleam test
       - run: gleam format --check src test
+
+  check:
+    name: check
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all package checks succeeded
+        if: needs.test.result != 'success'
+        run: exit 1
