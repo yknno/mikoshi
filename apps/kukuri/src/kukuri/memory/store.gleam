@@ -904,19 +904,23 @@ pub fn new_store() -> Store {
                 let key = #(session_id, client_id)
                 case dict.get(db.bcl_outbox, key) {
                   Error(_) -> Error(StorageFailure("bcl_job_not_found"))
-                  Ok(rec) -> {
-                    let updated =
-                      BclOutboxRecord(
-                        ..rec,
-                        state: BclDelivered(delivered_at: delivered_at),
-                      )
-                    Ok(
-                      MemoryDb(
-                        ..db,
-                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                      ),
-                    )
-                  }
+                  Ok(rec) ->
+                    case rec.state {
+                      BclDelivered(..) -> Ok(db)
+                      BclPending(..) -> {
+                        let updated =
+                          BclOutboxRecord(
+                            ..rec,
+                            state: BclDelivered(delivered_at: delivered_at),
+                          )
+                        Ok(
+                          MemoryDb(
+                            ..db,
+                            bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                          ),
+                        )
+                      }
+                    }
                 }
               })
             },

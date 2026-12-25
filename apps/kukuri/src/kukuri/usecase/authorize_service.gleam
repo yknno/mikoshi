@@ -588,6 +588,10 @@ fn apply_session_action(
 ) -> Result(#(SessionId, String), UsecaseError) {
   case action {
     kukuri_flow.ReuseExistingSession(session_id:) -> {
+      use reused_cookie <- result.try(case existing_session_cookie {
+        Some(raw) -> Ok(raw)
+        None -> Error(types.NotFound("session_cookie"))
+      })
       use sess <- result.try(types.require_present(
         repos.get_session(session_id),
         "session",
@@ -598,10 +602,6 @@ fn apply_session_action(
       use _ <- result.try(
         repos.update_session(touched) |> result.map_error(types.Storage),
       )
-      let reused_cookie = case existing_session_cookie {
-        Some(raw) -> raw
-        None -> new_session_cookie
-      }
       Ok(#(session_id, reused_cookie))
     }
     kukuri_flow.CreateNewSession(subject:) -> {

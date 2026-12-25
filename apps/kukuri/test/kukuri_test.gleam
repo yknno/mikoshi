@@ -5085,8 +5085,19 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     })
   assert retried_rec.attempts == 1
   assert retried_rec.last_error == Some("http_503")
+  let first_delivered_at = deps.clock.now()
   let assert Ok(Nil) =
     admin_service.complete_bcl_job(deps, ret1.session_id, cid("conf-app"))
+  let _ = fake_clock.advance_seconds(clock, 15)
+  let assert Ok(Nil) =
+    admin_service.complete_bcl_job(deps, ret1.session_id, cid("conf-app"))
+  let assert Ok(outbox_after_dup_complete) = admin_service.list_bcl_outbox(deps)
+  let assert Ok(delivered_rec) =
+    list.find(outbox_after_dup_complete, fn(r) {
+      r.job.session_id == ret1.session_id
+    })
+  assert delivered_rec.state
+    == store.BclDelivered(delivered_at: first_delivered_at)
   assert admin_service.retry_bcl_job(
       deps,
       ret1.session_id,
