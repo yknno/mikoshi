@@ -1670,6 +1670,23 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       requested_resources: Some([api]),
       requested_aud: None,
     )
+    == Error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:write"))),
+    )
+
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([
+        scope("openid"),
+        scope("items:read"),
+        scope("profile"),
+      ]),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
     == Error(types.ConsentNotCovered)
 
   assert token_service.exchange_refresh_token(
@@ -1694,7 +1711,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       requested_resources: Some([ungranted_api]),
       requested_aud: None,
     )
-    == Error(types.ConsentNotCovered)
+    == Error(types.Grant(grant.ResourceNotGranted(ungranted_api)))
   assert token_service.exchange_refresh_token(
       deps: deps,
       raw_refresh_token: rt1,
@@ -2239,4 +2256,299 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       requested_aud: None,
     )
     == Error(types.NotFound("refresh_token_successor"))
+}
+
+/// Scenario 12 (Stage 3 review fixes):
+/// - client policy tightening blocks PAR resume, code exchange, and refresh (while preserving replay revocation)
+/// - R-11 identity-only refresh against external resource/aud is rejected
+/// - requested_resources constrains resolve_audience and rejects contradictions
+/// - self-only grant grace retry treats Some([issuer]) symmetrically with None
+/// - code exchange without openid omits id_token; issuer aud narrows access token scope
+pub fn scenario_stage3_review_fixes_test() {
+  let #(deps, clock, client, raw_secret) = setup_env()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let issuer = uri("https://id.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let pkce = "pkce-stage3-fix-verifier-0123456789abcde"
+
+  // 1) Code exchange without openid returns id_token == None.
+  let #(_sid_no_oidc, no_oidc_tokens) =
+    complete_par_to_tokens(
+      deps,
+      "f-s3-no-oidc",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-1"),
+      [scope("items:read")],
+      [api],
+      pkce,
+    )
+  assert no_oidc_tokens.id_token == None
+
+  // 2) Code exchange with requested_resource: Some(issuer) narrows access token scope to issuer-bound scopes.
+  let #(_sid_iss, code_iss) =
+    complete_par_to_code(
+      deps,
+      "f-s3-iss-aud",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-2"),
+      [scope("openid"), scope("items:read")],
+      [api],
+      pkce,
+    )
+  let assert Ok(iss_tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-s3-iss-aud"),
+      raw_code: code_iss,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(issuer),
+    )
+  assert iss_tokens.aud == issuer
+  assert decode_jws_string_claim(iss_tokens.access_token, "scope")
+    == Ok(Some("openid"))
+
+  // 3) R-11 on refresh: identity-only scope against external resource/aud is rejected.
+  let #(_sid_r11, r11_init) =
+    complete_par_to_tokens(
+      deps,
+      "f-s3-r11",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-3"),
+      scopes,
+      [api],
+      pkce,
+    )
+  let assert Some(rt_r11) = r11_init.refresh_token
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_r11,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.ConsentNotCovered)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_r11,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.ConsentNotCovered)
+
+  // 4) requested_resources constrains resolve_audience and rejects contradictions.
+  let #(_sid_multi, code_multi) =
+    complete_par_to_code(
+      deps,
+      "f-s3-multi",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-4"),
+      scopes,
+      [api, api_b],
+      pkce,
+    )
+  let assert Ok(multi_init) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-s3-multi"),
+      raw_code: code_multi,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt_multi) = multi_init.refresh_token
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_multi,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([api]),
+      requested_aud: Some(api_b),
+    )
+    == Error(types.ConsentNotCovered)
+  let assert Ok(multi_rot) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_multi,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+  assert multi_rot.aud == api
+
+  // 5) Self-only grant grace retry treats Some([issuer]) symmetrically with None.
+  let #(_sid_self, self_init) =
+    complete_par_to_tokens(
+      deps,
+      "f-s3-self",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-5"),
+      [scope("openid"), scope("offline_access")],
+      [],
+      pkce,
+    )
+  let assert Some(rt_self) = self_init.refresh_token
+  let assert Ok(self_rot) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_self,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: Some([issuer]),
+      requested_aud: None,
+    )
+  let assert Ok(self_grace) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_self,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: None,
+      requested_aud: Some(issuer),
+    )
+  assert self_grace.refresh_token == self_rot.refresh_token
+
+  // 6) Client policy tightening after PAR / code / refresh blocks stale grants
+  //    while still detecting compromised replay outside 10s grace.
+  let #(_sid_tight, tight_init) =
+    complete_par_to_tokens(
+      deps,
+      "f-s3-tight-rt",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-6"),
+      scopes,
+      [api],
+      pkce,
+    )
+  let assert Some(rt_tight) = tight_init.refresh_token
+  let assert Ok(rt_tight_rot) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_tight,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+  let assert Some(rt_tight_2) = rt_tight_rot.refresh_token
+  let #(_sid_tight_code, code_tight) =
+    complete_par_to_code(
+      deps,
+      "f-s3-tight-code",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-s3-7"),
+      scopes,
+      [api],
+      pkce,
+    )
+
+  // Tighten client: drop items:read from allowed_scopes (keeping openid & offline_access).
+  let assert Ok(tight_client) =
+    kukuri_client.new_client(
+      id: cid("conf-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("offline_access")],
+      allowed_resources: [api],
+      profile: kukuri_client.client_profile(client),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        client,
+      ),
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, tight_client)
+
+  // Code exchange rejected by narrowed client allowlist.
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-s3-tight-code"),
+      raw_code: code_tight,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:read"))),
+    )
+
+  // Refresh within grace AND RotateNew are both rejected by narrowed client allowlist.
+  let _ = fake_clock.advance_seconds(clock, 3)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_tight,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:read"))),
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_tight_2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:read"))),
+    )
+
+  // Compromised replay outside 10s grace STILL revokes the grant even with narrowed client policy.
+  let _ = fake_clock.advance_seconds(clock, 8)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_tight,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_tight_2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid))
 }

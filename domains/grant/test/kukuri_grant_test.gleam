@@ -127,6 +127,28 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
     )
   assert consent.should_skip_consent(hydrated, [scope("items:read")], [api_a])
     == Ok(True)
+
+  // R-11 & hydration: external resources require an API scope; empty permissions rejected.
+  assert consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("offline_access")],
+      resources: [api_a],
+      granted_at: ts(1000),
+    )
+    == Error(consent.ResourceRequiresApiScope)
+  assert consent.record_approval(c2, [scope("openid")], [api_a], ts(1200))
+    == Error(consent.ResourceRequiresApiScope)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [],
+      granted_at: ts(1000),
+      updated_at: ts(1050),
+    )
+    == Error(consent.EmptyScope)
 }
 
 pub fn grant_single_audience_resolution_test() {
@@ -202,6 +224,10 @@ pub fn grant_single_audience_resolution_test() {
     == Ok(True)
   assert grant.allows_scope_resource(single_api, [scope("items:write")], [api_a])
     == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("openid")], [api_a])
+    == Ok(False)
+  assert grant.allows_scope_for_audience(single_api, [scope("openid")], api_a)
+    == Ok(False)
   assert grant.allows_scope_resource(single_api, [scope("openid")], [api_b])
     == Ok(False)
   assert grant.allows_scope_resource(single_api, [scope("items:read")], [
@@ -211,6 +237,16 @@ pub fn grant_single_audience_resolution_test() {
     == Ok(False)
   assert grant.allows_scope_resource(self_only, [scope("openid")], [api_a])
     == Ok(False)
+  assert grant.from_stored(
+      id: gid("g-empty-stored"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [],
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+    == Error(grant.EmptyScope)
   assert grant.allows_scope_resource(single_api, [], [])
     == Error(grant.EmptyScope)
   assert grant.granted_scopes(single_api)

@@ -1,4 +1,3 @@
-import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -244,6 +243,7 @@ pub fn start_authorization_from_par(
           False -> Error(InvalidRequestUri)
         },
       )
+      use _ <- result.try(validate_request(client, flow.request))
       use login_expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
       Ok(
         AuthFlow(
@@ -709,24 +709,11 @@ fn validate_resource_scope_binding(
 ) -> Result(Nil, FlowError) {
   case resources {
     [] -> Ok(Nil)
-    _ -> {
-      let has_api_scope =
-        list.any(scopes, fn(scope) {
-          case mikoshi_kernel.scope_to_string(scope) {
-            "openid"
-            | "profile"
-            | "email"
-            | "address"
-            | "phone"
-            | "offline_access" -> False
-            _ -> True
-          }
-        })
-      case has_api_scope {
+    _ ->
+      case mikoshi_kernel.has_api_scope(scopes) {
         True -> Ok(Nil)
         False -> Error(ResourceRequiresApiScope)
       }
-    }
   }
 }
 

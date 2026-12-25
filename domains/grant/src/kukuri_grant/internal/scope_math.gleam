@@ -1,25 +1,19 @@
 import gleam/list
 import gleam/order
-import gleam/string
 import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{type ResourceUri, type Scope}
 
 /// Standard OIDC identity scopes that are always bound to the issuer (self) resource.
 pub fn is_identity_scope(scope: Scope) -> Bool {
-  case mikoshi_kernel.scope_to_string(scope) {
-    "openid" | "profile" | "email" | "address" | "phone" -> True
-    _ -> False
-  }
+  mikoshi_kernel.is_identity_scope(scope)
 }
 
 pub fn is_offline_access(scope: Scope) -> Bool {
-  mikoshi_kernel.scope_to_string(scope) == "offline_access"
+  mikoshi_kernel.is_offline_access_scope(scope)
 }
 
 pub fn has_api_scope(scopes: List(Scope)) -> Bool {
-  list.any(scopes, fn(scope) {
-    !is_identity_scope(scope) && !is_offline_access(scope)
-  })
+  mikoshi_kernel.has_api_scope(scopes)
 }
 
 /// Validates and normalizes a non-empty list of RFC 6749 scopes.
@@ -33,12 +27,7 @@ pub fn normalize_scopes(scopes: List(Scope)) -> Result(List(Scope), Nil) {
 pub fn normalize_resources(resources: List(ResourceUri)) -> List(ResourceUri) {
   resources
   |> list.unique
-  |> list.sort(fn(a, b) {
-    string.compare(
-      mikoshi_kernel.resource_uri_to_string(a),
-      mikoshi_kernel.resource_uri_to_string(b),
-    )
-  })
+  |> list.sort(mikoshi_kernel.resource_uri_compare)
 }
 
 /// Expands `(scopes, resources)` into normalized, sorted, deduplicated `ScopeGrant` pairs.
@@ -92,12 +81,7 @@ pub fn external_resources(
 }
 
 fn compare_scope_grant(a: ScopeGrant, b: ScopeGrant) {
-  case
-    string.compare(
-      mikoshi_kernel.resource_uri_to_string(a.resource),
-      mikoshi_kernel.resource_uri_to_string(b.resource),
-    )
-  {
+  case mikoshi_kernel.resource_uri_compare(a.resource, b.resource) {
     order.Eq -> mikoshi_kernel.scope_compare(a.scope, b.scope)
     other -> other
   }

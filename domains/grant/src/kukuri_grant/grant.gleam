@@ -83,6 +83,10 @@ pub fn from_stored(
   created_at created_at: Timestamp,
   status status: GrantStatus,
 ) -> Result(Grant, GrantError) {
+  use _ <- result.try(case permissions {
+    [] -> Error(EmptyScope)
+    _ -> Ok(Nil)
+  })
   use _ <- result.try(case status {
     GrantActive -> Ok(Nil)
     GrantRevoked(revoked_at:, ..) ->
@@ -176,11 +180,16 @@ pub fn allows_scope_resource(
   })
   use clean_scopes <- result.try(normalize_scopes(requested_scopes))
   let clean_resources = scope_math.normalize_resources(requested_resources)
+  let has_external_resource =
+    list.any(clean_resources, fn(r) { r != grant.issuer_resource })
   let all_resources_granted =
     list.all(clean_resources, fn(r) {
       list.any(grant.permissions, fn(p) { p.resource == r })
     })
-  case all_resources_granted {
+  case
+    all_resources_granted
+    && { !has_external_resource || mikoshi_kernel.has_api_scope(clean_scopes) }
+  {
     False -> Ok(False)
     True -> {
       let required =

@@ -1,3 +1,4 @@
+import gleam/list
 import gleam/result
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
@@ -7,6 +8,7 @@ import mikoshi_kernel.{
 
 pub type ConsentError {
   EmptyScope
+  ResourceRequiresApiScope
   InvalidConsentTimestamp
 }
 
@@ -33,6 +35,14 @@ pub fn new(
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
   )
+  let has_external_resource =
+    list.any(resources, fn(r) { r != issuer_resource })
+  use _ <- result.try(
+    case has_external_resource && !mikoshi_kernel.has_api_scope(clean_scopes) {
+      True -> Error(ResourceRequiresApiScope)
+      False -> Ok(Nil)
+    },
+  )
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
   Ok(Consent(
@@ -53,6 +63,10 @@ pub fn from_stored(
   granted_at granted_at: Timestamp,
   updated_at updated_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
+  use _ <- result.try(case permissions {
+    [] -> Error(EmptyScope)
+    _ -> Ok(Nil)
+  })
   case mikoshi_kernel.timestamp_is_before(updated_at, granted_at) {
     True -> Error(InvalidConsentTimestamp)
     False ->
@@ -82,6 +96,14 @@ pub fn record_approval(
   )
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
+  )
+  let has_external_resource =
+    list.any(resources, fn(r) { r != consent.issuer_resource })
+  use _ <- result.try(
+    case has_external_resource && !mikoshi_kernel.has_api_scope(clean_scopes) {
+      True -> Error(ResourceRequiresApiScope)
+      False -> Ok(Nil)
+    },
   )
   let added =
     scope_math.expand_permissions(

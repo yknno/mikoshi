@@ -604,6 +604,135 @@ pub fn public_and_confidential_entry_rules_test() {
       kukuri_flow.ParStaged(hash(1), ts(1060)),
     )
     == Error(kukuri_flow.ResourceRequiresApiScope)
+
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret("s1", hash(99), ts(900))
+  let assert Ok(conf_with_all_id) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("address"),
+        scope("phone"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.stage_par(
+      id: fid("f-all-id-no-api"),
+      client: conf_with_all_id,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [
+          scope("profile"),
+          scope("email"),
+          scope("address"),
+          scope("phone"),
+          scope("offline_access"),
+        ],
+        [api],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+
+  // Narrowing client policy after stage_par rejects start_authorization_from_par.
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: fid("f-par-narrow"),
+      client: conf,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid"), scope("items:read")],
+        [api],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+  let assert Ok(narrow_scope) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_scope,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.ScopePolicyRejected(
+        kukuri_client.ScopeNotAllowed(scope("items:read")),
+      ),
+    )
+  let assert Ok(narrow_res) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_res,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(api)),
+    )
+  let assert Ok(narrow_cb) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://other.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_cb,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.RedirectUriNotAllowed(cb_uri("https://app.example.com/cb")),
+    )
 }
 
 pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
