@@ -160,7 +160,7 @@ fn decode_jws_string_claim(
   json.parse_bits(payload_bytes, decoder)
 }
 
-fn complete_par_to_tokens(
+fn complete_par_to_code(
   deps: types.Deps,
   flow_name: String,
   client_id: mikoshi_kernel.ClientId,
@@ -170,7 +170,7 @@ fn complete_par_to_tokens(
   scopes: List(String),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
-) -> #(mikoshi_kernel.SessionId, types.TokenResponse) {
+) -> #(mikoshi_kernel.SessionId, String) {
   let req = make_auth_request(client_id, cb, scopes, resources, pkce_verifier)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(par) =
@@ -205,6 +205,32 @@ fn complete_par_to_tokens(
       fid(flow_name),
       ret.session_id,
     )
+  #(ret.session_id, code)
+}
+
+fn complete_par_to_tokens(
+  deps: types.Deps,
+  flow_name: String,
+  client_id: mikoshi_kernel.ClientId,
+  cb: mikoshi_kernel.ResourceUri,
+  raw_secret: String,
+  subject: mikoshi_kernel.Subject,
+  scopes: List(String),
+  resources: List(mikoshi_kernel.ResourceUri),
+  pkce_verifier: String,
+) -> #(mikoshi_kernel.SessionId, types.TokenResponse) {
+  let #(session_id, code) =
+    complete_par_to_code(
+      deps,
+      flow_name,
+      client_id,
+      cb,
+      raw_secret,
+      subject,
+      scopes,
+      resources,
+      pkce_verifier,
+    )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
       deps: deps,
@@ -216,7 +242,7 @@ fn complete_par_to_tokens(
       raw_client_secret: Some(raw_secret),
       requested_resource: None,
     )
-  #(ret.session_id, tokens)
+  #(session_id, tokens)
 }
 
 pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
@@ -1215,4 +1241,256 @@ pub fn store_transaction_rolls_back_on_error_test() {
     store.with_transaction(s, fn(repos) {
       Ok(repos.get_client(cid("rolled-back")))
     })
+}
+
+/// Scenario 9 (R-08): Verifies pre-merge authorization and token guards reject
+/// invalid requests with exact error variants.
+pub fn scenario_authorization_and_token_guard_rejections_test() {
+  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let evil_cb = uri("https://evil.example.com/cb")
+  let api = uri("https://api.example.com")
+  let issuer = uri("https://id.example.com")
+  let pkce = "pkce-r08-guard-verifier-0123456789abcdef"
+  let scopes = ["openid", "items:read", "offline_access"]
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // 1) Unregistered redirect_uri rejected at PAR and public authorization entry.
+  let assert Ok(pub_client) =
+    kukuri_client.new_client(
+      id: cid("spa-guard"),
+      redirect_uris: [uri("https://spa.example.com/cb")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
+
+  let bad_conf_req =
+    make_auth_request(cid("conf-app"), evil_cb, ["openid"], [api], pkce)
+  assert authorize_service.submit_par(
+      deps,
+      fid("f-bad-par-cb"),
+      bad_conf_req,
+      Some(raw_secret),
+    )
+    == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(evil_cb)))
+
+  let bad_pub_req =
+    make_auth_request(cid("spa-guard"), evil_cb, ["openid"], [], pkce)
+  assert authorize_service.start_public_authorization(
+      deps,
+      fid("f-bad-pub-cb"),
+      bad_pub_req,
+    )
+    == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(evil_cb)))
+
+  // 2) Missing client_secret rejected for confidential client on PAR, code exchange, and refresh.
+  let valid_req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
+  assert authorize_service.submit_par(deps, fid("f-no-secret"), valid_req, None)
+    == Error(types.ClientSecretRequired(cid("conf-app")))
+
+  let #(_sid1, code1) =
+    complete_par_to_code(
+      deps,
+      "f-guard-code",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-guard-1"),
+      scopes,
+      [api],
+      pkce,
+    )
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+    == Error(types.ClientSecretRequired(cid("conf-app")))
+
+  // 3) Wrong raw_code rejected at token exchange.
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: "wrong-authorization-code",
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+
+  // Valid exchange succeeds and returns RT1; reusing the same code is rejected (FlowTerminated persisted).
+  let assert Ok(tokens1) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+  let assert Some(rt1) = tokens1.refresh_token
+
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.AuthorizationCodeIssuedState,
+        actual: kukuri_flow.FlowTerminatedState,
+      )),
+    )
+
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: None,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.ClientSecretRequired(cid("conf-app")))
+
+  // 4) Refresh token scope escalation and audience-scope mismatch rejected on RotateNew without consuming RT1.
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: ["openid", "items:write"],
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.ConsentNotCovered)
+
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: ["items:read"],
+      requested_resources: [api],
+      requested_aud: Some(issuer),
+    )
+    == Error(types.ConsentNotCovered)
+
+  let assert Ok(rot_ok) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(_) = rot_ok.refresh_token
+
+  // 5) Skipping consent without prior coverage is rejected; approving still succeeds afterward.
+  let assert Ok(par_nc) =
+    authorize_service.submit_par(
+      deps,
+      fid("f-no-consent"),
+      valid_req,
+      Some(raw_secret),
+    )
+  let assert Ok(start_nc) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-no-consent"),
+      cid("conf-app"),
+      par_nc.request_uri,
+    )
+  let assert Ok(login_nc) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("f-no-consent"),
+      sub("user-noconsent"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret_nc) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("f-no-consent"),
+      start_nc.browser_cookie,
+      login_nc.verifier,
+      None,
+    )
+  assert ret_nc.next_step == kukuri_flow.RequireConsent
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      fid("f-no-consent"),
+      ret_nc.session_id,
+    )
+    == Error(types.ConsentNotCovered)
+  let assert Ok(_) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("f-no-consent"),
+      ret_nc.session_id,
+    )
+
+  // 6) Mismatched redirect_uri at token exchange rejected even when both URIs are registered.
+  let cb1 = uri("https://multi.example.com/cb1")
+  let cb2 = uri("https://multi.example.com/cb2")
+  let multi_secret = "multi-cb-secret-v1"
+  let assert Ok(secret_obj) =
+    kukuri_client.new_client_secret(
+      "ms1",
+      deps.crypto.sha256_hash(<<multi_secret:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(multi_client) =
+    kukuri_client.new_client(
+      id: cid("multi-cb"),
+      redirect_uris: [cb1, cb2],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret_obj,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, multi_client)
+
+  let #(_sid_m, code_m) =
+    complete_par_to_code(
+      deps,
+      "f-multi-cb",
+      cid("multi-cb"),
+      cb1,
+      multi_secret,
+      sub("user-multi"),
+      ["openid"],
+      [],
+      pkce,
+    )
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-multi-cb"),
+      raw_code: code_m,
+      pkce_verifier: pkce,
+      client_id: cid("multi-cb"),
+      redirect_uri: cb2,
+      raw_client_secret: Some(multi_secret),
+      requested_resource: None,
+    )
+    == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(cb2)))
 }

@@ -446,6 +446,20 @@ pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
   assert claims.build_token_claims(standard, bad_material)
     == Error(claims.ReservedClaimCollision(["aud", "nonce", "sub"]))
 
+  let all_reserved = [
+    "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "azp", "scope", "client_id",
+    "sid", "amr", "acr", "auth_time", "nonce", "at_hash", "c_hash",
+  ]
+  list.each(all_reserved, fn(name) {
+    let assert Ok(mat) =
+      mikoshi_contracts.new_claim_material(
+        1,
+        dict.from_list([#(name, mikoshi_contracts.StringClaim("collision"))]),
+      )
+    assert claims.build_token_claims(standard, mat)
+      == Error(claims.ReservedClaimCollision([name]))
+  })
+
   let assert Ok(good_material) =
     mikoshi_contracts.new_claim_material(
       1,

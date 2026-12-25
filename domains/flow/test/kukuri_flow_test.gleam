@@ -264,6 +264,35 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       actual: sub("attacker"),
     ))
 
+  // Wrong authorization code hash is rejected.
+  assert kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(99),
+      pkce_verifier: "valid-verifier",
+      session: session,
+      client_id: cid("conf-1"),
+      redirect_uri: cb,
+      now: ts(1040),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.InvalidAuthorizationCode)
+
+  // Mismatched redirect_uri at code exchange is rejected.
+  let other_cb = uri("https://app.example.com/other-cb")
+  assert kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(4),
+      pkce_verifier: "valid-verifier",
+      session: session,
+      client_id: cid("conf-1"),
+      redirect_uri: other_cb,
+      now: ts(1040),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.RedirectUriNotAllowed(other_cb))
+
   // Valid PKCE verifier succeeds and terminates flow.
   let assert Ok(consumed) =
     kukuri_flow.consume_authorization_code(
@@ -320,6 +349,27 @@ pub fn public_and_confidential_entry_rules_test() {
     == Error(kukuri_flow.ScopePolicyRejected(
       kukuri_client.OfflineAccessNotAllowedForPublicClient,
     ))
+
+  let evil_cb = uri("https://evil.example.com/cb")
+  assert kukuri_flow.stage_par(
+      id: fid("f-conf-bad-cb"),
+      client: conf,
+      request: make_request(cid("conf-1"), evil_cb, ["openid"], []),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(kukuri_flow.RedirectUriNotAllowed(evil_cb))
+
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-bad-cb"),
+      client: pub_c,
+      request: make_request(cid("pub-1"), evil_cb, ["openid"], []),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.RedirectUriNotAllowed(evil_cb))
 
   let assert Ok(_) =
     kukuri_flow.start_public_authorization(
