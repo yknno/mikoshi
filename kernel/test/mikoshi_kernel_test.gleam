@@ -103,6 +103,8 @@ pub fn timestamp_arithmetic_and_comparison_test() {
   assert mikoshi_kernel.timestamp_is_at_or_after(t1, t0)
   assert mikoshi_kernel.timestamp_min(t0, t1) == t0
   assert mikoshi_kernel.timestamp_min(t1, t0) == t0
+  assert mikoshi_kernel.timestamp_max(t0, t1) == t1
+  assert mikoshi_kernel.timestamp_max(t1, t0) == t1
 }
 
 pub fn token_hash_round_trip_and_validation_test() {

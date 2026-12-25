@@ -1,6 +1,7 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
@@ -10,6 +11,7 @@ import mikoshi_kernel.{
 pub type GrantRevocationReason {
   UserRevoked
   ReplayDetected
+  CodeReuseDetected
   AdminRevoked
   SessionTerminated
 }
@@ -49,9 +51,7 @@ pub fn new(
   resources resources: List(ResourceUri),
   created_at created_at: Timestamp,
 ) -> Result(Grant, GrantError) {
-  use clean_scopes <- result.try(
-    scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
-  )
+  use clean_scopes <- result.try(normalize_scopes(scopes))
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
   Ok(Grant(
@@ -100,17 +100,16 @@ pub fn revoke(
 ) -> Result(Grant, GrantError) {
   case grant.status {
     GrantRevoked(..) -> Error(GrantAlreadyRevoked(grant.id))
-    GrantActive ->
-      case mikoshi_kernel.timestamp_is_before(revoked_at, grant.created_at) {
-        True -> Error(InvalidGrantTimestamps)
-        False ->
-          Ok(
-            Grant(
-              ..grant,
-              status: GrantRevoked(revoked_at: revoked_at, reason: reason),
-            ),
-          )
-      }
+    GrantActive -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, grant.created_at)
+      Ok(
+        Grant(
+          ..grant,
+          status: GrantRevoked(revoked_at: effective_revoked_at, reason: reason),
+        ),
+      )
+    }
   }
 }
 
@@ -166,10 +165,7 @@ pub fn allows_scope_resource(
     GrantActive -> Ok(Nil)
     GrantRevoked(..) -> Error(GrantIsRevoked(grant.id))
   })
-  use clean_scopes <- result.try(
-    scope_math.normalize_scopes(requested_scopes)
-    |> result.replace_error(EmptyScope),
-  )
+  use clean_scopes <- result.try(normalize_scopes(requested_scopes))
   let required =
     scope_math.expand_permissions(
       grant.issuer_resource,
@@ -187,6 +183,48 @@ pub fn allows_scope_for_audience(
   audience: ResourceUri,
 ) -> Result(Bool, GrantError) {
   allows_scope_resource(grant, requested_scopes, [audience])
+}
+
+/// Returns the normalized, sorted list of all scopes granted on this grant.
+pub fn granted_scopes(grant: Grant) -> List(String) {
+  grant.permissions
+  |> list.map(fn(p) { p.scope })
+  |> list.unique
+  |> list.sort(string.compare)
+}
+
+/// Returns the normalized, sorted scopes granted for `resources`
+/// (plus `issuer_resource`-bound identity/offline scopes).
+/// Supports non-Cartesian grants and explicit self-resource (`issuer_resource`) audience refresh.
+pub fn granted_scopes_for_resources(
+  grant: Grant,
+  resources: List(ResourceUri),
+) -> List(String) {
+  let clean_resources = scope_math.normalize_resources(resources)
+  granted_scopes(grant)
+  |> list.filter(fn(scope) {
+    let required =
+      scope_math.expand_permissions(
+        grant.issuer_resource,
+        [scope],
+        clean_resources,
+      )
+    scope_math.is_subset(required, grant.permissions)
+  })
+}
+
+/// Returns the normalized external API resources granted on this grant
+/// (empty list when the grant only covers `issuer_resource`).
+pub fn granted_resources(grant: Grant) -> List(ResourceUri) {
+  scope_math.external_resources(grant.permissions, grant.issuer_resource)
+}
+
+/// Normalizes and validates a non-empty list of scope strings.
+pub fn normalize_scopes(
+  scopes: List(String),
+) -> Result(List(String), GrantError) {
+  scope_math.normalize_scopes(scopes)
+  |> result.replace_error(EmptyScope)
 }
 
 pub fn grant_id(grant: Grant) -> GrantId {

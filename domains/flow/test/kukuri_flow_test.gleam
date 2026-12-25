@@ -35,6 +35,11 @@ fn sid(raw: String) -> mikoshi_kernel.SessionId {
   v
 }
 
+fn gid(raw: String) -> mikoshi_kernel.GrantId {
+  let assert Ok(v) = mikoshi_kernel.new_grant_id(raw)
+  v
+}
+
 fn sub(raw: String) -> mikoshi_kernel.Subject {
   let assert Ok(v) = mikoshi_kernel.new_subject(raw)
   v
@@ -237,9 +242,10 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       flow: issued,
       presented_code_hash: hash(4),
       pkce_verifier: "wrong-verifier",
-      session: session,
+      session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: cb,
+      grant_id: gid("g-1"),
       now: ts(1040),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
@@ -252,9 +258,10 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       flow: issued,
       presented_code_hash: hash(4),
       pkce_verifier: "valid-verifier",
-      session: wrong_sub_sess,
+      session: Some(wrong_sub_sess),
       client_id: cid("conf-1"),
       redirect_uri: cb,
+      grant_id: gid("g-1"),
       now: ts(1040),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
@@ -269,9 +276,10 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       flow: issued,
       presented_code_hash: hash(99),
       pkce_verifier: "valid-verifier",
-      session: session,
+      session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: cb,
+      grant_id: gid("g-1"),
       now: ts(1040),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
@@ -284,24 +292,41 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       flow: issued,
       presented_code_hash: hash(4),
       pkce_verifier: "valid-verifier",
-      session: session,
+      session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: other_cb,
+      grant_id: gid("g-1"),
       now: ts(1040),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
     )
     == Error(kukuri_flow.RedirectUriNotAllowed(other_cb))
 
-  // Valid PKCE verifier succeeds and terminates flow.
-  let assert Ok(consumed) =
+  // Missing session on an unused code returns SessionNotActiveForCodeExchange.
+  assert kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(4),
+      pkce_verifier: "valid-verifier",
+      session: None,
+      client_id: cid("conf-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-1"),
+      now: ts(1040),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.SessionNotActiveForCodeExchange)
+
+  // Valid PKCE verifier succeeds and terminates flow recording code_hash + grant_id.
+  let assert Ok(kukuri_flow.CodeConsumedAccepted(consumed)) =
     kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
       pkce_verifier: "valid-verifier",
-      session: session,
+      session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: cb,
+      grant_id: gid("g-1"),
       now: ts(1040),
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
@@ -310,8 +335,59 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.flow_state(consumed.flow)
     == kukuri_flow.FlowTerminated(
       terminated_at: ts(1040),
-      reason: kukuri_flow.CodeConsumed,
+      reason: kukuri_flow.CodeConsumed(code_hash: hash(4), grant_id: gid("g-1")),
     )
+
+  // BUG-41: A different client presenting the consumed code is rejected with ClientMismatch.
+  assert kukuri_flow.consume_authorization_code(
+      flow: consumed.flow,
+      presented_code_hash: hash(4),
+      pkce_verifier: "wrong-verifier",
+      session: None,
+      client_id: cid("pub-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-new"),
+      now: ts(1041),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.ClientMismatch(
+      expected: cid("conf-1"),
+      actual: cid("pub-1"),
+    ))
+
+  // R-29: Owning client re-presenting the consumed code hash returns AuthorizationCodeReused (even with wrong verifier).
+  assert kukuri_flow.consume_authorization_code(
+      flow: consumed.flow,
+      presented_code_hash: hash(4),
+      pkce_verifier: "wrong-verifier",
+      session: None,
+      client_id: cid("conf-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-new"),
+      now: ts(1041),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Ok(kukuri_flow.AuthorizationCodeReused(grant_id: gid("g-1")))
+
+  // Presenting a different code hash against a consumed flow returns InvalidFlowState.
+  assert kukuri_flow.consume_authorization_code(
+      flow: consumed.flow,
+      presented_code_hash: hash(99),
+      pkce_verifier: "valid-verifier",
+      session: None,
+      client_id: cid("conf-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-new"),
+      now: ts(1041),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AuthorizationCodeIssuedState,
+      actual: kukuri_flow.FlowTerminatedState,
+    ))
 }
 
 pub fn public_and_confidential_entry_rules_test() {
@@ -580,9 +656,10 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
       issued,
       hash(4),
       "valid-verifier",
-      logged_out,
+      Some(logged_out),
       cid("conf-1"),
       cb,
+      gid("g-logout"),
       ts(1040),
       eq_hash,
       pkce_match,
@@ -593,9 +670,10 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
       issued,
       hash(4),
       "valid-verifier",
-      session,
+      Some(session),
       cid("conf-1"),
       cb,
+      gid("g-logout"),
       ts(1091),
       eq_hash,
       pkce_match,
@@ -639,11 +717,25 @@ pub fn from_stored_enforces_invariants_test() {
       actual: fid("f-other"),
     ))
 
-  let assert Ok(_) =
+  let assert Ok(hydrated_flow) =
     kukuri_flow.from_stored(
       fid("f1"),
       req,
       ts(1000),
       kukuri_flow.ParStaged(hash(1), ts(1060)),
+    )
+  let assert Ok(skew_terminated) =
+    kukuri_flow.terminate(hydrated_flow, ts(999), kukuri_flow.Cancelled)
+  assert kukuri_flow.flow_state(skew_terminated)
+    == kukuri_flow.FlowTerminated(
+      terminated_at: ts(1000),
+      reason: kukuri_flow.Cancelled,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      kukuri_flow.flow_id(skew_terminated),
+      kukuri_flow.flow_request(skew_terminated),
+      kukuri_flow.flow_created_at(skew_terminated),
+      kukuri_flow.flow_state(skew_terminated),
     )
 }

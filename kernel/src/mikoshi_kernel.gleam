@@ -189,6 +189,13 @@ pub fn timestamp_min(a: Timestamp, b: Timestamp) -> Timestamp {
   }
 }
 
+pub fn timestamp_max(a: Timestamp, b: Timestamp) -> Timestamp {
+  case a.unix_seconds >= b.unix_seconds {
+    True -> a
+    False -> b
+  }
+}
+
 pub fn token_hash_from_bytes(
   bytes: BitArray,
 ) -> Result(TokenHash, KernelError) {

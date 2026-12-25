@@ -6,8 +6,8 @@ import kukuri_client.{type Client}
 import kukuri_session.{type Session, type TerminationReason}
 import mikoshi_contracts.{type ExternalLoginResult}
 import mikoshi_kernel.{
-  type AuthFlowId, type ClientId, type ResourceUri, type SessionId, type Subject,
-  type Timestamp, type TokenHash,
+  type AuthFlowId, type ClientId, type GrantId, type ResourceUri, type SessionId,
+  type Subject, type Timestamp, type TokenHash,
 }
 
 /// Constant-time (in production) token hash comparator injected by the app shell.
@@ -36,7 +36,7 @@ pub type AuthorizationRequest {
 }
 
 pub type FlowTerminationReason {
-  CodeConsumed
+  CodeConsumed(code_hash: TokenHash, grant_id: GrantId)
   FlowExpired
   LoginCsrfMismatchReason
   VerifierExpiredReason
@@ -115,6 +115,14 @@ pub type CodeConsumptionResult {
     login_result: ExternalLoginResult,
     request: AuthorizationRequest,
   )
+}
+
+/// Result of `consume_authorization_code`. Re-presenting a previously consumed
+/// authorization code returns `AuthorizationCodeReused` with the issued `grant_id`
+/// so callers revoke and commit the grant per RFC 6749 §4.1.2.
+pub type ConsumeCodeOutcome {
+  CodeConsumedAccepted(CodeConsumptionResult)
+  AuthorizationCodeReused(grant_id: GrantId)
 }
 
 pub type FlowError {
@@ -436,17 +444,24 @@ pub fn issue_authorization_code(
 /// 2. code expiration & constant-time `code_hash` verification
 /// 3. bound session ID, session active status, and subject match
 /// 4. PKCE `S256` verification via injected `pkce_verify`
+///
+/// On `FlowTerminated(reason: CodeConsumed(..))`, verifies `client_id` first
+/// (returning `ClientMismatch` on cross-client presentation without revoking
+/// the grant or leaking flow state — BUG-41), and returns
+/// `AuthorizationCodeReused(grant_id:)` when the owning client re-presents
+/// the matching `code_hash`.
 pub fn consume_authorization_code(
   flow flow: AuthFlow,
   presented_code_hash presented_code_hash: TokenHash,
   pkce_verifier pkce_verifier: String,
-  session session: Session,
+  session session: Option(Session),
   client_id client_id: ClientId,
   redirect_uri redirect_uri: ResourceUri,
+  grant_id grant_id: GrantId,
   now now: Timestamp,
   hash_equal hash_equal: HashEqual,
   pkce_verify pkce_verify: PkceVerify,
-) -> Result(CodeConsumptionResult, FlowError) {
+) -> Result(ConsumeCodeOutcome, FlowError) {
   case flow.state {
     AuthorizationCodeIssued(
       code_hash:,
@@ -475,14 +490,18 @@ pub fn consume_authorization_code(
         True -> Ok(Nil)
         False -> Error(InvalidAuthorizationCode)
       })
-      let actual_sid = kukuri_session.session_id(session)
+      use sess <- result.try(case session {
+        Some(s) -> Ok(s)
+        None -> Error(SessionNotActiveForCodeExchange)
+      })
+      let actual_sid = kukuri_session.session_id(sess)
       use _ <- result.try(case actual_sid == expected_sid {
         True -> Ok(Nil)
         False ->
           Error(SessionIdMismatch(expected: expected_sid, actual: actual_sid))
       })
       let login_subject = mikoshi_contracts.external_login_subject(login_result)
-      let session_subject = kukuri_session.session_subject(session)
+      let session_subject = kukuri_session.session_subject(sess)
       use _ <- result.try(case session_subject == login_subject {
         True -> Ok(Nil)
         False ->
@@ -491,7 +510,7 @@ pub fn consume_authorization_code(
             actual: session_subject,
           ))
       })
-      use _ <- result.try(case kukuri_session.is_active_at(session, now) {
+      use _ <- result.try(case kukuri_session.is_active_at(sess, now) {
         True -> Ok(Nil)
         False -> Error(SessionNotActiveForCodeExchange)
       })
@@ -501,13 +520,38 @@ pub fn consume_authorization_code(
           False -> Error(InvalidPkceVerifier)
         },
       )
-      let terminated = terminate_unchecked(flow, now, CodeConsumed)
-      Ok(CodeConsumptionResult(
-        flow: terminated,
-        session_id: expected_sid,
-        login_result: login_result,
-        request: flow.request,
-      ))
+      let terminated =
+        terminate_unchecked(
+          flow,
+          now,
+          CodeConsumed(code_hash: code_hash, grant_id: grant_id),
+        )
+      Ok(
+        CodeConsumedAccepted(CodeConsumptionResult(
+          flow: terminated,
+          session_id: expected_sid,
+          login_result: login_result,
+          request: flow.request,
+        )),
+      )
+    }
+    FlowTerminated(reason: CodeConsumed(code_hash:, grant_id:), ..) -> {
+      use _ <- result.try(case client_id == flow.request.client_id {
+        True -> Ok(Nil)
+        False ->
+          Error(ClientMismatch(
+            expected: flow.request.client_id,
+            actual: client_id,
+          ))
+      })
+      case hash_equal(presented_code_hash, code_hash) {
+        True -> Ok(AuthorizationCodeReused(grant_id: grant_id))
+        False ->
+          Error(InvalidFlowState(
+            expected: AuthorizationCodeIssuedState,
+            actual: FlowTerminatedState,
+          ))
+      }
     }
     state ->
       Error(InvalidFlowState(
@@ -579,7 +623,15 @@ fn terminate_unchecked(
   now: Timestamp,
   reason: FlowTerminationReason,
 ) -> AuthFlow {
-  AuthFlow(..flow, state: FlowTerminated(terminated_at: now, reason: reason))
+  let effective_terminated_at =
+    mikoshi_kernel.timestamp_max(now, flow.created_at)
+  AuthFlow(
+    ..flow,
+    state: FlowTerminated(
+      terminated_at: effective_terminated_at,
+      reason: reason,
+    ),
+  )
 }
 
 fn decide_session_action(

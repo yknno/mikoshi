@@ -67,6 +67,7 @@ pub type UsecaseError {
   GraceParameterMismatch
   GraceClockSkew
   ReplayDetected(grant_id: GrantId, reason: String)
+  AuthorizationCodeReused(grant_id: GrantId)
   CryptoFailure(String)
   Kernel(KernelError)
   Contract(ContractError)
