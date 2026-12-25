@@ -502,22 +502,25 @@ pub fn verify_login_return(
       case hash_equal(presented_cookie_hash, browser_cookie_hash) {
         False -> Error(LoginCsrfMismatch)
         True ->
-          case
-            mikoshi_kernel.timestamp_is_at_or_after(now, verifier_expires_at)
-          {
-            True ->
-              Ok(LoginReturnRejectedAndTerminated(
-                flow: terminate_unchecked(flow, now, VerifierExpiredReason),
-                error: VerifierExpired,
-              ))
+          case hash_equal(presented_verifier_hash, verifier_hash) {
             False ->
-              case hash_equal(presented_verifier_hash, verifier_hash) {
-                False ->
+              Ok(LoginReturnRejectedAndTerminated(
+                flow: terminate_unchecked(flow, now, InvalidVerifierReason),
+                error: InvalidVerifier,
+              ))
+            True ->
+              case
+                mikoshi_kernel.timestamp_is_at_or_after(
+                  now,
+                  verifier_expires_at,
+                )
+              {
+                True ->
                   Ok(LoginReturnRejectedAndTerminated(
-                    flow: terminate_unchecked(flow, now, InvalidVerifierReason),
-                    error: InvalidVerifier,
+                    flow: terminate_unchecked(flow, now, VerifierExpiredReason),
+                    error: VerifierExpired,
                   ))
-                True -> {
+                False -> {
                   let effective_now =
                     mikoshi_kernel.timestamp_max(now, flow.created_at)
                   use consent_expires_at <- result.try(add_positive_ttl(
@@ -593,7 +596,6 @@ pub fn record_consent_approval(
         login_result:,
         expires_at:,
       ) -> {
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(
         case hash_equal(presented_cookie_hash, browser_cookie_hash) {
           True -> Ok(Nil)
@@ -611,6 +613,7 @@ pub fn record_consent_approval(
         False ->
           Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
       })
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       Ok(
         AuthFlow(
           ..flow,
@@ -652,7 +655,6 @@ pub fn issue_authorization_code(
       expires_at:,
       ..,
     ) -> {
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(
         case hash_equal(presented_cookie_hash, browser_cookie_hash) {
           True -> Ok(Nil)
@@ -664,6 +666,7 @@ pub fn issue_authorization_code(
         False ->
           Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
       })
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use code_expires_at <- result.try(add_positive_ttl(
         effective_now,
@@ -694,15 +697,18 @@ pub fn issue_authorization_code(
 }
 
 /// Consumes an unused authorization code after enforcing ALL invariants inside
-/// the domain:
-/// 1. client binding & redirect URI
-/// 2. code expiration & constant-time `code_hash` verification
-/// 3. bound session ID, session active status, and subject match
-/// 4. PKCE `S256` verification via injected `pkce_verify`
+/// the domain (checking `code_hash` first so callers without the real secret
+/// cannot probe flow state, owning client, redirect URI, or expiration):
+/// 1. constant-time `code_hash` verification
+/// 2. client binding & redirect URI
+/// 3. code expiration
+/// 4. bound session ID, session active status, and subject match
+/// 5. PKCE `S256` verification via injected `pkce_verify`
 ///
-/// On `FlowTerminated(reason: CodeConsumed(..))`, verifies `client_id` first
-/// (returning `ClientMismatch` on cross-client presentation without revoking
-/// the grant or leaking flow state — BUG-41), and returns
+/// On `FlowTerminated(reason: CodeConsumed(..))`, verifies `code_hash` first
+/// (returning `InvalidAuthorizationCode` on mismatch) and `client_id` second
+/// (returning `ClientMismatch` on cross-client presentation of a real consumed
+/// code without revoking the victim's grant — BUG-41), and returns
 /// `AuthorizationCodeReused(grant_id:)` when the owning client re-presents
 /// the matching `code_hash`.
 pub fn consume_authorization_code(

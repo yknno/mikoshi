@@ -64,18 +64,28 @@ pub fn exchange_authorization_code(
       use flow <- result.try(case repos.get_flow(flow_id) {
         Ok(Some(f)) ->
           case kukuri_flow.flow_state(f) {
-            kukuri_flow.AuthorizationCodeIssued(..)
+            kukuri_flow.AuthorizationCodeIssued(
+              code_hash: expected_code_hash,
+              ..,
+            )
             | kukuri_flow.FlowTerminated(
-                reason: kukuri_flow.CodeConsumed(..),
+                reason: kukuri_flow.CodeConsumed(
+                  code_hash: expected_code_hash,
+                  ..,
+                ),
                 ..,
-              ) -> Ok(f)
+              ) ->
+              case deps.crypto.hash_equal(code_hash, expected_code_hash) {
+                True -> Ok(f)
+                False -> Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+              }
             _ -> {
-              types.dummy_hash_check(deps, code_secret)
+              types.dummy_compare_hash(deps, code_hash)
               Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
             }
           }
         Ok(None) -> {
-          types.dummy_hash_check(deps, code_secret)
+          types.dummy_compare_hash(deps, code_hash)
           Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
         }
         Error(err) -> Error(types.Storage(err))
@@ -86,7 +96,11 @@ pub fn exchange_authorization_code(
       )
       use session_opt <- result.try(case kukuri_flow.flow_state(flow) {
         kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
-          repos.get_session(session_id) |> result.map_error(types.Storage)
+          case kukuri_flow.flow_request(flow).client_id == client_id {
+            True ->
+              repos.get_session(session_id) |> result.map_error(types.Storage)
+            False -> Ok(None)
+          }
         _ -> Ok(None)
       })
       use outcome <- result.try(
@@ -172,31 +186,6 @@ pub fn exchange_authorization_code(
             Some(s) -> Ok(s)
             None -> Error(types.NotFound("session"))
           })
-          use _ <- result.try(
-            repos.update_flow(consumed.flow) |> result.map_error(types.Storage),
-          )
-
-          // Register client BCL target on the session if configured.
-          use _ <- result.try(
-            case kukuri_client.client_backchannel_logout_uri(client) {
-              None -> Ok(Nil)
-              Some(bcl_uri) -> {
-                use updated_sess <- result.try(
-                  kukuri_session.register_bcl_target(
-                    session,
-                    kukuri_session.BackChannelLogoutTarget(
-                      client_id: client_id,
-                      logout_uri: bcl_uri,
-                    ),
-                    now,
-                  )
-                  |> result.map_error(types.Session),
-                )
-                repos.update_session(updated_sess)
-                |> result.map_error(types.Storage)
-              }
-            },
-          )
 
           let subject =
             mikoshi_contracts.external_login_subject(consumed.login_result)
@@ -236,8 +225,36 @@ pub fn exchange_authorization_code(
             )
             |> result.map_error(types.Grant),
           )
+          // Insert brand-new grant BEFORE update_flow(CodeConsumed(grant_id:))
+          // to satisfy immediate PostgreSQL FK on flows.consumed_grant_id -> grants(id).
           use _ <- result.try(
             repos.insert_grant(new_grant) |> result.map_error(types.Storage),
+          )
+          // Keep Flow -> Session update order matching the global locking DAG.
+          use _ <- result.try(
+            repos.update_flow(consumed.flow) |> result.map_error(types.Storage),
+          )
+
+          // Register client BCL target on the session if configured.
+          use _ <- result.try(
+            case kukuri_client.client_backchannel_logout_uri(client) {
+              None -> Ok(Nil)
+              Some(bcl_uri) -> {
+                use updated_sess <- result.try(
+                  kukuri_session.register_bcl_target(
+                    session,
+                    kukuri_session.BackChannelLogoutTarget(
+                      client_id: client_id,
+                      logout_uri: bcl_uri,
+                    ),
+                    now,
+                  )
+                  |> result.map_error(types.Session),
+                )
+                repos.update_session(updated_sess)
+                |> result.map_error(types.Storage)
+              }
+            },
           )
 
           use aud <- result.try(
@@ -387,7 +404,7 @@ pub fn exchange_refresh_token(
       use g <- result.try(case repos.get_grant(gid) {
         Ok(Some(grant_rec)) -> Ok(grant_rec)
         Ok(None) -> {
-          types.dummy_hash_check(deps, rt_secret)
+          types.dummy_compare_hash(deps, presented_hash)
           Error(types.NotFound("refresh_token"))
         }
         Error(err) -> Error(types.Storage(err))
@@ -395,7 +412,7 @@ pub fn exchange_refresh_token(
       use record <- result.try(case repos.get_refresh_token(rt_id) {
         Ok(Some(rt_rec)) -> Ok(rt_rec)
         Ok(None) -> {
-          types.dummy_hash_check(deps, rt_secret)
+          types.dummy_compare_hash(deps, presented_hash)
           Error(types.NotFound("refresh_token"))
         }
         Error(err) -> Error(types.Storage(err))

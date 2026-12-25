@@ -36,6 +36,13 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
+fn require_csrf(
+  token: Option(credential.ConsentCsrfToken),
+) -> credential.ConsentCsrfToken {
+  let assert Some(csrf) = token
+  csrf
+}
+
 fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
   let assert Ok(u) = mikoshi_kernel.new_resource_uri(raw)
   u
@@ -283,13 +290,22 @@ fn complete_par_to_code_with_cookie(
       login.verifier,
       None,
     )
-  let assert Ok(code) =
-    authorize_service.approve_consent_and_issue_code(
-      deps,
-      start.browser_cookie,
-      ret.session_cookie,
-      ret.consent_csrf_token,
-    )
+  let assert Ok(code) = case ret.next_step, ret.consent_csrf_token {
+    kukuri_flow.RequireConsent, Some(csrf) ->
+      authorize_service.approve_consent_and_issue_code(
+        deps,
+        start.browser_cookie,
+        ret.session_cookie,
+        csrf,
+      )
+    kukuri_flow.SkipConsentReadyToIssueCode, None ->
+      authorize_service.issue_code_with_skipped_consent(
+        deps,
+        start.browser_cookie,
+        ret.session_cookie,
+      )
+    _, _ -> panic as "unexpected consent step and csrf combination"
+  }
   #(
     ret.session_id,
     ret.session_cookie,
@@ -616,7 +632,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       deps,
       start1.browser_cookie,
       ret1.session_cookie,
-      ret1.consent_csrf_token,
+      require_csrf(ret1.consent_csrf_token),
     )
 
   // Wrong PKCE verifier is rejected inside kukuri_flow.consume_authorization_code.
@@ -1023,7 +1039,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       deps,
       start.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let assert Ok(initial_multi) =
     token_service.exchange_authorization_code(
@@ -1477,7 +1493,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
       deps,
       start_b.browser_cookie,
       ret_b.session_cookie,
-      ret_b.consent_csrf_token,
+      require_csrf(ret_b.consent_csrf_token),
     )
   let assert Ok(_) =
     admin_service.force_terminate_session(
@@ -1588,12 +1604,17 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
       login_inv.verifier,
       None,
     )
-    == Error(
-      types.Flow(kukuri_flow.InvalidFlowState(
-        expected: kukuri_flow.LoginCompletedPendingReturnState,
-        actual: kukuri_flow.FlowTerminatedState,
-      )),
-    )
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Some(terminated_flow)) =
+        repos.get_flow(par_inv.auth_flow_id)
+      let assert kukuri_flow.FlowTerminated(
+        reason: kukuri_flow.InvalidVerifierReason,
+        ..,
+      ) = kukuri_flow.flow_state(terminated_flow)
+      Ok(Nil)
+    })
 
   // Verifier expiry terminates flow.
   let assert Ok(par2) =
@@ -1686,7 +1707,7 @@ pub fn scenario_public_client_flow_test() {
       deps,
       start.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
@@ -1850,7 +1871,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
       deps,
       started.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let bad_grant_store =
     wrap_store(deps.store, fn(r) {
@@ -2278,7 +2299,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       deps,
       start_nc.browser_cookie,
       ret_nc.session_cookie,
-      ret_nc.consent_csrf_token,
+      require_csrf(ret_nc.consent_csrf_token),
     )
 
   // 6) Mismatched redirect_uri at token exchange rejected even when both URIs are registered.
@@ -3115,7 +3136,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
       deps,
       start.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let assert Ok(initial) =
     token_service.exchange_authorization_code(
@@ -3610,7 +3631,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
       deps,
       start.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
@@ -4074,7 +4095,7 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       deps,
       started.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
   let assert Ok(tokens) =
     token_service.exchange_authorization_code(
@@ -4114,12 +4135,13 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       login2.verifier,
       Some(ret.session_cookie),
     )
+  assert ret2.next_step == kukuri_flow.SkipConsentReadyToIssueCode
+  assert ret2.consent_csrf_token == None
   let assert Ok(code2) =
-    authorize_service.approve_consent_and_issue_code(
+    authorize_service.issue_code_with_skipped_consent(
       deps,
       started2.browser_cookie,
       ret2.session_cookie,
-      ret2.consent_csrf_token,
     )
   let assert Ok(tokens2) =
     token_service.exchange_authorization_code(
@@ -4504,7 +4526,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
       deps,
       started.browser_cookie,
       ret.session_cookie,
-      ret.consent_csrf_token,
+      require_csrf(ret.consent_csrf_token),
     )
 
   let failing_sign_deps =
@@ -4913,7 +4935,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
       deps,
       start1.browser_cookie,
       ret1.session_cookie,
-      ret1.consent_csrf_token,
+      require_csrf(ret1.consent_csrf_token),
     )
   let assert Ok(tokens1) =
     token_service.exchange_authorization_code(
@@ -4943,9 +4965,10 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert types.ProceedWithActiveSession(
     session_id: sso_sid,
     next_step: kukuri_flow.SkipConsentReadyToIssueCode,
-    ..,
+    consent_csrf_token: sso_csrf,
   ) = start_sso.step
   assert sso_sid == ret1.session_id
+  assert sso_csrf == None
   let assert Ok(code_sso) =
     authorize_service.issue_code_with_skipped_consent(
       deps,
@@ -4981,7 +5004,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert types.ProceedWithActiveSession(
     session_id: pub_sso_sid,
     next_step: kukuri_flow.RequireConsent,
-    consent_csrf_token: pub_sso_csrf,
+    consent_csrf_token: Some(pub_sso_csrf),
   ) = start_pub_sso.step
   assert pub_sso_sid == ret1.session_id
 
@@ -5304,7 +5327,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
 /// - R-03/R-55 consent guards on both explicit approval and skipped-consent SSO paths
 /// - anti-oracle guarantees for forged SessionCookie, RefreshToken, and AuthorizationCode
 pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
-  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
@@ -5445,13 +5468,25 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
         actual: kukuri_flow.AwaitingExternalConsentState,
       )),
     )
+  // Anti-oracle: wrong FlowBrowserCookie on AwaitingExternalConsent returns ConsentCookieMismatch (not InvalidFlowState).
+  let assert Ok(wrong_cookie_a) =
+    credential.new_flow_browser_cookie(
+      start_a.auth_flow_id,
+      "wrong-cookie-secret-a",
+    )
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      wrong_cookie_a,
+      ret_a.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
   let assert Ok(wrong_csrf_a) =
     credential.new_consent_csrf_token(start_a.auth_flow_id, "wrong-csrf")
   assert authorize_service.approve_consent_and_issue_code(
       deps,
       start_b.browser_cookie,
       ret_a.session_cookie,
-      ret_a.consent_csrf_token,
+      require_csrf(ret_a.consent_csrf_token),
     )
     == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
   assert authorize_service.approve_consent_and_issue_code(
@@ -5467,7 +5502,7 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       deps,
       start_a.browser_cookie,
       ret_a.session_cookie,
-      ret_a.consent_csrf_token,
+      require_csrf(ret_a.consent_csrf_token),
     )
   let assert Ok(tokens_a) =
     token_service.exchange_authorization_code(
@@ -5500,6 +5535,26 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       Ok(Nil)
     })
 
+  // Complete tab B's consent & code exchange to obtain a real second persisted grant for cross-grant anti-oracle check.
+  let assert Ok(code_b) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_b.browser_cookie,
+      ret_b.session_cookie,
+      require_csrf(ret_b.consent_csrf_token),
+    )
+  let assert Ok(tokens_b) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_b),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt_b) = tokens_b.refresh_token
+
   // R-55: SSO skip-consent flow rejects wrong FlowBrowserCookie with ConsentCookieMismatch.
   let assert Ok(par_sso) =
     authorize_service.submit_par(deps, req, Some(raw_secret))
@@ -5521,6 +5576,26 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       ret_a.session_cookie,
     )
     == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+  // Anti-oracle: even when consent has been removed, wrong FlowBrowserCookie still returns ConsentCookieMismatch (not ConsentNotCovered).
+  let no_consent_deps =
+    types.Deps(
+      ..deps,
+      store: wrap_store(deps.store, fn(r) {
+        store.Repositories(..r, get_consent: fn(_, _) { Ok(None) })
+      }),
+    )
+  assert authorize_service.issue_code_with_skipped_consent(
+      no_consent_deps,
+      wrong_sso_cookie,
+      ret_a.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+  assert authorize_service.issue_code_with_skipped_consent(
+      no_consent_deps,
+      start_sso.browser_cookie,
+      ret_a.session_cookie,
+    )
+    == Error(types.ConsentNotCovered)
 
   // Anti-oracle: Forged RefreshToken with victim's grant_id + rt_id & wrong secret presented by
   // another client returns NotFound("refresh_token") (never GrantClientMismatch).
@@ -5561,11 +5636,12 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     == Error(types.NotFound("refresh_token"))
 
   // Wave 2 anti-oracle: Cross-grant RefreshToken confusion (valid rt_id + valid secret from grant A
-  // paired with another existing grant_id) returns NotFound("refresh_token").
-  let assert Ok(wrong_gid) = mikoshi_kernel.new_grant_id("grant-other")
+  // paired with a REAL second persisted grant_id from grant B) returns NotFound("refresh_token").
+  let real_grant_b = credential.refresh_token_grant_id(rt_b)
+  assert real_grant_b != credential.refresh_token_grant_id(rt_a)
   let assert Ok(cross_grant_rt) =
     credential.new_refresh_token(
-      wrong_gid,
+      real_grant_b,
       credential.refresh_token_id(rt_a),
       credential.refresh_token_secret(rt_a),
     )
@@ -5605,17 +5681,90 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     )
     == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
 
-  // Wave 2 anti-oracle: Forged ParRequestUri targeting a ParStaged flow with wrong secret
-  // returns InvalidRequestUri for cross-client and even after expiration.
-  let assert Ok(forged_par_uri) =
-    credential.new_par_request_uri(par_staged.auth_flow_id, "wrong-par-secret")
-  assert authorize_service.start_authorization_from_par(
+  // Anti-oracle: Forged verify_login_return & approve_consent_and_issue_code against missing
+  // and wrong-state flows return uniform LoginCsrfMismatch / ConsentCookieMismatch.
+  let assert Ok(missing_fid) = mikoshi_kernel.new_auth_flow_id("flow-missing")
+  let assert Ok(missing_cookie) =
+    credential.new_flow_browser_cookie(missing_fid, "missing-cookie-secret")
+  let assert Ok(missing_verifier) =
+    credential.new_login_verifier(missing_fid, "missing-verifier-secret")
+  let assert Ok(missing_csrf) =
+    credential.new_consent_csrf_token(missing_fid, "missing-csrf-secret")
+  assert authorize_service.verify_login_return(
       deps,
-      cid("other-conf"),
-      credential.par_request_uri_to_string(forged_par_uri),
+      missing_cookie,
+      missing_verifier,
       None,
     )
-    == Error(types.Flow(kukuri_flow.InvalidRequestUri))
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  let assert Ok(staged_cookie) =
+    credential.new_flow_browser_cookie(
+      par_staged.auth_flow_id,
+      "staged-cookie-secret",
+    )
+  let assert Ok(staged_verifier) =
+    credential.new_login_verifier(
+      par_staged.auth_flow_id,
+      "staged-verifier-secret",
+    )
+  let assert Ok(staged_csrf) =
+    credential.new_consent_csrf_token(
+      par_staged.auth_flow_id,
+      "staged-csrf-secret",
+    )
+  assert authorize_service.verify_login_return(
+      deps,
+      staged_cookie,
+      staged_verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      missing_cookie,
+      ret_b.session_cookie,
+      missing_csrf,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      staged_cookie,
+      ret_b.session_cookie,
+      staged_csrf,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+
+  // Medium #3: Fresh external login returning with already-covered consent (user-b) omits consent_csrf_token.
+  let assert Ok(par_skip_lr) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_skip_lr) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_skip_lr.request_uri),
+      None,
+    )
+  let assert Ok(login_skip_lr) =
+    authorize_service.complete_external_login(
+      deps,
+      start_skip_lr.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-b"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret_skip_lr) =
+    authorize_service.verify_login_return(
+      deps,
+      start_skip_lr.browser_cookie,
+      login_skip_lr.verifier,
+      None,
+    )
+  assert ret_skip_lr.next_step == kukuri_flow.SkipConsentReadyToIssueCode
+  assert ret_skip_lr.consent_csrf_token == None
 
   // Wave 2 R-65: Matching flow_id with wrong FlowBrowserCookie secret rejects without terminating flow.
   let assert Ok(par_c) =
@@ -5651,11 +5800,175 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       None,
     )
     == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
-  let assert Ok(_) =
+  let assert Ok(ret_c) =
     authorize_service.verify_login_return(
       deps,
       start_c.browser_cookie,
       login_c.verifier,
       None,
     )
+  let csrf_c = require_csrf(ret_c.consent_csrf_token)
+
+  // Advance clock past par_ttl_seconds (60s): forged ParRequestUri targeting expired ParStaged flow
+  // still returns InvalidRequestUri (never FlowIsExpired) for cross-client and owning client.
+  let _ = fake_clock.advance_seconds(clock, 61)
+  let assert Ok(forged_par_uri) =
+    credential.new_par_request_uri(par_staged.auth_flow_id, "wrong-par-secret")
+  assert authorize_service.start_authorization_from_par(
+      deps,
+      cid("other-conf"),
+      credential.par_request_uri_to_string(forged_par_uri),
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidRequestUri))
+  assert authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(forged_par_uri),
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidRequestUri))
+
+  // Advance clock past consent_ttl_seconds (300s): approve_consent_and_issue_code with matching flow_id
+  // and wrong cookie secret on expired AwaitingExternalConsent returns ConsentCookieMismatch (not FlowIsExpired).
+  let _ = fake_clock.advance_seconds(clock, 240)
+  assert authorize_service.approve_consent_and_issue_code(
+      deps,
+      wrong_secret_cookie_c,
+      ret_c.session_cookie,
+      csrf_c,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+}
+
+/// High #4: Dedicated purge_expired test for ConsentSatisfied flows (steps 3 & 5 in memory/store.gleam).
+/// Verifies an unexpired ConsentSatisfied flow retains itself and its bound terminated session,
+/// and that once consent_ttl_seconds elapses both the flow and the session are purged.
+pub fn purge_expired_consent_satisfied_flow_test() {
+  let #(deps, clock, _client, _raw_secret) = setup_env()
+  let cb = cb_uri("https://nobcl.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let pkce = "pkce-purge-cs-verifier-0123456789abcdef"
+  let no_bcl_secret = "no-bcl-secret-v1"
+  let assert Ok(no_bcl_cs) =
+    kukuri_client.new_client_secret(
+      "nb1",
+      deps.crypto.sha256_hash(<<no_bcl_secret:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(no_bcl_client) =
+    kukuri_client.new_client(
+      id: cid("no-bcl-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        no_bcl_cs,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, no_bcl_client)
+  let req = make_auth_request(cid("no-bcl-app"), cb, scopes, [api], pkce)
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // 1. Initial login + consent approval + code exchange so no-bcl-app consent is saved.
+  let assert Ok(par1) =
+    authorize_service.submit_par(deps, req, Some(no_bcl_secret))
+  let assert Ok(start1) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("no-bcl-app"),
+      credential.par_request_uri_to_string(par1.request_uri),
+      None,
+    )
+  let assert Ok(login1) =
+    authorize_service.complete_external_login(
+      deps,
+      start1.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-cs-gc"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret1) =
+    authorize_service.verify_login_return(
+      deps,
+      start1.browser_cookie,
+      login1.verifier,
+      None,
+    )
+  let assert Ok(code1) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+      require_csrf(ret1.consent_csrf_token),
+    )
+  let assert Ok(_) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code1),
+      pkce_verifier: pkce,
+      client_id: cid("no-bcl-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(no_bcl_secret),
+      requested_resource: Some(api),
+    )
+
+  // 2. Start a second PAR SSO flow that lands in ConsentSatisfied (SkipConsentReadyToIssueCode).
+  let assert Ok(par_cs) =
+    authorize_service.submit_par(deps, req, Some(no_bcl_secret))
+  let assert Ok(start_cs) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("no-bcl-app"),
+      credential.par_request_uri_to_string(par_cs.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.SkipConsentReadyToIssueCode,
+    consent_csrf_token: None,
+    ..,
+  ) = start_cs.step
+
+  // 3. Force-terminate the session (no-bcl-app has no BCL URI, so no BCL job blocks deletion).
+  let assert Ok(_) =
+    admin_service.force_terminate_session(
+      deps,
+      ret1.session_id,
+      kukuri_session.AdminRevoked,
+    )
+
+  // 4. Before consent_ttl_seconds (300s) elapses: grants/RTs can be purged at +60s,
+  //    but the unexpired ConsentSatisfied flow AND its bound terminated session MUST survive.
+  let _ = fake_clock.advance_seconds(clock, 60)
+  let assert Ok(before_stats) =
+    admin_service.purge_expired(deps, deps.clock.now())
+  assert before_stats.sessions_deleted == 0
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Some(cs_flow)) = repos.get_flow(start_cs.auth_flow_id)
+      assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(cs_flow))
+        == kukuri_flow.ConsentSatisfiedState
+      let assert Ok(Some(_)) = repos.get_session(ret1.session_id)
+      Ok(Nil)
+    })
+
+  // 5. Once consent_ttl_seconds (300s) elapses (+240s more = +300s total),
+  //    BOTH the ConsentSatisfied flow and the terminated session are deleted.
+  let _ = fake_clock.advance_seconds(clock, 240)
+  let assert Ok(after_stats) =
+    admin_service.purge_expired(deps, deps.clock.now())
+  assert after_stats.flows_deleted >= 1
+  assert after_stats.sessions_deleted >= 1
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      assert repos.get_flow(start_cs.auth_flow_id) == Ok(None)
+      assert repos.get_session(ret1.session_id) == Ok(None)
+      Ok(Nil)
+    })
 }

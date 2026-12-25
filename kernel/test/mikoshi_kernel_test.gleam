@@ -660,4 +660,13 @@ pub fn composite_credentials_round_trip_and_isolation_test() {
       "krt1.g1.rt1." <> string.repeat("a", 505),
     )
     == Error(credential.InvalidCredentialFormat("refresh_token"))
+  // Exact max_raw_bytes boundary: 512 bytes passes length cap (fails segment length), 513 fails format cap.
+  assert credential.parse_flow_browser_cookie(
+      "kfc1.flow-1." <> string.repeat("a", 500),
+    )
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.parse_flow_browser_cookie(
+      "kfc1.flow-1." <> string.repeat("a", 501),
+    )
+    == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
 }

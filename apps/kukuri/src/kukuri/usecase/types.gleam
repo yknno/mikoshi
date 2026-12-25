@@ -285,7 +285,7 @@ pub type AuthStartStep {
   ProceedWithActiveSession(
     session_id: SessionId,
     next_step: PostLoginStep,
-    consent_csrf_token: ConsentCsrfToken,
+    consent_csrf_token: Option(ConsentCsrfToken),
   )
 }
 
@@ -306,7 +306,7 @@ pub type LoginReturnResult {
     session_id: SessionId,
     session_cookie: SessionCookie,
     next_step: PostLoginStep,
-    consent_csrf_token: ConsentCsrfToken,
+    consent_csrf_token: Option(ConsentCsrfToken),
   )
 }
 
@@ -322,11 +322,17 @@ pub type TokenResponse {
 }
 
 /// Performs a dummy SHA-256 + constant-time compare to avoid timing oracles
-/// when credential parsing fails or a looked-up record is absent.
+/// when credential parsing fails before the secret is hashed.
 pub fn dummy_hash_check(deps: Deps, raw_input: String) -> Nil {
   let presented = deps.crypto.sha256_hash(<<raw_input:utf8>>)
+  dummy_compare_hash(deps, presented)
+}
+
+/// Performs a constant-time compare against a fixed dummy digest when the
+/// caller has already computed `presented_hash` (avoids double-hashing misses).
+pub fn dummy_compare_hash(deps: Deps, presented_hash: TokenHash) -> Nil {
   let dummy = deps.crypto.sha256_hash(<<"kukuri:dummy:v1":utf8>>)
-  let _ = deps.crypto.hash_equal(presented, dummy)
+  let _ = deps.crypto.hash_equal(presented_hash, dummy)
   Nil
 }
 
@@ -344,8 +350,9 @@ pub fn verify_client_authentication(
           let presented_hash = crypto.sha256_hash(<<raw:utf8>>)
           let matched =
             kukuri_client.secret_hashes(secrets)
-            |> list.any(fn(expected: TokenHash) {
-              crypto.hash_equal(presented_hash, expected)
+            |> list.fold(False, fn(acc, expected: TokenHash) {
+              let eq = crypto.hash_equal(presented_hash, expected)
+              acc || eq
             })
           case matched {
             True -> Ok(Nil)

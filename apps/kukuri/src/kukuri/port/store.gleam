@@ -53,6 +53,18 @@ pub type PurgeStats {
 /// Repository operations scoped to a single transaction boundary.
 /// In Phase 1 PostgreSQL, `run_transaction` maps directly to `pog.transaction`
 /// (callback-scoped commit/rollback with no FFI inside the port).
+///
+/// PostgreSQL locking & FK contract:
+/// - Live transactions lock existing rows strictly along the DAG:
+///   `Client -> Flow -> Session -> Grant -> RefreshToken -> Keyring -> PrivateKey`
+///   (inserts of brand-new rows such as `insert_session` / `insert_grant` run
+///   before FK-referencing updates and lock no pre-existing rows).
+/// - `get_flow`, `get_session`, `get_grant`, and `get_refresh_token` acquire
+///   row locks (`SELECT ... FOR UPDATE`) inside write transactions.
+/// - `list_grants_by_session` and `list_refresh_tokens_by_grant` lock rows in
+///   deterministic `ORDER BY id` order.
+/// - `purge_expired` deletes child-to-parent and should use `FOR UPDATE SKIP LOCKED`
+///   (or `40P01` deadlock retry) in PostgreSQL to avoid contending with live traffic.
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
