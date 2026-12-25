@@ -3,6 +3,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kukuri_grant/grant.{type Grant}
 import mikoshi_contracts.{type ClaimMaterial, type ClaimValue}
 import mikoshi_kernel.{
   type ClientId, type IssuerUri, type ResourceUri, type Scope, type Subject,
@@ -25,7 +26,9 @@ pub fn jwt_typ_header(typ: JwtTyp) -> String {
 pub type ClaimError {
   ReservedClaimCollision(List(String))
   UnsupportedUserClaims(List(String))
+  InvalidUserClaimValue(key: String, expected: String)
   InvalidAddressClaim(String)
+  InvalidIdTokenClaim(String)
   MissingOpenidScope
   EmptyAccessTokenScope
   EmptyJti
@@ -63,7 +66,8 @@ pub type IdTokenClaims {
   )
 }
 
-/// Checks whether a claim key is reserved and cannot be supplied by `ClaimMaterial`.
+/// Checks whether a claim key is protocol-reserved and cannot be supplied by
+/// `ClaimMaterial` or custom ID Token claim projectors.
 pub fn is_reserved_claim(key: String) -> Bool {
   case key {
     "iss"
@@ -83,12 +87,38 @@ pub fn is_reserved_claim(key: String) -> Bool {
     | "nonce"
     | "at_hash"
     | "c_hash"
+    | "s_hash"
     | "cnf"
     | "act"
     | "may_act"
-    | "events" -> True
+    | "events"
+    | "sub_jwk"
+    | "_claim_names"
+    | "_claim_sources" -> True
     _ -> False
   }
+}
+
+/// Validates that no key in `custom` collides with a protocol-reserved claim name.
+pub fn validate_no_reserved_claims(
+  custom: Dict(String, ClaimValue),
+) -> Result(Nil, ClaimError) {
+  let collisions =
+    dict.keys(custom)
+    |> list.filter(is_reserved_claim)
+    |> list.sort(string.compare)
+  case collisions {
+    [] -> Ok(Nil)
+    _ -> Error(ReservedClaimCollision(collisions))
+  }
+}
+
+/// Protocol-level guard checking only reserved claim collisions in external login `ClaimMaterial`.
+/// Allows non-reserved custom claims so apps can inject their own ID Token claim policy via DI.
+pub fn validate_login_reserved_claims(
+  material: ClaimMaterial,
+) -> Result(Nil, ClaimError) {
+  validate_no_reserved_claims(mikoshi_contracts.claim_material_claims(material))
 }
 
 /// Maps OIDC Core 1.0 §5.4 standard user claim names to their required scope name.
@@ -115,33 +145,74 @@ pub fn required_scope_for_user_claim(key: String) -> Result(String, Nil) {
   }
 }
 
-/// Validates external login `ClaimMaterial` against reserved claims, the OIDC §5.4
-/// scope-to-claim allowlist, and the OIDC §5.1.1 `address` object shape.
-pub fn validate_login_claim_material(
+/// Default OIDC Core 1.0 §5.4 / §5.1 / §5.1.1 validator for login `ClaimMaterial`.
+/// Checks reserved claim collisions, the 19-claim allowlist, and JSON value types
+/// without trimming human text such as `name` or multiline `address.formatted`.
+pub fn validate_oidc_claim_material(
   material: ClaimMaterial,
 ) -> Result(Nil, ClaimError) {
+  use _ <- result.try(validate_login_reserved_claims(material))
   let custom = mikoshi_contracts.claim_material_claims(material)
-  let keys = dict.keys(custom)
-  let collisions =
+  let keys = dict.keys(custom) |> list.sort(string.compare)
+  let unsupported =
     keys
-    |> list.filter(is_reserved_claim)
-    |> list.sort(string.compare)
-
-  case collisions {
-    [_, ..] -> Error(ReservedClaimCollision(collisions))
-    [] -> {
-      let unsupported =
-        keys
-        |> list.filter(fn(k) {
-          result.is_error(required_scope_for_user_claim(k))
-        })
-        |> list.sort(string.compare)
-      case unsupported {
-        [_, ..] -> Error(UnsupportedUserClaims(unsupported))
-        [] -> validate_address_claim(custom)
-      }
-    }
+    |> list.filter(fn(k) { result.is_error(required_scope_for_user_claim(k)) })
+  case unsupported {
+    [_, ..] -> Error(UnsupportedUserClaims(unsupported))
+    [] ->
+      list.try_each(keys, fn(key) {
+        case dict.get(custom, key) {
+          Ok(value) -> validate_oidc_claim_value(key, value)
+          Error(Nil) -> Ok(Nil)
+        }
+      })
   }
+}
+
+/// Default OIDC Core 1.0 §5.4 projector for `IdTokenClaimsPort`:
+/// validates `material` and keeps only user claims whose required scope is granted on `grant`.
+pub fn project_oidc_id_token_claims(
+  grant: Grant,
+  material: ClaimMaterial,
+) -> Result(Dict(String, ClaimValue), ClaimError) {
+  use _ <- result.try(validate_oidc_claim_material(material))
+  let granted_scopes = grant.granted_scopes(grant)
+  Ok(
+    mikoshi_contracts.claim_material_claims(material)
+    |> dict.filter(fn(key, _value) {
+      case required_scope_for_user_claim(key) {
+        Ok(req_scope_name) ->
+          list.any(granted_scopes, fn(s) {
+            mikoshi_kernel.scope_to_string(s) == req_scope_name
+          })
+        Error(Nil) -> False
+      }
+    }),
+  )
+}
+
+/// Derives authoritative `IdTokenClaims` authentication context from `grant`.
+pub fn id_token_claims_from_grant(
+  grant grant: Grant,
+  iss iss: IssuerUri,
+  iat iat: Timestamp,
+  exp exp: Timestamp,
+  jti jti: String,
+  nonce nonce: Option(String),
+) -> IdTokenClaims {
+  IdTokenClaims(
+    iss: iss,
+    sub: grant.grant_subject(grant),
+    aud: grant.grant_client_id(grant),
+    iat: iat,
+    exp: exp,
+    jti: jti,
+    auth_time: grant.grant_auth_time(grant),
+    amr: grant.grant_amr(grant),
+    acr: grant.grant_acr(grant),
+    sid: Some(grant.grant_sid(grant)),
+    nonce: nonce,
+  )
 }
 
 /// Builds an RFC 9068 Access Token claim map containing only authoritative standard claims.
@@ -207,14 +278,16 @@ pub fn build_access_token_claims(
   }
 }
 
-/// Builds an OIDC Core 1.0 ID Token claim map after re-validating `material`
-/// and filtering user claims strictly by `granted_scopes`.
+/// Builds an OIDC Core 1.0 ID Token claim map after enforcing protocol invariants
+/// (no reserved claim collisions, no top-level nulls, valid `jti`/timestamps/auth strings)
+/// over already-projected `custom_claims`.
 pub fn build_id_token_claims(
   claims: IdTokenClaims,
   granted_scopes: List(Scope),
-  material: ClaimMaterial,
+  custom_claims: Dict(String, ClaimValue),
 ) -> Result(Dict(String, ClaimValue), ClaimError) {
-  use _ <- result.try(validate_login_claim_material(material))
+  use _ <- result.try(validate_no_reserved_claims(custom_claims))
+  use _ <- result.try(reject_null_claims(custom_claims))
   use _ <- result.try(
     case list.any(granted_scopes, mikoshi_kernel.is_openid_scope) {
       True -> Ok(Nil)
@@ -223,18 +296,7 @@ pub fn build_id_token_claims(
   )
   use _ <- result.try(validate_jti(claims.jti))
   use _ <- result.try(validate_timestamps(claims.iat, claims.exp))
-
-  let filtered_user_claims =
-    mikoshi_contracts.claim_material_claims(material)
-    |> dict.filter(fn(key, _value) {
-      case required_scope_for_user_claim(key) {
-        Ok(req_scope_name) ->
-          list.any(granted_scopes, fn(s) {
-            mikoshi_kernel.scope_to_string(s) == req_scope_name
-          })
-        Error(Nil) -> False
-      }
-    })
+  use _ <- result.try(validate_id_token_strings(claims))
 
   let base =
     dict.from_list([
@@ -288,27 +350,73 @@ pub fn build_id_token_claims(
   let with_acr = insert_optional_string(with_amr, "acr", claims.acr)
   let with_sid = insert_optional_string(with_acr, "sid", claims.sid)
   let authoritative = insert_optional_string(with_sid, "nonce", claims.nonce)
-  Ok(dict.merge(filtered_user_claims, authoritative))
+  Ok(dict.merge(custom_claims, authoritative))
 }
 
-fn validate_address_claim(
-  custom: Dict(String, ClaimValue),
+fn validate_oidc_claim_value(
+  key: String,
+  value: ClaimValue,
 ) -> Result(Nil, ClaimError) {
-  case dict.get(custom, "address") {
-    Error(Nil) -> Ok(Nil)
-    Ok(mikoshi_contracts.ObjectClaim(fields)) -> {
+  case key {
+    "email_verified" | "phone_number_verified" ->
+      case value {
+        mikoshi_contracts.BoolClaim(_) -> Ok(Nil)
+        _ -> Error(InvalidUserClaimValue(key: key, expected: "boolean"))
+      }
+    "updated_at" ->
+      case value {
+        mikoshi_contracts.IntClaim(n) if n >= 0 -> Ok(Nil)
+        _ ->
+          Error(InvalidUserClaimValue(
+            key: key,
+            expected: "non-negative integer",
+          ))
+      }
+    "address" -> validate_address_value(value)
+    _ ->
+      case value {
+        mikoshi_contracts.StringClaim(_) -> Ok(Nil)
+        _ -> Error(InvalidUserClaimValue(key: key, expected: "string"))
+      }
+  }
+}
+
+fn validate_address_value(value: ClaimValue) -> Result(Nil, ClaimError) {
+  case value {
+    mikoshi_contracts.ObjectClaim(fields) -> {
+      let keys = dict.keys(fields) |> list.sort(string.compare)
       let invalid_keys =
-        dict.keys(fields)
-        |> list.filter(fn(k) { !is_allowed_address_field(k) })
-        |> list.sort(string.compare)
+        list.filter(keys, fn(k) { !is_allowed_address_field(k) })
       case invalid_keys {
-        [] -> Ok(Nil)
         [first, ..] ->
           Error(InvalidAddressClaim("unsupported address field: " <> first))
+        [] ->
+          list.try_each(keys, fn(k) {
+            case dict.get(fields, k) {
+              Ok(mikoshi_contracts.StringClaim(_)) -> Ok(Nil)
+              Ok(_) ->
+                Error(InvalidAddressClaim("address field must be string: " <> k))
+              Error(Nil) -> Ok(Nil)
+            }
+          })
       }
     }
-    Ok(_) -> Error(InvalidAddressClaim("address claim must be an object"))
+    _ -> Error(InvalidAddressClaim("address claim must be an object"))
   }
+}
+
+fn reject_null_claims(
+  custom: Dict(String, ClaimValue),
+) -> Result(Nil, ClaimError) {
+  dict.keys(custom)
+  |> list.sort(string.compare)
+  |> list.try_each(fn(key) {
+    case dict.get(custom, key) {
+      Ok(mikoshi_contracts.NullClaim) ->
+        Error(InvalidUserClaimValue(key: key, expected: "non-null claim value"))
+      _ -> Ok(Nil)
+    }
+  })
 }
 
 fn is_allowed_address_field(field: String) -> Bool {
@@ -337,6 +445,41 @@ fn validate_timestamps(
   case mikoshi_kernel.timestamp_is_before(iat, exp) {
     True -> Ok(Nil)
     False -> Error(InvalidTokenTimestamps)
+  }
+}
+
+fn validate_id_token_strings(claims: IdTokenClaims) -> Result(Nil, ClaimError) {
+  use _ <- result.try(
+    list.try_each(claims.amr, fn(entry) {
+      case entry != "" && string.trim(entry) == entry {
+        True -> Ok(Nil)
+        False -> Error(InvalidIdTokenClaim("amr"))
+      }
+    }),
+  )
+  use _ <- result.try(validate_trimmed_optional("acr", claims.acr))
+  use _ <- result.try(validate_trimmed_optional("sid", claims.sid))
+  case claims.nonce {
+    None -> Ok(Nil)
+    Some(n) ->
+      case string.trim(n) != "" {
+        True -> Ok(Nil)
+        False -> Error(InvalidIdTokenClaim("nonce"))
+      }
+  }
+}
+
+fn validate_trimmed_optional(
+  field: String,
+  value: Option(String),
+) -> Result(Nil, ClaimError) {
+  case value {
+    None -> Ok(Nil)
+    Some(s) ->
+      case s != "" && string.trim(s) == s {
+        True -> Ok(Nil)
+        False -> Error(InvalidIdTokenClaim(field))
+      }
   }
 }
 

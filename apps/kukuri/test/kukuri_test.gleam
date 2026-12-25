@@ -10,6 +10,7 @@ import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/crypto
+import kukuri/port/id_token_claims
 import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
@@ -2115,7 +2116,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Some(rt3) = rot_self_from_api.refresh_token
   assert rot_self_from_api.aud == issuer
   assert decode_jws_string_claim(rot_self_from_api.access_token, "scope")
-    == Ok(Some("offline_access openid"))
+    == Ok(Some("openid"))
 
   // Duplicate/unsorted scopes normalize cleanly and omit issuer-bound openid on external API tokens.
   let assert Ok(rot3) =
@@ -2229,6 +2230,13 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let assert Ok(nc_gid) = mikoshi_kernel.new_grant_id("grant-nc")
   let assert Ok(nc_rtid) = mikoshi_kernel.new_refresh_token_id("rt-nc")
   let nc_raw_rt = "raw-rt-nc"
+  let assert Ok(nc_auth_ctx) =
+    grant.new_auth_context(
+      sid: "sid-nc",
+      auth_time: now,
+      amr: ["pwd"],
+      acr: None,
+    )
   let assert Ok(nc_grant) =
     grant.from_stored(
       id: nc_gid,
@@ -2241,6 +2249,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
         ScopeGrant(scope("items:read"), api),
         ScopeGrant(scope("billing:read"), api_b),
       ],
+      auth_context: nc_auth_ctx,
       created_at: now,
       status: grant.GrantActive,
     )
@@ -2358,6 +2367,13 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let assert Ok(miss_rtid) = mikoshi_kernel.new_refresh_token_id("rt-miss")
   let assert Ok(ghost_id) = mikoshi_kernel.new_refresh_token_id("rt-ghost")
   let miss_raw_rt = "raw-rt-miss"
+  let assert Ok(miss_auth_ctx) =
+    grant.new_auth_context(
+      sid: "sid-miss",
+      auth_time: now,
+      amr: ["pwd"],
+      acr: None,
+    )
   let assert Ok(miss_grant) =
     grant.new(
       id: miss_gid,
@@ -2366,6 +2382,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       issuer_resource: uri("https://id.example.com"),
       scopes: scopes,
       resources: [api],
+      auth_context: miss_auth_ctx,
       created_at: now,
     )
   let assert Ok(miss_abs) = mikoshi_kernel.timestamp_add_seconds(now, 3600)
@@ -2887,7 +2904,7 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
     )
   assert iss_tokens.aud == issuer
   assert decode_jws_string_claim(iss_tokens.access_token, "scope")
-    == Ok(Some("email offline_access openid"))
+    == Ok(Some("email openid"))
 
   // R-66: complete_external_login rejects reserved/unmapped claims immediately before consent.
   let assert Ok(par_bad) =
@@ -2961,32 +2978,86 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
   let #(deps, _clock, _client, raw_secret) = setup_env()
   let base_cfg = deps.config
 
-  assert types.new_deps(
-      config: types.Config(..base_cfg, access_token_ttl_seconds: 0),
+  // H-3b: Table-test all 11 TTL fields for 0 and negative values.
+  let ttl_cases = [
+    #(
+      "par_ttl_seconds",
+      types.Config(..base_cfg, par_ttl_seconds: 0),
+      types.NonPositiveTtl("par_ttl_seconds", 0),
+    ),
+    #(
+      "login_ttl_seconds",
+      types.Config(..base_cfg, login_ttl_seconds: 0),
+      types.NonPositiveTtl("login_ttl_seconds", 0),
+    ),
+    #(
+      "verifier_ttl_seconds",
+      types.Config(..base_cfg, verifier_ttl_seconds: -1),
+      types.NonPositiveTtl("verifier_ttl_seconds", -1),
+    ),
+    #(
+      "consent_ttl_seconds",
+      types.Config(..base_cfg, consent_ttl_seconds: 0),
+      types.NonPositiveTtl("consent_ttl_seconds", 0),
+    ),
+    #(
+      "code_ttl_seconds",
+      types.Config(..base_cfg, code_ttl_seconds: -1),
+      types.NonPositiveTtl("code_ttl_seconds", -1),
+    ),
+    #(
+      "session_idle_ttl_seconds",
+      types.Config(..base_cfg, session_idle_ttl_seconds: 0),
+      types.NonPositiveTtl("session_idle_ttl_seconds", 0),
+    ),
+    #(
+      "session_absolute_ttl_seconds",
+      types.Config(..base_cfg, session_absolute_ttl_seconds: -1),
+      types.NonPositiveTtl("session_absolute_ttl_seconds", -1),
+    ),
+    #(
+      "access_token_ttl_seconds",
+      types.Config(..base_cfg, access_token_ttl_seconds: 0),
+      types.NonPositiveTtl("access_token_ttl_seconds", 0),
+    ),
+    #(
+      "id_token_ttl_seconds",
+      types.Config(..base_cfg, id_token_ttl_seconds: -5),
+      types.NonPositiveTtl("id_token_ttl_seconds", -5),
+    ),
+    #(
+      "refresh_idle_ttl_seconds",
+      types.Config(..base_cfg, refresh_idle_ttl_seconds: 0),
+      types.NonPositiveTtl("refresh_idle_ttl_seconds", 0),
+    ),
+    #(
+      "refresh_absolute_ttl_seconds",
+      types.Config(..base_cfg, refresh_absolute_ttl_seconds: -1),
+      types.NonPositiveTtl("refresh_absolute_ttl_seconds", -1),
+    ),
+  ]
+  list.each(ttl_cases, fn(tc) {
+    let #(_name, cfg, expected_cfg_err) = tc
+    assert types.new_deps(
+        config: cfg,
+        store: deps.store,
+        clock: deps.clock,
+        crypto: deps.crypto,
+      )
+      |> result_error_eq(types.InvalidConfig(expected_cfg_err))
+  })
+
+  // Equal idle == absolute is allowed; idle > absolute is rejected.
+  let assert Ok(_) =
+    types.new_deps(
+      config: types.Config(
+        ..base_cfg,
+        session_idle_ttl_seconds: 3600,
+        session_absolute_ttl_seconds: 3600,
+      ),
       store: deps.store,
       clock: deps.clock,
       crypto: deps.crypto,
-    )
-    |> result_error_eq(
-      types.InvalidConfig(types.NonPositiveTtl("access_token_ttl_seconds", 0)),
-    )
-  assert types.new_deps(
-      config: types.Config(..base_cfg, id_token_ttl_seconds: -5),
-      store: deps.store,
-      clock: deps.clock,
-      crypto: deps.crypto,
-    )
-    |> result_error_eq(
-      types.InvalidConfig(types.NonPositiveTtl("id_token_ttl_seconds", -5)),
-    )
-  assert types.new_deps(
-      config: types.Config(..base_cfg, par_ttl_seconds: 0),
-      store: deps.store,
-      clock: deps.clock,
-      crypto: deps.crypto,
-    )
-    |> result_error_eq(
-      types.InvalidConfig(types.NonPositiveTtl("par_ttl_seconds", 0)),
     )
   assert types.new_deps(
       config: types.Config(
@@ -3023,8 +3094,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       )),
     )
 
-  // Defense-in-depth: even if Deps is constructed directly bypassing new_deps,
-  // authorize_service and token_service entrypoints reject invalid TTL configs.
+  // Defense-in-depth: all 7 authorize_service and both token_service entrypoints reject invalid Deps.
   let bad_deps =
     types.Deps(
       ..deps,
@@ -3039,6 +3109,8 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       [],
       "pkce-bad-cfg-verifier-0123456789abcdef",
     )
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(dummy_sid) = mikoshi_kernel.new_session_id("sess-dummy")
   let expected_err =
     types.InvalidConfig(types.NonPositiveTtl("access_token_ttl_seconds", 0))
   assert authorize_service.submit_par(
@@ -3046,6 +3118,48 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       fid("f-bad-cfg"),
       req,
       Some(raw_secret),
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.start_authorization_from_par(
+      bad_deps,
+      fid("f-bad-cfg"),
+      cid("conf-app"),
+      "urn:ietf:params:oauth:request_uri:unused",
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.start_public_authorization(
+      bad_deps,
+      fid("f-bad-cfg"),
+      req,
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.complete_external_login(
+      bad_deps,
+      fid("f-bad-cfg"),
+      sub("u-bad"),
+      ["pwd"],
+      None,
+      empty_mat,
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.verify_login_return(
+      bad_deps,
+      fid("f-bad-cfg"),
+      "cookie",
+      "verifier",
+      None,
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.approve_consent_and_issue_code(
+      bad_deps,
+      fid("f-bad-cfg"),
+      dummy_sid,
+    )
+    |> result_error_eq(expected_err)
+  assert authorize_service.issue_code_with_skipped_consent(
+      bad_deps,
+      fid("f-bad-cfg"),
+      dummy_sid,
     )
     |> result_error_eq(expected_err)
   assert token_service.exchange_authorization_code(
@@ -3069,6 +3183,341 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       requested_aud: None,
     )
     |> result_error_eq(expected_err)
+}
+
+/// Custom IdTokenClaimsPort DI: projects app-specific claim `tenant_id` for `org:read`
+/// into ID Token while keeping Access Token clean, and still blocks buggy DI ports that
+/// attempt to emit reserved claims (`cnf`).
+pub fn custom_id_token_claims_di_and_reserved_guard_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let api = uri("https://api.example.com")
+  let cb = cb_uri("https://di-app.example.com/cb")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = crypto.default_crypto(adapter.random_bytes(32))
+  let s = memory_store.new_store()
+
+  let custom_port =
+    id_token_claims.IdTokenClaimsPort(
+      validate_login_claims: fn(mat) {
+        claims.validate_login_reserved_claims(mat)
+      },
+      resolve_claims: fn(g, mat) {
+        let has_org = list.contains(grant.granted_scopes(g), scope("org:read"))
+        let raw = mikoshi_contracts.claim_material_claims(mat)
+        case has_org, dict.get(raw, "tenant_id") {
+          True, Ok(v) -> Ok(dict.from_list([#("tenant_id", v)]))
+          _, _ -> Ok(dict.new())
+        }
+      },
+    )
+
+  let assert Ok(deps) =
+    types.new_deps_with_id_token_claims(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: custom_port,
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("di-key-1"))
+  let raw_secret = "di-secret"
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret(
+      "s-di",
+      c.sha256_hash(<<raw_secret:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(di_client) =
+    kukuri_client.new_client(
+      id: cid("di-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("org:read"), scope("items:read")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, di_client)
+
+  let pkce_verifier = "pkce-di-verifier-0123456789abcdefghijk"
+  let req =
+    make_auth_request(
+      cid("di-app"),
+      cb,
+      [scope("openid"), scope("org:read"), scope("items:read")],
+      [api],
+      pkce_verifier,
+    )
+  let assert Ok(mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("tenant_id", mikoshi_contracts.StringClaim("tenant-99")),
+      ]),
+    )
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid("f-di-1"), req, Some(raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("f-di-1"),
+      cid("di-app"),
+      par.request_uri,
+    )
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("f-di-1"),
+      sub("user-di"),
+      ["pwd"],
+      Some("urn:mikoshi:aal2"),
+      mat,
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("f-di-1"),
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("f-di-1"),
+      ret.session_id,
+    )
+  let assert Ok(tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-di-1"),
+      raw_code: code,
+      pkce_verifier: pkce_verifier,
+      client_id: cid("di-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(id_token) = tokens.id_token
+  assert decode_jws_string_claim(id_token, "tenant_id") == Ok(Some("tenant-99"))
+  assert decode_jws_string_claim(tokens.access_token, "tenant_id") == Ok(None)
+
+  // Buggy DI port returning reserved claim `cnf` is still blocked by build_id_token_claims.
+  let buggy_port =
+    id_token_claims.IdTokenClaimsPort(
+      validate_login_claims: fn(_) { Ok(Nil) },
+      resolve_claims: fn(_, _) {
+        Ok(dict.from_list([#("cnf", mikoshi_contracts.StringClaim("evil"))]))
+      },
+    )
+  let buggy_deps = types.Deps(..deps, id_token_claims: buggy_port)
+  let assert Ok(par2) =
+    authorize_service.submit_par(
+      buggy_deps,
+      fid("f-di-bug"),
+      req,
+      Some(raw_secret),
+    )
+  let assert Ok(start2) =
+    authorize_service.start_authorization_from_par(
+      buggy_deps,
+      fid("f-di-bug"),
+      cid("di-app"),
+      par2.request_uri,
+    )
+  let assert Ok(login2) =
+    authorize_service.complete_external_login(
+      buggy_deps,
+      fid("f-di-bug"),
+      sub("user-di"),
+      ["pwd"],
+      None,
+      mat,
+    )
+  let assert Ok(ret2) =
+    authorize_service.verify_login_return(
+      buggy_deps,
+      fid("f-di-bug"),
+      start2.browser_cookie,
+      login2.verifier,
+      Some(ret.session_id),
+    )
+  let assert Ok(code2) =
+    authorize_service.issue_code_with_skipped_consent(
+      buggy_deps,
+      fid("f-di-bug"),
+      ret2.session_id,
+    )
+  assert token_service.exchange_authorization_code(
+      deps: buggy_deps,
+      auth_flow_id: fid("f-di-bug"),
+      raw_code: code2,
+      pkce_verifier: pkce_verifier,
+      client_id: cid("di-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Claim(claims.ReservedClaimCollision(["cnf"])))
+}
+
+/// H-2a/2b/2c & M-4: Pure OAuth issuer rejection, refresh resource normalization
+/// (`Some([])`, duplicate `Some([issuer, issuer])`, `Some([issuer, api])` -> AmbiguousAudience),
+/// refreshed `id_token == None` / `typ == "at+jwt"` / 8-key claim parity (RotateNew & ReplayWithinGrace),
+/// and distinct `access_token_ttl_seconds` vs `id_token_ttl_seconds`.
+pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
+  let #(deps_base, clock, _client, raw_secret) = setup_env()
+  let issuer =
+    mikoshi_kernel.issuer_uri_to_resource_uri(deps_base.config.issuer)
+  let api = uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let assert Ok(deps) =
+    types.new_deps(
+      config: types.Config(
+        ..deps_base.config,
+        access_token_ttl_seconds: 120,
+        id_token_ttl_seconds: 900,
+      ),
+      store: deps_base.store,
+      clock: deps_base.clock,
+      crypto: deps_base.crypto,
+    )
+
+  // M-4: Distinct access_token vs id_token TTLs are never swapped.
+  let #(_sid_ttl, ttl_tokens) =
+    complete_par_to_tokens(
+      deps,
+      "f-ttl-distinct",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-ttl"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      "pkce-ttl-distinct-verifier-0123456789ab",
+    )
+  let assert Some(ttl_id_tok) = ttl_tokens.id_token
+  let assert Ok(Some(at_iat)) =
+    decode_jws_int_claim(ttl_tokens.access_token, "iat")
+  let assert Ok(Some(at_exp)) =
+    decode_jws_int_claim(ttl_tokens.access_token, "exp")
+  let assert Ok(Some(id_iat)) = decode_jws_int_claim(ttl_id_tok, "iat")
+  let assert Ok(Some(id_exp)) = decode_jws_int_claim(ttl_id_tok, "exp")
+  assert at_exp - at_iat == 120
+  assert id_exp - id_iat == 900
+
+  // H-2a: Some([]) matches None; Some([issuer, api]) without requested_aud returns AmbiguousAudience.
+  let assert Some(rt1) = ttl_tokens.refresh_token
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([issuer, api]),
+      requested_aud: None,
+    )
+    == Error(types.Grant(grant.AmbiguousAudience([api, issuer])))
+
+  let assert Ok(rot_empty_res) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([]),
+      requested_aud: None,
+    )
+  let expected_at_keys = [
+    "aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub",
+  ]
+  assert rot_empty_res.aud == api
+  assert rot_empty_res.id_token == None
+  assert adapter.extract_jws_typ(rot_empty_res.access_token) == Ok("at+jwt")
+  assert decode_jws_string_claim(rot_empty_res.access_token, "scope")
+    == Ok(Some("items:read"))
+  assert decode_jws_claim_keys(rot_empty_res.access_token) == expected_at_keys
+
+  // ReplayWithinGrace preserves id_token == None, typ == "at+jwt", and 8-key claim parity.
+  let _ = fake_clock.advance_seconds(clock, 3)
+  let assert Ok(grace_empty_res) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  assert grace_empty_res.refresh_token == rot_empty_res.refresh_token
+  assert grace_empty_res.id_token == None
+  assert adapter.extract_jws_typ(grace_empty_res.access_token) == Ok("at+jwt")
+  assert decode_jws_claim_keys(grace_empty_res.access_token) == expected_at_keys
+
+  // Self-only grant with duplicate requested_resources: Some([issuer, issuer]) stays symmetric with Some([issuer]).
+  let #(_sid_self, self_toks) =
+    complete_par_to_tokens(
+      deps,
+      "f-self-dup",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-self-dup"),
+      [scope("openid"), scope("offline_access")],
+      [],
+      "pkce-self-dup-verifier-0123456789abcdef",
+    )
+  let assert Some(rt_s1) = self_toks.refresh_token
+  let assert Ok(rot_s1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_s1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([issuer, issuer]),
+      requested_aud: None,
+    )
+  let assert Ok(grace_s1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_s1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: Some([issuer]),
+      requested_aud: None,
+    )
+  assert grace_s1.refresh_token == rot_s1.refresh_token
+
+  // H-2b: Pure OAuth [items:read, offline_access] on [api] rejects requested_resource: Some(issuer)
+  // at both code exchange and refresh.
+  let #(_sid_oauth, oauth_code) =
+    complete_par_to_code(
+      deps,
+      "f-oauth-only",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-oauth-only"),
+      [scope("items:read"), scope("offline_access")],
+      [api],
+      "pkce-oauth-only-verifier-0123456789abcd",
+    )
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-oauth-only"),
+      raw_code: oauth_code,
+      pkce_verifier: "pkce-oauth-only-verifier-0123456789abcd",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(issuer),
+    )
+    == Error(types.Grant(grant.ResourceNotGranted(issuer)))
 }
 
 fn result_error_eq(

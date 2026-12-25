@@ -1115,7 +1115,7 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
       eq_hash,
     )
 
-  let make_bad_login = fn(claims_list) {
+  let make_login_with = fn(claims_list) {
     let assert Ok(mat) =
       mikoshi_contracts.new_claim_material(1, dict.from_list(claims_list))
     let assert Ok(login) =
@@ -1131,11 +1131,16 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
   }
 
   let acr_login =
-    make_bad_login([#("acr", mikoshi_contracts.StringClaim("aal3"))])
+    make_login_with([#("acr", mikoshi_contracts.StringClaim("aal3"))])
   let cnf_login =
-    make_bad_login([#("cnf", mikoshi_contracts.StringClaim("jkt"))])
-  let unmapped_login =
-    make_bad_login([#("custom_role", mikoshi_contracts.StringClaim("admin"))])
+    make_login_with([#("cnf", mikoshi_contracts.StringClaim("jkt"))])
+  let sub_jwk_login =
+    make_login_with([
+      #("sub_jwk", mikoshi_contracts.StringClaim("x")),
+      #("_claim_names", mikoshi_contracts.StringClaim("y")),
+    ])
+  let custom_login =
+    make_login_with([#("tenant_id", mikoshi_contracts.StringClaim("t-1"))])
 
   assert kukuri_flow.complete_external_login(
       flow,
@@ -1163,18 +1168,28 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
     )
   assert kukuri_flow.complete_external_login(
       flow,
-      unmapped_login,
+      sub_jwk_login,
       hash(3),
       ts(1020),
       60,
     )
     == Error(
       kukuri_flow.InvalidLoginClaims(
-        kukuri_grant_claims.UnsupportedUserClaims(["custom_role"]),
+        kukuri_grant_claims.ReservedClaimCollision(["_claim_names", "sub_jwk"]),
       ),
     )
 
-  // from_stored rejects persisted flows carrying invalid claim material.
+  // Non-reserved custom claims are accepted by the pure flow layer so apps can DI claim policies.
+  let assert Ok(_) =
+    kukuri_flow.complete_external_login(
+      flow,
+      custom_login,
+      hash(3),
+      ts(1020),
+      60,
+    )
+
+  // from_stored rejects persisted flows carrying reserved claim collisions.
   assert kukuri_flow.from_stored(
       flow_id,
       req,
@@ -1215,12 +1230,60 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
         hash(4),
         ts(1080),
         sid("s-r66"),
-        unmapped_login,
+        sub_jwk_login,
       ),
     )
     == Error(
       kukuri_flow.InvalidLoginClaims(
-        kukuri_grant_claims.UnsupportedUserClaims(["custom_role"]),
+        kukuri_grant_claims.ReservedClaimCollision(["_claim_names", "sub_jwk"]),
       ),
     )
+
+  // H-2b & H-3a: offline_access-only scopes and empty/whitespace-only nonce rejected in stage_par and from_stored.
+  let offline_only_req =
+    make_request(cid("conf-1"), cb, [scope("offline_access")], [])
+  assert kukuri_flow.stage_par(
+      fid("f-off"),
+      client,
+      offline_only_req,
+      hash(1),
+      ts(1000),
+      60,
+    )
+    == Error(kukuri_flow.OfflineAccessRequiresPrimaryScope)
+  assert kukuri_flow.from_stored(
+      fid("f-off"),
+      offline_only_req,
+      ts(1000),
+      kukuri_flow.ParStaged(hash(1), ts(1060)),
+    )
+    == Error(kukuri_flow.OfflineAccessRequiresPrimaryScope)
+
+  let empty_nonce_req = kukuri_flow.AuthorizationRequest(..req, nonce: Some(""))
+  let ws_nonce_req = kukuri_flow.AuthorizationRequest(..req, nonce: Some("   "))
+  assert kukuri_flow.stage_par(
+      fid("f-nonce-1"),
+      client,
+      empty_nonce_req,
+      hash(1),
+      ts(1000),
+      60,
+    )
+    == Error(kukuri_flow.EmptyNonce)
+  assert kukuri_flow.stage_par(
+      fid("f-nonce-2"),
+      client,
+      ws_nonce_req,
+      hash(1),
+      ts(1000),
+      60,
+    )
+    == Error(kukuri_flow.EmptyNonce)
+  assert kukuri_flow.from_stored(
+      fid("f-nonce-2"),
+      ws_nonce_req,
+      ts(1000),
+      kukuri_flow.ParStaged(hash(1), ts(1060)),
+    )
+    == Error(kukuri_flow.EmptyNonce)
 }

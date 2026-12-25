@@ -3,6 +3,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
+import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
 import kukuri/port/store.{type Repositories, type Store}
 import kukuri_client.{type Client, type ClientError}
 import kukuri_flow.{type FlowError, type PostLoginStep}
@@ -142,7 +143,13 @@ fn require_positive_ttl(
 }
 
 pub type Deps {
-  Deps(config: Config, store: Store, clock: Clock, crypto: Crypto)
+  Deps(
+    config: Config,
+    store: Store,
+    clock: Clock,
+    crypto: Crypto,
+    id_token_claims: IdTokenClaimsPort,
+  )
 }
 
 pub fn new_deps(
@@ -151,10 +158,32 @@ pub fn new_deps(
   clock clock: Clock,
   crypto crypto: Crypto,
 ) -> Result(Deps, UsecaseError) {
+  new_deps_with_id_token_claims(
+    config: config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+  )
+}
+
+pub fn new_deps_with_id_token_claims(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+) -> Result(Deps, UsecaseError) {
   use valid_config <- result.try(
     validate_config(config) |> result.map_error(InvalidConfig),
   )
-  Ok(Deps(config: valid_config, store: store, clock: clock, crypto: crypto))
+  Ok(Deps(
+    config: valid_config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+  ))
 }
 
 pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {

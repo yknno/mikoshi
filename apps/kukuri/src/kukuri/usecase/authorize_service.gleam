@@ -152,6 +152,12 @@ pub fn complete_external_login(
       )
       |> result.map_error(types.Flow),
     )
+    use _ <- result.try(
+      deps.id_token_claims.validate_login_claims(claim_material)
+      |> result.map_error(fn(err) {
+        types.Flow(kukuri_flow.InvalidLoginClaims(err))
+      }),
+    )
     repos.save_flow(next)
     Ok(LoginCompleteResult(verifier: raw_verifier))
   })

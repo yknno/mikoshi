@@ -1,3 +1,4 @@
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -129,6 +130,8 @@ pub type ConsumeCodeOutcome {
 pub type FlowError {
   EmptyPkceChallenge
   EmptyScope
+  EmptyNonce
+  OfflineAccessRequiresPrimaryScope
   InvalidTtlSeconds(Int)
   InvalidFlowTimestamps
   ClientMismatch(expected: ClientId, actual: ClientId)
@@ -284,7 +287,7 @@ pub fn complete_external_login(
           Error(AuthFlowIdMismatch(expected: flow.id, actual: result_flow_id))
       })
       use _ <- result.try(
-        claims.validate_login_claim_material(
+        claims.validate_login_reserved_claims(
           mikoshi_contracts.external_login_claim_material(login_result),
         )
         |> result.map_error(InvalidLoginClaims),
@@ -592,6 +595,7 @@ pub fn from_stored(
   state state: FlowState,
 ) -> Result(AuthFlow, FlowError) {
   use _ <- result.try(validate_scopes(request.scopes))
+  use _ <- result.try(validate_nonce(request.nonce))
   use _ <- result.try(validate_resource_scope_binding(
     request.scopes,
     request.resources,
@@ -696,6 +700,7 @@ fn validate_request(
     },
   )
   use _ <- result.try(validate_scopes(request.scopes))
+  use _ <- result.try(validate_nonce(request.nonce))
   use _ <- result.try(
     kukuri_client.validate_requested_scopes(client, request.scopes)
     |> result.map_error(ScopePolicyRejected),
@@ -710,7 +715,24 @@ fn validate_request(
 fn validate_scopes(scopes: List(Scope)) -> Result(Nil, FlowError) {
   case scopes {
     [] -> Error(EmptyScope)
-    _ -> Ok(Nil)
+    _ ->
+      case
+        list.any(scopes, fn(s) { !mikoshi_kernel.is_offline_access_scope(s) })
+      {
+        True -> Ok(Nil)
+        False -> Error(OfflineAccessRequiresPrimaryScope)
+      }
+  }
+}
+
+fn validate_nonce(nonce: Option(String)) -> Result(Nil, FlowError) {
+  case nonce {
+    None -> Ok(Nil)
+    Some(value) ->
+      case string.trim(value) != "" {
+        True -> Ok(Nil)
+        False -> Error(EmptyNonce)
+      }
   }
 }
 
@@ -753,7 +775,7 @@ fn ensure_login_flow_id(
 fn ensure_login_claims(
   login_result: ExternalLoginResult,
 ) -> Result(Nil, FlowError) {
-  claims.validate_login_claim_material(
+  claims.validate_login_reserved_claims(
     mikoshi_contracts.external_login_claim_material(login_result),
   )
   |> result.map_error(InvalidLoginClaims)

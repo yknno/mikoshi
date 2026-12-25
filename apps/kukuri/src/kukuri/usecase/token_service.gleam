@@ -157,6 +157,21 @@ pub fn exchange_authorization_code(
 
           let subject =
             mikoshi_contracts.external_login_subject(consumed.login_result)
+          let sid_str =
+            kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(
+              session,
+            ))
+          use auth_context <- result.try(
+            grant.new_auth_context(
+              sid: sid_str,
+              auth_time: mikoshi_contracts.external_login_authenticated_at(
+                consumed.login_result,
+              ),
+              amr: mikoshi_contracts.external_login_amr(consumed.login_result),
+              acr: mikoshi_contracts.external_login_acr(consumed.login_result),
+            )
+            |> result.map_error(types.Grant),
+          )
           use new_grant <- result.try(
             grant.new(
               id: grant_id,
@@ -167,6 +182,7 @@ pub fn exchange_authorization_code(
               ),
               scopes: consumed.request.scopes,
               resources: consumed.request.resources,
+              auth_context: auth_context,
               created_at: now,
             )
             |> result.map_error(types.Grant),
@@ -180,10 +196,10 @@ pub fn exchange_authorization_code(
           let all_granted_scopes = grant.granted_scopes(new_grant)
           let access_scopes =
             grant.scopes_for_audience(new_grant, all_granted_scopes, aud)
-          let sid_str =
-            kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(
-              session,
-            ))
+          let material =
+            mikoshi_contracts.external_login_claim_material(
+              consumed.login_result,
+            )
           use access_token <- result.try(sign_access_token(
             deps,
             repos,
@@ -200,10 +216,8 @@ pub fn exchange_authorization_code(
                   deps,
                   repos,
                   new_grant,
-                  consumed.login_result,
-                  sid_str,
                   consumed.request.nonce,
-                  all_granted_scopes,
+                  material,
                   now,
                 )
                 |> result.map(Some)
@@ -324,7 +338,17 @@ pub fn exchange_refresh_token(
 
       let issuer_resource = grant.grant_issuer_resource(g)
       let is_self_only_grant = grant.granted_resources(g) == []
-      let effective_resources = case requested_resources {
+      let normalized_requested_resources = case requested_resources {
+        None -> None
+        Some([]) -> None
+        Some(resources) ->
+          Some(
+            resources
+            |> list.unique
+            |> list.sort(mikoshi_kernel.resource_uri_compare),
+          )
+      }
+      let effective_resources = case normalized_requested_resources {
         Some(resources) ->
           case resources == [issuer_resource] && is_self_only_grant {
             True -> []
@@ -354,7 +378,11 @@ pub fn exchange_refresh_token(
           requested_scopes: effective_scopes,
           requested_resources: effective_resources,
           resolve_aud: fn() {
-            resolve_refresh_audience(g, requested_resources, requested_aud)
+            resolve_refresh_audience(
+              g,
+              normalized_requested_resources,
+              requested_aud,
+            )
           },
         ),
       )
@@ -388,17 +416,16 @@ pub fn exchange_refresh_token(
           resolved_aud: aud,
           ..,
         ) -> {
-          use clean_scopes <- result.try(
-            grant.normalize_scopes(effective_scopes)
-            |> result.map_error(types.Grant),
+          use #(_clean_scopes, access_scopes) <- result.try(
+            validate_refresh_permissions_and_scopes(
+              client,
+              g,
+              issuer_resource,
+              effective_scopes,
+              effective_resources,
+              aud,
+            ),
           )
-          use _ <- result.try(validate_refresh_client_policy(
-            client,
-            issuer_resource,
-            clean_scopes,
-            effective_resources,
-            aud,
-          ))
           let aad = refresh_aad(refresh.refresh_token_id(record), gid)
           use plaintext <- result.try(
             deps.crypto.aead_decrypt(encrypted_successor_cache, aad)
@@ -410,7 +437,6 @@ pub fn exchange_refresh_token(
               "invalid utf8 in cached refresh token",
             )),
           )
-          let access_scopes = grant.scopes_for_audience(g, clean_scopes, aud)
           use access_token <- result.try(sign_access_token(
             deps,
             repos,
@@ -431,29 +457,16 @@ pub fn exchange_refresh_token(
           )
         }
         refresh.RotateNew(resolved_aud: aud) -> {
-          use clean_scopes <- result.try(
-            grant.normalize_scopes(effective_scopes)
-            |> result.map_error(types.Grant),
+          use #(clean_scopes, access_scopes) <- result.try(
+            validate_refresh_permissions_and_scopes(
+              client,
+              g,
+              issuer_resource,
+              effective_scopes,
+              effective_resources,
+              aud,
+            ),
           )
-          use _ <- result.try(validate_refresh_client_policy(
-            client,
-            issuer_resource,
-            clean_scopes,
-            effective_resources,
-            aud,
-          ))
-          use allowed_resources <- result.try(
-            grant.allows_scope_resource(g, clean_scopes, effective_resources)
-            |> result.map_error(types.Grant),
-          )
-          use allowed_aud <- result.try(
-            grant.allows_scope_for_audience(g, clean_scopes, aud)
-            |> result.map_error(types.Grant),
-          )
-          use _ <- result.try(case allowed_resources && allowed_aud {
-            True -> Ok(Nil)
-            False -> Error(types.ConsentNotCovered)
-          })
           // `from_stored` + `evaluate_presentation` guarantee
           // `max(now, issued_at) < idle_expires_at <= absolute_expires_at`.
           let effective_rotated_at =
@@ -501,7 +514,6 @@ pub fn exchange_refresh_token(
           repos.save_refresh_token(next_record)
           repos.save_refresh_token(rotated_current)
 
-          let access_scopes = grant.scopes_for_audience(g, clean_scopes, aud)
           use access_token <- result.try(sign_access_token(
             deps,
             repos,
@@ -532,15 +544,55 @@ pub fn exchange_refresh_token(
   }
 }
 
+fn validate_refresh_permissions_and_scopes(
+  client: kukuri_client.Client,
+  g: Grant,
+  issuer_resource: ResourceUri,
+  effective_scopes: List(Scope),
+  effective_resources: List(ResourceUri),
+  aud: ResourceUri,
+) -> Result(#(List(Scope), List(Scope)), UsecaseError) {
+  use clean_scopes <- result.try(
+    grant.normalize_scopes(effective_scopes)
+    |> result.map_error(types.Grant),
+  )
+  let has_offline_grant =
+    list.any(grant.granted_scopes(g), mikoshi_kernel.is_offline_access_scope)
+  use _ <- result.try(case has_offline_grant {
+    True -> Ok(Nil)
+    False -> Error(types.ConsentNotCovered)
+  })
+  use _ <- result.try(validate_refresh_client_policy(
+    client,
+    issuer_resource,
+    clean_scopes,
+    effective_resources,
+    aud,
+  ))
+  use allowed_resources <- result.try(
+    grant.allows_scope_resource(g, clean_scopes, effective_resources)
+    |> result.map_error(types.Grant),
+  )
+  use allowed_aud <- result.try(
+    grant.allows_scope_for_audience(g, clean_scopes, aud)
+    |> result.map_error(types.Grant),
+  )
+  use _ <- result.try(case allowed_resources && allowed_aud {
+    True -> Ok(Nil)
+    False -> Error(types.ConsentNotCovered)
+  })
+  let access_scopes = grant.scopes_for_audience(g, clean_scopes, aud)
+  case access_scopes {
+    [] -> Error(types.ConsentNotCovered)
+    _ -> Ok(#(clean_scopes, access_scopes))
+  }
+}
+
 fn resolve_refresh_audience(
   g: Grant,
-  requested_resources: Option(List(ResourceUri)),
+  clean_req_resources: Option(List(ResourceUri)),
   requested_aud: Option(ResourceUri),
 ) -> Result(ResourceUri, UsecaseError) {
-  let clean_req_resources =
-    option.map(requested_resources, fn(rs) {
-      rs |> list.unique |> list.sort(mikoshi_kernel.resource_uri_compare)
-    })
   case requested_aud {
     Some(aud_uri) -> {
       use resolved <- result.try(
@@ -571,12 +623,7 @@ fn resolve_refresh_audience(
             })
             |> result.map_error(types.Grant),
           )
-          let issuer = grant.grant_issuer_resource(g)
-          case list.filter(multiple, fn(r) { r != issuer }) {
-            [only_ext] -> Ok(only_ext)
-            [] -> Ok(issuer)
-            ext_multi -> Error(types.Grant(grant.AmbiguousAudience(ext_multi)))
-          }
+          Error(types.Grant(grant.AmbiguousAudience(multiple)))
         }
       }
   }
@@ -689,10 +736,8 @@ fn sign_id_token(
   deps: Deps,
   repos: Repositories,
   g: Grant,
-  login_result: mikoshi_contracts.ExternalLoginResult,
-  sid: String,
   nonce: Option(String),
-  granted_scopes: List(Scope),
+  material: mikoshi_contracts.ClaimMaterial,
   now: Timestamp,
 ) -> Result(String, UsecaseError) {
   use #(kid, priv) <- result.try(load_active_signing_key(repos))
@@ -701,22 +746,24 @@ fn sign_id_token(
     |> result.map_error(types.Kernel),
   )
   let token_claims =
-    claims.IdTokenClaims(
+    claims.id_token_claims_from_grant(
+      grant: g,
       iss: deps.config.issuer,
-      sub: grant.grant_subject(g),
-      aud: grant.grant_client_id(g),
       iat: now,
       exp: exp,
       jti: "jti-" <> deps.crypto.random_token(),
-      auth_time: mikoshi_contracts.external_login_authenticated_at(login_result),
-      amr: mikoshi_contracts.external_login_amr(login_result),
-      acr: mikoshi_contracts.external_login_acr(login_result),
-      sid: Some(sid),
       nonce: nonce,
     )
-  let material = mikoshi_contracts.external_login_claim_material(login_result)
+  use custom_claims <- result.try(
+    deps.id_token_claims.resolve_claims(g, material)
+    |> result.map_error(types.Claim),
+  )
   use claim_map <- result.try(
-    claims.build_id_token_claims(token_claims, granted_scopes, material)
+    claims.build_id_token_claims(
+      token_claims,
+      grant.granted_scopes(g),
+      custom_claims,
+    )
     |> result.map_error(types.Claim),
   )
   Ok(deps.crypto.sign_es256_jws(kid, claims.IdTokenJwt, priv, claim_map))
