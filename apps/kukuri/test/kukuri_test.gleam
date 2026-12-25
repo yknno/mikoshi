@@ -8,6 +8,7 @@ import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/crypto
+import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/token_service
@@ -15,6 +16,7 @@ import kukuri/usecase/types
 import kukuri_client
 import kukuri_flow
 import kukuri_keyring
+import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel
 
@@ -62,11 +64,11 @@ fn setup_env() -> #(
   let clock = fake_clock.new(ts(1_700_000_000))
   let aead_key = adapter.random_bytes(32)
   let c = crypto.default_crypto(aead_key)
-  let store = memory_store.new_store()
+  let s = memory_store.new_store()
   let deps =
     types.Deps(
       config: types.default_config(issuer),
-      store: store,
+      store: s,
       clock: fake_clock.as_clock(clock),
       crypto: c,
     )
@@ -114,14 +116,88 @@ fn make_auth_request(
   )
 }
 
+/// Verifies a JWT by matching its header `kid` strictly against JWKS entries.
 fn verify_jwt_with_jwks(deps: types.Deps, jwt: String) -> Bool {
-  let assert Ok(jwks) = admin_service.public_jwks(deps)
-  list.any(jwks, fn(entry: kukuri_keyring.JwkEntry) {
-    case adapter.base64url_decode(entry.x), adapter.base64url_decode(entry.y) {
-      Ok(x), Ok(y) -> adapter.verify_es256_jws(jwt, x, y)
-      _, _ -> False
+  case adapter.extract_jws_kid(jwt) {
+    Error(_) -> False
+    Ok(jwt_kid) -> {
+      let assert Ok(jwks) = admin_service.public_jwks(deps)
+      case
+        list.find(jwks, fn(entry: kukuri_keyring.JwkEntry) {
+          mikoshi_kernel.key_id_to_string(entry.kid) == jwt_kid
+        })
+      {
+        Error(_) -> False
+        Ok(entry) ->
+          case
+            adapter.base64url_decode(entry.x),
+            adapter.base64url_decode(entry.y)
+          {
+            Ok(x), Ok(y) -> adapter.verify_es256_jws(jwt, x, y)
+            _, _ -> False
+          }
+      }
     }
-  })
+  }
+}
+
+fn complete_par_to_tokens(
+  deps: types.Deps,
+  flow_name: String,
+  client_id: mikoshi_kernel.ClientId,
+  cb: mikoshi_kernel.ResourceUri,
+  raw_secret: String,
+  subject: mikoshi_kernel.Subject,
+  scopes: List(String),
+  resources: List(mikoshi_kernel.ResourceUri),
+  pkce_verifier: String,
+) -> #(mikoshi_kernel.SessionId, types.TokenResponse) {
+  let req = make_auth_request(client_id, cb, scopes, resources, pkce_verifier)
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid(flow_name), req, Some(raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid(flow_name),
+      client_id,
+      par.request_uri,
+    )
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(flow_name),
+      subject,
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid(flow_name),
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid(flow_name),
+      ret.session_id,
+    )
+  let assert Ok(tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid(flow_name),
+      raw_code: code,
+      pkce_verifier: pkce_verifier,
+      client_id: client_id,
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+  #(ret.session_id, tokens)
 }
 
 pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
@@ -136,8 +212,9 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
   assert !adapter.secure_equal_bytes(<<"abc":utf8>>, <<"abd":utf8>>)
   assert !adapter.secure_equal_bytes(<<"abc":utf8>>, <<"abcd":utf8>>)
 
-  // AES-256-GCM with AAD binding.
+  // AES-256-GCM with AAD binding, wrong key, and tampered ciphertext rejection.
   let key = adapter.random_bytes(32)
+  let wrong_key = adapter.random_bytes(32)
   let aad = <<"rt-1|grant-1":utf8>>
   let assert Ok(sealed) =
     adapter.aead_encrypt_with_aad(key, <<"secret-rt2":utf8>>, aad)
@@ -145,6 +222,11 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     == Ok(<<"secret-rt2":utf8>>)
   let assert Error(_) =
     adapter.aead_decrypt_with_aad(key, sealed, <<"rt-1|grant-2":utf8>>)
+  let assert Error(_) = adapter.aead_decrypt_with_aad(wrong_key, sealed, aad)
+  let assert <<first:int, rest:bytes>> = sealed
+  let flipped = { first + 1 } % 256
+  let tampered_sealed = <<flipped, rest:bits>>
+  let assert Error(_) = adapter.aead_decrypt_with_aad(key, tampered_sealed, aad)
 
   // ES256 raw 64-byte IEEE P1363 signature (RFC 7515) & verification.
   let pair = adapter.generate_es256_keypair()
@@ -163,15 +245,16 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     raw_sig,
   )
 
-  // Compact JWS sign/verify round-trip + tamper rejection.
+  // Compact JWS sign/verify round-trip + tamper + alg header rejection.
   let claims =
     dict.from_list([
       #("sub", mikoshi_contracts.StringClaim("alice")),
       #("exp", mikoshi_contracts.IntClaim(1_700_000_300)),
     ])
   let jws = adapter.sign_es256_jws(kid("k1"), pair.private_key, claims)
+  assert adapter.extract_jws_kid(jws) == Ok("k1")
   assert adapter.verify_es256_jws(jws, pair.public_key_x, pair.public_key_y)
-  let assert [h, _p, s] = string.split(jws, ".")
+  let assert [h, p, s] = string.split(jws, ".")
   let tampered =
     h
     <> "."
@@ -183,11 +266,23 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     pair.public_key_x,
     pair.public_key_y,
   )
+  let bad_alg_header =
+    adapter.base64url_encode(<<"{\"alg\":\"none\",\"kid\":\"k1\"}":utf8>>)
+  let bad_alg_input = bad_alg_header <> "." <> p
+  let bad_alg_sig =
+    adapter.base64url_encode(
+      adapter.sign_es256_raw(pair.private_key, <<bad_alg_input:utf8>>),
+    )
+  assert !adapter.verify_es256_jws(
+    bad_alg_input <> "." <> bad_alg_sig,
+    pair.public_key_x,
+    pair.public_key_y,
+  )
 }
 
 /// Scenario 1 (王道フロー):
-/// Confidential client PAR -> login -> consent -> code exchange -> JWT + RT
-/// -> 2nd authorization skips consent.
+/// Confidential PAR (verifying request_uri) -> login -> consent -> code exchange (PKCE in domain)
+/// -> JWT (kid matched) + RT -> 2nd authorization skips consent.
 pub fn scenario_happy_path_and_consent_skip_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = uri("https://app.example.com/cb")
@@ -209,14 +304,23 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       ]),
     )
 
-  // 1st authorization flow requires consent.
-  let assert Ok(_) =
+  // PAR rejects wrong request_uri.
+  let assert Ok(par1) =
     authorize_service.submit_par(deps, fid("flow-1"), req, Some(raw_secret))
+  assert authorize_service.start_authorization_from_par(
+      deps,
+      fid("flow-1"),
+      cid("conf-app"),
+      "urn:ietf:params:oauth:request_uri:wrong",
+    )
+    == Error(types.Flow(kukuri_flow.InvalidRequestUri))
+
   let assert Ok(start1) =
     authorize_service.start_authorization_from_par(
       deps,
       fid("flow-1"),
       cid("conf-app"),
+      par1.request_uri,
     )
   let assert Ok(login1) =
     authorize_service.complete_external_login(
@@ -243,6 +347,19 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       fid("flow-1"),
       ret1.session_id,
     )
+
+  // Wrong PKCE verifier is rejected inside kukuri_flow.consume_authorization_code.
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("flow-1"),
+      raw_code: code1,
+      pkce_verifier: "wrong-pkce-verifier",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidPkceVerifier))
 
   let assert Ok(tokens1) =
     token_service.exchange_authorization_code(
@@ -271,13 +388,14 @@ pub fn scenario_happy_path_and_consent_skip_test() {
       [api],
       pkce_verifier,
     )
-  let assert Ok(_) =
+  let assert Ok(par2) =
     authorize_service.submit_par(deps, fid("flow-2"), req2, Some(raw_secret))
   let assert Ok(start2) =
     authorize_service.start_authorization_from_par(
       deps,
       fid("flow-2"),
       cid("conf-app"),
+      par2.request_uri,
     )
   let assert Ok(login2) =
     authorize_service.complete_external_login(
@@ -318,61 +436,23 @@ pub fn scenario_happy_path_and_consent_skip_test() {
   assert verify_jwt_with_jwks(deps, tokens2.access_token)
 }
 
-/// Scenario 2 (10秒猶予と盗難検知):
-/// Replay RT1 at +5s -> returns identical encrypted-cache RT2.
-/// Use RT2 once (producing RT3).
-/// Replay RT1 at +6s (still inside 10s!) -> commits Grant revocation and returns ReplayDetected.
-/// Subsequent use of RT2 AND RT3 is rejected with GrantRevoked.
+/// Scenario 2 (10秒猶予と盗難検知: 後継使用済み + パラメータ不一致).
 pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
-  let pkce_verifier = "refresh-flow-pkce-verifier-0123456789abcdef"
-  let req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce_verifier)
-  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
-
-  let assert Ok(_) =
-    authorize_service.submit_par(deps, fid("flow-rt"), req, Some(raw_secret))
-  let assert Ok(start) =
-    authorize_service.start_authorization_from_par(
+  let #(_sid, initial) =
+    complete_par_to_tokens(
       deps,
-      fid("flow-rt"),
+      "flow-rt",
       cid("conf-app"),
-    )
-  let assert Ok(login) =
-    authorize_service.complete_external_login(
-      deps,
-      fid("flow-rt"),
+      cb,
+      raw_secret,
       sub("user-bob"),
-      ["pwd"],
-      None,
-      material,
-    )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
-      deps,
-      fid("flow-rt"),
-      start.browser_cookie,
-      login.verifier,
-      None,
-    )
-  let assert Ok(code) =
-    authorize_service.approve_consent_and_issue_code(
-      deps,
-      fid("flow-rt"),
-      ret.session_id,
-    )
-  let assert Ok(initial) =
-    token_service.exchange_authorization_code(
-      deps: deps,
-      auth_flow_id: fid("flow-rt"),
-      raw_code: code,
-      pkce_verifier: pkce_verifier,
-      client_id: cid("conf-app"),
-      redirect_uri: cb,
-      raw_client_secret: Some(raw_secret),
-      requested_resource: None,
+      scopes,
+      [api],
+      "refresh-flow-pkce-verifier-0123456789abcdef",
     )
   let assert Some(rt1) = initial.refresh_token
 
@@ -390,8 +470,20 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let assert Some(rt2) = rot1.refresh_token
   assert rt2 != rt1
 
-  // +5s: replay RT1 returns the EXACT same RT2 from AES-256-GCM cache.
+  // +5s with mismatched scope -> GraceParameterMismatch (cache NOT returned, Grant NOT revoked).
   let _ = fake_clock.advance_seconds(clock, 5)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: ["openid"],
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.GraceParameterMismatch)
+
+  // +5s with matching params -> returns the EXACT same RT2 from AES-256-GCM cache.
   let assert Ok(replay_grace) =
     token_service.exchange_refresh_token(
       deps: deps,
@@ -453,45 +545,489 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
     == Error(types.GrantRevoked(revoked_gid))
 }
 
+/// Scenario 2b (11秒後の再利用失効): unused successor still revokes Grant past 10s grace.
+pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+  let #(_sid, initial) =
+    complete_par_to_tokens(
+      deps,
+      "flow-rt-11s",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-eve"),
+      scopes,
+      [api],
+      "pkce-11s-verifier-0123456789abcdef0123456",
+    )
+  let assert Some(rt1) = initial.refresh_token
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(rt2) = rot1.refresh_token
+
+  // Advance 11 seconds with RT2 still unused -> RT1 replay revokes Grant.
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid))
+}
+
+/// Scenario 2c (クロス・クライアント RT 流用拒否): Client B cannot steal or DoS Client A's RT.
+pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
+  let #(deps, _clock, _client_a, secret_a) = setup_env()
+  let assert Ok(client_b) =
+    kukuri_client.new_client(
+      id: cid("other-pub"),
+      redirect_uris: [uri("https://other.example.com/cb")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, client_b)
+
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+  let #(_sid, initial) =
+    complete_par_to_tokens(
+      deps,
+      "flow-cross",
+      cid("conf-app"),
+      cb,
+      secret_a,
+      sub("user-alice"),
+      scopes,
+      [api],
+      "pkce-cross-verifier-0123456789abcdef01234",
+    )
+  let assert Some(rt1) = initial.refresh_token
+
+  // Client B presents Client A's refresh token -> rejected with GrantClientMismatch.
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("other-pub"),
+      raw_client_secret: None,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+    == Error(types.GrantClientMismatch(
+      expected: cid("conf-app"),
+      actual: cid("other-pub"),
+    ))
+
+  // Client A's grant and RT1 remain completely unaffected and usable.
+  let assert Ok(rot) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(secret_a),
+      requested_scopes: scopes,
+      requested_resources: [api],
+      requested_aud: None,
+    )
+  let assert Some(_) = rot.refresh_token
+}
+
 /// Scenario 3 (鍵の無停止遷宮):
-/// Publish k2 (JWKS=2, sign=k1) -> promote k2 (sign=k2) -> retire k1 (JWKS=2)
-/// -> advance FakeClock past retain_until -> k1 drops from JWKS (JWKS=1, only k2).
+/// Sign JWT with key-1 -> publish key-2 (JWKS=2, sign=k1) -> promote key-2 (sign=k2)
+/// -> retire key-1 (old JWT still verifies via key-1!) -> advance past retain_until
+/// -> key-1 disappears from JWKS (old JWT no longer verifies, key-2 JWT verifies).
 pub fn scenario_zero_downtime_key_rotation_test() {
-  let #(deps, clock, _client, _raw_secret) = setup_env()
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
 
-  // Initially only key-1.
-  assert admin_service.active_signing_key_id(deps) == Ok(kid("key-1"))
-  let assert Ok(jwks0) = admin_service.public_jwks(deps)
-  assert list.map(jwks0, fn(e) { e.kid }) == [kid("key-1")]
+  let #(_sid, old_tokens) =
+    complete_par_to_tokens(
+      deps,
+      "flow-k1",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-k"),
+      ["openid", "items:read"],
+      [api],
+      "pkce-k1-verifier-0123456789abcdef01234567",
+    )
+  assert adapter.extract_jws_kid(old_tokens.access_token) == Ok("key-1")
+  assert verify_jwt_with_jwks(deps, old_tokens.access_token)
 
-  // Add key-2 as PublishOnly -> JWKS has 2 keys, signing still uses key-1.
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-2"))
   let assert Ok(jwks1) = admin_service.public_jwks(deps)
   assert list.map(jwks1, fn(e) { e.kid }) == [kid("key-1"), kid("key-2")]
   assert admin_service.active_signing_key_id(deps) == Ok(kid("key-1"))
 
-  // Promote key-2 -> signing switches to key-2.
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok(Nil) = admin_service.promote_key(deps, kid("key-2"))
   assert admin_service.active_signing_key_id(deps) == Ok(kid("key-2"))
 
-  // Retire key-1 with 3600s grace -> still in JWKS before retain_until.
+  let #(_sid, new_tokens) =
+    complete_par_to_tokens(
+      deps,
+      "flow-k2",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-k"),
+      ["openid", "items:read"],
+      [api],
+      "pkce-k2-verifier-0123456789abcdef01234567",
+    )
+  assert adapter.extract_jws_kid(new_tokens.access_token) == Ok("key-2")
+  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
+
   let retire_now = fake_clock.advance_seconds(clock, 10)
   let assert Ok(retain_until) =
     mikoshi_kernel.timestamp_add_seconds(retire_now, 3600)
   let assert Ok(Nil) =
     admin_service.retire_key(deps, kid("key-1"), retain_until)
-  let assert Ok(jwks2) = admin_service.public_jwks(deps)
-  assert list.map(jwks2, fn(e) { e.kid }) == [kid("key-1"), kid("key-2")]
 
-  // Advance clock just before retain_until -> still 2 keys.
+  // Before retain_until: both old key-1 JWT and new key-2 JWT verify.
   let _ = fake_clock.advance_seconds(clock, 3599)
-  let assert Ok(jwks3) = admin_service.public_jwks(deps)
-  assert list.map(jwks3, fn(e) { e.kid }) == [kid("key-1"), kid("key-2")]
+  assert verify_jwt_with_jwks(deps, old_tokens.access_token)
+  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
 
-  // Advance 1 more second to retain_until -> key-1 disappears from JWKS.
+  // At retain_until: key-1 drops from JWKS; old JWT fails, new JWT still verifies.
   let _ = fake_clock.advance_seconds(clock, 1)
   let assert Ok(jwks4) = admin_service.public_jwks(deps)
   assert list.map(jwks4, fn(e) { e.kid }) == [kid("key-2")]
+  assert !verify_jwt_with_jwks(deps, old_tokens.access_token)
+  assert verify_jwt_with_jwks(deps, new_tokens.access_token)
+}
+
+/// Scenario 4: 2-generation client_secret rotation (old & new accepted, old rejected after finish).
+pub fn scenario_client_secret_two_generation_rotation_test() {
+  let #(deps, _clock, _client, secret_v1) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb,
+      ["openid"],
+      [api],
+      "pkce-secret-rot-0123456789abcdef012345678",
+    )
+
+  let secret_v2 = "super-secret-v2"
+  let assert Ok(Nil) =
+    admin_service.start_client_secret_rotation(
+      deps,
+      cid("conf-app"),
+      "s2",
+      secret_v2,
+    )
+
+  // Both v1 and v2 succeed during rotation.
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, fid("f-v1"), req, Some(secret_v1))
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, fid("f-v2"), req, Some(secret_v2))
+
+  // Finish rotation -> v1 rejected, v2 accepted.
+  let assert Ok(Nil) =
+    admin_service.complete_client_secret_rotation(deps, cid("conf-app"))
+  assert authorize_service.submit_par(
+      deps,
+      fid("f-v1-after"),
+      req,
+      Some(secret_v1),
+    )
+    == Error(types.InvalidClientSecret(cid("conf-app")))
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, fid("f-v2-after"), req, Some(secret_v2))
+}
+
+/// Scenario 5: force_terminate_session rejects unused code and atomically enqueues BCL,
+/// and account-switch re-authentication terminates the old session with BCL.
+pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
+  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let pkce = "pkce-bcl-verifier-0123456789abcdef0123456"
+
+  // Establish session for user-a and register BCL target via code exchange.
+  let #(sess_a, _tok) =
+    complete_par_to_tokens(
+      deps,
+      "flow-a1",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-a"),
+      ["openid"],
+      [api],
+      pkce,
+    )
+
+  // Switch account to user-b using existing sess_a -> terminates sess_a + enqueues BCL job.
+  let req_b = make_auth_request(cid("conf-app"), cb, ["openid"], [api], pkce)
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(par_b) =
+    authorize_service.submit_par(deps, fid("flow-b"), req_b, Some(raw_secret))
+  let assert Ok(start_b) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("flow-b"),
+      cid("conf-app"),
+      par_b.request_uri,
+    )
+  let assert Ok(login_b) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("flow-b"),
+      sub("user-b"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret_b) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("flow-b"),
+      start_b.browser_cookie,
+      login_b.verifier,
+      Some(sess_a),
+    )
+  assert ret_b.session_id != sess_a
+  let assert Ok(jobs_after_switch) = admin_service.list_bcl_jobs(deps)
+  assert list.length(jobs_after_switch) == 1
+  let assert [bcl_job] = jobs_after_switch
+  assert bcl_job.session_id == sess_a
+  assert bcl_job.reason == kukuri_session.SwitchedAccount
+
+  // Issue unused code for user-b, force-terminate session, then attempt code exchange.
+  let assert Ok(code_b) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("flow-b"),
+      ret_b.session_id,
+    )
+  let assert Ok(_) =
+    admin_service.force_terminate_session(
+      deps,
+      ret_b.session_id,
+      kukuri_session.UserLogout,
+    )
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("flow-b"),
+      raw_code: code_b,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    == Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
+}
+
+/// Scenario 6: CSRF mismatch & verifier expiry commit FlowTerminated (no retry allowed).
+pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb,
+      ["openid"],
+      [],
+      "pkce-csrf-verifier-0123456789abcdef012345",
+    )
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // CSRF mismatch terminates flow.
+  let assert Ok(par1) =
+    authorize_service.submit_par(deps, fid("flow-csrf"), req, Some(raw_secret))
+  let assert Ok(start1) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("flow-csrf"),
+      cid("conf-app"),
+      par1.request_uri,
+    )
+  let assert Ok(login1) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("flow-csrf"),
+      sub("user-1"),
+      ["pwd"],
+      None,
+      material,
+    )
+  assert authorize_service.verify_login_return(
+      deps,
+      fid("flow-csrf"),
+      "wrong-cookie",
+      login1.verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  // Retrying with the real cookie now fails because the flow was terminated & committed.
+  assert authorize_service.verify_login_return(
+      deps,
+      fid("flow-csrf"),
+      start1.browser_cookie,
+      login1.verifier,
+      None,
+    )
+    == Error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.LoginCompletedPendingReturnState,
+        actual: kukuri_flow.FlowTerminatedState,
+      )),
+    )
+
+  // Verifier expiry terminates flow.
+  let assert Ok(par2) =
+    authorize_service.submit_par(deps, fid("flow-vexp"), req, Some(raw_secret))
+  let assert Ok(start2) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("flow-vexp"),
+      cid("conf-app"),
+      par2.request_uri,
+    )
+  let assert Ok(login2) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("flow-vexp"),
+      sub("user-1"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let _ = fake_clock.advance_seconds(clock, 60)
+  assert authorize_service.verify_login_return(
+      deps,
+      fid("flow-vexp"),
+      start2.browser_cookie,
+      login2.verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.VerifierExpired))
+}
+
+/// Scenario 7: Public client flow works without client_secret and rejects offline_access.
+pub fn scenario_public_client_flow_test() {
+  let #(deps, _clock, _client, _secret) = setup_env()
+  let cb = uri("https://spa.example.com/cb")
+  let assert Ok(pub_client) =
+    kukuri_client.new_client(
+      id: cid("spa"),
+      redirect_uris: [cb],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
+
+  let pkce = "pkce-spa-verifier-0123456789abcdef0123456"
+  let req_offline =
+    make_auth_request(cid("spa"), cb, ["openid", "offline_access"], [], pkce)
+  assert authorize_service.start_public_authorization(
+      deps,
+      fid("spa-offline"),
+      req_offline,
+    )
+    == Error(
+      types.Flow(kukuri_flow.ScopePolicyRejected(
+        kukuri_client.OfflineAccessNotAllowedForPublicClient,
+      )),
+    )
+
+  let req_ok = make_auth_request(cid("spa"), cb, ["openid"], [], pkce)
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(start) =
+    authorize_service.start_public_authorization(deps, fid("spa-ok"), req_ok)
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("spa-ok"),
+      sub("user-spa"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("spa-ok"),
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("spa-ok"),
+      ret.session_id,
+    )
+  let assert Ok(tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("spa-ok"),
+      raw_code: code,
+      pkce_verifier: pkce,
+      client_id: cid("spa"),
+      redirect_uri: cb,
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+  assert tokens.refresh_token == None
+  assert verify_jwt_with_jwks(deps, tokens.access_token)
+}
+
+/// Scenario 8: Returning Error mid-transaction rolls back prior mutations cleanly.
+pub fn store_transaction_rolls_back_on_error_test() {
+  let s = memory_store.new_store()
+  let assert Ok(pub_client) =
+    kukuri_client.new_client(
+      id: cid("rolled-back"),
+      redirect_uris: [uri("https://rb.example.com/cb")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+
+  let assert Error("abort") =
+    store.with_transaction(s, fn(repos) {
+      repos.save_client(pub_client)
+      assert repos.get_client(cid("rolled-back")) == Ok(pub_client)
+      Error("abort")
+    })
+
+  let assert Ok(Error(Nil)) =
+    store.with_transaction(s, fn(repos) {
+      Ok(repos.get_client(cid("rolled-back")))
+    })
 }

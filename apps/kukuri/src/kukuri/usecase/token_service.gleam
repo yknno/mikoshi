@@ -36,9 +36,9 @@ pub fn exchange_authorization_code(
   raw_client_secret raw_client_secret: Option(String),
   requested_resource requested_resource: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
-  let now = deps.clock.now()
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
     use _ <- result.try(types.verify_client_authentication(
       deps.crypto,
@@ -49,16 +49,15 @@ pub fn exchange_authorization_code(
       repos.get_flow(auth_flow_id)
       |> result.replace_error(types.NotFound("auth_flow")),
     )
-    let req = kukuri_flow.flow_request(flow)
-    use _ <- result.try(
-      case deps.crypto.pkce_s256_verify(pkce_verifier, req.pkce_challenge) {
-        True -> Ok(Nil)
-        False -> Error(types.InvalidPkceVerifier)
-      },
-    )
     use session_id <- result.try(case kukuri_flow.flow_state(flow) {
       kukuri_flow.AuthorizationCodeIssued(session_id:, ..) -> Ok(session_id)
-      _ -> Error(types.NotFound("issued_code"))
+      state ->
+        Error(
+          types.Flow(kukuri_flow.InvalidFlowState(
+            expected: kukuri_flow.AuthorizationCodeIssuedState,
+            actual: flow_state_kind(state),
+          )),
+        )
     })
     use session <- result.try(
       repos.get_session(session_id)
@@ -68,11 +67,13 @@ pub fn exchange_authorization_code(
       kukuri_flow.consume_authorization_code(
         flow: flow,
         presented_code_hash: code_hash,
+        pkce_verifier: pkce_verifier,
         session: session,
         client_id: client_id,
         redirect_uri: redirect_uri,
         now: now,
         hash_equal: deps.crypto.hash_equal,
+        pkce_verify: deps.crypto.pkce_s256_verify,
       )
       |> result.map_error(types.Flow),
     )
@@ -204,6 +205,7 @@ pub fn exchange_authorization_code(
 }
 
 /// Rotates a refresh token with a 10-second encrypted successor grace window.
+/// Enforces owning `client_id` binding before inspecting or revoking the grant.
 /// On compromised replay detection, the grant and tokens are revoked and
 /// **committed** before returning `Error(ReplayDetected(...))`.
 pub fn exchange_refresh_token(
@@ -215,10 +217,10 @@ pub fn exchange_refresh_token(
   requested_resources requested_resources: List(ResourceUri),
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
-  let now = deps.clock.now()
   let rt_hash = deps.crypto.sha256_hash(<<raw_refresh_token:utf8>>)
   let tx_result =
     store.with_transaction(deps.store, fn(repos) {
+      let now = deps.clock.now()
       use client <- result.try(types.require_client(repos, client_id))
       use _ <- result.try(types.verify_client_authentication(
         deps.crypto,
@@ -234,10 +236,27 @@ pub fn exchange_refresh_token(
         repos.get_grant(gid)
         |> result.replace_error(types.NotFound("grant")),
       )
+
+      // Critical: verify owning client BEFORE active/replay evaluation to prevent cross-client theft/DoS.
+      let expected_client = grant.grant_client_id(g)
+      use _ <- result.try(case expected_client == client_id {
+        True -> Ok(Nil)
+        False ->
+          Error(types.GrantClientMismatch(
+            expected: expected_client,
+            actual: client_id,
+          ))
+      })
+
       use _ <- result.try(case grant.is_active(g) {
         True -> Ok(Nil)
         False -> Error(types.GrantRevoked(gid))
       })
+
+      use aud <- result.try(
+        grant.resolve_audience(g, requested_aud)
+        |> result.map_error(types.Grant),
+      )
 
       let successor_used = check_successor_used(repos, record)
       case
@@ -247,10 +266,12 @@ pub fn exchange_refresh_token(
           successor_used: successor_used,
           requested_scopes: requested_scopes,
           requested_resources: requested_resources,
+          resolved_aud: aud,
         )
       {
         refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
         refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
+        refresh.GraceClockSkew -> Error(types.GraceClockSkew)
         refresh.GraceParameterMismatch(..) ->
           Error(types.GraceParameterMismatch)
         refresh.CompromisedReplayDetected(grant_id:, reason:) -> {
@@ -277,18 +298,14 @@ pub fn exchange_refresh_token(
             |> result.map_error(types.CryptoFailure),
           )
           use raw_rt <- result.try(
-            bit_array_to_string(plaintext)
+            bit_array.to_string(plaintext)
             |> result.replace_error(types.CryptoFailure(
               "invalid utf8 in cached refresh token",
             )),
           )
-          use aud <- result.try(
-            grant.resolve_audience(g, requested_aud)
-            |> result.map_error(types.Grant),
-          )
           use material <- result.try(
             mikoshi_contracts.new_claim_material(1, dict.new())
-            |> result.replace_error(types.CryptoFailure("claim material error")),
+            |> result.map_error(types.Contract),
           )
           use access_token <- result.try(sign_jwt(
             deps,
@@ -313,7 +330,7 @@ pub fn exchange_refresh_token(
           )
         }
         refresh.RotateNew -> {
-          use allowed <- result.try(
+          use allowed_resources <- result.try(
             grant.allows_scope_resource(
               g,
               requested_scopes,
@@ -321,14 +338,14 @@ pub fn exchange_refresh_token(
             )
             |> result.map_error(types.Grant),
           )
-          use _ <- result.try(case allowed {
+          use allowed_aud <- result.try(
+            grant.allows_scope_for_audience(g, requested_scopes, aud)
+            |> result.map_error(types.Grant),
+          )
+          use _ <- result.try(case allowed_resources && allowed_aud {
             True -> Ok(Nil)
             False -> Error(types.ConsentNotCovered)
           })
-          use aud <- result.try(
-            grant.resolve_audience(g, requested_aud)
-            |> result.map_error(types.Grant),
-          )
           let raw_next_rt = deps.crypto.random_token()
           use next_rt_id <- result.try(
             mikoshi_kernel.new_refresh_token_id(
@@ -362,6 +379,7 @@ pub fn exchange_refresh_token(
               encrypted_successor_cache: sealed,
               requested_scopes: requested_scopes,
               requested_resources: requested_resources,
+              resolved_aud: aud,
             )
             |> result.map_error(types.Refresh),
           )
@@ -370,7 +388,7 @@ pub fn exchange_refresh_token(
 
           use material <- result.try(
             mikoshi_contracts.new_claim_material(1, dict.new())
-            |> result.replace_error(types.CryptoFailure("claim material error")),
+            |> result.map_error(types.Contract),
           )
           use access_token <- result.try(sign_jwt(
             deps,
@@ -477,6 +495,17 @@ fn sign_jwt(
   Ok(deps.crypto.sign_es256_jws(active.id, priv, claim_map))
 }
 
-fn bit_array_to_string(bits: BitArray) -> Result(String, Nil) {
-  bit_array.to_string(bits)
+fn flow_state_kind(state: kukuri_flow.FlowState) -> kukuri_flow.FlowStateKind {
+  case state {
+    kukuri_flow.ParStaged(..) -> kukuri_flow.ParStagedState
+    kukuri_flow.AwaitingExternalLogin(..) ->
+      kukuri_flow.AwaitingExternalLoginState
+    kukuri_flow.LoginCompletedPendingReturn(..) ->
+      kukuri_flow.LoginCompletedPendingReturnState
+    kukuri_flow.AwaitingExternalConsent(..) ->
+      kukuri_flow.AwaitingExternalConsentState
+    kukuri_flow.AuthorizationCodeIssued(..) ->
+      kukuri_flow.AuthorizationCodeIssuedState
+    kukuri_flow.FlowTerminated(..) -> kukuri_flow.FlowTerminatedState
+  }
 }

@@ -11,6 +11,7 @@ import kukuri_grant/grant.{type GrantError}
 import kukuri_grant/refresh.{type RefreshError}
 import kukuri_keyring.{type KeyringError}
 import kukuri_session.{type SessionError}
+import mikoshi_contracts.{type ContractError}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KernelError,
   type ResourceUri, type SessionId, type TokenHash,
@@ -58,15 +59,17 @@ pub type UsecaseError {
   NotFound(String)
   InvalidClientSecret(ClientId)
   ClientSecretRequired(ClientId)
-  InvalidPkceVerifier
+  GrantClientMismatch(expected: ClientId, actual: ClientId)
   ConsentNotCovered
   GrantRevoked(GrantId)
   RefreshTokenRevoked
   RefreshTokenExpired
   GraceParameterMismatch
+  GraceClockSkew
   ReplayDetected(grant_id: GrantId, reason: String)
   CryptoFailure(String)
   Kernel(KernelError)
+  Contract(ContractError)
   Keyring(KeyringError)
   ClientPolicy(ClientError)
   Session(SessionError)

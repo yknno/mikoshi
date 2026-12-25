@@ -17,8 +17,8 @@ pub fn init_signing_key(
       x: adapter.base64url_encode(pair.public_key_x),
       y: adapter.base64url_encode(pair.public_key_y),
     )
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       kukuri_keyring.new(key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
@@ -39,8 +39,8 @@ pub fn add_publish_only_key(
       x: adapter.base64url_encode(pair.public_key_x),
       y: adapter.base64url_encode(pair.public_key_y),
     )
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       repos.get_keyring()
       |> result.replace_error(types.NotFound("keyring")),
@@ -56,8 +56,8 @@ pub fn add_publish_only_key(
 }
 
 pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       repos.get_keyring()
       |> result.replace_error(types.NotFound("keyring")),
@@ -76,8 +76,8 @@ pub fn retire_key(
   key_id: KeyId,
   retain_until: Timestamp,
 ) -> Result(Nil, UsecaseError) {
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       repos.get_keyring()
       |> result.replace_error(types.NotFound("keyring")),
@@ -96,8 +96,8 @@ pub fn revoke_key_compromised(
   key_id: KeyId,
   reason: String,
 ) -> Result(Nil, UsecaseError) {
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       repos.get_keyring()
       |> result.replace_error(types.NotFound("keyring")),
@@ -112,8 +112,8 @@ pub fn revoke_key_compromised(
 }
 
 pub fn public_jwks(deps: Deps) -> Result(List(JwkEntry), UsecaseError) {
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use ring <- result.try(
       repos.get_keyring()
       |> result.replace_error(types.NotFound("keyring")),
@@ -152,9 +152,9 @@ pub fn start_client_secret_rotation(
   new_secret_id: String,
   raw_new_secret: String,
 ) -> Result(Nil, UsecaseError) {
-  let now = deps.clock.now()
   let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
@@ -190,8 +190,8 @@ pub fn force_terminate_session(
   session_id: SessionId,
   reason: TerminationReason,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  let now = deps.clock.now()
   store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
     use session <- result.try(
       repos.get_session(session_id)
       |> result.replace_error(types.NotFound("session")),
