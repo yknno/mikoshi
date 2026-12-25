@@ -444,6 +444,12 @@ pub fn issue_authorization_code(
 /// 2. code expiration & constant-time `code_hash` verification
 /// 3. bound session ID, session active status, and subject match
 /// 4. PKCE `S256` verification via injected `pkce_verify`
+///
+/// On `FlowTerminated(reason: CodeConsumed(..))`, verifies `client_id` first
+/// (returning `ClientMismatch` on cross-client presentation without revoking
+/// the grant or leaking flow state — BUG-41), and returns
+/// `AuthorizationCodeReused(grant_id:)` when the owning client re-presents
+/// the matching `code_hash`.
 pub fn consume_authorization_code(
   flow flow: AuthFlow,
   presented_code_hash presented_code_hash: TokenHash,
@@ -529,7 +535,15 @@ pub fn consume_authorization_code(
         )),
       )
     }
-    FlowTerminated(reason: CodeConsumed(code_hash:, grant_id:), ..) ->
+    FlowTerminated(reason: CodeConsumed(code_hash:, grant_id:), ..) -> {
+      use _ <- result.try(case client_id == flow.request.client_id {
+        True -> Ok(Nil)
+        False ->
+          Error(ClientMismatch(
+            expected: flow.request.client_id,
+            actual: client_id,
+          ))
+      })
       case hash_equal(presented_code_hash, code_hash) {
         True -> Ok(AuthorizationCodeReused(grant_id: grant_id))
         False ->
@@ -538,6 +552,7 @@ pub fn consume_authorization_code(
             actual: FlowTerminatedState,
           ))
       }
+    }
     state ->
       Error(InvalidFlowState(
         expected: AuthorizationCodeIssuedState,
@@ -608,7 +623,15 @@ fn terminate_unchecked(
   now: Timestamp,
   reason: FlowTerminationReason,
 ) -> AuthFlow {
-  AuthFlow(..flow, state: FlowTerminated(terminated_at: now, reason: reason))
+  let effective_terminated_at =
+    mikoshi_kernel.timestamp_max(now, flow.created_at)
+  AuthFlow(
+    ..flow,
+    state: FlowTerminated(
+      terminated_at: effective_terminated_at,
+      reason: reason,
+    ),
+  )
 }
 
 fn decide_session_action(

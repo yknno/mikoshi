@@ -31,12 +31,6 @@ type CodeExchangeTxOutcome {
   CommittedCodeReuseRevocation(grant_id: GrantId)
 }
 
-type SuccessorStatus {
-  SuccessorUnused
-  SuccessorUsed
-  SuccessorRevoked
-}
-
 pub fn exchange_authorization_code(
   deps deps: Deps,
   auth_flow_id auth_flow_id: AuthFlowId,
@@ -65,13 +59,11 @@ pub fn exchange_authorization_code(
         mikoshi_kernel.new_grant_id("grant-" <> deps.crypto.random_token())
         |> result.map_error(types.Kernel),
       )
-      use session_opt <- result.try(case kukuri_flow.flow_state(flow) {
+      let session_opt = case kukuri_flow.flow_state(flow) {
         kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
-          repos.get_session(session_id)
-          |> result.map(Some)
-          |> result.replace_error(types.NotFound("session"))
-        _ -> Ok(None)
-      })
+          option.from_result(repos.get_session(session_id))
+        _ -> None
+      }
       use outcome <- result.try(
         kukuri_flow.consume_authorization_code(
           flow: flow,
@@ -154,6 +146,7 @@ pub fn exchange_authorization_code(
             grant.resolve_audience(new_grant, requested_resource)
             |> result.map_error(types.Grant),
           )
+          let normalized_scopes = grant.granted_scopes(new_grant)
           let material =
             mikoshi_contracts.external_login_claim_material(
               consumed.login_result,
@@ -167,7 +160,7 @@ pub fn exchange_authorization_code(
             repos,
             new_grant,
             claims.ResourceAudience(aud),
-            consumed.request.scopes,
+            normalized_scopes,
             Some(sid_str),
             None,
             material,
@@ -175,7 +168,7 @@ pub fn exchange_authorization_code(
             now,
           ))
           use id_token <- result.try(
-            case list.contains(consumed.request.scopes, "openid") {
+            case list.contains(normalized_scopes, "openid") {
               False -> Ok(None)
               True ->
                 sign_jwt(
@@ -183,7 +176,7 @@ pub fn exchange_authorization_code(
                   repos,
                   new_grant,
                   claims.ClientAudience(client_id),
-                  consumed.request.scopes,
+                  normalized_scopes,
                   Some(sid_str),
                   consumed.request.nonce,
                   material,
@@ -300,29 +293,32 @@ pub fn exchange_refresh_token(
         False -> Error(types.GrantRevoked(gid))
       })
 
-      let effective_scopes = case requested_scopes {
-        Some(scopes) -> scopes
-        None -> grant.granted_scopes(g)
-      }
       let effective_resources = case requested_resources {
         Some(resources) -> resources
         None ->
           case requested_aud {
-            Some(aud_uri) -> [aud_uri]
+            Some(aud_uri) ->
+              case
+                aud_uri == grant.grant_issuer_resource(g)
+                && grant.granted_resources(g) == []
+              {
+                True -> []
+                False -> [aud_uri]
+              }
             None -> grant.granted_resources(g)
           }
       }
+      let effective_scopes = case requested_scopes {
+        Some(scopes) -> scopes
+        None -> grant.granted_scopes_for_resources(g, effective_resources)
+      }
 
       let successor_status = check_successor_status(repos, record)
-      use _ <- result.try(case successor_status {
-        SuccessorRevoked -> Error(types.RefreshTokenRevoked)
-        SuccessorUnused | SuccessorUsed -> Ok(Nil)
-      })
       use outcome <- result.try(
         refresh.evaluate_presentation(
           record: record,
           now: now,
-          successor_used: successor_status == SuccessorUsed,
+          successor_status: successor_status,
           requested_scopes: effective_scopes,
           requested_resources: effective_resources,
           resolve_aud: fn() {
@@ -333,6 +329,8 @@ pub fn exchange_refresh_token(
       )
       case outcome {
         refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
+        refresh.RejectedSuccessorMissing ->
+          Error(types.NotFound("refresh_token_successor"))
         refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
         refresh.GraceClockSkew -> Error(types.GraceClockSkew)
         refresh.GraceParameterMismatch(..) ->
@@ -418,22 +416,13 @@ pub fn exchange_refresh_token(
             True -> Ok(Nil)
             False -> Error(types.ConsentNotCovered)
           })
+          // `from_stored` + `evaluate_presentation` guarantee
+          // `max(now, issued_at) < idle_expires_at <= absolute_expires_at`.
           let effective_rotated_at =
             mikoshi_kernel.timestamp_max(
               now,
               refresh.refresh_token_issued_at(record),
             )
-          use _ <- result.try(
-            case
-              mikoshi_kernel.timestamp_is_at_or_after(
-                effective_rotated_at,
-                refresh.refresh_token_absolute_expires_at(record),
-              )
-            {
-              True -> Error(types.RefreshTokenExpired)
-              False -> Ok(Nil)
-            },
-          )
           let raw_next_rt = deps.crypto.random_token()
           use next_rt_id <- result.try(
             mikoshi_kernel.new_refresh_token_id(
@@ -515,20 +504,20 @@ pub fn exchange_refresh_token(
 fn check_successor_status(
   repos: Repositories,
   record: RefreshTokenRecord,
-) -> SuccessorStatus {
+) -> refresh.SuccessorStatus {
   case refresh.refresh_token_state(record) {
     refresh.Rotated(successor_id:, ..) ->
       case repos.get_refresh_token(successor_id) {
         Ok(succ) ->
           case refresh.refresh_token_state(succ) {
-            refresh.Unused -> SuccessorUnused
-            refresh.Rotated(..) -> SuccessorUsed
-            refresh.Revoked -> SuccessorRevoked
+            refresh.Unused -> refresh.SuccessorUnused
+            refresh.Rotated(..) -> refresh.SuccessorUsed
+            refresh.Revoked -> refresh.SuccessorRevoked
           }
-        // Stage 5 StoreError will distinguish I/O failure from missing row.
-        Error(_) -> SuccessorUnused
+        // Fail closed when the persisted successor row cannot be loaded.
+        Error(_) -> refresh.SuccessorMissing
       }
-    refresh.Unused | refresh.Revoked -> SuccessorUnused
+    refresh.Unused | refresh.Revoked -> refresh.SuccessorUnused
   }
 }
 

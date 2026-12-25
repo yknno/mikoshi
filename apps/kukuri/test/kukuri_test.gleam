@@ -18,6 +18,8 @@ import kukuri/usecase/types
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/grant
+import kukuri_grant/refresh
+import kukuri_grant/scope.{ScopeGrant}
 import kukuri_keyring
 import kukuri_session
 import mikoshi_contracts
@@ -1558,15 +1560,35 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     )
   let assert Some(rt2) = rot_ok.refresh_token
 
-  // R-29: Reusing the real consumed code revokes the issued grant permanently and is idempotent.
+  // BUG-41: A different public client (no secret) presenting the consumed code
+  // fails with ClientMismatch and MUST NOT revoke conf-app's grant.
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-guard-code"),
+      raw_code: code1,
+      pkce_verifier: "wrong-pkce",
+      client_id: cid("spa-guard"),
+      redirect_uri: uri("https://spa.example.com/cb"),
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+    == Error(
+      types.Flow(kukuri_flow.ClientMismatch(
+        expected: cid("conf-app"),
+        actual: cid("spa-guard"),
+      )),
+    )
+
+  // R-29: Owning client reusing the consumed code revokes the issued grant permanently
+  // even with wrong pkce_verifier / redirect_uri, and is idempotent.
   let assert Error(types.AuthorizationCodeReused(grant_id: revoked_gid)) =
     token_service.exchange_authorization_code(
       deps: deps,
       auth_flow_id: fid("f-guard-code"),
       raw_code: code1,
-      pkce_verifier: pkce,
+      pkce_verifier: "wrong-pkce",
       client_id: cid("conf-app"),
-      redirect_uri: cb,
+      redirect_uri: evil_cb,
       raw_client_secret: Some(raw_secret),
       requested_resource: None,
     )
@@ -1738,6 +1760,8 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       requested_aud: None,
     )
   assert grace1.refresh_token == Some(rt2)
+  assert decode_jws_string_claim(grace1.access_token, "scope")
+    == Ok(Some("items:read offline_access openid"))
 
   // Explicit empty scope is still rejected (does NOT default to granted scopes).
   assert token_service.exchange_refresh_token(
@@ -1751,21 +1775,37 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     )
     == Error(types.Grant(grant.EmptyScope))
 
-  // Duplicate/unsorted scopes normalize cleanly in the issued JWT.
-  let assert Ok(rot2) =
+  // Single-API grant with explicit requested_aud: Some(issuer) excludes API scopes.
+  let assert Ok(rot_self_from_api) =
     token_service.exchange_refresh_token(
       deps: deps,
       raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(issuer),
+    )
+  let assert Some(rt3) = rot_self_from_api.refresh_token
+  assert rot_self_from_api.aud == issuer
+  assert decode_jws_string_claim(rot_self_from_api.access_token, "scope")
+    == Ok(Some("offline_access openid"))
+
+  // Duplicate/unsorted scopes normalize cleanly in the issued JWT.
+  let assert Ok(rot3) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt3,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
       requested_scopes: Some(["items:read", "openid", "items:read"]),
       requested_resources: None,
       requested_aud: None,
     )
-  assert decode_jws_string_claim(rot2.access_token, "scope")
+  assert decode_jws_string_claim(rot3.access_token, "scope")
     == Ok(Some("items:read openid"))
 
-  // 2) Self-only grant: refresh with (None, None, None) falls back to issuer_resource.
+  // 2) Self-only grant: (None, None, None) and grace retry with (None, None, Some(issuer)) match symmetrically.
   let #(_sid2, initial_self) =
     complete_par_to_tokens(
       deps,
@@ -1792,8 +1832,19 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   assert rot_self.aud == issuer
   assert decode_jws_string_claim(rot_self.access_token, "aud")
     == Ok(Some("https://id.example.com"))
+  let assert Ok(grace_self) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_self,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(issuer),
+    )
+  assert grace_self.refresh_token == rot_self.refresh_token
 
-  // 3) Multi-API grant: omitted scope/resource with explicit requested_aud succeeds.
+  // 3) Multi-API grant: omitted aud returns AmbiguousAudience; explicit requested_aud succeeds.
   let #(_sid3, code_m) =
     complete_par_to_code(
       deps,
@@ -1818,6 +1869,16 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       requested_resource: Some(api),
     )
   let assert Some(rt_m) = init_m.refresh_token
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_m,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+    == Error(types.Grant(grant.AmbiguousAudience([api_b, api])))
   let assert Ok(rot_m) =
     token_service.exchange_refresh_token(
       deps: deps,
@@ -1831,4 +1892,187 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   assert rot_m.aud == api
   assert decode_jws_string_claim(rot_m.access_token, "aud")
     == Ok(Some("https://api.example.com"))
+
+  // 4) Non-Cartesian grant: omitted scope/resource with requested_aud: Some(api)
+  // selects only scopes granted for `api` (plus issuer-bound identity/offline scopes).
+  let now = deps.clock.now()
+  let assert Ok(nc_gid) = mikoshi_kernel.new_grant_id("grant-nc")
+  let assert Ok(nc_rtid) = mikoshi_kernel.new_refresh_token_id("rt-nc")
+  let nc_raw_rt = "raw-rt-nc"
+  let assert Ok(nc_grant) =
+    grant.from_stored(
+      id: nc_gid,
+      subject: sub("user-nc"),
+      client_id: cid("conf-app"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant("openid", issuer),
+        ScopeGrant("offline_access", issuer),
+        ScopeGrant("items:read", api),
+        ScopeGrant("billing:read", api_b),
+      ],
+      created_at: now,
+      status: grant.GrantActive,
+    )
+  let assert Ok(nc_abs) = mikoshi_kernel.timestamp_add_seconds(now, 3600)
+  let assert Ok(nc_rt) =
+    refresh.new(
+      id: nc_rtid,
+      grant_id: nc_gid,
+      token_hash: deps.crypto.sha256_hash(<<nc_raw_rt:utf8>>),
+      issued_at: now,
+      idle_ttl_seconds: 1800,
+      absolute_expires_at: nc_abs,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(repos) {
+      repos.save_grant(nc_grant)
+      repos.save_refresh_token(nc_rt)
+      Ok(Nil)
+    })
+  let assert Ok(rot_nc) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: nc_raw_rt,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  assert rot_nc.aud == api
+  assert decode_jws_string_claim(rot_nc.access_token, "scope")
+    == Ok(Some("items:read offline_access openid"))
+}
+
+/// Scenario 11: Individually revoked or missing successor refresh tokens fail closed
+/// inside the 10s grace window, and still trigger compromised replay revocation past 10s.
+pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+
+  // 1) Successor individually marked Revoked while grant stays active.
+  let #(_sid1, initial1) =
+    complete_par_to_tokens(
+      deps,
+      "f-succ-rev",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-succ-rev"),
+      scopes,
+      [api],
+      "pkce-succ-rev-verifier-0123456789abcdef",
+    )
+  let assert Some(rt1) = initial1.refresh_token
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+  let assert Some(rt2) = rot1.refresh_token
+  let rt2_hash = deps.crypto.sha256_hash(<<rt2:utf8>>)
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(repos) {
+      let assert Ok(rt2_rec) = repos.get_refresh_token_by_hash(rt2_hash)
+      repos.save_refresh_token(refresh.mark_revoked(rt2_rec))
+      Ok(Nil)
+    })
+
+  // Inside 10s grace: rejected as RefreshTokenRevoked without revoking grant.
+  let _ = fake_clock.advance_seconds(clock, 3)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.RefreshTokenRevoked)
+
+  // Past 10s grace (+11s total): compromised replay revokes grant.
+  let _ = fake_clock.advance_seconds(clock, 8)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid))
+
+  // 2) Rotated RT whose successor row is missing from store fails closed.
+  let now = deps.clock.now()
+  let assert Ok(miss_gid) = mikoshi_kernel.new_grant_id("grant-miss")
+  let assert Ok(miss_rtid) = mikoshi_kernel.new_refresh_token_id("rt-miss")
+  let assert Ok(ghost_id) = mikoshi_kernel.new_refresh_token_id("rt-ghost")
+  let miss_raw_rt = "raw-rt-miss"
+  let assert Ok(miss_grant) =
+    grant.new(
+      id: miss_gid,
+      subject: sub("user-miss"),
+      client_id: cid("conf-app"),
+      issuer_resource: uri("https://id.example.com"),
+      scopes: scopes,
+      resources: [api],
+      created_at: now,
+    )
+  let assert Ok(miss_abs) = mikoshi_kernel.timestamp_add_seconds(now, 3600)
+  let assert Ok(miss_rt) =
+    refresh.new(
+      id: miss_rtid,
+      grant_id: miss_gid,
+      token_hash: deps.crypto.sha256_hash(<<miss_raw_rt:utf8>>),
+      issued_at: now,
+      idle_ttl_seconds: 1800,
+      absolute_expires_at: miss_abs,
+    )
+  let assert Ok(miss_rotated) =
+    refresh.mark_rotated(
+      record: miss_rt,
+      rotated_at: now,
+      successor_id: ghost_id,
+      encrypted_successor_cache: <<"sealed-ghost":utf8>>,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      resolved_aud: api,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(repos) {
+      repos.save_grant(miss_grant)
+      repos.save_refresh_token(miss_rotated)
+      Ok(Nil)
+    })
+
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: miss_raw_rt,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.NotFound("refresh_token_successor"))
 }

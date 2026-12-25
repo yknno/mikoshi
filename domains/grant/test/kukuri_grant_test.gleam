@@ -171,6 +171,8 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.granted_resources(self_only) == []
   assert grant.normalize_scopes(["b", "a", "b"]) == Ok(["a", "b"])
   assert grant.normalize_scopes([]) == Error(grant.EmptyScope)
+  assert grant.normalize_scopes([""]) == Error(grant.EmptyScope)
+  assert grant.normalize_scopes([" openid"]) == Error(grant.EmptyScope)
 
   // Non-Cartesian hydrated grant enforces scope × audience pairing.
   let assert Ok(non_cartesian) =
@@ -190,6 +192,11 @@ pub fn grant_single_audience_resolution_test() {
     == Ok(True)
   assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_b)
     == Ok(False)
+  assert grant.granted_scopes_for_resources(non_cartesian, [api_a])
+    == ["items:read"]
+  assert grant.granted_scopes_for_resources(non_cartesian, [api_b])
+    == ["billing:read"]
+  assert grant.granted_scopes_for_resources(single_api, [issuer]) == ["openid"]
 
   // 2+ external APIs -> AmbiguousAudience when omitted.
   let assert Ok(multi_api) =
@@ -202,11 +209,12 @@ pub fn grant_single_audience_resolution_test() {
       resources: [api_a, api_b],
       created_at: ts(1000),
     )
+  assert grant.granted_scopes(multi_api) == ["items:read", "openid"]
   assert grant.resolve_audience(multi_api, None)
     == Error(grant.AmbiguousAudience([api_a, api_b]))
   assert grant.resolve_audience(multi_api, Some(api_b)) == Ok(api_b)
 
-  // Revoked grant clamps clock-skewed revoked_at to created_at and rejects audience resolution.
+  // Revoked grant clamps clock-skewed revoked_at to created_at and preserves normal timestamps.
   let assert Ok(revoked_skew) =
     grant.revoke(single_api, ts(999), grant.ReplayDetected)
   assert grant.grant_status(revoked_skew)
@@ -214,6 +222,8 @@ pub fn grant_single_audience_resolution_test() {
 
   let assert Ok(revoked) =
     grant.revoke(single_api, ts(1050), grant.ReplayDetected)
+  assert grant.grant_status(revoked)
+    == grant.GrantRevoked(revoked_at: ts(1050), reason: grant.ReplayDetected)
   assert !grant.is_active(revoked)
   assert grant.resolve_audience(revoked, None)
     == Error(grant.GrantIsRevoked(gid("g-one")))
@@ -241,7 +251,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1,
       now: ts(1499),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
@@ -250,14 +260,14 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1,
       now: ts(1500),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.RejectedExpired)
 
-  // Rotation invariants enforced (including rotated_at < absolute_expires_at).
+  // Rotation invariants enforced (including rotated_at < idle_expires_at <= absolute_expires_at).
   assert refresh.mark_rotated(
       record: rt1,
       rotated_at: ts(999),
@@ -272,6 +282,25 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1500),
       successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationTimestamp)
+  let assert Ok(rt_idle) =
+    refresh.new(
+      id: rtid("rt-idle"),
+      grant_id: gid("g-1"),
+      token_hash: hash(2),
+      issued_at: ts(1000),
+      idle_ttl_seconds: 200,
+      absolute_expires_at: ts(1500),
+    )
+  assert refresh.mark_rotated(
+      record: rt_idle,
+      rotated_at: ts(1200),
+      successor_id: rtid("rt-idle-2"),
       encrypted_successor_cache: cache,
       requested_scopes: ["openid"],
       requested_resources: [api_a],
@@ -336,7 +365,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1099),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
@@ -349,7 +378,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1095),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
@@ -364,7 +393,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1094),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
@@ -375,7 +404,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1110),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
@@ -390,7 +419,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:write"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
@@ -403,7 +432,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_b],
       resolve_aud: fn() { Error("must_not_be_called") },
@@ -416,7 +445,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_b) },
@@ -433,7 +462,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
-      successor_used: True,
+      successor_status: refresh.SuccessorUsed,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("ambiguous_or_ungranted") },
@@ -446,12 +475,54 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1111),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("ambiguous_or_ungranted") },
     )
   assert detected_gid2 == gid("g-1")
+
+  // SuccessorRevoked / SuccessorMissing fail closed inside 10s grace,
+  // and still detect CompromisedReplayDetected outside 10s grace.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_status: refresh.SuccessorRevoked,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
+    )
+    == Ok(refresh.RejectedRevoked)
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_rev, ..)) =
+    refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1111),
+      successor_status: refresh.SuccessorRevoked,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
+    )
+  assert detected_rev == gid("g-1")
+
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_status: refresh.SuccessorMissing,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
+    )
+    == Ok(refresh.RejectedSuccessorMissing)
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_miss, ..)) =
+    refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1111),
+      successor_status: refresh.SuccessorMissing,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("must_not_be_called") },
+    )
+  assert detected_miss == gid("g-1")
 
   // R-13: Even within 10s grace, replay at/after absolute_expires_at is rejected as expired.
   let assert Ok(rt_near_abs) =
@@ -467,7 +538,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt_near_abs,
       now: ts(1500),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
@@ -479,7 +550,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
   assert refresh.evaluate_presentation(
       record: rt1_revoked,
       now: ts(1101),
-      successor_used: False,
+      successor_status: refresh.SuccessorUnused,
       requested_scopes: ["openid"],
       requested_resources: [],
       resolve_aud: fn() { Error("must_not_be_called") },

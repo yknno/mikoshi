@@ -51,9 +51,7 @@ pub fn new(
   resources resources: List(ResourceUri),
   created_at created_at: Timestamp,
 ) -> Result(Grant, GrantError) {
-  use clean_scopes <- result.try(
-    scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
-  )
+  use clean_scopes <- result.try(normalize_scopes(scopes))
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
   Ok(Grant(
@@ -167,10 +165,7 @@ pub fn allows_scope_resource(
     GrantActive -> Ok(Nil)
     GrantRevoked(..) -> Error(GrantIsRevoked(grant.id))
   })
-  use clean_scopes <- result.try(
-    scope_math.normalize_scopes(requested_scopes)
-    |> result.replace_error(EmptyScope),
-  )
+  use clean_scopes <- result.try(normalize_scopes(requested_scopes))
   let required =
     scope_math.expand_permissions(
       grant.issuer_resource,
@@ -196,6 +191,26 @@ pub fn granted_scopes(grant: Grant) -> List(String) {
   |> list.map(fn(p) { p.scope })
   |> list.unique
   |> list.sort(string.compare)
+}
+
+/// Returns the normalized, sorted scopes granted for `resources`
+/// (plus `issuer_resource`-bound identity/offline scopes).
+/// Supports non-Cartesian grants and explicit self-resource (`issuer_resource`) audience refresh.
+pub fn granted_scopes_for_resources(
+  grant: Grant,
+  resources: List(ResourceUri),
+) -> List(String) {
+  let clean_resources = scope_math.normalize_resources(resources)
+  granted_scopes(grant)
+  |> list.filter(fn(scope) {
+    let required =
+      scope_math.expand_permissions(
+        grant.issuer_resource,
+        [scope],
+        clean_resources,
+      )
+    scope_math.is_subset(required, grant.permissions)
+  })
 }
 
 /// Returns the normalized external API resources granted on this grant
