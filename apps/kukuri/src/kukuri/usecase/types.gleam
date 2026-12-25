@@ -5,6 +5,7 @@ import kukuri/port/authn.{type AuthnError, type AuthnPort}
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
+import kukuri/port/key_protector.{type KeyProtectorPort}
 import kukuri/port/store.{type Repositories, type Store, type StoreError}
 import kukuri_client.{type Client, type ClientError}
 import kukuri_flow.{type FlowError, type PostLoginStep}
@@ -17,7 +18,7 @@ import kukuri_session.{type SessionError}
 import mikoshi_contracts.{type ContractError}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
-  type ResourceUri, type SessionId, type TokenHash,
+  type ResourceUri, type SessionId, type Timestamp, type TokenHash,
 }
 
 pub type Config {
@@ -151,6 +152,7 @@ pub type Deps {
     crypto: Crypto,
     id_token_claims: IdTokenClaimsPort,
     authn: AuthnPort,
+    key_protector: KeyProtectorPort,
   )
 }
 
@@ -159,6 +161,7 @@ pub fn new_deps(
   store store: Store,
   clock clock: Clock,
   crypto crypto: Crypto,
+  key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
   new_deps_with_ports(
     config: config,
@@ -167,6 +170,7 @@ pub fn new_deps(
     crypto: crypto,
     id_token_claims: id_token_claims.default_oidc_id_token_claims(),
     authn: authn.default_direct_authn(),
+    key_protector: key_protector,
   )
 }
 
@@ -176,6 +180,7 @@ pub fn new_deps_with_id_token_claims(
   clock clock: Clock,
   crypto crypto: Crypto,
   id_token_claims id_token_claims: IdTokenClaimsPort,
+  key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
   new_deps_with_ports(
     config: config,
@@ -184,6 +189,7 @@ pub fn new_deps_with_id_token_claims(
     crypto: crypto,
     id_token_claims: id_token_claims,
     authn: authn.default_direct_authn(),
+    key_protector: key_protector,
   )
 }
 
@@ -194,6 +200,7 @@ pub fn new_deps_with_ports(
   crypto crypto: Crypto,
   id_token_claims id_token_claims: IdTokenClaimsPort,
   authn authn: AuthnPort,
+  key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
   use valid_config <- result.try(
     validate_config(config) |> result.map_error(InvalidConfig),
@@ -205,7 +212,28 @@ pub fn new_deps_with_ports(
     crypto: crypto,
     id_token_claims: id_token_claims,
     authn: authn,
+    key_protector: key_protector,
   ))
+}
+
+pub fn new_deps_with_all_ports(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  authn authn: AuthnPort,
+  key_protector key_protector: KeyProtectorPort,
+) -> Result(Deps, UsecaseError) {
+  new_deps_with_ports(
+    config: config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+    authn: authn,
+    key_protector: key_protector,
+  )
 }
 
 pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {
@@ -247,8 +275,17 @@ pub type ParResult {
   ParResult(auth_flow_id: AuthFlowId, request_uri: String)
 }
 
+pub type AuthStartStep {
+  ProceedToExternalLogin
+  ProceedWithActiveSession(session_id: SessionId, next_step: PostLoginStep)
+}
+
 pub type AuthStartResult {
-  AuthStartResult(auth_flow_id: AuthFlowId, browser_cookie: String)
+  AuthStartResult(
+    auth_flow_id: AuthFlowId,
+    browser_cookie: String,
+    step: AuthStartStep,
+  )
 }
 
 pub type LoginCompleteResult {
@@ -256,7 +293,11 @@ pub type LoginCompleteResult {
 }
 
 pub type LoginReturnResult {
-  LoginReturnResult(session_id: SessionId, next_step: PostLoginStep)
+  LoginReturnResult(
+    session_id: SessionId,
+    session_cookie: String,
+    next_step: PostLoginStep,
+  )
 }
 
 pub type TokenResponse {
@@ -319,4 +360,54 @@ pub fn require_client(
   client_id: ClientId,
 ) -> Result(Client, UsecaseError) {
   require_present(repos.get_client(client_id), "client")
+}
+
+/// Revokes all active grants bound to `session_id` and all non-revoked refresh
+/// tokens belonging to those grants (R-21).
+pub fn revoke_session_grants_and_tokens(
+  repos: Repositories,
+  session_id: SessionId,
+  now: Timestamp,
+) -> Result(Nil, UsecaseError) {
+  use grants <- result.try(
+    repos.list_grants_by_session(session_id) |> result.map_error(Storage),
+  )
+  list.try_each(grants, fn(g) {
+    use _ <- result.try(case grant.is_active(g) {
+      False -> Ok(Nil)
+      True -> {
+        use revoked <- result.try(
+          grant.revoke(g, now, grant.SessionTerminated)
+          |> result.map_error(Grant),
+        )
+        repos.update_grant(revoked) |> result.map_error(Storage)
+      }
+    })
+    revoke_grant_refresh_tokens(
+      repos,
+      grant.grant_id(g),
+      now,
+      refresh.RevokedBySessionTermination,
+    )
+  })
+}
+
+/// Revokes all non-revoked refresh tokens belonging to `grant_id`.
+pub fn revoke_grant_refresh_tokens(
+  repos: Repositories,
+  grant_id: GrantId,
+  now: Timestamp,
+  reason: refresh.RefreshRevocationReason,
+) -> Result(Nil, UsecaseError) {
+  use tokens <- result.try(
+    repos.list_refresh_tokens_by_grant(grant_id) |> result.map_error(Storage),
+  )
+  list.try_each(tokens, fn(rt) {
+    case refresh.refresh_token_state(rt) {
+      refresh.Revoked(..) -> Ok(Nil)
+      refresh.Unused | refresh.Rotated(..) ->
+        repos.update_refresh_token(refresh.mark_revoked(rt, now, reason))
+        |> result.map_error(Storage)
+    }
+  })
 }

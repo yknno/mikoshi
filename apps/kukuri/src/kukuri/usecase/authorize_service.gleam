@@ -5,7 +5,8 @@ import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type AuthStartResult, type Deps, type LoginCompleteResult,
   type LoginReturnResult, type ParResult, type UsecaseError, AuthStartResult,
-  LoginCompleteResult, LoginReturnResult, ParResult,
+  LoginCompleteResult, LoginReturnResult, ParResult, ProceedToExternalLogin,
+  ProceedWithActiveSession,
 }
 import kukuri_flow.{type AuthorizationRequest}
 import kukuri_grant/consent
@@ -13,6 +14,7 @@ import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type SessionId, type Subject, type Timestamp,
+  type TokenHash,
 }
 
 type LoginReturnTxOutcome {
@@ -22,11 +24,14 @@ type LoginReturnTxOutcome {
 
 pub fn submit_par(
   deps: Deps,
-  auth_flow_id: AuthFlowId,
   request: AuthorizationRequest,
   raw_client_secret: Option(String),
 ) -> Result(ParResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  use auth_flow_id <- result.try(
+    mikoshi_kernel.new_auth_flow_id("flow-" <> deps.crypto.random_token())
+    |> result.map_error(types.Kernel),
+  )
   let raw_request_uri =
     "urn:ietf:params:oauth:request_uri:" <> deps.crypto.random_token()
   let request_uri_hash = deps.crypto.sha256_hash(<<raw_request_uri:utf8>>)
@@ -50,7 +55,7 @@ pub fn submit_par(
       |> result.map_error(types.Flow),
     )
     use _ <- result.try(
-      repos.save_flow(flow) |> result.map_error(types.Storage),
+      repos.insert_flow(flow) |> result.map_error(types.Storage),
     )
     Ok(ParResult(auth_flow_id: auth_flow_id, request_uri: raw_request_uri))
   })
@@ -58,9 +63,9 @@ pub fn submit_par(
 
 pub fn start_authorization_from_par(
   deps: Deps,
-  auth_flow_id: AuthFlowId,
   client_id: ClientId,
   raw_request_uri: String,
+  existing_session_cookie: Option(String),
 ) -> Result(AuthStartResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   let presented_uri_hash = deps.crypto.sha256_hash(<<raw_request_uri:utf8>>)
@@ -69,55 +74,167 @@ pub fn start_authorization_from_par(
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
-    use flow <- result.try(types.require_present(
-      repos.get_flow(auth_flow_id),
-      "auth_flow",
+    use flow <- result.try(
+      case repos.get_flow_by_request_uri_hash(presented_uri_hash) {
+        Ok(Some(f)) -> Ok(f)
+        Ok(None) -> Error(types.Flow(kukuri_flow.InvalidRequestUri))
+        Error(err) -> Error(types.Storage(err))
+      },
+    )
+    let flow_id = kukuri_flow.flow_id(flow)
+    use active_session <- result.try(resolve_active_session_by_cookie(
+      deps,
+      repos,
+      existing_session_cookie,
+      now,
     ))
-    use next <- result.try(
-      kukuri_flow.start_authorization_from_par(
-        flow: flow,
-        client: client,
-        presented_request_uri_hash: presented_uri_hash,
-        browser_cookie_hash: cookie_hash,
-        now: now,
-        ttl_seconds: deps.config.login_ttl_seconds,
-        hash_equal: deps.crypto.hash_equal,
-      )
-      |> result.map_error(types.Flow),
-    )
-    use _ <- result.try(
-      repos.save_flow(next) |> result.map_error(types.Storage),
-    )
-    Ok(AuthStartResult(auth_flow_id: auth_flow_id, browser_cookie: raw_cookie))
+    case active_session {
+      Some(sess) -> {
+        let req = kukuri_flow.flow_request(flow)
+        use covered <- result.try(is_consent_covered(
+          repos,
+          kukuri_session.session_subject(sess),
+          req,
+        ))
+        use #(next, next_step) <- result.try(
+          kukuri_flow.start_authorization_from_par_with_session(
+            flow: flow,
+            client: client,
+            presented_request_uri_hash: presented_uri_hash,
+            browser_cookie_hash: cookie_hash,
+            session: sess,
+            consent_already_covered: covered,
+            now: now,
+            consent_ttl_seconds: deps.config.consent_ttl_seconds,
+            hash_equal: deps.crypto.hash_equal,
+          )
+          |> result.map_error(types.Flow),
+        )
+        use touched <- result.try(
+          kukuri_session.touch(sess, now) |> result.map_error(types.Session),
+        )
+        use _ <- result.try(
+          repos.update_session(touched) |> result.map_error(types.Storage),
+        )
+        use _ <- result.try(
+          repos.update_flow(next) |> result.map_error(types.Storage),
+        )
+        Ok(AuthStartResult(
+          auth_flow_id: flow_id,
+          browser_cookie: raw_cookie,
+          step: ProceedWithActiveSession(
+            session_id: kukuri_session.session_id(sess),
+            next_step: next_step,
+          ),
+        ))
+      }
+      None -> {
+        use next <- result.try(
+          kukuri_flow.start_authorization_from_par(
+            flow: flow,
+            client: client,
+            presented_request_uri_hash: presented_uri_hash,
+            browser_cookie_hash: cookie_hash,
+            now: now,
+            ttl_seconds: deps.config.login_ttl_seconds,
+            hash_equal: deps.crypto.hash_equal,
+          )
+          |> result.map_error(types.Flow),
+        )
+        use _ <- result.try(
+          repos.update_flow(next) |> result.map_error(types.Storage),
+        )
+        Ok(AuthStartResult(
+          auth_flow_id: flow_id,
+          browser_cookie: raw_cookie,
+          step: ProceedToExternalLogin,
+        ))
+      }
+    }
   })
 }
 
 pub fn start_public_authorization(
   deps: Deps,
-  auth_flow_id: AuthFlowId,
   request: AuthorizationRequest,
+  existing_session_cookie: Option(String),
 ) -> Result(AuthStartResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  use auth_flow_id <- result.try(
+    mikoshi_kernel.new_auth_flow_id("flow-" <> deps.crypto.random_token())
+    |> result.map_error(types.Kernel),
+  )
   let raw_cookie = deps.crypto.random_token()
   let cookie_hash = deps.crypto.sha256_hash(<<raw_cookie:utf8>>)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, request.client_id))
-    use flow <- result.try(
-      kukuri_flow.start_public_authorization(
-        id: auth_flow_id,
-        client: client,
-        request: request,
-        browser_cookie_hash: cookie_hash,
-        now: now,
-        ttl_seconds: deps.config.login_ttl_seconds,
-      )
-      |> result.map_error(types.Flow),
-    )
-    use _ <- result.try(
-      repos.save_flow(flow) |> result.map_error(types.Storage),
-    )
-    Ok(AuthStartResult(auth_flow_id: auth_flow_id, browser_cookie: raw_cookie))
+    use active_session <- result.try(resolve_active_session_by_cookie(
+      deps,
+      repos,
+      existing_session_cookie,
+      now,
+    ))
+    case active_session {
+      Some(sess) -> {
+        use covered <- result.try(is_consent_covered(
+          repos,
+          kukuri_session.session_subject(sess),
+          request,
+        ))
+        use #(flow, next_step) <- result.try(
+          kukuri_flow.start_public_authorization_with_session(
+            id: auth_flow_id,
+            client: client,
+            request: request,
+            browser_cookie_hash: cookie_hash,
+            session: sess,
+            consent_already_covered: covered,
+            now: now,
+            consent_ttl_seconds: deps.config.consent_ttl_seconds,
+          )
+          |> result.map_error(types.Flow),
+        )
+        use touched <- result.try(
+          kukuri_session.touch(sess, now) |> result.map_error(types.Session),
+        )
+        use _ <- result.try(
+          repos.update_session(touched) |> result.map_error(types.Storage),
+        )
+        use _ <- result.try(
+          repos.insert_flow(flow) |> result.map_error(types.Storage),
+        )
+        Ok(AuthStartResult(
+          auth_flow_id: auth_flow_id,
+          browser_cookie: raw_cookie,
+          step: ProceedWithActiveSession(
+            session_id: kukuri_session.session_id(sess),
+            next_step: next_step,
+          ),
+        ))
+      }
+      None -> {
+        use flow <- result.try(
+          kukuri_flow.start_public_authorization(
+            id: auth_flow_id,
+            client: client,
+            request: request,
+            browser_cookie_hash: cookie_hash,
+            now: now,
+            ttl_seconds: deps.config.login_ttl_seconds,
+          )
+          |> result.map_error(types.Flow),
+        )
+        use _ <- result.try(
+          repos.insert_flow(flow) |> result.map_error(types.Storage),
+        )
+        Ok(AuthStartResult(
+          auth_flow_id: auth_flow_id,
+          browser_cookie: raw_cookie,
+          step: ProceedToExternalLogin,
+        ))
+      }
+    }
   })
 }
 
@@ -159,7 +276,7 @@ pub fn complete_external_login(
       }),
     )
     use _ <- result.try(
-      repos.save_flow(next) |> result.map_error(types.Storage),
+      repos.update_flow(next) |> result.map_error(types.Storage),
     )
     Ok(LoginCompleteResult(verifier: raw_verifier))
   })
@@ -170,11 +287,13 @@ pub fn verify_login_return(
   auth_flow_id: AuthFlowId,
   raw_browser_cookie: String,
   raw_verifier: String,
-  existing_session_id: Option(SessionId),
+  existing_session_cookie: Option(String),
 ) -> Result(LoginReturnResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   let cookie_hash = deps.crypto.sha256_hash(<<raw_browser_cookie:utf8>>)
   let verifier_hash = deps.crypto.sha256_hash(<<raw_verifier:utf8>>)
+  let new_session_cookie = deps.crypto.random_token()
+  let new_cookie_hash = deps.crypto.sha256_hash(<<new_session_cookie:utf8>>)
   use new_sid <- result.try(
     mikoshi_kernel.new_session_id("sess-" <> deps.crypto.random_token())
     |> result.map_error(types.Kernel),
@@ -186,9 +305,13 @@ pub fn verify_login_return(
         repos.get_flow(auth_flow_id),
         "auth_flow",
       ))
-      use existing_session <- result.try(case existing_session_id {
+      use existing_session <- result.try(case existing_session_cookie {
         None -> Ok(None)
-        Some(id) -> repos.get_session(id) |> result.map_error(types.Storage)
+        Some(raw) -> {
+          let existing_hash = deps.crypto.sha256_hash(<<raw:utf8>>)
+          repos.get_session_by_cookie_hash(existing_hash)
+          |> result.map_error(types.Storage)
+        }
       })
       let req = kukuri_flow.flow_request(flow)
       use covered <- result.try(case kukuri_flow.flow_state(flow) {
@@ -216,24 +339,35 @@ pub fn verify_login_return(
       case outcome {
         kukuri_flow.LoginReturnRejectedAndTerminated(flow: terminated, error:) -> {
           use _ <- result.try(
-            repos.save_flow(terminated) |> result.map_error(types.Storage),
+            repos.update_flow(terminated) |> result.map_error(types.Storage),
           )
           Ok(CommittedFlowRejection(error))
         }
         kukuri_flow.LoginReturnAccepted(decision) -> {
-          use session_id <- result.try(apply_session_action(
+          let login_result = case kukuri_flow.flow_state(flow) {
+            kukuri_flow.LoginCompletedPendingReturn(login_result:, ..) ->
+              Ok(login_result)
+            _ -> Error(types.NotFound("login_result"))
+          }
+          use lr <- result.try(login_result)
+          use #(session_id, session_cookie) <- result.try(apply_session_action(
             deps,
             repos,
             decision.session_action,
             new_sid,
+            new_session_cookie,
+            new_cookie_hash,
+            existing_session_cookie,
+            lr,
             now,
           ))
           use _ <- result.try(
-            repos.save_flow(decision.flow) |> result.map_error(types.Storage),
+            repos.update_flow(decision.flow) |> result.map_error(types.Storage),
           )
           Ok(
             AcceptedReturn(LoginReturnResult(
               session_id: session_id,
+              session_cookie: session_cookie,
               next_step: decision.next_step,
             )),
           )
@@ -251,18 +385,36 @@ pub fn verify_login_return(
 pub fn approve_consent_and_issue_code(
   deps: Deps,
   auth_flow_id: AuthFlowId,
-  session_id: SessionId,
+  raw_session_cookie: String,
 ) -> Result(String, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  let session_cookie_hash = deps.crypto.sha256_hash(<<raw_session_cookie:utf8>>)
   let raw_code = deps.crypto.random_token()
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
+    use session <- result.try(types.require_present(
+      repos.get_session_by_cookie_hash(session_cookie_hash),
+      "session",
+    ))
+    use touched <- result.try(
+      kukuri_session.touch(session, now) |> result.map_error(types.Session),
+    )
     use flow <- result.try(types.require_present(
       repos.get_flow(auth_flow_id),
       "auth_flow",
     ))
     use login_result <- result.try(require_awaiting_consent(flow))
+    use issued <- result.try(
+      kukuri_flow.issue_authorization_code(
+        flow: flow,
+        session_id: kukuri_session.session_id(touched),
+        code_hash: code_hash,
+        now: now,
+        code_ttl_seconds: deps.config.code_ttl_seconds,
+      )
+      |> result.map_error(types.Flow),
+    )
     let subject = mikoshi_contracts.external_login_subject(login_result)
     let req = kukuri_flow.flow_request(flow)
     use existing_consent <- result.try(
@@ -289,18 +441,11 @@ pub fn approve_consent_and_issue_code(
     use _ <- result.try(
       repos.save_consent(updated_consent) |> result.map_error(types.Storage),
     )
-    use issued <- result.try(
-      kukuri_flow.issue_authorization_code(
-        flow: flow,
-        session_id: session_id,
-        code_hash: code_hash,
-        now: now,
-        code_ttl_seconds: deps.config.code_ttl_seconds,
-      )
-      |> result.map_error(types.Flow),
+    use _ <- result.try(
+      repos.update_session(touched) |> result.map_error(types.Storage),
     )
     use _ <- result.try(
-      repos.save_flow(issued) |> result.map_error(types.Storage),
+      repos.update_flow(issued) |> result.map_error(types.Storage),
     )
     Ok(raw_code)
   })
@@ -309,13 +454,21 @@ pub fn approve_consent_and_issue_code(
 pub fn issue_code_with_skipped_consent(
   deps: Deps,
   auth_flow_id: AuthFlowId,
-  session_id: SessionId,
+  raw_session_cookie: String,
 ) -> Result(String, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  let session_cookie_hash = deps.crypto.sha256_hash(<<raw_session_cookie:utf8>>)
   let raw_code = deps.crypto.random_token()
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
+    use session <- result.try(types.require_present(
+      repos.get_session_by_cookie_hash(session_cookie_hash),
+      "session",
+    ))
+    use touched <- result.try(
+      kukuri_session.touch(session, now) |> result.map_error(types.Session),
+    )
     use flow <- result.try(types.require_present(
       repos.get_flow(auth_flow_id),
       "auth_flow",
@@ -331,7 +484,7 @@ pub fn issue_code_with_skipped_consent(
     use issued <- result.try(
       kukuri_flow.issue_authorization_code(
         flow: flow,
-        session_id: session_id,
+        session_id: kukuri_session.session_id(touched),
         code_hash: code_hash,
         now: now,
         code_ttl_seconds: deps.config.code_ttl_seconds,
@@ -339,10 +492,39 @@ pub fn issue_code_with_skipped_consent(
       |> result.map_error(types.Flow),
     )
     use _ <- result.try(
-      repos.save_flow(issued) |> result.map_error(types.Storage),
+      repos.update_session(touched) |> result.map_error(types.Storage),
+    )
+    use _ <- result.try(
+      repos.update_flow(issued) |> result.map_error(types.Storage),
     )
     Ok(raw_code)
   })
+}
+
+fn resolve_active_session_by_cookie(
+  deps: Deps,
+  repos: Repositories,
+  existing_session_cookie: Option(String),
+  now: Timestamp,
+) -> Result(Option(kukuri_session.Session), UsecaseError) {
+  case existing_session_cookie {
+    None -> Ok(None)
+    Some(raw) -> {
+      let hash = deps.crypto.sha256_hash(<<raw:utf8>>)
+      use sess_opt <- result.try(
+        repos.get_session_by_cookie_hash(hash)
+        |> result.map_error(types.Storage),
+      )
+      case sess_opt {
+        Some(sess) ->
+          case kukuri_session.is_active_at(sess, now) {
+            True -> Ok(Some(sess))
+            False -> Ok(None)
+          }
+        None -> Ok(None)
+      }
+    }
+  }
 }
 
 fn require_awaiting_consent(
@@ -398,10 +580,18 @@ fn apply_session_action(
   repos: Repositories,
   action: kukuri_flow.SessionAction,
   new_sid: SessionId,
+  new_session_cookie: String,
+  new_cookie_hash: TokenHash,
+  existing_session_cookie: Option(String),
+  login_result: mikoshi_contracts.ExternalLoginResult,
   now: Timestamp,
-) -> Result(SessionId, UsecaseError) {
+) -> Result(#(SessionId, String), UsecaseError) {
   case action {
     kukuri_flow.ReuseExistingSession(session_id:) -> {
+      use reused_cookie <- result.try(case existing_session_cookie {
+        Some(raw) -> Ok(raw)
+        None -> Error(types.NotFound("session_cookie"))
+      })
       use sess <- result.try(types.require_present(
         repos.get_session(session_id),
         "session",
@@ -410,16 +600,23 @@ fn apply_session_action(
         kukuri_session.touch(sess, now) |> result.map_error(types.Session),
       )
       use _ <- result.try(
-        repos.save_session(touched) |> result.map_error(types.Storage),
+        repos.update_session(touched) |> result.map_error(types.Storage),
       )
-      Ok(session_id)
+      Ok(#(session_id, reused_cookie))
     }
     kukuri_flow.CreateNewSession(subject:) -> {
-      use sess <- result.try(create_session(deps, new_sid, subject, now))
+      use sess <- result.try(create_session(
+        deps,
+        new_sid,
+        subject,
+        new_cookie_hash,
+        login_result,
+        now,
+      ))
       use _ <- result.try(
-        repos.save_session(sess) |> result.map_error(types.Storage),
+        repos.insert_session(sess) |> result.map_error(types.Storage),
       )
-      Ok(new_sid)
+      Ok(#(new_sid, new_session_cookie))
     }
     kukuri_flow.SwitchAccountTerminateOld(
       old_session_id:,
@@ -435,16 +632,28 @@ fn apply_session_action(
         |> result.map_error(types.Session),
       )
       use _ <- result.try(
-        repos.save_session(terminated) |> result.map_error(types.Storage),
+        repos.update_session(terminated) |> result.map_error(types.Storage),
       )
+      use _ <- result.try(types.revoke_session_grants_and_tokens(
+        repos,
+        old_session_id,
+        now,
+      ))
       use _ <- result.try(
         repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
       )
-      use new_sess <- result.try(create_session(deps, new_sid, new_subject, now))
+      use new_sess <- result.try(create_session(
+        deps,
+        new_sid,
+        new_subject,
+        new_cookie_hash,
+        login_result,
+        now,
+      ))
       use _ <- result.try(
-        repos.save_session(new_sess) |> result.map_error(types.Storage),
+        repos.insert_session(new_sess) |> result.map_error(types.Storage),
       )
-      Ok(new_sid)
+      Ok(#(new_sid, new_session_cookie))
     }
   }
 }
@@ -453,18 +662,27 @@ fn create_session(
   deps: Deps,
   session_id: SessionId,
   subject: Subject,
+  cookie_hash: TokenHash,
+  login_result: mikoshi_contracts.ExternalLoginResult,
   now: Timestamp,
 ) -> Result(kukuri_session.Session, UsecaseError) {
   use oidc_sid <- result.try(
     kukuri_session.new_oidc_sid("sid-" <> deps.crypto.random_token())
     |> result.map_error(types.Session),
   )
-  let cookie_hash = deps.crypto.sha256_hash(<<deps.crypto.random_token():utf8>>)
+  let authenticated_at =
+    mikoshi_kernel.timestamp_min(
+      mikoshi_contracts.external_login_authenticated_at(login_result),
+      now,
+    )
   kukuri_session.new(
     id: session_id,
     oidc_sid: oidc_sid,
     subject: subject,
     cookie_hash: cookie_hash,
+    authenticated_at: authenticated_at,
+    amr: mikoshi_contracts.external_login_amr(login_result),
+    acr: mikoshi_contracts.external_login_acr(login_result),
     created_at: now,
     idle_timeout_seconds: deps.config.session_idle_ttl_seconds,
     absolute_timeout_seconds: deps.config.session_absolute_ttl_seconds,

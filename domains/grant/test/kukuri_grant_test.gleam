@@ -29,6 +29,11 @@ fn gid(raw: String) -> mikoshi_kernel.GrantId {
   v
 }
 
+fn sid(raw: String) -> mikoshi_kernel.SessionId {
+  let assert Ok(v) = mikoshi_kernel.new_session_id(raw)
+  v
+}
+
 fn rtid(raw: String) -> mikoshi_kernel.RefreshTokenId {
   let assert Ok(v) = mikoshi_kernel.new_refresh_token_id(raw)
   v
@@ -216,6 +221,7 @@ pub fn grant_single_audience_resolution_test() {
       gid("g-empty"),
       sub("u1"),
       cid("c1"),
+      sid("sess-1"),
       issuer,
       [],
       [],
@@ -227,6 +233,7 @@ pub fn grant_single_audience_resolution_test() {
       gid("g-offline-only"),
       sub("u1"),
       cid("c1"),
+      sid("sess-1"),
       issuer,
       [scope("offline_access")],
       [],
@@ -241,12 +248,14 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-self"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("profile")],
       resources: [],
       auth_context: auth_ctx,
       created_at: ts(1000),
     )
+  assert grant.grant_session_id(self_only) == sid("sess-1")
   assert grant.grant_sid(self_only) == "sid-default"
   assert grant.grant_auth_time(self_only) == ts(995)
   assert grant.grant_amr(self_only) == ["pwd"]
@@ -261,6 +270,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-no-api"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("profile"), scope("offline_access")],
       resources: [api_a],
@@ -273,6 +283,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-self-explicit"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid")],
       resources: [issuer],
@@ -286,6 +297,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-one"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("items:read")],
       resources: [api_a],
@@ -316,6 +328,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-empty-stored"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [],
       auth_context: auth_ctx,
@@ -327,6 +340,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-offline-stored"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [ScopeGrant(scope("offline_access"), issuer)],
       auth_context: auth_ctx,
@@ -338,6 +352,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-bad-binding-stored"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [ScopeGrant(scope("openid"), api_a)],
       auth_context: auth_ctx,
@@ -361,6 +376,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-nc"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [
         ScopeGrant(scope("items:read"), api_a),
@@ -395,6 +411,7 @@ pub fn grant_single_audience_resolution_test() {
       id: gid("g-multi"),
       subject: sub("u1"),
       client_id: cid("c1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("items:read")],
       resources: [api_a, api_b],
@@ -748,8 +765,9 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.RejectedExpired)
 
-  // Revoked token is always rejected.
-  let rt1_revoked = refresh.mark_revoked(rt1)
+  // Revoked token is always rejected and preserves revocation metadata.
+  let rt1_revoked =
+    refresh.mark_revoked(rt1, ts(1101), refresh.RevokedByReplayDetection)
   assert refresh.evaluate_presentation(
       record: rt1_revoked,
       now: ts(1101),
@@ -759,6 +777,13 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.RejectedRevoked)
+  assert refresh.refresh_token_state(rt1_revoked)
+    == refresh.Revoked(
+      revoked_at: ts(1101),
+      reason: refresh.RevokedByReplayDetection,
+      prior_rotated_at: None,
+      prior_successor_id: None,
+    )
 }
 
 pub fn claims_profiles_and_validation_test() {
@@ -985,6 +1010,7 @@ pub fn claims_profiles_and_validation_test() {
         id: gid("g-scope-" <> granted_scope_name),
         subject: sub("user-1"),
         client_id: cid("client-1"),
+        session_id: sid("sess-1"),
         issuer_resource: issuer_res,
         scopes: [scope("openid"), scope(granted_scope_name)],
         resources: [],
@@ -1056,6 +1082,7 @@ pub fn claims_profiles_and_validation_test() {
       id: gid("g-id"),
       subject: sub("user-1"),
       client_id: cid("client-1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer_res,
       scopes: [scope("openid"), scope("email")],
       resources: [],
@@ -1161,6 +1188,7 @@ pub fn scopes_for_audience_isolates_issuer_and_api_scopes_test() {
       id: gid("g-aud-iso"),
       subject: sub("user-1"),
       client_id: cid("client-1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [
         ScopeGrant(scope("openid"), issuer),
@@ -1191,6 +1219,7 @@ pub fn scopes_for_audience_isolates_issuer_and_api_scopes_test() {
       id: gid("g-oauth-only"),
       subject: sub("user-1"),
       client_id: cid("client-1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("items:read"), scope("offline_access")],
       resources: [api_a],
@@ -1263,6 +1292,7 @@ pub fn review_hardening_bit_size_and_auth_time_test() {
       id: gid("g-fut"),
       subject: sub("user-1"),
       client_id: cid("client-1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       scopes: [scope("openid")],
       resources: [],
@@ -1274,6 +1304,7 @@ pub fn review_hardening_bit_size_and_auth_time_test() {
       id: gid("g-fut"),
       subject: sub("user-1"),
       client_id: cid("client-1"),
+      session_id: sid("sess-1"),
       issuer_resource: issuer,
       permissions: [ScopeGrant(scope("openid"), issuer)],
       auth_context: future_ctx,
@@ -1311,4 +1342,191 @@ pub fn review_hardening_bit_size_and_auth_time_test() {
       dict.new(),
     )
     == Error(claims.InvalidTokenTimestamps)
+}
+
+pub fn stage5_hydration_and_revocation_history_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+  let auth_ctx = default_auth_ctx()
+
+  // Consent round-trip hydration.
+  let assert Ok(c) =
+    consent.new(
+      subject: sub("user-h"),
+      client_id: cid("client-h"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("items:read")],
+      resources: [api_a],
+      granted_at: ts(1000),
+    )
+  let assert Ok(c_hydrated) =
+    consent.from_stored(
+      subject: consent.consent_subject(c),
+      client_id: consent.consent_client_id(c),
+      issuer_resource: consent.consent_issuer_resource(c),
+      permissions: consent.consent_permissions(c),
+      granted_at: consent.consent_granted_at(c),
+      updated_at: consent.consent_updated_at(c),
+    )
+  assert c_hydrated == c
+
+  // Grant round-trip hydration (Active & Revoked, preserving session_id).
+  let assert Ok(g) =
+    grant.new(
+      id: gid("g-h"),
+      subject: sub("user-h"),
+      client_id: cid("client-h"),
+      session_id: sid("sess-h"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("items:read"), scope("offline_access")],
+      resources: [api_a],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+    )
+  let assert Ok(g_hydrated) =
+    grant.from_stored(
+      id: grant.grant_id(g),
+      subject: grant.grant_subject(g),
+      client_id: grant.grant_client_id(g),
+      session_id: grant.grant_session_id(g),
+      issuer_resource: grant.grant_issuer_resource(g),
+      permissions: grant.grant_permissions(g),
+      auth_context: grant.grant_auth_context(g),
+      created_at: grant.grant_created_at(g),
+      status: grant.grant_status(g),
+    )
+  assert g_hydrated == g
+
+  let assert Ok(g_revoked) = grant.revoke(g, ts(1050), grant.SessionTerminated)
+  let assert Ok(g_revoked_hydrated) =
+    grant.from_stored(
+      id: grant.grant_id(g_revoked),
+      subject: grant.grant_subject(g_revoked),
+      client_id: grant.grant_client_id(g_revoked),
+      session_id: grant.grant_session_id(g_revoked),
+      issuer_resource: grant.grant_issuer_resource(g_revoked),
+      permissions: grant.grant_permissions(g_revoked),
+      auth_context: grant.grant_auth_context(g_revoked),
+      created_at: grant.grant_created_at(g_revoked),
+      status: grant.grant_status(g_revoked),
+    )
+  assert g_revoked_hydrated == g_revoked
+
+  // RefreshTokenRecord round-trip hydration across Unused, Rotated, and Revoked (from Unused & Rotated).
+  let salt = <<7:256>>
+  let assert Ok(rt_unused) =
+    refresh.new(
+      id: rtid("rt-h-1"),
+      grant_id: gid("g-h"),
+      token_hash: hash(21),
+      issued_at: ts(1000),
+      idle_ttl_seconds: 600,
+      absolute_expires_at: ts(2000),
+    )
+  let assert Ok(rt_rotated) =
+    refresh.mark_rotated(
+      record: rt_unused,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-h-2"),
+      rotation_salt: salt,
+      requested_scopes: [scope("openid"), scope("items:read")],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+  let rt_revoked_from_rotated =
+    refresh.mark_revoked(
+      rt_rotated,
+      ts(1050),
+      refresh.RevokedBySessionTermination,
+    )
+  assert refresh.refresh_token_state(rt_revoked_from_rotated)
+    == refresh.Revoked(
+      revoked_at: ts(1100),
+      reason: refresh.RevokedBySessionTermination,
+      prior_rotated_at: Some(ts(1100)),
+      prior_successor_id: Some(rtid("rt-h-2")),
+    )
+  // Double mark_revoked preserves the first revocation record unchanged.
+  assert refresh.mark_revoked(
+      rt_revoked_from_rotated,
+      ts(1500),
+      refresh.RevokedByAdmin,
+    )
+    == rt_revoked_from_rotated
+
+  list.each([rt_unused, rt_rotated, rt_revoked_from_rotated], fn(rec) {
+    let assert Ok(hydrated) =
+      refresh.from_stored(
+        id: refresh.refresh_token_id(rec),
+        grant_id: refresh.refresh_token_grant_id(rec),
+        token_hash: refresh.refresh_token_hash(rec),
+        issued_at: refresh.refresh_token_issued_at(rec),
+        idle_expires_at: refresh.refresh_token_idle_expires_at(rec),
+        absolute_expires_at: refresh.refresh_token_absolute_expires_at(rec),
+        state: refresh.refresh_token_state(rec),
+      )
+    assert hydrated == rec
+  })
+
+  // Invalid Revoked metadata rejected on hydration.
+  assert refresh.from_stored(
+      id: rtid("rt-bad-rev"),
+      grant_id: gid("g-h"),
+      token_hash: hash(22),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.Revoked(
+        revoked_at: ts(1100),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: Some(ts(1050)),
+        prior_successor_id: None,
+      ),
+    )
+    == Error(refresh.InvalidRotationState)
+  assert refresh.from_stored(
+      id: rtid("rt-bad-rev"),
+      grant_id: gid("g-h"),
+      token_hash: hash(22),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.Revoked(
+        revoked_at: ts(999),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: None,
+        prior_successor_id: None,
+      ),
+    )
+    == Error(refresh.InvalidRotationTimestamp)
+  assert refresh.from_stored(
+      id: rtid("rt-bad-rev"),
+      grant_id: gid("g-h"),
+      token_hash: hash(22),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.Revoked(
+        revoked_at: ts(1100),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: Some(ts(1050)),
+        prior_successor_id: Some(rtid("rt-bad-rev")),
+      ),
+    )
+    == Error(refresh.InvalidSuccessorId)
+  assert refresh.from_stored(
+      id: rtid("rt-bad-rev"),
+      grant_id: gid("g-h"),
+      token_hash: hash(22),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.Revoked(
+        revoked_at: ts(1700),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: Some(ts(1600)),
+        prior_successor_id: Some(rtid("rt-succ")),
+      ),
+    )
+    == Error(refresh.InvalidRotationTimestamp)
 }

@@ -1,4 +1,5 @@
 import gleam/dict
+import gleam/list
 import gleam/option.{None, Some}
 import gleeunit
 import kukuri_client
@@ -170,6 +171,9 @@ fn make_session(
       oidc_sid: oidc_sid,
       subject: subject,
       cookie_hash: hash(55),
+      authenticated_at: created_at,
+      amr: ["pwd"],
+      acr: None,
       created_at: created_at,
       idle_timeout_seconds: 600,
       absolute_timeout_seconds: 3600,
@@ -1398,4 +1402,240 @@ pub fn external_auth_time_skew_guard_test() {
       ),
     )
     == Error(kukuri_flow.InvalidAuthenticationTime)
+}
+
+pub fn flow_from_stored_round_trip_all_states_test() {
+  let flow_id = fid("f-rt-all")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let login = make_login(flow_id, sub("user-rt"), ts(1000))
+  let states = [
+    kukuri_flow.ParStaged(request_uri_hash: hash(1), expires_at: ts(1060)),
+    kukuri_flow.AwaitingExternalLogin(
+      browser_cookie_hash: hash(2),
+      expires_at: ts(1300),
+    ),
+    kukuri_flow.LoginCompletedPendingReturn(
+      browser_cookie_hash: hash(2),
+      verifier_hash: hash(3),
+      verifier_expires_at: ts(1070),
+      login_result: login,
+    ),
+    kukuri_flow.AwaitingExternalConsent(
+      browser_cookie_hash: hash(2),
+      session_id: sid("sess-rt"),
+      login_result: login,
+      expires_at: ts(1300),
+    ),
+    kukuri_flow.AuthorizationCodeIssued(
+      code_hash: hash(4),
+      code_expires_at: ts(1060),
+      session_id: sid("sess-rt"),
+      login_result: login,
+    ),
+    kukuri_flow.FlowTerminated(
+      terminated_at: ts(1050),
+      reason: kukuri_flow.CodeConsumed(
+        code_hash: hash(4),
+        grant_id: gid("g-rt"),
+      ),
+    ),
+  ]
+  list.each(states, fn(st) {
+    let assert Ok(flow) =
+      kukuri_flow.from_stored(
+        id: flow_id,
+        request: req,
+        created_at: ts(1000),
+        state: st,
+      )
+    assert kukuri_flow.flow_id(flow) == flow_id
+    assert kukuri_flow.flow_request(flow) == req
+    assert kukuri_flow.flow_created_at(flow) == ts(1000)
+    assert kukuri_flow.flow_state(flow) == st
+  })
+}
+
+pub fn start_authorization_with_session_sso_test() {
+  let conf = conf_client()
+  let pub_c = pub_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let pub_cb = cb_uri("https://spa.example.com/cb")
+  let api = uri("https://api.example.com")
+  let conf_req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let pub_req = make_request(cid("pub-1"), pub_cb, [scope("openid")], [])
+  let active_sess = make_session(sid("sess-sso"), sub("user-sso"), ts(1000))
+  let assert Ok(#(terminated_sess, _)) =
+    kukuri_session.terminate(active_sess, ts(1010), kukuri_session.UserLogout)
+
+  // PAR SSO with consent covered -> SkipConsentReadyToIssueCode and preserves session auth metadata
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: fid("f-par-sso"),
+      client: conf,
+      request: conf_req,
+      request_uri_hash: hash(11),
+      now: ts(1020),
+      ttl_seconds: 60,
+    )
+  let assert Ok(#(sso_flow, next_step)) =
+    kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(11),
+      browser_cookie_hash: hash(12),
+      session: active_sess,
+      consent_already_covered: True,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+  assert next_step == kukuri_flow.SkipConsentReadyToIssueCode
+  let assert kukuri_flow.AwaitingExternalConsent(
+    session_id: got_sid,
+    login_result: got_lr,
+    ..,
+  ) = kukuri_flow.flow_state(sso_flow)
+  assert got_sid == sid("sess-sso")
+  assert mikoshi_contracts.external_login_subject(got_lr) == sub("user-sso")
+  assert mikoshi_contracts.external_login_authenticated_at(got_lr) == ts(1000)
+
+  // PAR SSO with terminated session -> SessionNotActiveForCodeExchange
+  assert kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(11),
+      browser_cookie_hash: hash(12),
+      session: terminated_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.SessionNotActiveForCodeExchange)
+
+  // Public client SSO with consent not covered -> RequireConsent
+  let assert Ok(#(pub_flow, pub_step)) =
+    kukuri_flow.start_public_authorization_with_session(
+      id: fid("f-pub-sso"),
+      client: pub_c,
+      request: pub_req,
+      browser_cookie_hash: hash(13),
+      session: active_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+    )
+  assert pub_step == kukuri_flow.RequireConsent
+  let assert kukuri_flow.AwaitingExternalConsent(session_id: pub_sid, ..) =
+    kukuri_flow.flow_state(pub_flow)
+  assert pub_sid == sid("sess-sso")
+
+  // Confidential client rejected on public SSO entry
+  assert kukuri_flow.start_public_authorization_with_session(
+      id: fid("f-conf-pub-sso"),
+      client: conf,
+      request: conf_req,
+      browser_cookie_hash: hash(13),
+      session: active_sess,
+      consent_already_covered: False,
+      now: ts(1030),
+      consent_ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ParRequiredForConfidentialClient(cid("conf-1")))
+}
+
+pub fn flow_backward_clock_skew_round_trips_from_stored_test() {
+  let conf = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
+  let flow_id = fid("f-skew")
+  let created = ts(1000)
+  let skewed_now = ts(950)
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: flow_id,
+      client: conf,
+      request: req,
+      request_uri_hash: hash(21),
+      now: created,
+      ttl_seconds: 60,
+    )
+  let assert Ok(await_login) =
+    kukuri_flow.start_authorization_from_par(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(21),
+      browser_cookie_hash: hash(22),
+      now: skewed_now,
+      ttl_seconds: 10,
+      hash_equal: eq_hash,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(await_login),
+      request: kukuri_flow.flow_request(await_login),
+      created_at: kukuri_flow.flow_created_at(await_login),
+      state: kukuri_flow.flow_state(await_login),
+    )
+  let assert Ok(pending_ret) =
+    kukuri_flow.complete_external_login(
+      flow: await_login,
+      login_result: make_login(flow_id, sub("user-skew"), ts(954)),
+      verifier_hash: hash(23),
+      now: skewed_now,
+      verifier_ttl_seconds: 10,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(pending_ret),
+      request: kukuri_flow.flow_request(pending_ret),
+      created_at: kukuri_flow.flow_created_at(pending_ret),
+      state: kukuri_flow.flow_state(pending_ret),
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow: pending_ret,
+      presented_cookie_hash: hash(22),
+      presented_verifier_hash: hash(23),
+      existing_session: None,
+      new_session_id: sid("sess-skew"),
+      consent_already_covered: False,
+      now: skewed_now,
+      consent_ttl_seconds: 10,
+      hash_equal: eq_hash,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(decision.flow),
+      request: kukuri_flow.flow_request(decision.flow),
+      created_at: kukuri_flow.flow_created_at(decision.flow),
+      state: kukuri_flow.flow_state(decision.flow),
+    )
+  let assert Ok(code_issued) =
+    kukuri_flow.issue_authorization_code(
+      flow: decision.flow,
+      session_id: sid("sess-skew"),
+      code_hash: hash(24),
+      now: skewed_now,
+      code_ttl_seconds: 10,
+    )
+  let assert Ok(_) =
+    kukuri_flow.from_stored(
+      id: kukuri_flow.flow_id(code_issued),
+      request: kukuri_flow.flow_request(code_issued),
+      created_at: kukuri_flow.flow_created_at(code_issued),
+      state: kukuri_flow.flow_state(code_issued),
+    )
 }

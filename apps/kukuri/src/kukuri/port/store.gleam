@@ -9,7 +9,7 @@ import kukuri_keyring.{type Keyring}
 import kukuri_session.{type BackChannelLogoutJob, type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject, type TokenHash,
+  type SessionId, type Subject, type Timestamp, type TokenHash,
 }
 
 pub type StoreError {
@@ -26,32 +26,83 @@ pub type TxError {
   TransactionStoreError(StoreError)
 }
 
+pub type BclDeliveryState {
+  BclPending(next_attempt_at: Timestamp)
+  BclDelivered(delivered_at: Timestamp)
+}
+
+pub type BclOutboxRecord {
+  BclOutboxRecord(
+    job: BackChannelLogoutJob,
+    attempts: Int,
+    last_error: Option(String),
+    state: BclDeliveryState,
+  )
+}
+
+pub type PurgeStats {
+  PurgeStats(
+    flows_deleted: Int,
+    sessions_deleted: Int,
+    grants_deleted: Int,
+    refresh_tokens_deleted: Int,
+    bcl_jobs_deleted: Int,
+  )
+}
+
 /// Repository operations scoped to a single transaction boundary.
 /// In Phase 1 PostgreSQL, `run_transaction` maps directly to `pog.transaction`
 /// (callback-scoped commit/rollback with no FFI inside the port).
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
-    save_client: fn(Client) -> Result(Nil, StoreError),
+    insert_client: fn(Client) -> Result(Nil, StoreError),
+    update_client: fn(Client) -> Result(Nil, StoreError),
     get_keyring: fn() -> Result(Option(Keyring), StoreError),
-    save_keyring: fn(Keyring) -> Result(Nil, StoreError),
+    init_keyring: fn(Keyring) -> Result(Nil, StoreError),
+    update_keyring: fn(Keyring) -> Result(Nil, StoreError),
     get_private_key: fn(KeyId) -> Result(Option(BitArray), StoreError),
-    save_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
+    insert_private_key: fn(KeyId, BitArray) -> Result(Nil, StoreError),
+    delete_private_key: fn(KeyId) -> Result(Nil, StoreError),
     get_flow: fn(AuthFlowId) -> Result(Option(AuthFlow), StoreError),
-    save_flow: fn(AuthFlow) -> Result(Nil, StoreError),
+    get_flow_by_request_uri_hash: fn(TokenHash) ->
+      Result(Option(AuthFlow), StoreError),
+    get_flow_by_code_hash: fn(TokenHash) -> Result(Option(AuthFlow), StoreError),
+    insert_flow: fn(AuthFlow) -> Result(Nil, StoreError),
+    update_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     get_session: fn(SessionId) -> Result(Option(Session), StoreError),
-    save_session: fn(Session) -> Result(Nil, StoreError),
+    get_session_by_cookie_hash: fn(TokenHash) ->
+      Result(Option(Session), StoreError),
+    insert_session: fn(Session) -> Result(Nil, StoreError),
+    update_session: fn(Session) -> Result(Nil, StoreError),
     get_consent: fn(Subject, ClientId) -> Result(Option(Consent), StoreError),
     save_consent: fn(Consent) -> Result(Nil, StoreError),
     get_grant: fn(GrantId) -> Result(Option(Grant), StoreError),
-    save_grant: fn(Grant) -> Result(Nil, StoreError),
+    list_grants_by_session: fn(SessionId) -> Result(List(Grant), StoreError),
+    insert_grant: fn(Grant) -> Result(Nil, StoreError),
+    update_grant: fn(Grant) -> Result(Nil, StoreError),
     get_refresh_token: fn(RefreshTokenId) ->
       Result(Option(RefreshTokenRecord), StoreError),
     get_refresh_token_by_hash: fn(TokenHash) ->
       Result(Option(RefreshTokenRecord), StoreError),
-    save_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
+    list_refresh_tokens_by_grant: fn(GrantId) ->
+      Result(List(RefreshTokenRecord), StoreError),
+    insert_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
+    update_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
     enqueue_bcl_jobs: fn(List(BackChannelLogoutJob)) -> Result(Nil, StoreError),
-    list_bcl_jobs: fn() -> Result(List(BackChannelLogoutJob), StoreError),
+    list_bcl_jobs: fn() -> Result(List(BclOutboxRecord), StoreError),
+    list_due_bcl_jobs: fn(Timestamp, Int) ->
+      Result(List(BclOutboxRecord), StoreError),
+    complete_bcl_job: fn(SessionId, ClientId, Timestamp) ->
+      Result(Nil, StoreError),
+    retry_bcl_job: fn(SessionId, ClientId, Timestamp, String) ->
+      Result(Nil, StoreError),
+    /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
+    /// `flows`, `grants`, `sessions`) while preserving active grants'
+    /// `CodeConsumed` tombstones (R-29) and any referenced parent rows.
+    /// Note: `Revoked.prior_successor_id` is historical audit metadata and must
+    /// NOT carry `ON DELETE RESTRICT` in PostgreSQL.
+    purge_expired: fn(Timestamp) -> Result(PurgeStats, StoreError),
   )
 }
 

@@ -152,6 +152,13 @@ pub fn previous_secret(secrets: ClientSecrets) -> Option(ClientSecret) {
   }
 }
 
+pub fn secret_rotation_started_at(secrets: ClientSecrets) -> Option(Timestamp) {
+  case secrets {
+    SingleSecret(..) -> None
+    RotatingSecrets(started_at:, ..) -> Some(started_at)
+  }
+}
+
 pub fn secret_hashes(secrets: ClientSecrets) -> List(TokenHash) {
   case secrets {
     SingleSecret(current:) -> [current.hash]

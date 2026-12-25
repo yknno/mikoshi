@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri_grant/internal/scope_math
 import kukuri_grant/internal/ttl
@@ -15,6 +16,14 @@ pub const grace_period_seconds = 10
 /// so minor NTP drift between servers does not reject legitimate retries.
 pub const max_negative_clock_skew_seconds = 5
 
+pub type RefreshRevocationReason {
+  RevokedByReplayDetection
+  RevokedByGrantRevocation
+  RevokedBySessionTermination
+  RevokedByAdmin
+  RevokedByUser
+}
+
 pub type RefreshTokenState {
   Unused
   Rotated(
@@ -25,7 +34,12 @@ pub type RefreshTokenState {
     requested_resources: List(ResourceUri),
     resolved_aud: ResourceUri,
   )
-  Revoked
+  Revoked(
+    revoked_at: Timestamp,
+    reason: RefreshRevocationReason,
+    prior_rotated_at: Option(Timestamp),
+    prior_successor_id: Option(RefreshTokenId),
+  )
 }
 
 pub type RefreshError {
@@ -120,7 +134,35 @@ pub fn from_stored(
     False -> Error(InvalidRefreshExpiry)
   })
   use normalized_state <- result.try(case state {
-    Unused | Revoked -> Ok(state)
+    Unused -> Ok(state)
+    Revoked(revoked_at:, reason: _, prior_rotated_at:, prior_successor_id:) -> {
+      use _ <- result.try(
+        case mikoshi_kernel.timestamp_is_at_or_after(revoked_at, issued_at) {
+          True -> Ok(Nil)
+          False -> Error(InvalidRotationTimestamp)
+        },
+      )
+      case prior_rotated_at, prior_successor_id {
+        None, None -> Ok(state)
+        Some(rot), Some(succ) -> {
+          use _ <- result.try(
+            case
+              mikoshi_kernel.timestamp_is_at_or_after(rot, issued_at)
+              && mikoshi_kernel.timestamp_is_before(rot, idle_expires_at)
+              && mikoshi_kernel.timestamp_is_at_or_after(revoked_at, rot)
+            {
+              True -> Ok(Nil)
+              False -> Error(InvalidRotationTimestamp)
+            },
+          )
+          case succ != id {
+            True -> Ok(state)
+            False -> Error(InvalidSuccessorId)
+          }
+        }
+        Some(_), None | None, Some(_) -> Error(InvalidRotationState)
+      }
+    }
     Rotated(
       rotated_at:,
       successor_id:,
@@ -180,7 +222,7 @@ pub fn evaluate_presentation(
   resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
 ) -> Result(PresentationOutcome, e) {
   case record.state {
-    Revoked -> Ok(RejectedRevoked)
+    Revoked(..) -> Ok(RejectedRevoked)
     Unused ->
       case ttl.is_expired(effective_expires_at(record), now) {
         True -> Ok(RejectedExpired)
@@ -281,7 +323,7 @@ pub fn mark_rotated(
   resolved_aud resolved_aud: ResourceUri,
 ) -> Result(RefreshTokenRecord, RefreshError) {
   case record.state {
-    Rotated(..) | Revoked -> Error(InvalidRotationState)
+    Rotated(..) | Revoked(..) -> Error(InvalidRotationState)
     Unused -> {
       use _ <- result.try(validate_rotation_invariants(
         record.id,
@@ -314,8 +356,42 @@ pub fn mark_rotated(
   }
 }
 
-pub fn mark_revoked(record: RefreshTokenRecord) -> RefreshTokenRecord {
-  RefreshTokenRecord(..record, state: Revoked)
+/// Revokes a refresh token while preserving prior rotation metadata and dropping
+/// `rotation_salt` (already-revoked tokens remain unchanged).
+pub fn mark_revoked(
+  record: RefreshTokenRecord,
+  revoked_at: Timestamp,
+  reason: RefreshRevocationReason,
+) -> RefreshTokenRecord {
+  case record.state {
+    Revoked(..) -> record
+    Unused -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, record.issued_at)
+      RefreshTokenRecord(
+        ..record,
+        state: Revoked(
+          revoked_at: effective_revoked_at,
+          reason: reason,
+          prior_rotated_at: None,
+          prior_successor_id: None,
+        ),
+      )
+    }
+    Rotated(rotated_at:, successor_id:, ..) -> {
+      let effective_revoked_at =
+        mikoshi_kernel.timestamp_max(revoked_at, rotated_at)
+      RefreshTokenRecord(
+        ..record,
+        state: Revoked(
+          revoked_at: effective_revoked_at,
+          reason: reason,
+          prior_rotated_at: Some(rotated_at),
+          prior_successor_id: Some(successor_id),
+        ),
+      )
+    }
+  }
 }
 
 pub fn effective_expires_at(record: RefreshTokenRecord) -> Timestamp {
