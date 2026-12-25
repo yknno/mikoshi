@@ -221,8 +221,8 @@ pub fn exchange_refresh_token(
   raw_refresh_token raw_refresh_token: String,
   client_id client_id: ClientId,
   raw_client_secret raw_client_secret: Option(String),
-  requested_scopes requested_scopes: List(String),
-  requested_resources requested_resources: List(ResourceUri),
+  requested_scopes requested_scopes: Option(List(String)),
+  requested_resources requested_resources: Option(List(ResourceUri)),
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
   let rt_hash = deps.crypto.sha256_hash(<<raw_refresh_token:utf8>>)
@@ -261,6 +261,19 @@ pub fn exchange_refresh_token(
         False -> Error(types.GrantRevoked(gid))
       })
 
+      let effective_scopes = case requested_scopes {
+        Some(scopes) -> scopes
+        None -> grant.granted_scopes(g)
+      }
+      let effective_resources = case requested_resources {
+        Some(resources) -> resources
+        None ->
+          case requested_aud {
+            Some(aud_uri) -> [aud_uri]
+            None -> grant.granted_resources(g)
+          }
+      }
+
       let successor_status = check_successor_status(repos, record)
       use _ <- result.try(case successor_status {
         SuccessorRevoked -> Error(types.RefreshTokenRevoked)
@@ -271,8 +284,8 @@ pub fn exchange_refresh_token(
           record: record,
           now: now,
           successor_used: successor_status == SuccessorUsed,
-          requested_scopes: requested_scopes,
-          requested_resources: requested_resources,
+          requested_scopes: effective_scopes,
+          requested_resources: effective_resources,
           resolve_aud: fn() {
             grant.resolve_audience(g, requested_aud)
             |> result.map_error(types.Grant)
@@ -307,6 +320,10 @@ pub fn exchange_refresh_token(
           resolved_aud: aud,
           ..,
         ) -> {
+          use clean_scopes <- result.try(
+            grant.normalize_scopes(effective_scopes)
+            |> result.map_error(types.Grant),
+          )
           let aad = refresh_aad(refresh.refresh_token_id(record), gid)
           use plaintext <- result.try(
             deps.crypto.aead_decrypt(encrypted_successor_cache, aad)
@@ -327,7 +344,7 @@ pub fn exchange_refresh_token(
             repos,
             g,
             claims.ResourceAudience(aud),
-            requested_scopes,
+            clean_scopes,
             None,
             None,
             material,
@@ -346,16 +363,16 @@ pub fn exchange_refresh_token(
           )
         }
         refresh.RotateNew(resolved_aud: aud) -> {
+          use clean_scopes <- result.try(
+            grant.normalize_scopes(effective_scopes)
+            |> result.map_error(types.Grant),
+          )
           use allowed_resources <- result.try(
-            grant.allows_scope_resource(
-              g,
-              requested_scopes,
-              requested_resources,
-            )
+            grant.allows_scope_resource(g, clean_scopes, effective_resources)
             |> result.map_error(types.Grant),
           )
           use allowed_aud <- result.try(
-            grant.allows_scope_for_audience(g, requested_scopes, aud)
+            grant.allows_scope_for_audience(g, clean_scopes, aud)
             |> result.map_error(types.Grant),
           )
           use _ <- result.try(case allowed_resources && allowed_aud {
@@ -409,8 +426,8 @@ pub fn exchange_refresh_token(
               rotated_at: effective_rotated_at,
               successor_id: next_rt_id,
               encrypted_successor_cache: sealed,
-              requested_scopes: requested_scopes,
-              requested_resources: requested_resources,
+              requested_scopes: clean_scopes,
+              requested_resources: effective_resources,
               resolved_aud: aud,
             )
             |> result.map_error(types.Refresh),
@@ -427,7 +444,7 @@ pub fn exchange_refresh_token(
             repos,
             g,
             claims.ResourceAudience(aud),
-            requested_scopes,
+            clean_scopes,
             None,
             None,
             material,

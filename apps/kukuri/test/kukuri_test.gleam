@@ -17,6 +17,7 @@ import kukuri/usecase/token_service
 import kukuri/usecase/types
 import kukuri_client
 import kukuri_flow
+import kukuri_grant/grant
 import kukuri_keyring
 import kukuri_session
 import mikoshi_contracts
@@ -515,8 +516,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(rt2) = rot1.refresh_token
@@ -529,8 +530,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: ["openid"],
-      requested_resources: [api],
+      requested_scopes: Some(["openid"]),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GraceParameterMismatch)
@@ -542,8 +543,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   assert replay_grace.refresh_token == Some(rt2)
@@ -555,8 +556,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(rt3) = rot2.refresh_token
@@ -569,8 +570,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
 
@@ -580,8 +581,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid))
@@ -590,8 +591,8 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt3,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid))
@@ -622,8 +623,8 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(rt2) = rot1.refresh_token
@@ -636,8 +637,8 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   assert token_service.exchange_refresh_token(
@@ -645,8 +646,8 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid))
@@ -687,8 +688,8 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
       raw_refresh_token: rt1,
       client_id: cid("other-pub"),
       raw_client_secret: None,
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GrantClientMismatch(
@@ -703,8 +704,8 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(secret_a),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(_) = rot.refresh_token
@@ -781,8 +782,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a, api_b],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a, api_b]),
       requested_aud: Some(api_a),
     )
   let assert Some(rt2) = rot1.refresh_token
@@ -792,8 +793,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a, api_b],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a, api_b]),
       requested_aud: Some(api_a),
     )
   let assert Some(rt3) = rot2.refresh_token
@@ -806,8 +807,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a, api_b],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a, api_b]),
       requested_aud: None,
     )
   assert token_service.exchange_refresh_token(
@@ -815,8 +816,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt3,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a, api_b],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a, api_b]),
       requested_aud: Some(api_a),
     )
     == Error(types.GrantRevoked(revoked_gid))
@@ -841,8 +842,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt1b,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a]),
       requested_aud: None,
     )
   let assert Some(rt2b) = rot1b.refresh_token
@@ -853,8 +854,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt1b,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a]),
       requested_aud: Some(uri("https://ungranted.example.com")),
     )
   assert token_service.exchange_refresh_token(
@@ -862,8 +863,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
       raw_refresh_token: rt2b,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api_a],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api_a]),
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid2))
@@ -900,8 +901,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(rt2) = rot1.refresh_token
@@ -914,8 +915,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   assert replay_skew.refresh_token == Some(rt2)
@@ -927,8 +928,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GraceClockSkew)
@@ -941,8 +942,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(rt3) = rot2.refresh_token
@@ -954,8 +955,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   assert token_service.exchange_refresh_token(
@@ -963,8 +964,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt3,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.GrantRevoked(revoked_gid))
@@ -1004,8 +1005,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1b,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(_) = rot_abs.refresh_token
@@ -1015,8 +1016,8 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
       raw_refresh_token: rt1b,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.RefreshTokenExpired)
@@ -1515,8 +1516,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: None,
-      requested_scopes: scopes,
-      requested_resources: [api],
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.ClientSecretRequired(cid("conf-app")))
@@ -1527,8 +1528,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: ["openid", "items:write"],
-      requested_resources: [api],
+      requested_scopes: Some(["openid", "items:write"]),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
     == Error(types.ConsentNotCovered)
@@ -1538,8 +1539,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: ["items:read"],
-      requested_resources: [api],
+      requested_scopes: Some(["items:read"]),
+      requested_resources: Some([api]),
       requested_aud: Some(issuer),
     )
     == Error(types.ConsentNotCovered)
@@ -1550,8 +1551,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: ["openid", "items:read"],
-      requested_resources: [api],
+      requested_scopes: Some(["openid", "items:read"]),
+      requested_resources: Some([api]),
       requested_aud: None,
     )
   let assert Some(_) = rot_ok.refresh_token
@@ -1646,4 +1647,153 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       requested_resource: None,
     )
     == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(cb2)))
+}
+
+/// Scenario 10 (R-09): Refresh token exchange supports omitted scope/resource
+/// parameters by defaulting to the grant's values while still rejecting explicit empty scope.
+pub fn scenario_refresh_omitted_scope_and_resource_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let issuer = uri("https://id.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+
+  // 1) Single-API grant: refresh with (None, None, None) succeeds and normalizes JWT scope.
+  let #(_sid1, initial1) =
+    complete_par_to_tokens(
+      deps,
+      "f-r09-single",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-r09-1"),
+      scopes,
+      [api],
+      "pkce-r09-single-verifier-0123456789abcde",
+    )
+  let assert Some(rt1) = initial1.refresh_token
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  let assert Some(rt2) = rot1.refresh_token
+  assert rot1.aud == api
+  assert decode_jws_string_claim(rot1.access_token, "aud")
+    == Ok(Some("https://api.example.com"))
+  assert decode_jws_string_claim(rot1.access_token, "scope")
+    == Ok(Some("items:read offline_access openid"))
+
+  // Grace retry with (None, None, None) returns the exact cached RT2.
+  let _ = fake_clock.advance_seconds(clock, 3)
+  let assert Ok(grace1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  assert grace1.refresh_token == Some(rt2)
+
+  // Explicit empty scope is still rejected (does NOT default to granted scopes).
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([]),
+      requested_resources: None,
+      requested_aud: None,
+    )
+    == Error(types.Grant(grant.EmptyScope))
+
+  // Duplicate/unsorted scopes normalize cleanly in the issued JWT.
+  let assert Ok(rot2) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(["items:read", "openid", "items:read"]),
+      requested_resources: None,
+      requested_aud: None,
+    )
+  assert decode_jws_string_claim(rot2.access_token, "scope")
+    == Ok(Some("items:read openid"))
+
+  // 2) Self-only grant: refresh with (None, None, None) falls back to issuer_resource.
+  let #(_sid2, initial_self) =
+    complete_par_to_tokens(
+      deps,
+      "f-r09-self",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-r09-2"),
+      ["openid", "offline_access"],
+      [],
+      "pkce-r09-self-verifier-0123456789abcdef0",
+    )
+  let assert Some(rt_self) = initial_self.refresh_token
+  let assert Ok(rot_self) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_self,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  assert rot_self.aud == issuer
+  assert decode_jws_string_claim(rot_self.access_token, "aud")
+    == Ok(Some("https://id.example.com"))
+
+  // 3) Multi-API grant: omitted scope/resource with explicit requested_aud succeeds.
+  let #(_sid3, code_m) =
+    complete_par_to_code(
+      deps,
+      "f-r09-multi",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-r09-3"),
+      scopes,
+      [api, api_b],
+      "pkce-r09-multi-verifier-0123456789abcdef",
+    )
+  let assert Ok(init_m) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("f-r09-multi"),
+      raw_code: code_m,
+      pkce_verifier: "pkce-r09-multi-verifier-0123456789abcdef",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt_m) = init_m.refresh_token
+  let assert Ok(rot_m) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt_m,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  assert rot_m.aud == api
+  assert decode_jws_string_claim(rot_m.access_token, "aud")
+    == Ok(Some("https://api.example.com"))
 }

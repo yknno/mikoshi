@@ -190,6 +190,28 @@ pub fn allows_scope_for_audience(
   allows_scope_resource(grant, requested_scopes, [audience])
 }
 
+/// Returns the normalized, sorted list of all scopes granted on this grant.
+pub fn granted_scopes(grant: Grant) -> List(String) {
+  grant.permissions
+  |> list.map(fn(p) { p.scope })
+  |> list.unique
+  |> list.sort(string.compare)
+}
+
+/// Returns the normalized external API resources granted on this grant
+/// (empty list when the grant only covers `issuer_resource`).
+pub fn granted_resources(grant: Grant) -> List(ResourceUri) {
+  scope_math.external_resources(grant.permissions, grant.issuer_resource)
+}
+
+/// Normalizes and validates a non-empty list of scope strings.
+pub fn normalize_scopes(
+  scopes: List(String),
+) -> Result(List(String), GrantError) {
+  scope_math.normalize_scopes(scopes)
+  |> result.replace_error(EmptyScope)
+}
+
 pub fn grant_id(grant: Grant) -> GrantId {
   grant.id
 }

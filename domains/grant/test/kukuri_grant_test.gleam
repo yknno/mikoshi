@@ -166,6 +166,11 @@ pub fn grant_single_audience_resolution_test() {
     == Ok(False)
   assert grant.allows_scope_resource(single_api, [], [])
     == Error(grant.EmptyScope)
+  assert grant.granted_scopes(single_api) == ["items:read", "openid"]
+  assert grant.granted_resources(single_api) == [api_a]
+  assert grant.granted_resources(self_only) == []
+  assert grant.normalize_scopes(["b", "a", "b"]) == Ok(["a", "b"])
+  assert grant.normalize_scopes([]) == Error(grant.EmptyScope)
 
   // Non-Cartesian hydrated grant enforces scope × audience pairing.
   let assert Ok(non_cartesian) =
