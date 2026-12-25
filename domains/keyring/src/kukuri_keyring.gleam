@@ -6,7 +6,7 @@ import mikoshi_kernel.{type KeyId, type Timestamp}
 
 /// Public key material safe to publish via JWKS. Private keys never enter this package.
 pub type PublicKeyJwk {
-  EcP256PublicKey(x: String, y: String)
+  RsaPublicKey(n: String, e: String)
 }
 
 /// Lifecycle state of a signing key in the keyring.
@@ -42,10 +42,10 @@ pub type JwkEntry {
   JwkEntry(
     kid: KeyId,
     kty: String,
-    crv: String,
+    use_: String,
     alg: String,
-    x: String,
-    y: String,
+    n: String,
+    e: String,
   )
 }
 
@@ -315,8 +315,8 @@ fn is_preferred_signing_key(candidate: KeyRecord, current: KeyRecord) -> Bool {
 }
 
 fn to_jwk_entry(record: KeyRecord) -> JwkEntry {
-  let EcP256PublicKey(x:, y:) = record.public_key
-  JwkEntry(kid: record.id, kty: "EC", crv: "P-256", alg: "ES256", x: x, y: y)
+  let RsaPublicKey(n:, e:) = record.public_key
+  JwkEntry(kid: record.id, kty: "RSA", use_: "sig", alg: "RS256", n: n, e: e)
 }
 
 fn state_kind(status: KeyStatus) -> KeyStateKind {
@@ -384,8 +384,8 @@ fn validate_record(record: KeyRecord) -> Result(Nil, KeyringError) {
 }
 
 fn validate_public_key(public_key: PublicKeyJwk) -> Result(Nil, KeyringError) {
-  let EcP256PublicKey(x:, y:) = public_key
-  case x != "" && string.trim(x) == x && y != "" && string.trim(y) == y {
+  let RsaPublicKey(n:, e:) = public_key
+  case n != "" && string.trim(n) == n && e != "" && string.trim(e) == e {
     True -> Ok(Nil)
     False -> Error(EmptyKeyMaterial)
   }

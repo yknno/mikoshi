@@ -18,6 +18,8 @@ kukuri_client = { path = "../../domains/client" }
 kukuri_session = { path = "../../domains/session" }
 kukuri_grant = { path = "../../domains/grant" }
 kukuri_flow = { path = "../../domains/flow" }
+gleam_crypto = ">= 1.6.0 and < 2.0.0"
+gose = ">= 2.2.0 and < 3.0.0"
 
 [dev_dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"

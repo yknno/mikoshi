@@ -427,7 +427,7 @@ pub fn grant_single_audience_resolution_test() {
 pub fn refresh_token_grace_period_and_replay_detection_test() {
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
-  let cache = <<"encrypted-successor-rt2":utf8>>
+  let cache = <<1:256>>
 
   let assert Ok(rt1) =
     refresh.new(
@@ -465,7 +465,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(999),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -475,7 +475,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1500),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -494,7 +494,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt_idle,
       rotated_at: ts(1200),
       successor_id: rtid("rt-idle-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -504,7 +504,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-1"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -514,17 +514,27 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: <<>>,
+      rotation_salt: <<>>,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
-    == Error(refresh.EmptySuccessorCache)
+    == Error(refresh.InvalidRotationSalt)
   assert refresh.mark_rotated(
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: <<1:128>>,
+      requested_scopes: [scope("openid")],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationSalt)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      rotation_salt: cache,
       requested_scopes: [],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -536,7 +546,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("items:read"), scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -547,7 +557,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       rotated_at: ts(1101),
       successor_id: rtid("rt-3"),
-      encrypted_successor_cache: <<"x":utf8>>,
+      rotation_salt: <<"x":utf8>>,
       requested_scopes: [scope("openid")],
       requested_resources: [],
       resolved_aud: api_a,
@@ -565,7 +575,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
   assert refresh.evaluate_presentation(
@@ -578,7 +588,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
 
@@ -604,7 +614,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
 
@@ -723,7 +733,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1498),
       successor_id: rtid("rt-near-abs"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolved_aud: api_a,

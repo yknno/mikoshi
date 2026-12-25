@@ -1,5 +1,4 @@
 import gleam/result
-import kukuri/crypto/adapter
 import kukuri/port/store
 import kukuri/usecase/types.{type Deps, type UsecaseError}
 import kukuri_client.{type Client}
@@ -11,19 +10,18 @@ pub fn init_signing_key(
   deps: Deps,
   key_id: KeyId,
 ) -> Result(Nil, UsecaseError) {
-  let pair = deps.crypto.generate_es256_keypair()
+  use pair <- result.try(
+    deps.crypto.generate_rsa_keypair() |> result.map_error(types.CryptoFailure),
+  )
   let pub_jwk =
-    kukuri_keyring.EcP256PublicKey(
-      x: adapter.base64url_encode(pair.public_key_x),
-      y: adapter.base64url_encode(pair.public_key_y),
-    )
+    kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
   store.with_transaction(deps.store, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(
       kukuri_keyring.new(key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_private_key(key_id, pair.private_key)
+    repos.save_private_key(key_id, pair.private_key_der)
     repos.save_keyring(ring)
     Ok(Nil)
   })
@@ -33,12 +31,11 @@ pub fn add_publish_only_key(
   deps: Deps,
   key_id: KeyId,
 ) -> Result(Nil, UsecaseError) {
-  let pair = deps.crypto.generate_es256_keypair()
+  use pair <- result.try(
+    deps.crypto.generate_rsa_keypair() |> result.map_error(types.CryptoFailure),
+  )
   let pub_jwk =
-    kukuri_keyring.EcP256PublicKey(
-      x: adapter.base64url_encode(pair.public_key_x),
-      y: adapter.base64url_encode(pair.public_key_y),
-    )
+    kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
   store.with_transaction(deps.store, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(
@@ -49,7 +46,7 @@ pub fn add_publish_only_key(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_private_key(key_id, pair.private_key)
+    repos.save_private_key(key_id, pair.private_key_der)
     repos.save_keyring(next)
     Ok(Nil)
   })

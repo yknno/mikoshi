@@ -18,7 +18,7 @@ fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
 }
 
 fn jwk(suffix: String) -> kukuri_keyring.PublicKeyJwk {
-  kukuri_keyring.EcP256PublicKey(x: "x-" <> suffix, y: "y-" <> suffix)
+  kukuri_keyring.RsaPublicKey(n: "n-" <> suffix, e: "AQAB")
 }
 
 pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
@@ -34,8 +34,11 @@ pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
   let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t1)
 
   // PublishOnly key appears in JWKS, but k1 remains the signing key.
-  assert list.map(kukuri_keyring.public_jwks(ring, t1), fn(e) { e.kid })
-    == [k1, k2]
+  let jwks_t1 = kukuri_keyring.public_jwks(ring, t1)
+  assert list.map(jwks_t1, fn(e) { e.kid }) == [k1, k2]
+  assert list.all(jwks_t1, fn(e) {
+    e.kty == "RSA" && e.use_ == "sig" && e.alg == "RS256" && e.e == "AQAB"
+  })
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k1
 
@@ -146,7 +149,7 @@ pub fn invalid_transitions_and_hydration_checks_test() {
     ))
   assert kukuri_keyring.revoke_compromised(ring, k2, ts(1100), "   ")
     == Error(kukuri_keyring.EmptyRevocationReason)
-  assert kukuri_keyring.new(k1, kukuri_keyring.EcP256PublicKey("", "y"), t0)
+  assert kukuri_keyring.new(k1, kukuri_keyring.RsaPublicKey("", "AQAB"), t0)
     == Error(kukuri_keyring.EmptyKeyMaterial)
 
   // Hydration invariants.

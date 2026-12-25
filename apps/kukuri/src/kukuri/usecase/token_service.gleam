@@ -1,4 +1,3 @@
-import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -251,7 +250,7 @@ pub fn exchange_authorization_code(
                   refresh.new(
                     id: rt_id,
                     grant_id: grant_id,
-                    token_hash: deps.crypto.sha256_hash(<<raw_rt:utf8>>),
+                    token_hash: deps.crypto.refresh_token_hash(raw_rt),
                     issued_at: now,
                     idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
                     absolute_expires_at: abs_exp,
@@ -300,7 +299,7 @@ pub fn exchange_refresh_token(
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let rt_hash = deps.crypto.sha256_hash(<<raw_refresh_token:utf8>>)
+  let rt_hash = deps.crypto.refresh_token_hash(raw_refresh_token)
   let tx_result =
     store.with_transaction(deps.store, fn(repos) {
       let now = deps.clock.now()
@@ -411,11 +410,7 @@ pub fn exchange_refresh_token(
           }
           Ok(CommittedReplayRevocation(grant_id: grant_id, reason: reason))
         }
-        refresh.ReplayWithinGrace(
-          encrypted_successor_cache:,
-          resolved_aud: aud,
-          ..,
-        ) -> {
+        refresh.ReplayWithinGrace(rotation_salt:, resolved_aud: aud, ..) -> {
           use #(_clean_scopes, access_scopes) <- result.try(
             validate_refresh_permissions_and_scopes(
               client,
@@ -426,16 +421,14 @@ pub fn exchange_refresh_token(
               aud,
             ),
           )
-          let aad = refresh_aad(refresh.refresh_token_id(record), gid)
-          use plaintext <- result.try(
-            deps.crypto.aead_decrypt(encrypted_successor_cache, aad)
-            |> result.map_error(types.CryptoFailure),
-          )
+          let ctx = refresh_context(refresh.refresh_token_id(record), gid)
           use raw_rt <- result.try(
-            bit_array.to_string(plaintext)
-            |> result.replace_error(types.CryptoFailure(
-              "invalid utf8 in cached refresh token",
-            )),
+            deps.crypto.derive_refresh_successor(
+              raw_refresh_token,
+              ctx,
+              rotation_salt,
+            )
+            |> result.map_error(types.CryptoFailure),
           )
           use access_token <- result.try(sign_access_token(
             deps,
@@ -474,7 +467,16 @@ pub fn exchange_refresh_token(
               now,
               refresh.refresh_token_issued_at(record),
             )
-          let raw_next_rt = deps.crypto.random_token()
+          let rotation_salt = deps.crypto.random_bytes(32)
+          let ctx = refresh_context(refresh.refresh_token_id(record), gid)
+          use raw_next_rt <- result.try(
+            deps.crypto.derive_refresh_successor(
+              raw_refresh_token,
+              ctx,
+              rotation_salt,
+            )
+            |> result.map_error(types.CryptoFailure),
+          )
           use next_rt_id <- result.try(
             mikoshi_kernel.new_refresh_token_id(
               "rt-" <> deps.crypto.random_token(),
@@ -485,7 +487,7 @@ pub fn exchange_refresh_token(
             refresh.new(
               id: next_rt_id,
               grant_id: gid,
-              token_hash: deps.crypto.sha256_hash(<<raw_next_rt:utf8>>),
+              token_hash: deps.crypto.refresh_token_hash(raw_next_rt),
               issued_at: effective_rotated_at,
               idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
               absolute_expires_at: refresh.refresh_token_absolute_expires_at(
@@ -494,17 +496,12 @@ pub fn exchange_refresh_token(
             )
             |> result.map_error(types.Refresh),
           )
-          let aad = refresh_aad(refresh.refresh_token_id(record), gid)
-          use sealed <- result.try(
-            deps.crypto.aead_encrypt(<<raw_next_rt:utf8>>, aad)
-            |> result.map_error(types.CryptoFailure),
-          )
           use rotated_current <- result.try(
             refresh.mark_rotated(
               record: record,
               rotated_at: effective_rotated_at,
               successor_id: next_rt_id,
-              encrypted_successor_cache: sealed,
+              rotation_salt: rotation_salt,
               requested_scopes: clean_scopes,
               requested_resources: effective_resources,
               resolved_aud: aud,
@@ -672,7 +669,7 @@ fn check_successor_status(
   }
 }
 
-fn refresh_aad(rt_id: RefreshTokenId, grant_id: GrantId) -> BitArray {
+fn refresh_context(rt_id: RefreshTokenId, grant_id: GrantId) -> BitArray {
   let raw =
     mikoshi_kernel.refresh_token_id_to_string(rt_id)
     <> "|"
@@ -729,7 +726,8 @@ fn sign_access_token(
     claims.build_access_token_claims(token_claims)
     |> result.map_error(types.Claim),
   )
-  Ok(deps.crypto.sign_es256_jws(kid, claims.AccessTokenJwt, priv, claim_map))
+  deps.crypto.sign_rs256_jws(kid, claims.AccessTokenJwt, priv, claim_map)
+  |> result.map_error(types.CryptoFailure)
 }
 
 fn sign_id_token(
@@ -766,5 +764,6 @@ fn sign_id_token(
     )
     |> result.map_error(types.Claim),
   )
-  Ok(deps.crypto.sign_es256_jws(kid, claims.IdTokenJwt, priv, claim_map))
+  deps.crypto.sign_rs256_jws(kid, claims.IdTokenJwt, priv, claim_map)
+  |> result.map_error(types.CryptoFailure)
 }

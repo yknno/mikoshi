@@ -1,4 +1,3 @@
-import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
@@ -89,8 +88,7 @@ fn setup_env() -> #(
 ) {
   let issuer = iss_uri("https://id.example.com")
   let clock = fake_clock.new(ts(1_700_000_000))
-  let aead_key = adapter.random_bytes(32)
-  let c = crypto.default_crypto(aead_key)
+  let c = crypto.default_crypto()
   let s = memory_store.new_store()
   let assert Ok(deps) =
     types.new_deps(
@@ -166,14 +164,7 @@ fn verify_jwt_with_jwks(deps: types.Deps, jwt: String) -> Bool {
         })
       {
         Error(_) -> False
-        Ok(entry) ->
-          case
-            adapter.base64url_decode(entry.x),
-            adapter.base64url_decode(entry.y)
-          {
-            Ok(x), Ok(y) -> adapter.verify_es256_jws(jwt, x, y)
-            _, _ -> False
-          }
+        Ok(entry) -> adapter.verify_rs256_jws(jwt, entry.n, entry.e)
       }
     }
   }
@@ -195,14 +186,7 @@ fn verify_typed_jwt_with_jwks(
       {
         Error(_) -> False
         Ok(entry) ->
-          case
-            adapter.base64url_decode(entry.x),
-            adapter.base64url_decode(entry.y)
-          {
-            Ok(x), Ok(y) ->
-              adapter.verify_es256_jws_typed(jwt, expected_typ, x, y)
-            _, _ -> False
-          }
+          adapter.verify_rs256_jws_typed(jwt, expected_typ, entry.n, entry.e)
       }
     }
   }
@@ -348,7 +332,7 @@ fn complete_par_to_tokens(
   #(session_id, tokens)
 }
 
-pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
+pub fn crypto_adapter_sha256_hmac_derivation_and_rs256_test() {
   // Known SHA-256 vector for "abc".
   let digest =
     mikoshi_kernel.token_hash_to_hex(adapter.sha256_hash(<<"abc":utf8>>))
@@ -360,87 +344,93 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
   assert !adapter.secure_equal_bytes(<<"abc":utf8>>, <<"abd":utf8>>)
   assert !adapter.secure_equal_bytes(<<"abc":utf8>>, <<"abcd":utf8>>)
 
-  // AES-256-GCM with AAD binding, wrong key, and tampered ciphertext rejection.
-  let key = adapter.random_bytes(32)
-  let wrong_key = adapter.random_bytes(32)
-  let aad = <<"rt-1|grant-1":utf8>>
-  let assert Ok(sealed) =
-    adapter.aead_encrypt_with_aad(key, <<"secret-rt2":utf8>>, aad)
-  assert adapter.aead_decrypt_with_aad(key, sealed, aad)
-    == Ok(<<"secret-rt2":utf8>>)
+  // Domain-separated refresh token lookup hash differs from plain SHA-256.
+  let raw_rt = "raw-refresh-token-v1"
+  assert adapter.refresh_token_lookup_hash(raw_rt)
+    != adapter.sha256_hash(<<raw_rt:utf8>>)
+
+  // HMAC-SHA256 successor derivation is deterministic and bound to token, context, and 32-byte salt.
+  let salt = adapter.random_bytes(32)
+  let other_salt = adapter.random_bytes(32)
+  let ctx = <<"rt-1|grant-1":utf8>>
+  let assert Ok(next1) =
+    adapter.derive_successor_refresh_token(raw_rt, ctx, salt)
+  let assert Ok(next2) =
+    adapter.derive_successor_refresh_token(raw_rt, ctx, salt)
+  assert next1 == next2
+  assert next1 != raw_rt
+  let assert Ok(diff_ctx) =
+    adapter.derive_successor_refresh_token(
+      raw_rt,
+      <<"rt-1|grant-2":utf8>>,
+      salt,
+    )
+  assert diff_ctx != next1
+  let assert Ok(diff_salt) =
+    adapter.derive_successor_refresh_token(raw_rt, ctx, other_salt)
+  assert diff_salt != next1
+  let assert Ok(diff_rt) =
+    adapter.derive_successor_refresh_token("other-rt", ctx, salt)
+  assert diff_rt != next1
+  let assert Error(_) = adapter.derive_successor_refresh_token("", ctx, salt)
   let assert Error(_) =
-    adapter.aead_decrypt_with_aad(key, sealed, <<"rt-1|grant-2":utf8>>)
-  let assert Error(_) = adapter.aead_decrypt_with_aad(wrong_key, sealed, aad)
-  let assert <<first:int, rest:bytes>> = sealed
-  let flipped = { first + 1 } % 256
-  let tampered_sealed = <<flipped, rest:bits>>
-  let assert Error(_) = adapter.aead_decrypt_with_aad(key, tampered_sealed, aad)
+    adapter.derive_successor_refresh_token(raw_rt, ctx, <<1:128>>)
 
-  // ES256 raw 64-byte IEEE P1363 signature (RFC 7515) & verification.
-  let pair = adapter.generate_es256_keypair()
-  let raw_sig = adapter.sign_es256_raw(pair.private_key, <<"hello":utf8>>)
-  assert bit_array.byte_size(raw_sig) == 64
-  assert adapter.verify_es256_raw(
-    pair.public_key_x,
-    pair.public_key_y,
-    <<"hello":utf8>>,
-    raw_sig,
-  )
-  assert !adapter.verify_es256_raw(
-    pair.public_key_x,
-    pair.public_key_y,
-    <<"tampered":utf8>>,
-    raw_sig,
-  )
-
-  // Compact JWS sign/verify round-trip + tamper + alg/typ header rejection.
+  // Compact RS256 JWS sign/verify round-trip + wrong key + tamper + alg/typ header rejection.
+  let assert Ok(pair) = adapter.generate_rsa_keypair()
+  let assert Ok(other_pair) = adapter.generate_rsa_keypair()
   let jws_claims =
     dict.from_list([
       #("sub", mikoshi_contracts.StringClaim("alice")),
       #("exp", mikoshi_contracts.IntClaim(1_700_000_300)),
     ])
-  let jws =
-    adapter.sign_es256_jws(
+  let assert Ok(jws) =
+    adapter.sign_rs256_jws(
       kid("k1"),
       claims.IdTokenJwt,
-      pair.private_key,
+      pair.private_key_der,
       jws_claims,
     )
   assert adapter.extract_jws_kid(jws) == Ok("k1")
   assert adapter.extract_jws_typ(jws) == Ok("JWT")
-  assert adapter.verify_es256_jws(jws, pair.public_key_x, pair.public_key_y)
-  assert adapter.verify_es256_jws_typed(
+  assert adapter.verify_rs256_jws(jws, pair.public_key_n, pair.public_key_e)
+  assert !adapter.verify_rs256_jws(
+    jws,
+    other_pair.public_key_n,
+    other_pair.public_key_e,
+  )
+  assert adapter.verify_rs256_jws_typed(
     jws,
     claims.IdTokenJwt,
-    pair.public_key_x,
-    pair.public_key_y,
+    pair.public_key_n,
+    pair.public_key_e,
   )
-  assert !adapter.verify_es256_jws_typed(
+  assert !adapter.verify_rs256_jws_typed(
     jws,
     claims.AccessTokenJwt,
-    pair.public_key_x,
-    pair.public_key_y,
+    pair.public_key_n,
+    pair.public_key_e,
   )
-  let at_jws =
-    adapter.sign_es256_jws(
+  let assert Ok(at_jws) =
+    adapter.sign_rs256_jws(
       kid("k1"),
       claims.AccessTokenJwt,
-      pair.private_key,
+      pair.private_key_der,
       jws_claims,
     )
   assert adapter.extract_jws_typ(at_jws) == Ok("at+jwt")
-  assert adapter.verify_es256_jws(at_jws, pair.public_key_x, pair.public_key_y)
-  assert adapter.verify_es256_jws_typed(
+  assert adapter.verify_rs256_jws(at_jws, pair.public_key_n, pair.public_key_e)
+  assert adapter.verify_rs256_jws_typed(
     at_jws,
     claims.AccessTokenJwt,
-    pair.public_key_x,
-    pair.public_key_y,
+    pair.public_key_n,
+    pair.public_key_e,
   )
-  assert !adapter.verify_es256_jws_typed(
+  assert !adapter.verify_rs256_jws_typed(
     at_jws,
     claims.IdTokenJwt,
-    pair.public_key_x,
-    pair.public_key_y,
+    pair.public_key_n,
+    pair.public_key_e,
   )
   let assert [h, p, s] = string.split(jws, ".")
   let tampered =
@@ -449,36 +439,34 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
     <> adapter.base64url_encode(<<"{\"sub\":\"mallory\"}":utf8>>)
     <> "."
     <> s
-  assert !adapter.verify_es256_jws(
+  assert !adapter.verify_rs256_jws(
     tampered,
-    pair.public_key_x,
-    pair.public_key_y,
+    pair.public_key_n,
+    pair.public_key_e,
   )
   let bad_alg_header =
     adapter.base64url_encode(<<"{\"alg\":\"none\",\"kid\":\"k1\"}":utf8>>)
-  let bad_alg_input = bad_alg_header <> "." <> p
-  let bad_alg_sig =
-    adapter.base64url_encode(
-      adapter.sign_es256_raw(pair.private_key, <<bad_alg_input:utf8>>),
-    )
-  assert !adapter.verify_es256_jws(
-    bad_alg_input <> "." <> bad_alg_sig,
-    pair.public_key_x,
-    pair.public_key_y,
+  assert !adapter.verify_rs256_jws(
+    bad_alg_header <> "." <> p <> "." <> s,
+    pair.public_key_n,
+    pair.public_key_e,
   )
   let bad_typ_header =
     adapter.base64url_encode(<<
-      "{\"alg\":\"ES256\",\"typ\":\"secevent+jwt\",\"kid\":\"k1\"}":utf8,
+      "{\"alg\":\"RS256\",\"typ\":\"secevent+jwt\",\"kid\":\"k1\"}":utf8,
     >>)
-  let bad_typ_input = bad_typ_header <> "." <> p
-  let bad_typ_sig =
-    adapter.base64url_encode(
-      adapter.sign_es256_raw(pair.private_key, <<bad_typ_input:utf8>>),
-    )
-  assert !adapter.verify_es256_jws(
-    bad_typ_input <> "." <> bad_typ_sig,
-    pair.public_key_x,
-    pair.public_key_y,
+  assert !adapter.verify_rs256_jws(
+    bad_typ_header <> "." <> p <> "." <> s,
+    pair.public_key_n,
+    pair.public_key_e,
+  )
+  // Missing typ header is also rejected.
+  let no_typ_header =
+    adapter.base64url_encode(<<"{\"alg\":\"RS256\",\"kid\":\"k1\"}":utf8>>)
+  assert !adapter.verify_rs256_jws(
+    no_typ_header <> "." <> p <> "." <> s,
+    pair.public_key_n,
+    pair.public_key_e,
   )
 }
 
@@ -2258,7 +2246,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
     refresh.new(
       id: nc_rtid,
       grant_id: nc_gid,
-      token_hash: deps.crypto.sha256_hash(<<nc_raw_rt:utf8>>),
+      token_hash: deps.crypto.refresh_token_hash(nc_raw_rt),
       issued_at: now,
       idle_ttl_seconds: 1800,
       absolute_expires_at: nc_abs,
@@ -2317,7 +2305,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       requested_aud: None,
     )
   let assert Some(rt2) = rot1.refresh_token
-  let rt2_hash = deps.crypto.sha256_hash(<<rt2:utf8>>)
+  let rt2_hash = deps.crypto.refresh_token_hash(rt2)
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(repos) {
       let assert Ok(rt2_rec) = repos.get_refresh_token_by_hash(rt2_hash)
@@ -2390,7 +2378,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
     refresh.new(
       id: miss_rtid,
       grant_id: miss_gid,
-      token_hash: deps.crypto.sha256_hash(<<miss_raw_rt:utf8>>),
+      token_hash: deps.crypto.refresh_token_hash(miss_raw_rt),
       issued_at: now,
       idle_ttl_seconds: 1800,
       absolute_expires_at: miss_abs,
@@ -2400,7 +2388,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       record: miss_rt,
       rotated_at: now,
       successor_id: ghost_id,
-      encrypted_successor_cache: <<"sealed-ghost":utf8>>,
+      rotation_salt: <<7:256>>,
       requested_scopes: scopes,
       requested_resources: [api],
       resolved_aud: api,
@@ -3193,7 +3181,7 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
   let api = uri("https://api.example.com")
   let cb = cb_uri("https://di-app.example.com/cb")
   let clock = fake_clock.new(ts(1_700_000_000))
-  let c = crypto.default_crypto(adapter.random_bytes(32))
+  let c = crypto.default_crypto()
   let s = memory_store.new_store()
 
   let custom_port =
