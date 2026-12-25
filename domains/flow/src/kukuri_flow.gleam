@@ -1,0 +1,710 @@
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import kukuri_client.{type Client}
+import kukuri_session.{type Session, type TerminationReason}
+import mikoshi_contracts.{type ExternalLoginResult}
+import mikoshi_kernel.{
+  type AuthFlowId, type ClientId, type ResourceUri, type SessionId, type Subject,
+  type Timestamp, type TokenHash,
+}
+
+/// Constant-time (in production) token hash comparator injected by the app shell.
+pub type HashEqual =
+  fn(TokenHash, TokenHash) -> Bool
+
+/// PKCE `S256` verifier callback injected by the app shell.
+pub type PkceVerify =
+  fn(String, PkceChallenge) -> Bool
+
+/// PKCE `S256` code challenge value (plain method is rejected by construction).
+pub opaque type PkceChallenge {
+  PkceS256(String)
+}
+
+pub type AuthorizationRequest {
+  AuthorizationRequest(
+    client_id: ClientId,
+    redirect_uri: ResourceUri,
+    scopes: List(String),
+    resources: List(ResourceUri),
+    state: Option(String),
+    nonce: Option(String),
+    pkce_challenge: PkceChallenge,
+  )
+}
+
+pub type FlowTerminationReason {
+  CodeConsumed
+  FlowExpired
+  LoginCsrfMismatchReason
+  VerifierExpiredReason
+  InvalidVerifierReason
+  UserDeniedConsent
+  Cancelled
+}
+
+pub type FlowState {
+  ParStaged(request_uri_hash: TokenHash, expires_at: Timestamp)
+  AwaitingExternalLogin(browser_cookie_hash: TokenHash, expires_at: Timestamp)
+  LoginCompletedPendingReturn(
+    browser_cookie_hash: TokenHash,
+    verifier_hash: TokenHash,
+    verifier_expires_at: Timestamp,
+    login_result: ExternalLoginResult,
+  )
+  AwaitingExternalConsent(
+    browser_cookie_hash: TokenHash,
+    session_id: SessionId,
+    login_result: ExternalLoginResult,
+    expires_at: Timestamp,
+  )
+  AuthorizationCodeIssued(
+    code_hash: TokenHash,
+    code_expires_at: Timestamp,
+    session_id: SessionId,
+    login_result: ExternalLoginResult,
+  )
+  FlowTerminated(terminated_at: Timestamp, reason: FlowTerminationReason)
+}
+
+pub type FlowStateKind {
+  ParStagedState
+  AwaitingExternalLoginState
+  LoginCompletedPendingReturnState
+  AwaitingExternalConsentState
+  AuthorizationCodeIssuedState
+  FlowTerminatedState
+}
+
+pub type SessionAction {
+  CreateNewSession(subject: Subject)
+  ReuseExistingSession(session_id: SessionId)
+  SwitchAccountTerminateOld(
+    old_session_id: SessionId,
+    new_subject: Subject,
+    termination_reason: TerminationReason,
+  )
+}
+
+pub type PostLoginStep {
+  RequireConsent
+  SkipConsentReadyToIssueCode
+}
+
+pub type LoginReturnDecision {
+  LoginReturnDecision(
+    flow: AuthFlow,
+    session_action: SessionAction,
+    next_step: PostLoginStep,
+  )
+}
+
+/// Result of `verify_login_return`. Security rejections return the terminated flow
+/// so callers commit `FlowTerminated` instead of leaving the flow retryable.
+pub type LoginReturnOutcome {
+  LoginReturnAccepted(LoginReturnDecision)
+  LoginReturnRejectedAndTerminated(flow: AuthFlow, error: FlowError)
+}
+
+pub type CodeConsumptionResult {
+  CodeConsumptionResult(
+    flow: AuthFlow,
+    session_id: SessionId,
+    login_result: ExternalLoginResult,
+    request: AuthorizationRequest,
+  )
+}
+
+pub type FlowError {
+  EmptyPkceChallenge
+  EmptyScope
+  InvalidTtlSeconds(Int)
+  InvalidFlowTimestamps
+  ClientMismatch(expected: ClientId, actual: ClientId)
+  RedirectUriNotAllowed(ResourceUri)
+  ParRequiredForConfidentialClient(ClientId)
+  InvalidRequestUri
+  ScopePolicyRejected(kukuri_client.ClientError)
+  AuthFlowIdMismatch(expected: AuthFlowId, actual: AuthFlowId)
+  SessionIdMismatch(expected: SessionId, actual: SessionId)
+  SubjectMismatch(expected: Subject, actual: Subject)
+  InvalidFlowState(expected: FlowStateKind, actual: FlowStateKind)
+  FlowIsExpired
+  LoginCsrfMismatch
+  VerifierExpired
+  InvalidVerifier
+  AuthorizationCodeExpired
+  InvalidAuthorizationCode
+  InvalidPkceVerifier
+  SessionNotActiveForCodeExchange
+  FlowAlreadyTerminated
+}
+
+pub opaque type AuthFlow {
+  AuthFlow(
+    id: AuthFlowId,
+    request: AuthorizationRequest,
+    created_at: Timestamp,
+    state: FlowState,
+  )
+}
+
+pub fn new_pkce_s256_challenge(
+  challenge: String,
+) -> Result(PkceChallenge, FlowError) {
+  case challenge != "" && string.trim(challenge) == challenge {
+    True -> Ok(PkceS256(challenge))
+    False -> Error(EmptyPkceChallenge)
+  }
+}
+
+pub fn pkce_challenge_to_string(challenge: PkceChallenge) -> String {
+  let PkceS256(value) = challenge
+  value
+}
+
+/// Stages a PAR request for any valid client (required for Confidential clients).
+pub fn stage_par(
+  id id: AuthFlowId,
+  client client: Client,
+  request request: AuthorizationRequest,
+  request_uri_hash request_uri_hash: TokenHash,
+  now now: Timestamp,
+  ttl_seconds ttl_seconds: Int,
+) -> Result(AuthFlow, FlowError) {
+  use _ <- result.try(validate_request(client, request))
+  use expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
+  Ok(AuthFlow(
+    id: id,
+    request: request,
+    created_at: now,
+    state: ParStaged(request_uri_hash: request_uri_hash, expires_at: expires_at),
+  ))
+}
+
+/// Starts authorization directly for a Public client (without PAR).
+/// Confidential clients are rejected with `ParRequiredForConfidentialClient`.
+pub fn start_public_authorization(
+  id id: AuthFlowId,
+  client client: Client,
+  request request: AuthorizationRequest,
+  browser_cookie_hash browser_cookie_hash: TokenHash,
+  now now: Timestamp,
+  ttl_seconds ttl_seconds: Int,
+) -> Result(AuthFlow, FlowError) {
+  use _ <- result.try(case kukuri_client.requires_par(client) {
+    True ->
+      Error(ParRequiredForConfidentialClient(kukuri_client.client_id(client)))
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(validate_request(client, request))
+  use expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
+  Ok(AuthFlow(
+    id: id,
+    request: request,
+    created_at: now,
+    state: AwaitingExternalLogin(
+      browser_cookie_hash: browser_cookie_hash,
+      expires_at: expires_at,
+    ),
+  ))
+}
+
+/// Moves a `ParStaged` flow to `AwaitingExternalLogin` after verifying the
+/// presented `request_uri_hash` in constant time, client binding, and expiration.
+pub fn start_authorization_from_par(
+  flow flow: AuthFlow,
+  client client: Client,
+  presented_request_uri_hash presented_request_uri_hash: TokenHash,
+  browser_cookie_hash browser_cookie_hash: TokenHash,
+  now now: Timestamp,
+  ttl_seconds ttl_seconds: Int,
+  hash_equal hash_equal: HashEqual,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    ParStaged(request_uri_hash:, expires_at:) -> {
+      use _ <- result.try(ensure_client_matches(flow.request, client))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(
+        case hash_equal(presented_request_uri_hash, request_uri_hash) {
+          True -> Ok(Nil)
+          False -> Error(InvalidRequestUri)
+        },
+      )
+      use login_expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
+      Ok(
+        AuthFlow(
+          ..flow,
+          state: AwaitingExternalLogin(
+            browser_cookie_hash: browser_cookie_hash,
+            expires_at: login_expires_at,
+          ),
+        ),
+      )
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: ParStagedState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Records completion of external login (e.g., from `vault`) and arms a one-time verifier.
+pub fn complete_external_login(
+  flow flow: AuthFlow,
+  login_result login_result: ExternalLoginResult,
+  verifier_hash verifier_hash: TokenHash,
+  now now: Timestamp,
+  verifier_ttl_seconds verifier_ttl_seconds: Int,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> {
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      let result_flow_id =
+        mikoshi_contracts.external_login_auth_flow_id(login_result)
+      use _ <- result.try(case result_flow_id == flow.id {
+        True -> Ok(Nil)
+        False ->
+          Error(AuthFlowIdMismatch(expected: flow.id, actual: result_flow_id))
+      })
+      use verifier_expires_at <- result.try(add_positive_ttl(
+        now,
+        verifier_ttl_seconds,
+      ))
+      Ok(
+        AuthFlow(
+          ..flow,
+          state: LoginCompletedPendingReturn(
+            browser_cookie_hash: browser_cookie_hash,
+            verifier_hash: verifier_hash,
+            verifier_expires_at: verifier_expires_at,
+            login_result: login_result,
+          ),
+        ),
+      )
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalLoginState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Evaluates the browser return from external login:
+/// - checks temporary browser cookie hash (login CSRF protection)
+/// - checks one-time verifier expiration and hash
+/// - on CSRF mismatch, verifier expiration, or invalid verifier, returns
+///   `LoginReturnRejectedAndTerminated` so callers persist the closed flow
+/// - decides session action (new session vs quiet reuse vs switch account + BCL)
+/// - transitions to `AwaitingExternalConsent` with the resolved `session_id`
+pub fn verify_login_return(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  presented_verifier_hash presented_verifier_hash: TokenHash,
+  existing_session existing_session: Option(Session),
+  new_session_id new_session_id: SessionId,
+  consent_already_covered consent_already_covered: Bool,
+  now now: Timestamp,
+  consent_ttl_seconds consent_ttl_seconds: Int,
+  hash_equal hash_equal: HashEqual,
+) -> Result(LoginReturnOutcome, FlowError) {
+  case flow.state {
+    LoginCompletedPendingReturn(
+      browser_cookie_hash:,
+      verifier_hash:,
+      verifier_expires_at:,
+      login_result:,
+    ) ->
+      case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+        False ->
+          Ok(LoginReturnRejectedAndTerminated(
+            flow: terminate_unchecked(flow, now, LoginCsrfMismatchReason),
+            error: LoginCsrfMismatch,
+          ))
+        True ->
+          case
+            mikoshi_kernel.timestamp_is_at_or_after(now, verifier_expires_at)
+          {
+            True ->
+              Ok(LoginReturnRejectedAndTerminated(
+                flow: terminate_unchecked(flow, now, VerifierExpiredReason),
+                error: VerifierExpired,
+              ))
+            False ->
+              case hash_equal(presented_verifier_hash, verifier_hash) {
+                False ->
+                  Ok(LoginReturnRejectedAndTerminated(
+                    flow: terminate_unchecked(flow, now, InvalidVerifierReason),
+                    error: InvalidVerifier,
+                  ))
+                True -> {
+                  use consent_expires_at <- result.try(add_positive_ttl(
+                    now,
+                    consent_ttl_seconds,
+                  ))
+                  let login_subject =
+                    mikoshi_contracts.external_login_subject(login_result)
+                  let #(session_action, target_session_id) =
+                    decide_session_action(
+                      existing_session,
+                      login_subject,
+                      new_session_id,
+                      now,
+                    )
+                  let next_step = case consent_already_covered {
+                    True -> SkipConsentReadyToIssueCode
+                    False -> RequireConsent
+                  }
+                  let next_flow =
+                    AuthFlow(
+                      ..flow,
+                      state: AwaitingExternalConsent(
+                        browser_cookie_hash: browser_cookie_hash,
+                        session_id: target_session_id,
+                        login_result: login_result,
+                        expires_at: consent_expires_at,
+                      ),
+                    )
+                  Ok(
+                    LoginReturnAccepted(LoginReturnDecision(
+                      flow: next_flow,
+                      session_action: session_action,
+                      next_step: next_step,
+                    )),
+                  )
+                }
+              }
+          }
+      }
+    state ->
+      Error(InvalidFlowState(
+        expected: LoginCompletedPendingReturnState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Issues a one-time authorization code bound to the authenticated session.
+pub fn issue_authorization_code(
+  flow flow: AuthFlow,
+  session_id session_id: SessionId,
+  code_hash code_hash: TokenHash,
+  now now: Timestamp,
+  code_ttl_seconds code_ttl_seconds: Int,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalConsent(
+      session_id: expected_sid,
+      login_result:,
+      expires_at:,
+      ..,
+    ) -> {
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(case session_id == expected_sid {
+        True -> Ok(Nil)
+        False ->
+          Error(SessionIdMismatch(expected: expected_sid, actual: session_id))
+      })
+      use code_expires_at <- result.try(add_positive_ttl(now, code_ttl_seconds))
+      Ok(
+        AuthFlow(
+          ..flow,
+          state: AuthorizationCodeIssued(
+            code_hash: code_hash,
+            code_expires_at: code_expires_at,
+            session_id: expected_sid,
+            login_result: login_result,
+          ),
+        ),
+      )
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalConsentState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Consumes an unused authorization code after enforcing ALL invariants inside
+/// the domain:
+/// 1. client binding & redirect URI
+/// 2. code expiration & constant-time `code_hash` verification
+/// 3. bound session ID, session active status, and subject match
+/// 4. PKCE `S256` verification via injected `pkce_verify`
+pub fn consume_authorization_code(
+  flow flow: AuthFlow,
+  presented_code_hash presented_code_hash: TokenHash,
+  pkce_verifier pkce_verifier: String,
+  session session: Session,
+  client_id client_id: ClientId,
+  redirect_uri redirect_uri: ResourceUri,
+  now now: Timestamp,
+  hash_equal hash_equal: HashEqual,
+  pkce_verify pkce_verify: PkceVerify,
+) -> Result(CodeConsumptionResult, FlowError) {
+  case flow.state {
+    AuthorizationCodeIssued(
+      code_hash:,
+      code_expires_at:,
+      session_id: expected_sid,
+      login_result:,
+    ) -> {
+      use _ <- result.try(case client_id == flow.request.client_id {
+        True -> Ok(Nil)
+        False ->
+          Error(ClientMismatch(
+            expected: flow.request.client_id,
+            actual: client_id,
+          ))
+      })
+      use _ <- result.try(case redirect_uri == flow.request.redirect_uri {
+        True -> Ok(Nil)
+        False -> Error(RedirectUriNotAllowed(redirect_uri))
+      })
+      use _ <- result.try(ensure_not_expired(
+        code_expires_at,
+        now,
+        AuthorizationCodeExpired,
+      ))
+      use _ <- result.try(case hash_equal(presented_code_hash, code_hash) {
+        True -> Ok(Nil)
+        False -> Error(InvalidAuthorizationCode)
+      })
+      let actual_sid = kukuri_session.session_id(session)
+      use _ <- result.try(case actual_sid == expected_sid {
+        True -> Ok(Nil)
+        False ->
+          Error(SessionIdMismatch(expected: expected_sid, actual: actual_sid))
+      })
+      let login_subject = mikoshi_contracts.external_login_subject(login_result)
+      let session_subject = kukuri_session.session_subject(session)
+      use _ <- result.try(case session_subject == login_subject {
+        True -> Ok(Nil)
+        False ->
+          Error(SubjectMismatch(
+            expected: login_subject,
+            actual: session_subject,
+          ))
+      })
+      use _ <- result.try(case kukuri_session.is_active_at(session, now) {
+        True -> Ok(Nil)
+        False -> Error(SessionNotActiveForCodeExchange)
+      })
+      use _ <- result.try(
+        case pkce_verify(pkce_verifier, flow.request.pkce_challenge) {
+          True -> Ok(Nil)
+          False -> Error(InvalidPkceVerifier)
+        },
+      )
+      let terminated = terminate_unchecked(flow, now, CodeConsumed)
+      Ok(CodeConsumptionResult(
+        flow: terminated,
+        session_id: expected_sid,
+        login_result: login_result,
+        request: flow.request,
+      ))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AuthorizationCodeIssuedState,
+        actual: state_kind(state),
+      ))
+  }
+}
+
+/// Explicitly terminates a non-terminated flow.
+pub fn terminate(
+  flow: AuthFlow,
+  now: Timestamp,
+  reason: FlowTerminationReason,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    FlowTerminated(..) -> Error(FlowAlreadyTerminated)
+    _ -> Ok(terminate_unchecked(flow, now, reason))
+  }
+}
+
+/// Hydrates an `AuthFlow` from persistence while checking basic invariants.
+pub fn from_stored(
+  id id: AuthFlowId,
+  request request: AuthorizationRequest,
+  created_at created_at: Timestamp,
+  state state: FlowState,
+) -> Result(AuthFlow, FlowError) {
+  use _ <- result.try(validate_scopes(request.scopes))
+  use _ <- result.try(case state {
+    ParStaged(expires_at:, ..) | AwaitingExternalLogin(expires_at:, ..) ->
+      ensure_not_before(expires_at, created_at)
+    LoginCompletedPendingReturn(verifier_expires_at:, login_result:, ..) -> {
+      use _ <- result.try(ensure_login_flow_id(id, login_result))
+      ensure_not_before(verifier_expires_at, created_at)
+    }
+    AwaitingExternalConsent(expires_at:, login_result:, ..) -> {
+      use _ <- result.try(ensure_login_flow_id(id, login_result))
+      ensure_not_before(expires_at, created_at)
+    }
+    AuthorizationCodeIssued(code_expires_at:, login_result:, ..) -> {
+      use _ <- result.try(ensure_login_flow_id(id, login_result))
+      ensure_not_before(code_expires_at, created_at)
+    }
+    FlowTerminated(terminated_at:, ..) ->
+      ensure_not_before(terminated_at, created_at)
+  })
+  Ok(AuthFlow(id: id, request: request, created_at: created_at, state: state))
+}
+
+pub fn flow_id(flow: AuthFlow) -> AuthFlowId {
+  flow.id
+}
+
+pub fn flow_request(flow: AuthFlow) -> AuthorizationRequest {
+  flow.request
+}
+
+pub fn flow_created_at(flow: AuthFlow) -> Timestamp {
+  flow.created_at
+}
+
+pub fn flow_state(flow: AuthFlow) -> FlowState {
+  flow.state
+}
+
+fn terminate_unchecked(
+  flow: AuthFlow,
+  now: Timestamp,
+  reason: FlowTerminationReason,
+) -> AuthFlow {
+  AuthFlow(..flow, state: FlowTerminated(terminated_at: now, reason: reason))
+}
+
+fn decide_session_action(
+  existing_session: Option(Session),
+  login_subject: Subject,
+  new_session_id: SessionId,
+  now: Timestamp,
+) -> #(SessionAction, SessionId) {
+  case existing_session {
+    None -> #(CreateNewSession(subject: login_subject), new_session_id)
+    Some(session) ->
+      case kukuri_session.is_active_at(session, now) {
+        False -> #(CreateNewSession(subject: login_subject), new_session_id)
+        True -> {
+          let existing_id = kukuri_session.session_id(session)
+          case kukuri_session.session_subject(session) == login_subject {
+            True -> #(
+              ReuseExistingSession(session_id: existing_id),
+              existing_id,
+            )
+            False -> #(
+              SwitchAccountTerminateOld(
+                old_session_id: existing_id,
+                new_subject: login_subject,
+                termination_reason: kukuri_session.SwitchedAccount,
+              ),
+              new_session_id,
+            )
+          }
+        }
+      }
+  }
+}
+
+fn validate_request(
+  client: Client,
+  request: AuthorizationRequest,
+) -> Result(Nil, FlowError) {
+  use _ <- result.try(ensure_client_matches(request, client))
+  use _ <- result.try(
+    case kukuri_client.is_allowed_redirect_uri(client, request.redirect_uri) {
+      True -> Ok(Nil)
+      False -> Error(RedirectUriNotAllowed(request.redirect_uri))
+    },
+  )
+  use _ <- result.try(validate_scopes(request.scopes))
+  kukuri_client.validate_requested_scopes(client, request.scopes)
+  |> result.map_error(ScopePolicyRejected)
+}
+
+fn validate_scopes(scopes: List(String)) -> Result(Nil, FlowError) {
+  case scopes {
+    [] -> Error(EmptyScope)
+    _ ->
+      list.try_each(scopes, fn(scope) {
+        case scope != "" && string.trim(scope) == scope {
+          True -> Ok(Nil)
+          False -> Error(EmptyScope)
+        }
+      })
+  }
+}
+
+fn ensure_client_matches(
+  request: AuthorizationRequest,
+  client: Client,
+) -> Result(Nil, FlowError) {
+  let actual = kukuri_client.client_id(client)
+  case request.client_id == actual {
+    True -> Ok(Nil)
+    False -> Error(ClientMismatch(expected: request.client_id, actual: actual))
+  }
+}
+
+fn ensure_login_flow_id(
+  expected: AuthFlowId,
+  login_result: ExternalLoginResult,
+) -> Result(Nil, FlowError) {
+  let actual = mikoshi_contracts.external_login_auth_flow_id(login_result)
+  case actual == expected {
+    True -> Ok(Nil)
+    False -> Error(AuthFlowIdMismatch(expected: expected, actual: actual))
+  }
+}
+
+fn ensure_not_expired(
+  expires_at: Timestamp,
+  now: Timestamp,
+  error: FlowError,
+) -> Result(Nil, FlowError) {
+  case mikoshi_kernel.timestamp_is_at_or_after(now, expires_at) {
+    True -> Error(error)
+    False -> Ok(Nil)
+  }
+}
+
+fn ensure_not_before(
+  timestamp: Timestamp,
+  reference: Timestamp,
+) -> Result(Nil, FlowError) {
+  case mikoshi_kernel.timestamp_is_before(timestamp, reference) {
+    True -> Error(InvalidFlowTimestamps)
+    False -> Ok(Nil)
+  }
+}
+
+fn add_positive_ttl(
+  now: Timestamp,
+  ttl_seconds: Int,
+) -> Result(Timestamp, FlowError) {
+  case ttl_seconds > 0 {
+    False -> Error(InvalidTtlSeconds(ttl_seconds))
+    True ->
+      mikoshi_kernel.timestamp_add_seconds(now, ttl_seconds)
+      |> result.replace_error(InvalidTtlSeconds(ttl_seconds))
+  }
+}
+
+fn state_kind(state: FlowState) -> FlowStateKind {
+  case state {
+    ParStaged(..) -> ParStagedState
+    AwaitingExternalLogin(..) -> AwaitingExternalLoginState
+    LoginCompletedPendingReturn(..) -> LoginCompletedPendingReturnState
+    AwaitingExternalConsent(..) -> AwaitingExternalConsentState
+    AuthorizationCodeIssued(..) -> AuthorizationCodeIssuedState
+    FlowTerminated(..) -> FlowTerminatedState
+  }
+}

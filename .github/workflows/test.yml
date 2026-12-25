@@ -1,5 +1,8 @@
 name: test
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -10,6 +13,21 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - kernel
+          - contracts
+          - domains/keyring
+          - domains/client
+          - domains/session
+          - domains/grant
+          - domains/flow
+          - apps/kukuri
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
@@ -17,5 +35,16 @@ jobs:
           version-file: mise.toml
           version-type: strict
       - run: gleam deps download
+      - run: gleam build --warnings-as-errors
       - run: gleam test
       - run: gleam format --check src test
+
+  check:
+    name: check
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all package checks succeeded
+        if: needs.test.result != 'success'
+        run: exit 1

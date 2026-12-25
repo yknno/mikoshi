@@ -1,0 +1,520 @@
+import gleam/bit_array
+import gleam/dict
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import kukuri/port/store.{type Repositories}
+import kukuri/usecase/types.{
+  type Deps, type TokenResponse, type UsecaseError, TokenResponse,
+}
+import kukuri_client
+import kukuri_flow
+import kukuri_grant/claims
+import kukuri_grant/grant.{type Grant}
+import kukuri_grant/refresh.{type RefreshTokenRecord}
+import kukuri_keyring
+import kukuri_session
+import mikoshi_contracts.{type ClaimMaterial}
+import mikoshi_kernel.{
+  type AuthFlowId, type ClientId, type GrantId, type RefreshTokenId,
+  type ResourceUri, type Timestamp,
+}
+
+type RefreshTxOutcome {
+  IssuedTokens(TokenResponse)
+  CommittedReplayRevocation(grant_id: GrantId, reason: String)
+}
+
+pub fn exchange_authorization_code(
+  deps deps: Deps,
+  auth_flow_id auth_flow_id: AuthFlowId,
+  raw_code raw_code: String,
+  pkce_verifier pkce_verifier: String,
+  client_id client_id: ClientId,
+  redirect_uri redirect_uri: ResourceUri,
+  raw_client_secret raw_client_secret: Option(String),
+  requested_resource requested_resource: Option(ResourceUri),
+) -> Result(TokenResponse, UsecaseError) {
+  let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
+  store.with_transaction(deps.store, fn(repos) {
+    let now = deps.clock.now()
+    use client <- result.try(types.require_client(repos, client_id))
+    use _ <- result.try(types.verify_client_authentication(
+      deps.crypto,
+      client,
+      raw_client_secret,
+    ))
+    use flow <- result.try(
+      repos.get_flow(auth_flow_id)
+      |> result.replace_error(types.NotFound("auth_flow")),
+    )
+    use session_id <- result.try(case kukuri_flow.flow_state(flow) {
+      kukuri_flow.AuthorizationCodeIssued(session_id:, ..) -> Ok(session_id)
+      state ->
+        Error(
+          types.Flow(kukuri_flow.InvalidFlowState(
+            expected: kukuri_flow.AuthorizationCodeIssuedState,
+            actual: flow_state_kind(state),
+          )),
+        )
+    })
+    use session <- result.try(
+      repos.get_session(session_id)
+      |> result.replace_error(types.NotFound("session")),
+    )
+    use consumed <- result.try(
+      kukuri_flow.consume_authorization_code(
+        flow: flow,
+        presented_code_hash: code_hash,
+        pkce_verifier: pkce_verifier,
+        session: session,
+        client_id: client_id,
+        redirect_uri: redirect_uri,
+        now: now,
+        hash_equal: deps.crypto.hash_equal,
+        pkce_verify: deps.crypto.pkce_s256_verify,
+      )
+      |> result.map_error(types.Flow),
+    )
+    repos.save_flow(consumed.flow)
+
+    // Register client BCL target on the session if configured.
+    use _ <- result.try(
+      case kukuri_client.client_backchannel_logout_uri(client) {
+        None -> Ok(Nil)
+        Some(bcl_uri) -> {
+          use updated_sess <- result.try(
+            kukuri_session.register_bcl_target(
+              session,
+              kukuri_session.BackChannelLogoutTarget(
+                client_id: client_id,
+                logout_uri: bcl_uri,
+              ),
+            )
+            |> result.map_error(types.Session),
+          )
+          repos.save_session(updated_sess)
+          Ok(Nil)
+        }
+      },
+    )
+
+    let subject =
+      mikoshi_contracts.external_login_subject(consumed.login_result)
+    use grant_id <- result.try(
+      mikoshi_kernel.new_grant_id("grant-" <> deps.crypto.random_token())
+      |> result.map_error(types.Kernel),
+    )
+    use new_grant <- result.try(
+      grant.new(
+        id: grant_id,
+        subject: subject,
+        client_id: client_id,
+        issuer_resource: deps.config.issuer_resource,
+        scopes: consumed.request.scopes,
+        resources: consumed.request.resources,
+        created_at: now,
+      )
+      |> result.map_error(types.Grant),
+    )
+    repos.save_grant(new_grant)
+
+    use aud <- result.try(
+      grant.resolve_audience(new_grant, requested_resource)
+      |> result.map_error(types.Grant),
+    )
+    let material =
+      mikoshi_contracts.external_login_claim_material(consumed.login_result)
+    let sid_str =
+      kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(session))
+    use access_token <- result.try(sign_jwt(
+      deps,
+      repos,
+      new_grant,
+      claims.ResourceAudience(aud),
+      consumed.request.scopes,
+      Some(sid_str),
+      None,
+      material,
+      deps.config.access_token_ttl_seconds,
+      now,
+    ))
+    use id_token <- result.try(
+      case list.contains(consumed.request.scopes, "openid") {
+        False -> Ok(None)
+        True ->
+          sign_jwt(
+            deps,
+            repos,
+            new_grant,
+            claims.ClientAudience(client_id),
+            consumed.request.scopes,
+            Some(sid_str),
+            consumed.request.nonce,
+            material,
+            deps.config.id_token_ttl_seconds,
+            now,
+          )
+          |> result.map(Some)
+      },
+    )
+
+    use refresh_token <- result.try(
+      case list.contains(consumed.request.scopes, "offline_access") {
+        False -> Ok(None)
+        True -> {
+          let raw_rt = deps.crypto.random_token()
+          use rt_id <- result.try(
+            mikoshi_kernel.new_refresh_token_id(
+              "rt-" <> deps.crypto.random_token(),
+            )
+            |> result.map_error(types.Kernel),
+          )
+          use abs_exp <- result.try(
+            mikoshi_kernel.timestamp_add_seconds(
+              now,
+              deps.config.refresh_absolute_ttl_seconds,
+            )
+            |> result.map_error(types.Kernel),
+          )
+          use rt_record <- result.try(
+            refresh.new(
+              id: rt_id,
+              grant_id: grant_id,
+              token_hash: deps.crypto.sha256_hash(<<raw_rt:utf8>>),
+              issued_at: now,
+              idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
+              absolute_expires_at: abs_exp,
+            )
+            |> result.map_error(types.Refresh),
+          )
+          repos.save_refresh_token(rt_record)
+          Ok(Some(raw_rt))
+        }
+      },
+    )
+
+    Ok(TokenResponse(
+      access_token: access_token,
+      id_token: id_token,
+      refresh_token: refresh_token,
+      token_type: "Bearer",
+      expires_in: deps.config.access_token_ttl_seconds,
+      aud: aud,
+    ))
+  })
+}
+
+/// Rotates a refresh token with a 10-second encrypted successor grace window.
+/// Enforces owning `client_id` binding before inspecting or revoking the grant.
+/// On compromised replay detection, the grant and tokens are revoked and
+/// **committed** before returning `Error(ReplayDetected(...))`.
+pub fn exchange_refresh_token(
+  deps deps: Deps,
+  raw_refresh_token raw_refresh_token: String,
+  client_id client_id: ClientId,
+  raw_client_secret raw_client_secret: Option(String),
+  requested_scopes requested_scopes: List(String),
+  requested_resources requested_resources: List(ResourceUri),
+  requested_aud requested_aud: Option(ResourceUri),
+) -> Result(TokenResponse, UsecaseError) {
+  let rt_hash = deps.crypto.sha256_hash(<<raw_refresh_token:utf8>>)
+  let tx_result =
+    store.with_transaction(deps.store, fn(repos) {
+      let now = deps.clock.now()
+      use client <- result.try(types.require_client(repos, client_id))
+      use _ <- result.try(types.verify_client_authentication(
+        deps.crypto,
+        client,
+        raw_client_secret,
+      ))
+      use record <- result.try(
+        repos.get_refresh_token_by_hash(rt_hash)
+        |> result.replace_error(types.NotFound("refresh_token")),
+      )
+      let gid = refresh.refresh_token_grant_id(record)
+      use g <- result.try(
+        repos.get_grant(gid)
+        |> result.replace_error(types.NotFound("grant")),
+      )
+
+      // Critical: verify owning client BEFORE active/replay evaluation to prevent cross-client theft/DoS.
+      let expected_client = grant.grant_client_id(g)
+      use _ <- result.try(case expected_client == client_id {
+        True -> Ok(Nil)
+        False ->
+          Error(types.GrantClientMismatch(
+            expected: expected_client,
+            actual: client_id,
+          ))
+      })
+
+      use _ <- result.try(case grant.is_active(g) {
+        True -> Ok(Nil)
+        False -> Error(types.GrantRevoked(gid))
+      })
+
+      let successor_used = check_successor_used(repos, record)
+      use outcome <- result.try(
+        refresh.evaluate_presentation(
+          record: record,
+          now: now,
+          successor_used: successor_used,
+          requested_scopes: requested_scopes,
+          requested_resources: requested_resources,
+          resolve_aud: fn() {
+            grant.resolve_audience(g, requested_aud)
+            |> result.map_error(types.Grant)
+          },
+        ),
+      )
+      case outcome {
+        refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
+        refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
+        refresh.GraceClockSkew -> Error(types.GraceClockSkew)
+        refresh.GraceParameterMismatch(..) ->
+          Error(types.GraceParameterMismatch)
+        refresh.CompromisedReplayDetected(grant_id:, reason:) -> {
+          use revoked_grant <- result.try(
+            grant.revoke(g, now, grant.ReplayDetected)
+            |> result.map_error(types.Grant),
+          )
+          repos.save_grant(revoked_grant)
+          repos.save_refresh_token(refresh.mark_revoked(record))
+          case refresh.refresh_token_state(record) {
+            refresh.Rotated(successor_id:, ..) ->
+              case repos.get_refresh_token(successor_id) {
+                Ok(succ) -> repos.save_refresh_token(refresh.mark_revoked(succ))
+                Error(_) -> Nil
+              }
+            _ -> Nil
+          }
+          Ok(CommittedReplayRevocation(grant_id: grant_id, reason: reason))
+        }
+        refresh.ReplayWithinGrace(
+          encrypted_successor_cache:,
+          resolved_aud: aud,
+          ..,
+        ) -> {
+          let aad = refresh_aad(refresh.refresh_token_id(record), gid)
+          use plaintext <- result.try(
+            deps.crypto.aead_decrypt(encrypted_successor_cache, aad)
+            |> result.map_error(types.CryptoFailure),
+          )
+          use raw_rt <- result.try(
+            bit_array.to_string(plaintext)
+            |> result.replace_error(types.CryptoFailure(
+              "invalid utf8 in cached refresh token",
+            )),
+          )
+          use material <- result.try(
+            mikoshi_contracts.new_claim_material(1, dict.new())
+            |> result.map_error(types.Contract),
+          )
+          use access_token <- result.try(sign_jwt(
+            deps,
+            repos,
+            g,
+            claims.ResourceAudience(aud),
+            requested_scopes,
+            None,
+            None,
+            material,
+            deps.config.access_token_ttl_seconds,
+            now,
+          ))
+          Ok(
+            IssuedTokens(TokenResponse(
+              access_token: access_token,
+              id_token: None,
+              refresh_token: Some(raw_rt),
+              token_type: "Bearer",
+              expires_in: deps.config.access_token_ttl_seconds,
+              aud: aud,
+            )),
+          )
+        }
+        refresh.RotateNew(resolved_aud: aud) -> {
+          use allowed_resources <- result.try(
+            grant.allows_scope_resource(
+              g,
+              requested_scopes,
+              requested_resources,
+            )
+            |> result.map_error(types.Grant),
+          )
+          use allowed_aud <- result.try(
+            grant.allows_scope_for_audience(g, requested_scopes, aud)
+            |> result.map_error(types.Grant),
+          )
+          use _ <- result.try(case allowed_resources && allowed_aud {
+            True -> Ok(Nil)
+            False -> Error(types.ConsentNotCovered)
+          })
+          let raw_next_rt = deps.crypto.random_token()
+          use next_rt_id <- result.try(
+            mikoshi_kernel.new_refresh_token_id(
+              "rt-" <> deps.crypto.random_token(),
+            )
+            |> result.map_error(types.Kernel),
+          )
+          use next_record <- result.try(
+            refresh.new(
+              id: next_rt_id,
+              grant_id: gid,
+              token_hash: deps.crypto.sha256_hash(<<raw_next_rt:utf8>>),
+              issued_at: now,
+              idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
+              absolute_expires_at: refresh.refresh_token_absolute_expires_at(
+                record,
+              ),
+            )
+            |> result.map_error(types.Refresh),
+          )
+          let aad = refresh_aad(refresh.refresh_token_id(record), gid)
+          use sealed <- result.try(
+            deps.crypto.aead_encrypt(<<raw_next_rt:utf8>>, aad)
+            |> result.map_error(types.CryptoFailure),
+          )
+          use rotated_current <- result.try(
+            refresh.mark_rotated(
+              record: record,
+              rotated_at: now,
+              successor_id: next_rt_id,
+              encrypted_successor_cache: sealed,
+              requested_scopes: requested_scopes,
+              requested_resources: requested_resources,
+              resolved_aud: aud,
+            )
+            |> result.map_error(types.Refresh),
+          )
+          repos.save_refresh_token(next_record)
+          repos.save_refresh_token(rotated_current)
+
+          use material <- result.try(
+            mikoshi_contracts.new_claim_material(1, dict.new())
+            |> result.map_error(types.Contract),
+          )
+          use access_token <- result.try(sign_jwt(
+            deps,
+            repos,
+            g,
+            claims.ResourceAudience(aud),
+            requested_scopes,
+            None,
+            None,
+            material,
+            deps.config.access_token_ttl_seconds,
+            now,
+          ))
+          Ok(
+            IssuedTokens(TokenResponse(
+              access_token: access_token,
+              id_token: None,
+              refresh_token: Some(raw_next_rt),
+              token_type: "Bearer",
+              expires_in: deps.config.access_token_ttl_seconds,
+              aud: aud,
+            )),
+          )
+        }
+      }
+    })
+
+  case tx_result {
+    Ok(IssuedTokens(resp)) -> Ok(resp)
+    Ok(CommittedReplayRevocation(grant_id:, reason:)) ->
+      Error(types.ReplayDetected(grant_id: grant_id, reason: reason))
+    Error(err) -> Error(err)
+  }
+}
+
+fn check_successor_used(
+  repos: Repositories,
+  record: RefreshTokenRecord,
+) -> Bool {
+  case refresh.refresh_token_state(record) {
+    refresh.Rotated(successor_id:, ..) ->
+      case repos.get_refresh_token(successor_id) {
+        Ok(succ) ->
+          case refresh.refresh_token_state(succ) {
+            refresh.Unused -> False
+            refresh.Rotated(..) | refresh.Revoked -> True
+          }
+        Error(_) -> False
+      }
+    refresh.Unused | refresh.Revoked -> False
+  }
+}
+
+fn refresh_aad(rt_id: RefreshTokenId, grant_id: GrantId) -> BitArray {
+  let raw =
+    mikoshi_kernel.refresh_token_id_to_string(rt_id)
+    <> "|"
+    <> mikoshi_kernel.grant_id_to_string(grant_id)
+  <<raw:utf8>>
+}
+
+fn sign_jwt(
+  deps: Deps,
+  repos: Repositories,
+  g: Grant,
+  aud: claims.TokenAudience,
+  scopes: List(String),
+  sid: Option(String),
+  nonce: Option(String),
+  material: ClaimMaterial,
+  ttl_seconds: Int,
+  now: Timestamp,
+) -> Result(String, UsecaseError) {
+  use ring <- result.try(
+    repos.get_keyring()
+    |> result.replace_error(types.NotFound("keyring")),
+  )
+  use active <- result.try(
+    kukuri_keyring.signing_key(ring)
+    |> result.map_error(types.Keyring),
+  )
+  use priv <- result.try(
+    repos.get_private_key(active.id)
+    |> result.replace_error(types.NotFound("private_key")),
+  )
+  use exp <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(now, ttl_seconds)
+    |> result.map_error(types.Kernel),
+  )
+  let standard =
+    claims.StandardClaims(
+      iss: deps.config.issuer_resource,
+      sub: grant.grant_subject(g),
+      aud: aud,
+      iat: now,
+      exp: exp,
+      jti: "jti-" <> deps.crypto.random_token(),
+      client_id: grant.grant_client_id(g),
+      scope: string.join(scopes, " "),
+      sid: sid,
+      nonce: nonce,
+    )
+  use claim_map <- result.try(
+    claims.build_token_claims(standard, material)
+    |> result.map_error(types.Claim),
+  )
+  Ok(deps.crypto.sign_es256_jws(active.id, priv, claim_map))
+}
+
+fn flow_state_kind(state: kukuri_flow.FlowState) -> kukuri_flow.FlowStateKind {
+  case state {
+    kukuri_flow.ParStaged(..) -> kukuri_flow.ParStagedState
+    kukuri_flow.AwaitingExternalLogin(..) ->
+      kukuri_flow.AwaitingExternalLoginState
+    kukuri_flow.LoginCompletedPendingReturn(..) ->
+      kukuri_flow.LoginCompletedPendingReturnState
+    kukuri_flow.AwaitingExternalConsent(..) ->
+      kukuri_flow.AwaitingExternalConsentState
+    kukuri_flow.AuthorizationCodeIssued(..) ->
+      kukuri_flow.AuthorizationCodeIssuedState
+    kukuri_flow.FlowTerminated(..) -> kukuri_flow.FlowTerminatedState
+  }
+}

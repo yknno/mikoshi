@@ -1,0 +1,504 @@
+import gleam/dict
+import gleam/list
+import gleam/option.{None, Some}
+import gleeunit
+import kukuri_grant/claims
+import kukuri_grant/consent
+import kukuri_grant/grant
+import kukuri_grant/refresh
+import kukuri_grant/scope.{ScopeGrant}
+import mikoshi_contracts
+import mikoshi_kernel
+
+pub fn main() -> Nil {
+  gleeunit.main()
+}
+
+fn sub(raw: String) -> mikoshi_kernel.Subject {
+  let assert Ok(v) = mikoshi_kernel.new_subject(raw)
+  v
+}
+
+fn cid(raw: String) -> mikoshi_kernel.ClientId {
+  let assert Ok(v) = mikoshi_kernel.new_client_id(raw)
+  v
+}
+
+fn gid(raw: String) -> mikoshi_kernel.GrantId {
+  let assert Ok(v) = mikoshi_kernel.new_grant_id(raw)
+  v
+}
+
+fn rtid(raw: String) -> mikoshi_kernel.RefreshTokenId {
+  let assert Ok(v) = mikoshi_kernel.new_refresh_token_id(raw)
+  v
+}
+
+fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
+  let assert Ok(v) = mikoshi_kernel.new_resource_uri(raw)
+  v
+}
+
+fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(v) = mikoshi_kernel.timestamp_from_unix_seconds(seconds)
+  v
+}
+
+fn hash(byte: Int) -> mikoshi_kernel.TokenHash {
+  let assert Ok(h) =
+    mikoshi_kernel.token_hash_from_bytes(<<
+      byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte,
+      byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte, byte,
+      byte, byte, byte, byte, byte, byte, byte, byte,
+    >>)
+  h
+}
+
+pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+
+  // Empty scope lists are rejected.
+  assert consent.new(sub("u1"), cid("c1"), issuer, [], [api_a], ts(1000))
+    == Error(consent.EmptyScope)
+
+  let assert Ok(c) =
+    consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: ["openid", "profile", "items:read", "offline_access"],
+      resources: [api_a],
+      granted_at: ts(1000),
+    )
+
+  // Subset requests skip consent even when requested resources differ for identity scopes.
+  assert consent.should_skip_consent(c, ["openid", "items:read"], [api_a])
+    == Ok(True)
+  assert consent.should_skip_consent(c, ["openid", "profile"], [api_b])
+    == Ok(True)
+  assert consent.should_skip_consent(c, ["openid"], []) == Ok(True)
+  assert consent.should_skip_consent(c, [], []) == Error(consent.EmptyScope)
+
+  // Unapproved scope or external resource requires consent.
+  assert consent.should_skip_consent(c, ["items:write"], [api_a]) == Ok(False)
+  assert consent.should_skip_consent(c, ["items:read"], [api_b]) == Ok(False)
+
+  // Recording additional approval expands the stored subset.
+  let assert Ok(c2) =
+    consent.record_approval(c, ["items:write"], [api_a, api_b], ts(1100))
+  assert consent.should_skip_consent(c2, ["items:write"], [api_b]) == Ok(True)
+  assert consent.consent_updated_at(c2) == ts(1100)
+
+  // Cannot rewind approval timestamp or pass empty scope.
+  assert consent.record_approval(c2, ["openid"], [], ts(1050))
+    == Error(consent.InvalidConsentTimestamp)
+  assert consent.should_skip_consent(c2, [""], []) == Error(consent.EmptyScope)
+
+  // Hydration works purely via public kukuri_grant/scope.ScopeGrant.
+  let assert Ok(hydrated) =
+    consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant("openid", issuer),
+        ScopeGrant("items:read", api_a),
+      ],
+      granted_at: ts(1000),
+      updated_at: ts(1050),
+    )
+  assert consent.should_skip_consent(hydrated, ["items:read"], [api_a])
+    == Ok(True)
+}
+
+pub fn grant_single_audience_resolution_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+
+  // Empty scope list rejected.
+  assert grant.new(
+      gid("g-empty"),
+      sub("u1"),
+      cid("c1"),
+      issuer,
+      [],
+      [],
+      ts(1000),
+    )
+    == Error(grant.EmptyScope)
+
+  // 0 external APIs -> falls back to issuer (self) resource when omitted.
+  let assert Ok(self_only) =
+    grant.new(
+      id: gid("g-self"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: ["openid", "profile"],
+      resources: [],
+      created_at: ts(1000),
+    )
+  assert grant.resolve_audience(self_only, None) == Ok(issuer)
+  assert grant.resolve_audience(self_only, Some(issuer)) == Ok(issuer)
+  assert grant.resolve_audience(self_only, Some(api_a))
+    == Error(grant.ResourceNotGranted(api_a))
+
+  // 1 external API -> auto-selected when omitted.
+  let assert Ok(single_api) =
+    grant.new(
+      id: gid("g-one"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: ["openid", "items:read"],
+      resources: [api_a],
+      created_at: ts(1000),
+    )
+  assert grant.resolve_audience(single_api, None) == Ok(api_a)
+  assert grant.resolve_audience(single_api, Some(api_a)) == Ok(api_a)
+  assert grant.resolve_audience(single_api, Some(issuer)) == Ok(issuer)
+  assert grant.allows_scope_resource(single_api, ["items:read"], [api_a])
+    == Ok(True)
+  assert grant.allows_scope_resource(single_api, ["items:write"], [api_a])
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [], [])
+    == Error(grant.EmptyScope)
+
+  // Non-Cartesian hydrated grant enforces scope × audience pairing.
+  let assert Ok(non_cartesian) =
+    grant.from_stored(
+      id: gid("g-nc"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant("items:read", api_a),
+        ScopeGrant("billing:read", api_b),
+      ],
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_a)
+    == Ok(True)
+  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_b)
+    == Ok(False)
+
+  // 2+ external APIs -> AmbiguousAudience when omitted.
+  let assert Ok(multi_api) =
+    grant.new(
+      id: gid("g-multi"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: ["openid", "items:read"],
+      resources: [api_a, api_b],
+      created_at: ts(1000),
+    )
+  assert grant.resolve_audience(multi_api, None)
+    == Error(grant.AmbiguousAudience([api_a, api_b]))
+  assert grant.resolve_audience(multi_api, Some(api_b)) == Ok(api_b)
+
+  // Revoked grant rejects audience resolution and scope checks.
+  let assert Ok(revoked) =
+    grant.revoke(single_api, ts(1050), grant.ReplayDetected)
+  assert !grant.is_active(revoked)
+  assert grant.resolve_audience(revoked, None)
+    == Error(grant.GrantIsRevoked(gid("g-one")))
+  assert grant.revoke(revoked, ts(1060), grant.AdminRevoked)
+    == Error(grant.GrantAlreadyRevoked(gid("g-one")))
+}
+
+pub fn refresh_token_grace_period_and_replay_detection_test() {
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let cache = <<"encrypted-successor-rt2":utf8>>
+
+  let assert Ok(rt1) =
+    refresh.new(
+      id: rtid("rt-1"),
+      grant_id: gid("g-1"),
+      token_hash: hash(1),
+      issued_at: ts(1000),
+      idle_ttl_seconds: 600,
+      absolute_expires_at: ts(1500),
+    )
+
+  // Idle expiry (1600) is clamped to absolute expiry (1500).
+  assert refresh.effective_expires_at(rt1) == ts(1500)
+  assert refresh.evaluate_presentation(
+      record: rt1,
+      now: ts(1499),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.RotateNew(resolved_aud: api_a))
+  assert refresh.evaluate_presentation(
+      record: rt1,
+      now: ts(1500),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.RejectedExpired)
+
+  // Rotation invariants enforced.
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(999),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationTimestamp)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-1"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidSuccessorId)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: <<>>,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.EmptySuccessorCache)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: [],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.EmptyScope)
+
+  let assert Ok(rt1_rotated) =
+    refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["items:read", "openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+
+  // Cannot rotate twice.
+  assert refresh.mark_rotated(
+      record: rt1_rotated,
+      rotated_at: ts(1101),
+      successor_id: rtid("rt-3"),
+      encrypted_successor_cache: <<"x":utf8>>,
+      requested_scopes: ["openid"],
+      requested_resources: [],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationState)
+
+  // Negative clock skew does not revoke grant.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1099),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.GraceClockSkew)
+
+  // Within 10s (inclusive), unused successor, matching normalized params & aud -> cache hit.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1110),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.ReplayWithinGrace(
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      resolved_aud: api_a,
+    ))
+
+  // Within grace but mismatched scope, resource, or aud -> rejected without returning cache.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_used: False,
+      requested_scopes: ["openid", "items:write"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.GraceParameterMismatch(
+      expected_scopes: ["items:read", "openid"],
+      expected_resources: [api_a],
+      expected_aud: api_a,
+    ))
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_b],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.GraceParameterMismatch(
+      expected_scopes: ["items:read", "openid"],
+      expected_resources: [api_a],
+      expected_aud: api_a,
+    ))
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Ok(api_b) },
+    )
+    == Ok(refresh.GraceParameterMismatch(
+      expected_scopes: ["items:read", "openid"],
+      expected_resources: [api_a],
+      expected_aud: api_a,
+    ))
+
+  // Even at +5s (inside 10s), if successor RT2 was already used -> compromised replay!
+  // Also verifies resolve_aud is NOT invoked before replay detection.
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_gid, ..)) =
+    refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_used: True,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("ambiguous_or_ungranted") },
+    )
+  assert detected_gid == gid("g-1")
+
+  // At +11s (outside 10s grace) -> compromised replay even if successor unused
+  // and even if resolve_aud would fail!
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_gid2, ..)) =
+    refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1111),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolve_aud: fn() { Error("ambiguous_or_ungranted") },
+    )
+  assert detected_gid2 == gid("g-1")
+
+  // Revoked token is always rejected.
+  let rt1_revoked = refresh.mark_revoked(rt1)
+  assert refresh.evaluate_presentation(
+      record: rt1_revoked,
+      now: ts(1101),
+      successor_used: False,
+      requested_scopes: ["openid"],
+      requested_resources: [],
+      resolve_aud: fn() { Ok(api_a) },
+    )
+    == Ok(refresh.RejectedRevoked)
+}
+
+pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
+  let standard =
+    claims.StandardClaims(
+      iss: uri("https://id.example.com"),
+      sub: sub("user-1"),
+      aud: claims.ResourceAudience(uri("https://api.example.com")),
+      iat: ts(1000),
+      exp: ts(1300),
+      jti: "jti-123",
+      client_id: cid("client-1"),
+      scope: "openid items:read",
+      sid: Some("oidc-sid-1"),
+      nonce: None,
+    )
+
+  let assert Ok(bad_material) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("sub", mikoshi_contracts.StringClaim("attacker")),
+        #("aud", mikoshi_contracts.StringClaim("https://evil.example.com")),
+        #("nonce", mikoshi_contracts.StringClaim("evil-nonce")),
+        #("role", mikoshi_contracts.StringClaim("member")),
+      ]),
+    )
+  assert claims.build_token_claims(standard, bad_material)
+    == Error(claims.ReservedClaimCollision(["aud", "nonce", "sub"]))
+
+  let all_reserved = [
+    "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "azp", "scope", "client_id",
+    "sid", "amr", "acr", "auth_time", "nonce", "at_hash", "c_hash",
+  ]
+  list.each(all_reserved, fn(name) {
+    let assert Ok(mat) =
+      mikoshi_contracts.new_claim_material(
+        1,
+        dict.from_list([#(name, mikoshi_contracts.StringClaim("collision"))]),
+      )
+    assert claims.build_token_claims(standard, mat)
+      == Error(claims.ReservedClaimCollision([name]))
+  })
+
+  let assert Ok(good_material) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("email", mikoshi_contracts.StringClaim("alice@example.com")),
+        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+      ]),
+    )
+  let assert Ok(built) = claims.build_token_claims(standard, good_material)
+  assert dict.get(built, "iss")
+    == Ok(mikoshi_contracts.StringClaim("https://id.example.com"))
+  assert dict.get(built, "sub") == Ok(mikoshi_contracts.StringClaim("user-1"))
+  assert dict.get(built, "aud")
+    == Ok(mikoshi_contracts.StringClaim("https://api.example.com"))
+  assert dict.get(built, "iat") == Ok(mikoshi_contracts.IntClaim(1000))
+  assert dict.get(built, "exp") == Ok(mikoshi_contracts.IntClaim(1300))
+  assert dict.get(built, "jti") == Ok(mikoshi_contracts.StringClaim("jti-123"))
+  assert dict.get(built, "client_id")
+    == Ok(mikoshi_contracts.StringClaim("client-1"))
+  assert dict.get(built, "scope")
+    == Ok(mikoshi_contracts.StringClaim("openid items:read"))
+  assert dict.get(built, "sid")
+    == Ok(mikoshi_contracts.StringClaim("oidc-sid-1"))
+  assert dict.get(built, "nonce") == Error(Nil)
+  assert dict.get(built, "email")
+    == Ok(mikoshi_contracts.StringClaim("alice@example.com"))
+  assert dict.get(built, "email_verified")
+    == Ok(mikoshi_contracts.BoolClaim(True))
+
+  let id_standard =
+    claims.StandardClaims(
+      ..standard,
+      aud: claims.ClientAudience(cid("client-1")),
+      nonce: Some("nonce-123"),
+    )
+  let assert Ok(id_built) =
+    claims.build_token_claims(id_standard, good_material)
+  assert dict.get(id_built, "aud")
+    == Ok(mikoshi_contracts.StringClaim("client-1"))
+  assert dict.get(id_built, "nonce")
+    == Ok(mikoshi_contracts.StringClaim("nonce-123"))
+}

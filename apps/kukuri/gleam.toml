@@ -1,0 +1,23 @@
+name = "kukuri"
+version = "0.1.0"
+internal_modules = [
+  "kukuri/internal",
+  "kukuri/internal/*",
+]
+
+[erlang]
+extra_applications = ["crypto", "public_key"]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_json = ">= 2.0.0 and < 4.0.0"
+mikoshi_kernel = { path = "../../kernel" }
+mikoshi_contracts = { path = "../../contracts" }
+kukuri_keyring = { path = "../../domains/keyring" }
+kukuri_client = { path = "../../domains/client" }
+kukuri_session = { path = "../../domains/session" }
+kukuri_grant = { path = "../../domains/grant" }
+kukuri_flow = { path = "../../domains/flow" }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

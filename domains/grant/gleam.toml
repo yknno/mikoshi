@@ -1,0 +1,14 @@
+name = "kukuri_grant"
+version = "0.1.0"
+internal_modules = [
+  "kukuri_grant/internal",
+  "kukuri_grant/internal/*",
+]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+mikoshi_kernel = { path = "../../kernel" }
+mikoshi_contracts = { path = "../../contracts" }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

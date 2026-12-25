@@ -1,0 +1,13 @@
+name = "kukuri_session"
+version = "0.1.0"
+internal_modules = [
+  "kukuri_session/internal",
+  "kukuri_session/internal/*",
+]
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+mikoshi_kernel = { path = "../../kernel" }
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

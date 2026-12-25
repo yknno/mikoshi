@@ -1,0 +1,347 @@
+import gleam/bit_array
+import gleam/result
+import kukuri_grant/internal/scope_math
+import kukuri_grant/internal/ttl
+import mikoshi_kernel.{
+  type GrantId, type RefreshTokenId, type ResourceUri, type Timestamp,
+  type TokenHash,
+}
+
+/// Window in seconds during which an unused successor refresh token can be
+/// safely replayed from the encrypted cache to handle lost network responses.
+pub const grace_period_seconds = 10
+
+pub type RefreshTokenState {
+  Unused
+  Rotated(
+    rotated_at: Timestamp,
+    successor_id: RefreshTokenId,
+    encrypted_successor_cache: BitArray,
+    requested_scopes: List(String),
+    requested_resources: List(ResourceUri),
+    resolved_aud: ResourceUri,
+  )
+  Revoked
+}
+
+pub type RefreshError {
+  InvalidRefreshExpiry
+  InvalidRotationState
+  InvalidRotationTimestamp
+  InvalidSuccessorId
+  EmptySuccessorCache
+  EmptyScope
+}
+
+pub type PresentationOutcome {
+  RotateNew(resolved_aud: ResourceUri)
+  ReplayWithinGrace(
+    successor_id: RefreshTokenId,
+    encrypted_successor_cache: BitArray,
+    resolved_aud: ResourceUri,
+  )
+  GraceParameterMismatch(
+    expected_scopes: List(String),
+    expected_resources: List(ResourceUri),
+    expected_aud: ResourceUri,
+  )
+  GraceClockSkew
+  CompromisedReplayDetected(grant_id: GrantId, reason: String)
+  RejectedRevoked
+  RejectedExpired
+}
+
+pub opaque type RefreshTokenRecord {
+  RefreshTokenRecord(
+    id: RefreshTokenId,
+    grant_id: GrantId,
+    token_hash: TokenHash,
+    issued_at: Timestamp,
+    idle_expires_at: Timestamp,
+    absolute_expires_at: Timestamp,
+    state: RefreshTokenState,
+  )
+}
+
+pub fn new(
+  id id: RefreshTokenId,
+  grant_id grant_id: GrantId,
+  token_hash token_hash: TokenHash,
+  issued_at issued_at: Timestamp,
+  idle_ttl_seconds idle_ttl_seconds: Int,
+  absolute_expires_at absolute_expires_at: Timestamp,
+) -> Result(RefreshTokenRecord, RefreshError) {
+  use idle_expires_at <- result.try(
+    ttl.clamp_expiry(issued_at, idle_ttl_seconds, absolute_expires_at)
+    |> result.replace_error(InvalidRefreshExpiry),
+  )
+  from_stored(
+    id: id,
+    grant_id: grant_id,
+    token_hash: token_hash,
+    issued_at: issued_at,
+    idle_expires_at: idle_expires_at,
+    absolute_expires_at: absolute_expires_at,
+    state: Unused,
+  )
+}
+
+pub fn from_stored(
+  id id: RefreshTokenId,
+  grant_id grant_id: GrantId,
+  token_hash token_hash: TokenHash,
+  issued_at issued_at: Timestamp,
+  idle_expires_at idle_expires_at: Timestamp,
+  absolute_expires_at absolute_expires_at: Timestamp,
+  state state: RefreshTokenState,
+) -> Result(RefreshTokenRecord, RefreshError) {
+  let valid_bounds =
+    mikoshi_kernel.timestamp_is_after(idle_expires_at, issued_at)
+    && mikoshi_kernel.timestamp_is_after(absolute_expires_at, issued_at)
+    && mikoshi_kernel.timestamp_is_at_or_after(
+      absolute_expires_at,
+      idle_expires_at,
+    )
+  use _ <- result.try(case valid_bounds {
+    True -> Ok(Nil)
+    False -> Error(InvalidRefreshExpiry)
+  })
+  use normalized_state <- result.try(case state {
+    Unused | Revoked -> Ok(state)
+    Rotated(
+      rotated_at:,
+      successor_id:,
+      encrypted_successor_cache:,
+      requested_scopes:,
+      requested_resources:,
+      resolved_aud:,
+    ) -> {
+      use _ <- result.try(validate_rotation_invariants(
+        id,
+        issued_at,
+        rotated_at,
+        successor_id,
+        encrypted_successor_cache,
+      ))
+      use clean_scopes <- result.try(
+        scope_math.normalize_scopes(requested_scopes)
+        |> result.replace_error(EmptyScope),
+      )
+      Ok(Rotated(
+        rotated_at: rotated_at,
+        successor_id: successor_id,
+        encrypted_successor_cache: encrypted_successor_cache,
+        requested_scopes: clean_scopes,
+        requested_resources: scope_math.normalize_resources(requested_resources),
+        resolved_aud: resolved_aud,
+      ))
+    }
+  })
+  Ok(RefreshTokenRecord(
+    id: id,
+    grant_id: grant_id,
+    token_hash: token_hash,
+    issued_at: issued_at,
+    idle_expires_at: idle_expires_at,
+    absolute_expires_at: absolute_expires_at,
+    state: normalized_state,
+  ))
+}
+
+/// Evaluates a presented refresh token against its current lifecycle state,
+/// clock `now`, whether its successor has already been used, and the requested parameters
+/// including the resolved audience.
+///
+/// Negative clock skew (`now < rotated_at`) returns `GraceClockSkew` instead of
+/// revoking the entire grant, protecting legitimate retries from minor NTP drift.
+pub fn evaluate_presentation(
+  record record: RefreshTokenRecord,
+  now now: Timestamp,
+  successor_used successor_used: Bool,
+  requested_scopes requested_scopes: List(String),
+  requested_resources requested_resources: List(ResourceUri),
+  resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
+) -> Result(PresentationOutcome, e) {
+  case record.state {
+    Revoked -> Ok(RejectedRevoked)
+    Unused ->
+      case ttl.is_expired(effective_expires_at(record), now) {
+        True -> Ok(RejectedExpired)
+        False -> {
+          use aud <- result.try(resolve_aud())
+          Ok(RotateNew(resolved_aud: aud))
+        }
+      }
+    Rotated(
+      rotated_at:,
+      successor_id:,
+      encrypted_successor_cache:,
+      requested_scopes: expected_scopes,
+      requested_resources: expected_resources,
+      resolved_aud: expected_aud,
+    ) ->
+      case successor_used {
+        True ->
+          Ok(CompromisedReplayDetected(
+            grant_id: record.grant_id,
+            reason: "successor refresh token already used",
+          ))
+        False -> {
+          let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
+          case elapsed < 0 {
+            True -> Ok(GraceClockSkew)
+            False ->
+              case elapsed <= grace_period_seconds {
+                False ->
+                  Ok(CompromisedReplayDetected(
+                    grant_id: record.grant_id,
+                    reason: "refresh token replayed outside 10s grace period",
+                  ))
+                True -> {
+                  let clean_req_scopes =
+                    scope_math.normalize_scopes(requested_scopes)
+                  let clean_req_resources =
+                    scope_math.normalize_resources(requested_resources)
+                  case
+                    clean_req_scopes == Ok(expected_scopes)
+                    && clean_req_resources == expected_resources
+                  {
+                    False ->
+                      Ok(GraceParameterMismatch(
+                        expected_scopes: expected_scopes,
+                        expected_resources: expected_resources,
+                        expected_aud: expected_aud,
+                      ))
+                    True -> {
+                      use resolved_aud <- result.try(resolve_aud())
+                      case resolved_aud == expected_aud {
+                        True ->
+                          Ok(ReplayWithinGrace(
+                            successor_id: successor_id,
+                            encrypted_successor_cache: encrypted_successor_cache,
+                            resolved_aud: resolved_aud,
+                          ))
+                        False ->
+                          Ok(GraceParameterMismatch(
+                            expected_scopes: expected_scopes,
+                            expected_resources: expected_resources,
+                            expected_aud: expected_aud,
+                          ))
+                      }
+                    }
+                  }
+                }
+              }
+          }
+        }
+      }
+  }
+}
+
+/// Marks an `Unused` refresh token as `Rotated` with its single encrypted successor cache
+/// and bound parameters (`requested_scopes`, `requested_resources`, `resolved_aud`).
+pub fn mark_rotated(
+  record record: RefreshTokenRecord,
+  rotated_at rotated_at: Timestamp,
+  successor_id successor_id: RefreshTokenId,
+  encrypted_successor_cache encrypted_successor_cache: BitArray,
+  requested_scopes requested_scopes: List(String),
+  requested_resources requested_resources: List(ResourceUri),
+  resolved_aud resolved_aud: ResourceUri,
+) -> Result(RefreshTokenRecord, RefreshError) {
+  case record.state {
+    Rotated(..) | Revoked -> Error(InvalidRotationState)
+    Unused -> {
+      use _ <- result.try(validate_rotation_invariants(
+        record.id,
+        record.issued_at,
+        rotated_at,
+        successor_id,
+        encrypted_successor_cache,
+      ))
+      use clean_scopes <- result.try(
+        scope_math.normalize_scopes(requested_scopes)
+        |> result.replace_error(EmptyScope),
+      )
+      Ok(
+        RefreshTokenRecord(
+          ..record,
+          state: Rotated(
+            rotated_at: rotated_at,
+            successor_id: successor_id,
+            encrypted_successor_cache: encrypted_successor_cache,
+            requested_scopes: clean_scopes,
+            requested_resources: scope_math.normalize_resources(
+              requested_resources,
+            ),
+            resolved_aud: resolved_aud,
+          ),
+        ),
+      )
+    }
+  }
+}
+
+pub fn mark_revoked(record: RefreshTokenRecord) -> RefreshTokenRecord {
+  RefreshTokenRecord(..record, state: Revoked)
+}
+
+pub fn effective_expires_at(record: RefreshTokenRecord) -> Timestamp {
+  mikoshi_kernel.timestamp_min(
+    record.idle_expires_at,
+    record.absolute_expires_at,
+  )
+}
+
+pub fn refresh_token_id(record: RefreshTokenRecord) -> RefreshTokenId {
+  record.id
+}
+
+pub fn refresh_token_grant_id(record: RefreshTokenRecord) -> GrantId {
+  record.grant_id
+}
+
+pub fn refresh_token_hash(record: RefreshTokenRecord) -> TokenHash {
+  record.token_hash
+}
+
+pub fn refresh_token_issued_at(record: RefreshTokenRecord) -> Timestamp {
+  record.issued_at
+}
+
+pub fn refresh_token_idle_expires_at(record: RefreshTokenRecord) -> Timestamp {
+  record.idle_expires_at
+}
+
+pub fn refresh_token_absolute_expires_at(
+  record: RefreshTokenRecord,
+) -> Timestamp {
+  record.absolute_expires_at
+}
+
+pub fn refresh_token_state(record: RefreshTokenRecord) -> RefreshTokenState {
+  record.state
+}
+
+fn validate_rotation_invariants(
+  id: RefreshTokenId,
+  issued_at: Timestamp,
+  rotated_at: Timestamp,
+  successor_id: RefreshTokenId,
+  encrypted_successor_cache: BitArray,
+) -> Result(Nil, RefreshError) {
+  use _ <- result.try(
+    case mikoshi_kernel.timestamp_is_at_or_after(rotated_at, issued_at) {
+      True -> Ok(Nil)
+      False -> Error(InvalidRotationTimestamp)
+    },
+  )
+  use _ <- result.try(case successor_id != id {
+    True -> Ok(Nil)
+    False -> Error(InvalidSuccessorId)
+  })
+  case bit_array.byte_size(encrypted_successor_cache) > 0 {
+    True -> Ok(Nil)
+    False -> Error(EmptySuccessorCache)
+  }
+}

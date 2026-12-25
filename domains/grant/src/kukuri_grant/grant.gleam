@@ -1,0 +1,218 @@
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import kukuri_grant/internal/scope_math
+import kukuri_grant/scope.{type ScopeGrant}
+import mikoshi_kernel.{
+  type ClientId, type GrantId, type ResourceUri, type Subject, type Timestamp,
+}
+
+pub type GrantRevocationReason {
+  UserRevoked
+  ReplayDetected
+  AdminRevoked
+  SessionTerminated
+}
+
+pub type GrantStatus {
+  GrantActive
+  GrantRevoked(revoked_at: Timestamp, reason: GrantRevocationReason)
+}
+
+pub type GrantError {
+  EmptyScope
+  GrantAlreadyRevoked(GrantId)
+  GrantIsRevoked(GrantId)
+  ResourceNotGranted(ResourceUri)
+  AmbiguousAudience(List(ResourceUri))
+  InvalidGrantTimestamps
+}
+
+pub opaque type Grant {
+  Grant(
+    id: GrantId,
+    subject: Subject,
+    client_id: ClientId,
+    issuer_resource: ResourceUri,
+    permissions: List(ScopeGrant),
+    created_at: Timestamp,
+    status: GrantStatus,
+  )
+}
+
+pub fn new(
+  id id: GrantId,
+  subject subject: Subject,
+  client_id client_id: ClientId,
+  issuer_resource issuer_resource: ResourceUri,
+  scopes scopes: List(String),
+  resources resources: List(ResourceUri),
+  created_at created_at: Timestamp,
+) -> Result(Grant, GrantError) {
+  use clean_scopes <- result.try(
+    scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
+  )
+  let permissions =
+    scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
+  Ok(Grant(
+    id: id,
+    subject: subject,
+    client_id: client_id,
+    issuer_resource: issuer_resource,
+    permissions: permissions,
+    created_at: created_at,
+    status: GrantActive,
+  ))
+}
+
+pub fn from_stored(
+  id id: GrantId,
+  subject subject: Subject,
+  client_id client_id: ClientId,
+  issuer_resource issuer_resource: ResourceUri,
+  permissions permissions: List(ScopeGrant),
+  created_at created_at: Timestamp,
+  status status: GrantStatus,
+) -> Result(Grant, GrantError) {
+  use _ <- result.try(case status {
+    GrantActive -> Ok(Nil)
+    GrantRevoked(revoked_at:, ..) ->
+      case mikoshi_kernel.timestamp_is_before(revoked_at, created_at) {
+        True -> Error(InvalidGrantTimestamps)
+        False -> Ok(Nil)
+      }
+  })
+  Ok(Grant(
+    id: id,
+    subject: subject,
+    client_id: client_id,
+    issuer_resource: issuer_resource,
+    permissions: scope_math.sort_and_dedupe(permissions),
+    created_at: created_at,
+    status: status,
+  ))
+}
+
+pub fn revoke(
+  grant: Grant,
+  revoked_at: Timestamp,
+  reason: GrantRevocationReason,
+) -> Result(Grant, GrantError) {
+  case grant.status {
+    GrantRevoked(..) -> Error(GrantAlreadyRevoked(grant.id))
+    GrantActive ->
+      case mikoshi_kernel.timestamp_is_before(revoked_at, grant.created_at) {
+        True -> Error(InvalidGrantTimestamps)
+        False ->
+          Ok(
+            Grant(
+              ..grant,
+              status: GrantRevoked(revoked_at: revoked_at, reason: reason),
+            ),
+          )
+      }
+  }
+}
+
+pub fn is_active(grant: Grant) -> Bool {
+  case grant.status {
+    GrantActive -> True
+    GrantRevoked(..) -> False
+  }
+}
+
+/// Resolves a single `aud` claim for token issuance:
+/// - rejects revoked grants
+/// - when `requested_resource` is `Some(r)`, verifies `r` is granted
+/// - when `None`: auto-selects the sole external API resource if exactly 1 exists,
+///   falls back to `issuer_resource` if 0 external APIs exist, and returns
+///   `AmbiguousAudience` if 2 or more external APIs are granted.
+pub fn resolve_audience(
+  grant: Grant,
+  requested_resource: Option(ResourceUri),
+) -> Result(ResourceUri, GrantError) {
+  use _ <- result.try(case grant.status {
+    GrantActive -> Ok(Nil)
+    GrantRevoked(..) -> Error(GrantIsRevoked(grant.id))
+  })
+
+  case requested_resource {
+    Some(resource) -> {
+      let has_resource =
+        list.any(grant.permissions, fn(p) { p.resource == resource })
+      case has_resource {
+        True -> Ok(resource)
+        False -> Error(ResourceNotGranted(resource))
+      }
+    }
+    None ->
+      case
+        scope_math.external_resources(grant.permissions, grant.issuer_resource)
+      {
+        [] -> Ok(grant.issuer_resource)
+        [only] -> Ok(only)
+        multiple -> Error(AmbiguousAudience(multiple))
+      }
+  }
+}
+
+/// Checks whether the requested `(scopes, resources)` are covered by this active grant.
+pub fn allows_scope_resource(
+  grant: Grant,
+  requested_scopes: List(String),
+  requested_resources: List(ResourceUri),
+) -> Result(Bool, GrantError) {
+  use _ <- result.try(case grant.status {
+    GrantActive -> Ok(Nil)
+    GrantRevoked(..) -> Error(GrantIsRevoked(grant.id))
+  })
+  use clean_scopes <- result.try(
+    scope_math.normalize_scopes(requested_scopes)
+    |> result.replace_error(EmptyScope),
+  )
+  let required =
+    scope_math.expand_permissions(
+      grant.issuer_resource,
+      clean_scopes,
+      requested_resources,
+    )
+  Ok(scope_math.is_subset(required, grant.permissions))
+}
+
+/// Checks whether non-identity API scopes requested with `requested_scopes` are
+/// granted specifically for `audience` (or `issuer_resource` for identity/offline scopes).
+pub fn allows_scope_for_audience(
+  grant: Grant,
+  requested_scopes: List(String),
+  audience: ResourceUri,
+) -> Result(Bool, GrantError) {
+  allows_scope_resource(grant, requested_scopes, [audience])
+}
+
+pub fn grant_id(grant: Grant) -> GrantId {
+  grant.id
+}
+
+pub fn grant_subject(grant: Grant) -> Subject {
+  grant.subject
+}
+
+pub fn grant_client_id(grant: Grant) -> ClientId {
+  grant.client_id
+}
+
+pub fn grant_issuer_resource(grant: Grant) -> ResourceUri {
+  grant.issuer_resource
+}
+
+pub fn grant_permissions(grant: Grant) -> List(ScopeGrant) {
+  grant.permissions
+}
+
+pub fn grant_created_at(grant: Grant) -> Timestamp {
+  grant.created_at
+}
+
+pub fn grant_status(grant: Grant) -> GrantStatus {
+  grant.status
+}
