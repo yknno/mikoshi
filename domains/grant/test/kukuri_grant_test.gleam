@@ -1,4 +1,5 @@
 import gleam/dict
+import gleam/list
 import gleam/option.{None, Some}
 import gleeunit
 import kukuri_grant/claims
@@ -233,18 +234,18 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.RotateNew
+    == Ok(refresh.RotateNew(resolved_aud: api_a))
   assert refresh.evaluate_presentation(
       record: rt1,
       now: ts(1500),
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.RejectedExpired
+    == Ok(refresh.RejectedExpired)
 
   // Rotation invariants enforced.
   assert refresh.mark_rotated(
@@ -318,9 +319,9 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.GraceClockSkew
+    == Ok(refresh.GraceClockSkew)
 
   // Within 10s (inclusive), unused successor, matching normalized params & aud -> cache hit.
   assert refresh.evaluate_presentation(
@@ -329,12 +330,13 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.ReplayWithinGrace(
+    == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
-    )
+      resolved_aud: api_a,
+    ))
 
   // Within grace but mismatched scope, resource, or aud -> rejected without returning cache.
   assert refresh.evaluate_presentation(
@@ -343,61 +345,63 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:write"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.GraceParameterMismatch(
+    == Ok(refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
       expected_resources: [api_a],
       expected_aud: api_a,
-    )
+    ))
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_b],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.GraceParameterMismatch(
+    == Ok(refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
       expected_resources: [api_a],
       expected_aud: api_a,
-    )
+    ))
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_b,
+      resolve_aud: fn() { Ok(api_b) },
     )
-    == refresh.GraceParameterMismatch(
+    == Ok(refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
       expected_resources: [api_a],
       expected_aud: api_a,
-    )
+    ))
 
   // Even at +5s (inside 10s), if successor RT2 was already used -> compromised replay!
-  let assert refresh.CompromisedReplayDetected(grant_id: detected_gid, ..) =
+  // Also verifies resolve_aud is NOT invoked before replay detection.
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_gid, ..)) =
     refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
       successor_used: True,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Error("ambiguous_or_ungranted") },
     )
   assert detected_gid == gid("g-1")
 
-  // At +11s (outside 10s grace) -> compromised replay even if successor unused!
-  let assert refresh.CompromisedReplayDetected(grant_id: detected_gid2, ..) =
+  // At +11s (outside 10s grace) -> compromised replay even if successor unused
+  // and even if resolve_aud would fail!
+  let assert Ok(refresh.CompromisedReplayDetected(grant_id: detected_gid2, ..)) =
     refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1111),
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Error("ambiguous_or_ungranted") },
     )
   assert detected_gid2 == gid("g-1")
 
@@ -409,9 +413,9 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid"],
       requested_resources: [],
-      resolved_aud: api_a,
+      resolve_aud: fn() { Ok(api_a) },
     )
-    == refresh.RejectedRevoked
+    == Ok(refresh.RejectedRevoked)
 }
 
 pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {

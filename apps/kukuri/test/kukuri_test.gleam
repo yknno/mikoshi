@@ -684,6 +684,165 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
   let assert Some(_) = rot.refresh_token
 }
 
+/// Scenario 2d (R-64): Replaying a rotated refresh token triggers compromised replay
+/// revocation even when `requested_aud` is omitted on a multi-API grant or ungranted.
+pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = uri("https://app.example.com/cb")
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let scopes = ["openid", "items:read", "offline_access"]
+
+  // 1) Multi-API grant: issue RT1 by requesting api_a explicitly at code exchange.
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb,
+      scopes,
+      [api_a, api_b],
+      "pkce-r64-multi-verifier-0123456789abcdef",
+    )
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid("flow-r64-m"), req, Some(raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      fid("flow-r64-m"),
+      cid("conf-app"),
+      par.request_uri,
+    )
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      fid("flow-r64-m"),
+      sub("user-r64-a"),
+      ["pwd"],
+      None,
+      material,
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      fid("flow-r64-m"),
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      fid("flow-r64-m"),
+      ret.session_id,
+    )
+  let assert Ok(initial_multi) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: fid("flow-r64-m"),
+      raw_code: code,
+      pkce_verifier: "pkce-r64-multi-verifier-0123456789abcdef",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api_a),
+    )
+  let assert Some(rt1) = initial_multi.refresh_token
+
+  // Rotate RT1 -> RT2 -> RT3 using explicit api_a.
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a, api_b],
+      requested_aud: Some(api_a),
+    )
+  let assert Some(rt2) = rot1.refresh_token
+  let assert Ok(rot2) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a, api_b],
+      requested_aud: Some(api_a),
+    )
+  let assert Some(rt3) = rot2.refresh_token
+
+  // Within 10s, replay RT1 with omitted requested_aud (would be AmbiguousAudience).
+  let _ = fake_clock.advance_seconds(clock, 3)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a, api_b],
+      requested_aud: None,
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a, api_b],
+      requested_aud: Some(api_a),
+    )
+    == Error(types.GrantRevoked(revoked_gid))
+
+  // 2) Single-API grant: replay after >10s with ungranted requested_aud still revokes.
+  let #(_sid2, initial_single) =
+    complete_par_to_tokens(
+      deps,
+      "flow-r64-s",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-r64-b"),
+      scopes,
+      [api_a],
+      "pkce-r64-single-verifier-0123456789abcde",
+    )
+  let assert Some(rt1b) = initial_single.refresh_token
+  let assert Ok(rot1b) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1b,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a],
+      requested_aud: None,
+    )
+  let assert Some(rt2b) = rot1b.refresh_token
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let assert Error(types.ReplayDetected(grant_id: revoked_gid2, ..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1b,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a],
+      requested_aud: Some(uri("https://ungranted.example.com")),
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt2b,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: scopes,
+      requested_resources: [api_a],
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(revoked_gid2))
+}
+
 /// Scenario 3 (鍵の無停止遷宮):
 /// Sign JWT with key-1 -> publish key-2 (JWKS=2, sign=k1) -> promote key-2 (sign=k2)
 /// -> retire key-1 (old JWT still verifies via key-1!) -> advance past retain_until

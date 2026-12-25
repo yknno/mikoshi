@@ -255,22 +255,21 @@ pub fn exchange_refresh_token(
         False -> Error(types.GrantRevoked(gid))
       })
 
-      use aud <- result.try(
-        grant.resolve_audience(g, requested_aud)
-        |> result.map_error(types.Grant),
-      )
-
       let successor_used = check_successor_used(repos, record)
-      case
+      use outcome <- result.try(
         refresh.evaluate_presentation(
           record: record,
           now: now,
           successor_used: successor_used,
           requested_scopes: requested_scopes,
           requested_resources: requested_resources,
-          resolved_aud: aud,
-        )
-      {
+          resolve_aud: fn() {
+            grant.resolve_audience(g, requested_aud)
+            |> result.map_error(types.Grant)
+          },
+        ),
+      )
+      case outcome {
         refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
         refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
         refresh.GraceClockSkew -> Error(types.GraceClockSkew)
@@ -293,7 +292,11 @@ pub fn exchange_refresh_token(
           }
           Ok(CommittedReplayRevocation(grant_id: grant_id, reason: reason))
         }
-        refresh.ReplayWithinGrace(encrypted_successor_cache:, ..) -> {
+        refresh.ReplayWithinGrace(
+          encrypted_successor_cache:,
+          resolved_aud: aud,
+          ..,
+        ) -> {
           let aad = refresh_aad(refresh.refresh_token_id(record), gid)
           use plaintext <- result.try(
             deps.crypto.aead_decrypt(encrypted_successor_cache, aad)
@@ -332,7 +335,7 @@ pub fn exchange_refresh_token(
             )),
           )
         }
-        refresh.RotateNew -> {
+        refresh.RotateNew(resolved_aud: aud) -> {
           use allowed_resources <- result.try(
             grant.allows_scope_resource(
               g,

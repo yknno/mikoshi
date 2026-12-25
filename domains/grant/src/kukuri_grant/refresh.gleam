@@ -34,10 +34,11 @@ pub type RefreshError {
 }
 
 pub type PresentationOutcome {
-  RotateNew
+  RotateNew(resolved_aud: ResourceUri)
   ReplayWithinGrace(
     successor_id: RefreshTokenId,
     encrypted_successor_cache: BitArray,
+    resolved_aud: ResourceUri,
   )
   GraceParameterMismatch(
     expected_scopes: List(String),
@@ -159,14 +160,17 @@ pub fn evaluate_presentation(
   successor_used successor_used: Bool,
   requested_scopes requested_scopes: List(String),
   requested_resources requested_resources: List(ResourceUri),
-  resolved_aud resolved_aud: ResourceUri,
-) -> PresentationOutcome {
+  resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
+) -> Result(PresentationOutcome, e) {
   case record.state {
-    Revoked -> RejectedRevoked
+    Revoked -> Ok(RejectedRevoked)
     Unused ->
       case ttl.is_expired(effective_expires_at(record), now) {
-        True -> RejectedExpired
-        False -> RotateNew
+        True -> Ok(RejectedExpired)
+        False -> {
+          use aud <- result.try(resolve_aud())
+          Ok(RotateNew(resolved_aud: aud))
+        }
       }
     Rotated(
       rotated_at:,
@@ -175,24 +179,24 @@ pub fn evaluate_presentation(
       requested_scopes: expected_scopes,
       requested_resources: expected_resources,
       resolved_aud: expected_aud,
-    ) -> {
-      let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
+    ) ->
       case successor_used {
         True ->
-          CompromisedReplayDetected(
+          Ok(CompromisedReplayDetected(
             grant_id: record.grant_id,
             reason: "successor refresh token already used",
-          )
-        False ->
+          ))
+        False -> {
+          let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
           case elapsed < 0 {
-            True -> GraceClockSkew
+            True -> Ok(GraceClockSkew)
             False ->
               case elapsed <= grace_period_seconds {
                 False ->
-                  CompromisedReplayDetected(
+                  Ok(CompromisedReplayDetected(
                     grant_id: record.grant_id,
                     reason: "refresh token replayed outside 10s grace period",
-                  )
+                  ))
                 True -> {
                   let clean_req_scopes =
                     scope_math.normalize_scopes(requested_scopes)
@@ -201,25 +205,36 @@ pub fn evaluate_presentation(
                   case
                     clean_req_scopes == Ok(expected_scopes)
                     && clean_req_resources == expected_resources
-                    && resolved_aud == expected_aud
                   {
-                    True ->
-                      ReplayWithinGrace(
-                        successor_id: successor_id,
-                        encrypted_successor_cache: encrypted_successor_cache,
-                      )
                     False ->
-                      GraceParameterMismatch(
+                      Ok(GraceParameterMismatch(
                         expected_scopes: expected_scopes,
                         expected_resources: expected_resources,
                         expected_aud: expected_aud,
-                      )
+                      ))
+                    True -> {
+                      use resolved_aud <- result.try(resolve_aud())
+                      case resolved_aud == expected_aud {
+                        True ->
+                          Ok(ReplayWithinGrace(
+                            successor_id: successor_id,
+                            encrypted_successor_cache: encrypted_successor_cache,
+                            resolved_aud: resolved_aud,
+                          ))
+                        False ->
+                          Ok(GraceParameterMismatch(
+                            expected_scopes: expected_scopes,
+                            expected_resources: expected_resources,
+                            expected_aud: expected_aud,
+                          ))
+                      }
+                    }
                   }
                 }
               }
           }
+        }
       }
-    }
   }
 }
 
