@@ -1,11 +1,11 @@
 import gleam/erlang/process.{type Subject}
 import gleam/otp/actor
 import kukuri/port/clock.{type Clock, Clock}
-import mikoshi_kernel.{type Timestamp}
+import mikoshi_kernel.{type KernelError, type Timestamp}
 
 type Message {
   GetNow(reply: Subject(Timestamp))
-  Advance(seconds: Int, reply: Subject(Timestamp))
+  Advance(seconds: Int, reply: Subject(Result(Timestamp, KernelError)))
 }
 
 /// Mutable test clock backed by a pure-Gleam OTP actor.
@@ -22,12 +22,17 @@ fn handle_message(
       process.send(reply, current)
       actor.continue(current)
     }
-    Advance(seconds:, reply:) -> {
-      let assert Ok(next) =
-        mikoshi_kernel.timestamp_add_seconds(current, seconds)
-      process.send(reply, next)
-      actor.continue(next)
-    }
+    Advance(seconds:, reply:) ->
+      case mikoshi_kernel.timestamp_add_seconds(current, seconds) {
+        Ok(next) -> {
+          process.send(reply, Ok(next))
+          actor.continue(next)
+        }
+        Error(err) -> {
+          process.send(reply, Error(err))
+          actor.continue(current)
+        }
+      }
   }
 }
 
@@ -44,5 +49,7 @@ pub fn as_clock(fake: FakeClock) -> Clock {
 }
 
 pub fn advance_seconds(fake: FakeClock, seconds: Int) -> Timestamp {
-  actor.call(fake.subject, waiting: 5000, sending: Advance(seconds, _))
+  let assert Ok(next) =
+    actor.call(fake.subject, waiting: 5000, sending: Advance(seconds, _))
+  next
 }

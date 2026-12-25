@@ -127,6 +127,13 @@ pub fn complete_external_login(
   submission: ExternalLoginSubmission,
 ) -> Result(LoginCompleteResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  let precheck_now = deps.clock.now()
+  use login_result <- result.try(
+    deps.authn.verify_login(auth_flow_id, submission, precheck_now)
+    |> result.map_error(types.Authn),
+  )
+  let claim_material =
+    mikoshi_contracts.external_login_claim_material(login_result)
   let raw_verifier = deps.crypto.random_token()
   let verifier_hash = deps.crypto.sha256_hash(<<raw_verifier:utf8>>)
   types.with_tx(deps, fn(repos) {
@@ -135,10 +142,6 @@ pub fn complete_external_login(
       repos.get_flow(auth_flow_id),
       "auth_flow",
     ))
-    use login_result <- result.try(
-      deps.authn.verify_login(auth_flow_id, submission, now)
-      |> result.map_error(types.Authn),
-    )
     use next <- result.try(
       kukuri_flow.complete_external_login(
         flow: flow,
@@ -149,8 +152,6 @@ pub fn complete_external_login(
       )
       |> result.map_error(types.Flow),
     )
-    let claim_material =
-      mikoshi_contracts.external_login_claim_material(login_result)
     use _ <- result.try(
       deps.id_token_claims.validate_login_claims(claim_material)
       |> result.map_error(fn(err) {

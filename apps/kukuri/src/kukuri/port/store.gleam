@@ -1,5 +1,5 @@
 import gleam/erlang/process
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent.{type Consent}
@@ -64,6 +64,8 @@ pub type Store {
 
 /// Executes `body` inside a callback-scoped transaction, committing on `Ok`
 /// and rolling back on `Error` or raised exceptions (handled by the adapter).
+/// Retry-safe: drains all callback outcomes and keeps only the final attempt,
+/// failing closed if an adapter commits despite an abort signal.
 pub fn with_transaction(
   store: Store,
   map_store_error: fn(StoreError) -> e,
@@ -79,20 +81,33 @@ pub fn with_transaction(
         Error(_) -> Error(AbortTransaction)
       }
     })
-  let received = process.receive(outcome_subject, within: 0)
-  case tx_result, received {
-    Ok(Nil), Ok(Ok(value)) -> Ok(value)
-    Ok(Nil), Ok(Error(err)) -> Error(err)
-    Ok(Nil), Error(Nil) ->
+  let last_outcome = drain_last_outcome(outcome_subject, None)
+  case tx_result, last_outcome {
+    Ok(Nil), Some(Ok(value)) -> Ok(value)
+    Ok(Nil), Some(Error(_)) ->
+      Error(
+        map_store_error(StorageFailure(
+          "transaction committed despite callback abort",
+        )),
+      )
+    Ok(Nil), None ->
       Error(
         map_store_error(StorageFailure("transaction missing callback outcome")),
       )
-    Error(AbortedByCallback), Ok(Error(err)) -> Error(err)
-    Error(AbortedByCallback), Ok(Ok(_))
-    | Error(AbortedByCallback), Error(Nil)
-    ->
+    Error(AbortedByCallback), Some(Error(err)) -> Error(err)
+    Error(AbortedByCallback), Some(Ok(_)) | Error(AbortedByCallback), None ->
       Error(map_store_error(StorageFailure("transaction aborted unexpectedly")))
     Error(TransactionStoreError(store_err)), _ ->
       Error(map_store_error(store_err))
+  }
+}
+
+fn drain_last_outcome(
+  subject: process.Subject(a),
+  last: Option(a),
+) -> Option(a) {
+  case process.receive(subject, within: 0) {
+    Ok(next) -> drain_last_outcome(subject, Some(next))
+    Error(Nil) -> last
   }
 }
