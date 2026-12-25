@@ -167,23 +167,43 @@ pub fn scope_compare(a: Scope, b: Scope) -> Order {
   string.compare(scope_to_string(a), scope_to_string(b))
 }
 
+pub fn is_openid_scope(scope: Scope) -> Bool {
+  scope_to_string(scope) == "openid"
+}
+
+pub fn is_identity_scope(scope: Scope) -> Bool {
+  case scope_to_string(scope) {
+    "openid" | "profile" | "email" | "address" | "phone" -> True
+    _ -> False
+  }
+}
+
+pub fn is_offline_access_scope(scope: Scope) -> Bool {
+  scope_to_string(scope) == "offline_access"
+}
+
+pub fn is_api_scope(scope: Scope) -> Bool {
+  !is_identity_scope(scope) && !is_offline_access_scope(scope)
+}
+
+pub fn has_api_scope(scopes: List(Scope)) -> Bool {
+  list.any(scopes, is_api_scope)
+}
+
 /// Validates an RFC 8414 §2 issuer identifier URI:
 /// - must use `https://`
 /// - must have a valid non-empty host authority
 /// - must not contain userinfo, query, fragment, whitespace, or control chars
 pub fn new_issuer_uri(value: String) -> Result(IssuerUri, KernelError) {
   use parsed <- result.try(parse_clean_uri(value, InvalidIssuerUri))
-  case parsed.scheme, parsed.host, parsed.query {
-    Some("https"), Some(host), None ->
-      case is_valid_host(host) {
-        True -> Ok(IssuerUri(value))
-        False -> Error(InvalidIssuerUri("must include a valid host"))
-      }
-    Some("https"), _, Some(_) ->
+  case parsed.scheme, parsed.query {
+    Some("https"), None -> {
+      use _ <- result.try(require_valid_host(parsed.host, InvalidIssuerUri))
+      Ok(IssuerUri(value))
+    }
+    Some("https"), Some(_) ->
       Error(InvalidIssuerUri("must not contain a query component"))
-    Some("https"), None, _ ->
-      Error(InvalidIssuerUri("must include a non-empty host"))
-    _, _, _ -> Error(InvalidIssuerUri("must use https scheme"))
+    _, _ -> Error(InvalidIssuerUri("must use https scheme"))
   }
 }
 
@@ -204,21 +224,22 @@ pub fn issuer_uri_to_resource_uri(issuer_uri: IssuerUri) -> ResourceUri {
 /// - must not contain userinfo, fragment, whitespace, or control chars
 pub fn new_resource_uri(value: String) -> Result(ResourceUri, KernelError) {
   use parsed <- result.try(parse_clean_uri(value, InvalidResourceUri))
-  case parsed.scheme, parsed.host {
-    Some("https"), Some(host) ->
-      case is_valid_host(host) {
-        True -> Ok(ResourceUri(value))
-        False -> Error(InvalidResourceUri("must include a valid host"))
-      }
-    Some("https"), None ->
-      Error(InvalidResourceUri("must include a non-empty host"))
-    _, _ -> Error(InvalidResourceUri("must use https scheme"))
+  case parsed.scheme {
+    Some("https") -> {
+      use _ <- result.try(require_valid_host(parsed.host, InvalidResourceUri))
+      Ok(ResourceUri(value))
+    }
+    _ -> Error(InvalidResourceUri("must use https scheme"))
   }
 }
 
 pub fn resource_uri_to_string(resource_uri: ResourceUri) -> String {
   let ResourceUri(value) = resource_uri
   value
+}
+
+pub fn resource_uri_compare(a: ResourceUri, b: ResourceUri) -> Order {
+  string.compare(resource_uri_to_string(a), resource_uri_to_string(b))
 }
 
 /// Validates an OAuth 2.0 redirect URI (RFC 6749 §3.1.2 + RFC 8252 §7.1/§7.3):
@@ -229,27 +250,20 @@ pub fn resource_uri_to_string(resource_uri: ResourceUri) -> String {
 pub fn new_redirect_uri(value: String) -> Result(RedirectUri, KernelError) {
   use parsed <- result.try(parse_clean_uri(value, InvalidRedirectUri))
   case parsed.scheme {
-    Some("https") ->
-      case parsed.host {
-        Some(host) ->
-          case is_valid_host(host) {
-            True -> Ok(RedirectUri(value))
-            False -> Error(InvalidRedirectUri("must include a valid host"))
-          }
-        None -> Error(InvalidRedirectUri("must include a non-empty host"))
+    Some("https") -> {
+      use _ <- result.try(require_valid_host(parsed.host, InvalidRedirectUri))
+      Ok(RedirectUri(value))
+    }
+    Some("http") -> {
+      use host <- result.try(require_valid_host(parsed.host, InvalidRedirectUri))
+      case is_redirect_loopback_host(host) {
+        True -> Ok(RedirectUri(value))
+        False ->
+          Error(InvalidRedirectUri(
+            "http scheme is allowed only for loopback hosts",
+          ))
       }
-    Some("http") ->
-      case parsed.host {
-        Some(host) ->
-          case is_valid_host(host) && is_loopback_host(host) {
-            True -> Ok(RedirectUri(value))
-            False ->
-              Error(InvalidRedirectUri(
-                "http scheme is allowed only for loopback hosts",
-              ))
-          }
-        None -> Error(InvalidRedirectUri("must include a non-empty host"))
-      }
+    }
     Some(custom) ->
       case is_native_reverse_dns_scheme(custom) {
         False ->
@@ -257,17 +271,22 @@ pub fn new_redirect_uri(value: String) -> Result(RedirectUri, KernelError) {
             "must use https, loopback http, or reverse-DNS custom scheme",
           ))
         True ->
-          case parsed.host, parsed.path {
-            Some(host), _ ->
-              case is_valid_host(host) {
-                True -> Ok(RedirectUri(value))
-                False -> Error(InvalidRedirectUri("must include a valid host"))
-              }
-            None, "" ->
-              Error(InvalidRedirectUri(
-                "native redirect URI must include a non-empty path or host",
+          case parsed.host {
+            Some(_) -> {
+              use _ <- result.try(require_valid_host(
+                parsed.host,
+                InvalidRedirectUri,
               ))
-            None, _ -> Ok(RedirectUri(value))
+              Ok(RedirectUri(value))
+            }
+            None ->
+              case string.starts_with(parsed.path, "/") {
+                True -> Ok(RedirectUri(value))
+                False ->
+                  Error(InvalidRedirectUri(
+                    "native redirect URI path must start with /",
+                  ))
+              }
           }
       }
     None -> Error(InvalidRedirectUri("must include a scheme"))
@@ -298,13 +317,25 @@ pub fn redirect_uri_matches_registered(
             Some("http"), Some("http"), Some(h1), Some(h2) -> {
               let lower_h1 = string.lowercase(h1)
               let lower_h2 = string.lowercase(h2)
+              let same_loopback_host =
+                is_redirect_loopback_host(lower_h1)
+                && {
+                  lower_h1 == lower_h2
+                  || {
+                    is_redirect_loopback_ip(lower_h1)
+                    && is_redirect_loopback_ip(lower_h2)
+                    && parse_ipv6(lower_h1) == parse_ipv6(lower_h2)
+                    && result.is_ok(parse_ipv6(lower_h1))
+                  }
+                }
               let same_target =
-                lower_h1 == lower_h2
+                same_loopback_host
                 && reg.path == pres.path
                 && reg.query == pres.query
               let port_allowed =
-                is_loopback_ip_host(lower_h1)
-                || { is_loopback_host(lower_h1) && reg.port == None }
+                reg.port == pres.port
+                || is_redirect_loopback_ip(lower_h1)
+                || { lower_h1 == "localhost" && reg.port == None }
               same_target && port_allowed
             }
             _, _, _, _ -> False
@@ -322,18 +353,21 @@ pub fn new_backchannel_logout_uri(
   value: String,
 ) -> Result(BackChannelLogoutUri, KernelError) {
   use parsed <- result.try(parse_clean_uri(value, InvalidBackChannelLogoutUri))
-  case parsed.scheme, parsed.host {
-    Some("https"), Some(host) ->
-      case is_valid_host(host) && !is_loopback_host(host) {
-        True -> Ok(BackChannelLogoutUri(value))
-        False ->
+  case parsed.scheme {
+    Some("https") -> {
+      use host <- result.try(require_valid_host(
+        parsed.host,
+        InvalidBackChannelLogoutUri,
+      ))
+      case is_disallowed_bcl_host(host) {
+        False -> Ok(BackChannelLogoutUri(value))
+        True ->
           Error(InvalidBackChannelLogoutUri(
             "must include a valid non-loopback host",
           ))
       }
-    Some("https"), None ->
-      Error(InvalidBackChannelLogoutUri("must include a non-empty host"))
-    _, _ -> Error(InvalidBackChannelLogoutUri("must use https scheme"))
+    }
+    _ -> Error(InvalidBackChannelLogoutUri("must use https scheme"))
   }
 }
 
@@ -441,38 +475,127 @@ fn validate_identifier(
   }
 }
 
+fn require_valid_host(
+  host: option.Option(String),
+  on_error: fn(String) -> KernelError,
+) -> Result(String, KernelError) {
+  case host {
+    Some(h) ->
+      case is_valid_host(h) {
+        True -> Ok(h)
+        False -> Error(on_error("must include a valid host"))
+      }
+    None -> Error(on_error("must include a non-empty host"))
+  }
+}
+
 fn parse_clean_uri(
   value: String,
   on_error: fn(String) -> KernelError,
 ) -> Result(Uri, KernelError) {
-  case value != "" && has_only_visible_ascii(value) {
+  use _ <- result.try(case value != "" && has_only_allowed_uri_ascii(value) {
+    True -> Ok(Nil)
     False ->
       Error(on_error(
-        "must be non-empty visible ASCII without whitespace or control chars",
+        "must be non-empty RFC 3986 ASCII without whitespace, control, or illegal chars",
       ))
-    True ->
-      case string.contains(value, "#") {
-        True -> Error(on_error("must not contain a fragment"))
-        False ->
-          case uri.parse(value) {
-            Error(_) -> Error(on_error("invalid URI syntax"))
-            Ok(parsed) ->
-              case parsed.userinfo, parsed.fragment {
-                Some(_), _ -> Error(on_error("must not contain userinfo"))
-                _, Some(_) -> Error(on_error("must not contain a fragment"))
-                None, None -> Ok(parsed)
-              }
-          }
-      }
+  })
+  use _ <- result.try(case string.contains(value, "#") {
+    True -> Error(on_error("must not contain a fragment"))
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(case has_valid_percent_encoding(value) {
+    True -> Ok(Nil)
+    False -> Error(on_error("invalid percent-encoding"))
+  })
+  use parsed <- result.try(
+    uri.parse(value)
+    |> result.replace_error(on_error("invalid URI syntax")),
+  )
+  use _ <- result.try(case parsed.userinfo {
+    Some(_) -> Error(on_error("must not contain userinfo"))
+    None -> Ok(Nil)
+  })
+  use _ <- result.try(case parsed.port {
+    Some(port) if port < 1 || port > 65_535 ->
+      Error(on_error("port must be between 1 and 65535"))
+    _ -> Ok(Nil)
+  })
+  use _ <- result.try(case has_empty_authority_port(value, parsed) {
+    True -> Error(on_error("must not contain an empty port"))
+    False -> Ok(Nil)
+  })
+  let has_brackets_outside_host =
+    contains_brackets(parsed.path)
+    || case parsed.query {
+      Some(q) -> contains_brackets(q)
+      None -> False
+    }
+  case has_brackets_outside_host {
+    True -> Error(on_error("must not contain brackets outside host"))
+    False -> Ok(parsed)
   }
 }
 
-fn has_only_visible_ascii(value: String) -> Bool {
+fn has_empty_authority_port(value: String, parsed: Uri) -> Bool {
+  case parsed.port, string.split_once(value, "://") {
+    None, Ok(#(_, after_scheme)) -> {
+      let authority = case string.split_once(after_scheme, "/") {
+        Ok(#(head, _)) -> head
+        Error(_) -> after_scheme
+      }
+      let authority = case string.split_once(authority, "?") {
+        Ok(#(head, _)) -> head
+        Error(_) -> authority
+      }
+      string.ends_with(authority, ":")
+    }
+    _, _ -> False
+  }
+}
+
+fn contains_brackets(value: String) -> Bool {
+  string.contains(value, "[") || string.contains(value, "]")
+}
+
+fn has_only_allowed_uri_ascii(value: String) -> Bool {
   string.to_utf_codepoints(value)
   |> list.all(fn(cp) {
     let code = string.utf_codepoint_to_int(cp)
-    code >= 0x21 && code <= 0x7E
+    code >= 0x21
+    && code <= 0x7E
+    && code != 0x22
+    && code != 0x3C
+    && code != 0x3E
+    && code != 0x5C
+    && code != 0x5E
+    && code != 0x60
+    && code != 0x7B
+    && code != 0x7C
+    && code != 0x7D
   })
+}
+
+fn has_valid_percent_encoding(value: String) -> Bool {
+  check_percent_codepoints(string.to_utf_codepoints(value))
+}
+
+fn check_percent_codepoints(cps: List(UtfCodepoint)) -> Bool {
+  case cps {
+    [] -> True
+    [first, ..rest] ->
+      case string.utf_codepoint_to_int(first) == 0x25 {
+        False -> check_percent_codepoints(rest)
+        True ->
+          case rest {
+            [h1, h2, ..tail] ->
+              is_hex_digit(string.utf_codepoint_to_int(h1))
+              && is_hex_digit(string.utf_codepoint_to_int(h2))
+              && check_percent_codepoints(tail)
+            _ -> False
+          }
+      }
+  }
 }
 
 fn is_rfc6749_nqchars(value: String) -> Bool {
@@ -490,37 +613,174 @@ fn is_valid_host(host: String) -> Bool {
     True -> False
     False ->
       case string.starts_with(host, "[") || string.contains(host, ":") {
-        True -> is_valid_ipv6_literal(host)
-        False -> is_valid_dns_or_ipv4_host(host)
+        True -> result.is_ok(parse_ipv6(host))
+        False -> {
+          let labels = string.split(host, ".")
+          case list.last(labels) {
+            Error(_) -> False
+            Ok(last_label) ->
+              case starts_with_ascii_digit(last_label) {
+                True -> result.is_ok(parse_ipv4(host))
+                False -> is_valid_dns_host(labels)
+              }
+          }
+        }
       }
   }
 }
 
-fn is_valid_ipv6_literal(host: String) -> Bool {
-  let inner = case string.starts_with(host, "[") {
+fn starts_with_ascii_digit(value: String) -> Bool {
+  case string.to_utf_codepoints(value) {
+    [first, ..] -> is_ascii_digit(string.utf_codepoint_to_int(first))
+    [] -> False
+  }
+}
+
+fn parse_ipv4(host: String) -> Result(#(Int, Int, Int, Int), Nil) {
+  case string.split(host, ".") {
+    [a, b, c, d] -> {
+      use o1 <- result.try(parse_ipv4_octet(a))
+      use o2 <- result.try(parse_ipv4_octet(b))
+      use o3 <- result.try(parse_ipv4_octet(c))
+      use o4 <- result.try(parse_ipv4_octet(d))
+      Ok(#(o1, o2, o3, o4))
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn parse_ipv4_octet(octet: String) -> Result(Int, Nil) {
+  let len = string.length(octet)
+  let valid_chars =
+    len >= 1
+    && len <= 3
+    && !{ len > 1 && string.starts_with(octet, "0") }
+    && string.to_utf_codepoints(octet)
+    |> list.all(fn(cp) { is_ascii_digit(string.utf_codepoint_to_int(cp)) })
+  case valid_chars {
+    False -> Error(Nil)
+    True ->
+      case int.parse(octet) {
+        Ok(n) if n >= 0 && n <= 255 -> Ok(n)
+        _ -> Error(Nil)
+      }
+  }
+}
+
+fn parse_ipv6(
+  host: String,
+) -> Result(#(Int, Int, Int, Int, Int, Int, Int, Int), Nil) {
+  use inner <- result.try(case string.starts_with(host, "[") {
     True ->
       case string.ends_with(host, "]") {
-        True ->
-          host
-          |> string.drop_start(1)
-          |> string.drop_end(1)
-        False -> ""
+        True -> Ok(host |> string.drop_start(1) |> string.drop_end(1))
+        False -> Error(Nil)
       }
-    False -> host
-  }
-  inner != ""
-  && string.contains(inner, ":")
-  && string.to_utf_codepoints(inner)
-  |> list.all(fn(cp) {
-    let code = string.utf_codepoint_to_int(cp)
-    is_hex_digit(code) || code == 0x3A || code == 0x2E
+    False ->
+      case !string.contains(host, "]") && string.contains(host, ":") {
+        True -> Ok(host)
+        False -> Error(Nil)
+      }
   })
+  use _ <- result.try(
+    case
+      inner != ""
+      && !string.contains(inner, ":::")
+      && !string.contains(inner, "[")
+      && !string.contains(inner, "]")
+    {
+      True -> Ok(Nil)
+      False -> Error(Nil)
+    },
+  )
+  use groups <- result.try(case string.split(inner, "::") {
+    [only] -> {
+      use parsed <- result.try(parse_ipv6_groups(only, True))
+      case list.length(parsed) == 8 {
+        True -> Ok(parsed)
+        False -> Error(Nil)
+      }
+    }
+    [left, right] -> {
+      use left_groups <- result.try(case left {
+        "" -> Ok([])
+        _ -> parse_ipv6_groups(left, False)
+      })
+      use right_groups <- result.try(case right {
+        "" -> Ok([])
+        _ -> parse_ipv6_groups(right, True)
+      })
+      let total = list.length(left_groups) + list.length(right_groups)
+      case total <= 7 {
+        False -> Error(Nil)
+        True -> {
+          let zeros = list.repeat(0, 8 - total)
+          Ok(list.flatten([left_groups, zeros, right_groups]))
+        }
+      }
+    }
+    _ -> Error(Nil)
+  })
+  case groups {
+    [g1, g2, g3, g4, g5, g6, g7, g8] -> Ok(#(g1, g2, g3, g4, g5, g6, g7, g8))
+    _ -> Error(Nil)
+  }
 }
 
-fn is_valid_dns_or_ipv4_host(host: String) -> Bool {
-  let labels = string.split(host, ".")
-  labels != []
-  && list.all(labels, fn(label) {
+fn parse_ipv6_groups(
+  segment: String,
+  allow_ipv4_tail: Bool,
+) -> Result(List(Int), Nil) {
+  let parts = string.split(segment, ":")
+  parse_ipv6_parts(parts, allow_ipv4_tail, [])
+}
+
+fn parse_ipv6_parts(
+  parts: List(String),
+  allow_ipv4_tail: Bool,
+  acc: List(Int),
+) -> Result(List(Int), Nil) {
+  case parts {
+    [] -> Ok(list.reverse(acc))
+    [last] ->
+      case allow_ipv4_tail && string.contains(last, ".") {
+        True -> {
+          use #(a, b, c, d) <- result.try(parse_ipv4(last))
+          let hi = a * 256 + b
+          let lo = c * 256 + d
+          Ok(list.reverse([lo, hi, ..acc]))
+        }
+        False -> {
+          use g <- result.try(parse_ipv6_hextet(last))
+          Ok(list.reverse([g, ..acc]))
+        }
+      }
+    [head, ..tail] -> {
+      use g <- result.try(parse_ipv6_hextet(head))
+      parse_ipv6_parts(tail, allow_ipv4_tail, [g, ..acc])
+    }
+  }
+}
+
+fn parse_ipv6_hextet(part: String) -> Result(Int, Nil) {
+  let len = string.length(part)
+  let valid_chars =
+    len >= 1
+    && len <= 4
+    && string.to_utf_codepoints(part)
+    |> list.all(fn(cp) { is_hex_digit(string.utf_codepoint_to_int(cp)) })
+  case valid_chars {
+    False -> Error(Nil)
+    True ->
+      case int.base_parse(part, 16) {
+        Ok(n) if n >= 0 && n <= 0xffff -> Ok(n)
+        _ -> Error(Nil)
+      }
+  }
+}
+
+fn is_valid_dns_host(labels: List(String)) -> Bool {
+  list.all(labels, fn(label) {
     label != ""
     && !string.starts_with(label, "-")
     && !string.ends_with(label, "-")
@@ -532,40 +792,62 @@ fn is_valid_dns_or_ipv4_host(host: String) -> Bool {
   })
 }
 
-fn is_loopback_host(host: String) -> Bool {
-  case string.lowercase(host) {
-    "localhost" | "127.0.0.1" | "::1" | "[::1]" -> True
-    _ -> False
-  }
+fn is_redirect_loopback_ip(host: String) -> Bool {
+  parse_ipv4(host) == Ok(#(127, 0, 0, 1))
+  || parse_ipv6(host) == Ok(#(0, 0, 0, 0, 0, 0, 0, 1))
 }
 
-fn is_loopback_ip_host(host: String) -> Bool {
-  case string.lowercase(host) {
-    "127.0.0.1" | "::1" | "[::1]" -> True
-    _ -> False
+fn is_redirect_loopback_host(host: String) -> Bool {
+  string.lowercase(host) == "localhost" || is_redirect_loopback_ip(host)
+}
+
+fn is_disallowed_bcl_host(host: String) -> Bool {
+  let lower = string.lowercase(host)
+  case lower == "localhost" || string.ends_with(lower, ".localhost") {
+    True -> True
+    False ->
+      case parse_ipv4(host) {
+        Ok(#(a, _, _, _)) -> a == 127 || a == 0
+        Error(_) ->
+          case parse_ipv6(host) {
+            Ok(#(0, 0, 0, 0, 0, 0, 0, 1)) -> True
+            Ok(#(0, 0, 0, 0, 0, 0, 0, 0)) -> True
+            Ok(#(0, 0, 0, 0, 0, 0xffff, hi, _)) -> {
+              let first_octet = int.bitwise_shift_right(hi, 8)
+              first_octet == 127 || first_octet == 0
+            }
+            Ok(#(0, 0, 0, 0, 0, 0, hi, _)) ->
+              int.bitwise_shift_right(hi, 8) == 127
+            _ -> False
+          }
+      }
   }
 }
 
 fn is_native_reverse_dns_scheme(scheme: String) -> Bool {
   let lower = string.lowercase(scheme)
   let segments = string.split(lower, ".")
-  case list.length(segments) >= 2 && list.all(segments, fn(s) { s != "" }) {
+  case list.length(segments) >= 2 {
     False -> False
     True ->
       case string.to_utf_codepoints(lower) {
         [] -> False
-        [first, ..rest] ->
+        [first, ..] ->
           is_ascii_lower_alpha(string.utf_codepoint_to_int(first))
-          && list.all(rest, fn(cp) {
-            let code = string.utf_codepoint_to_int(cp)
-            is_ascii_lower_alpha(code)
-            || is_ascii_digit(code)
-            || code == 0x2B
-            || code == 0x2E
-            || code == 0x2D
-          })
+          && list.all(segments, is_valid_lowercase_dns_label)
       }
   }
+}
+
+fn is_valid_lowercase_dns_label(label: String) -> Bool {
+  label != ""
+  && !string.starts_with(label, "-")
+  && !string.ends_with(label, "-")
+  && string.to_utf_codepoints(label)
+  |> list.all(fn(cp) {
+    let code = string.utf_codepoint_to_int(cp)
+    is_ascii_lower_alpha(code) || is_ascii_digit(code) || code == 0x2D
+  })
 }
 
 fn is_ascii_lower_alpha(code: Int) -> Bool {

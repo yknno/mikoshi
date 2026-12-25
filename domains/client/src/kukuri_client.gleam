@@ -182,16 +182,11 @@ pub fn new_client(
   let clean_resources =
     allowed_resources
     |> list.unique
-    |> list.sort(fn(a, b) {
-      string.compare(
-        mikoshi_kernel.resource_uri_to_string(a),
-        mikoshi_kernel.resource_uri_to_string(b),
-      )
-    })
+    |> list.sort(mikoshi_kernel.resource_uri_compare)
   use _ <- result.try(case profile {
     ConfidentialClient(..) -> Ok(Nil)
     PublicClient ->
-      case list.any(clean_scopes, is_offline_access_scope) {
+      case list.any(clean_scopes, mikoshi_kernel.is_offline_access_scope) {
         True -> Error(OfflineAccessNotAllowedForPublicClient)
         False -> Ok(Nil)
       }
@@ -288,7 +283,7 @@ pub fn validate_requested_scopes(
   use _ <- result.try(case client.profile {
     ConfidentialClient(..) -> Ok(Nil)
     PublicClient ->
-      case list.any(scopes, is_offline_access_scope) {
+      case list.any(scopes, mikoshi_kernel.is_offline_access_scope) {
         True -> Error(OfflineAccessNotAllowedForPublicClient)
         False -> Ok(Nil)
       }
@@ -312,10 +307,6 @@ pub fn validate_requested_resources(
       False -> Error(ResourceNotAllowed(resource))
     }
   })
-}
-
-fn is_offline_access_scope(scope: Scope) -> Bool {
-  mikoshi_kernel.scope_to_string(scope) == "offline_access"
 }
 
 pub fn start_client_secret_rotation(

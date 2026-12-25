@@ -61,8 +61,13 @@ pub fn confidential_and_public_client_policies_test() {
     kukuri_client.new_client(
       id: client_id("conf-1"),
       redirect_uris: [cb, native_cb, loopback_reg],
-      allowed_scopes: [scope("openid"), scope("offline_access"), scope("api")],
-      allowed_resources: [api_a],
+      allowed_scopes: [
+        scope("openid"),
+        scope("offline_access"),
+        scope("api"),
+        scope("openid"),
+      ],
+      allowed_resources: [res_uri("https://z.example.com"), api_a, api_a],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         s1,
       )),
@@ -80,7 +85,8 @@ pub fn confidential_and_public_client_policies_test() {
   )
   assert kukuri_client.client_allowed_scopes(conf)
     == [scope("api"), scope("offline_access"), scope("openid")]
-  assert kukuri_client.client_allowed_resources(conf) == [api_a]
+  assert kukuri_client.client_allowed_resources(conf)
+    == [api_a, res_uri("https://z.example.com")]
   assert kukuri_client.validate_requested_scopes(conf, [
       scope("openid"),
       scope("offline_access"),
