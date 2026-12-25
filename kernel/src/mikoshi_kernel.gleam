@@ -434,13 +434,12 @@ pub fn timestamp_max(a: Timestamp, b: Timestamp) -> Timestamp {
 pub fn token_hash_from_bytes(
   bytes: BitArray,
 ) -> Result(TokenHash, KernelError) {
-  let size = bit_array.byte_size(bytes)
-  case size == sha256_byte_length {
+  case bit_array.bit_size(bytes) == sha256_byte_length * 8 {
     True -> Ok(TokenHash(bytes: bytes))
     False ->
       Error(InvalidTokenHashLength(
         expected_bytes: sha256_byte_length,
-        actual_bytes: size,
+        actual_bytes: bit_array.byte_size(bytes),
       ))
   }
 }

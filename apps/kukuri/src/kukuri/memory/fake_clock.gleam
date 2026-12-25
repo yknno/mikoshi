@@ -1,36 +1,55 @@
+import gleam/erlang/process.{type Subject}
+import gleam/otp/actor
 import kukuri/port/clock.{type Clock, Clock}
-import mikoshi_kernel.{type Timestamp}
+import mikoshi_kernel.{type KernelError, type Timestamp}
 
-type CellPid
+type Message {
+  GetNow(reply: Subject(Timestamp))
+  Advance(seconds: Int, reply: Subject(Result(Timestamp, KernelError)))
+}
 
-@external(erlang, "kukuri_store_ffi", "cell_new")
-fn ffi_cell_new(initial: Timestamp) -> CellPid
-
-@external(erlang, "kukuri_store_ffi", "cell_get")
-fn ffi_cell_get(pid: CellPid) -> Timestamp
-
-@external(erlang, "kukuri_store_ffi", "cell_update")
-fn ffi_cell_update(
-  pid: CellPid,
-  updater: fn(Timestamp) -> Timestamp,
-) -> Timestamp
-
-/// Mutable test clock backed by a linked Erlang process.
+/// Mutable test clock backed by a pure-Gleam OTP actor.
 pub opaque type FakeClock {
-  FakeClock(pid: CellPid)
+  FakeClock(subject: Subject(Message))
+}
+
+fn handle_message(
+  current: Timestamp,
+  message: Message,
+) -> actor.Next(Timestamp, Message) {
+  case message {
+    GetNow(reply:) -> {
+      process.send(reply, current)
+      actor.continue(current)
+    }
+    Advance(seconds:, reply:) ->
+      case mikoshi_kernel.timestamp_add_seconds(current, seconds) {
+        Ok(next) -> {
+          process.send(reply, Ok(next))
+          actor.continue(next)
+        }
+        Error(err) -> {
+          process.send(reply, Error(err))
+          actor.continue(current)
+        }
+      }
+  }
 }
 
 pub fn new(initial: Timestamp) -> FakeClock {
-  FakeClock(pid: ffi_cell_new(initial))
+  let assert Ok(started) =
+    actor.new(initial)
+    |> actor.on_message(handle_message)
+    |> actor.start
+  FakeClock(subject: started.data)
 }
 
 pub fn as_clock(fake: FakeClock) -> Clock {
-  Clock(now: fn() { ffi_cell_get(fake.pid) })
+  Clock(now: fn() { actor.call(fake.subject, waiting: 5000, sending: GetNow) })
 }
 
 pub fn advance_seconds(fake: FakeClock, seconds: Int) -> Timestamp {
-  ffi_cell_update(fake.pid, fn(current) {
-    let assert Ok(next) = mikoshi_kernel.timestamp_add_seconds(current, seconds)
-    next
-  })
+  let assert Ok(next) =
+    actor.call(fake.subject, waiting: 5000, sending: Advance(seconds, _))
+  next
 }

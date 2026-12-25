@@ -8,7 +8,7 @@ import mikoshi_kernel.{
 }
 
 /// Window in seconds during which an unused successor refresh token can be
-/// safely replayed from the encrypted cache to handle lost network responses.
+/// safely re-derived via deterministic HMAC derivation to handle lost network responses.
 pub const grace_period_seconds = 10
 
 /// Maximum negative clock skew (seconds) treated as 0s elapsed during grace replay
@@ -20,7 +20,7 @@ pub type RefreshTokenState {
   Rotated(
     rotated_at: Timestamp,
     successor_id: RefreshTokenId,
-    encrypted_successor_cache: BitArray,
+    rotation_salt: BitArray,
     requested_scopes: List(Scope),
     requested_resources: List(ResourceUri),
     resolved_aud: ResourceUri,
@@ -33,7 +33,7 @@ pub type RefreshError {
   InvalidRotationState
   InvalidRotationTimestamp
   InvalidSuccessorId
-  EmptySuccessorCache
+  InvalidRotationSalt
   EmptyScope
 }
 
@@ -49,7 +49,7 @@ pub type PresentationOutcome {
   RotateNew(resolved_aud: ResourceUri)
   ReplayWithinGrace(
     successor_id: RefreshTokenId,
-    encrypted_successor_cache: BitArray,
+    rotation_salt: BitArray,
     resolved_aud: ResourceUri,
   )
   GraceParameterMismatch(
@@ -124,7 +124,7 @@ pub fn from_stored(
     Rotated(
       rotated_at:,
       successor_id:,
-      encrypted_successor_cache:,
+      rotation_salt:,
       requested_scopes:,
       requested_resources:,
       resolved_aud:,
@@ -135,7 +135,7 @@ pub fn from_stored(
         rotated_at,
         idle_expires_at,
         successor_id,
-        encrypted_successor_cache,
+        rotation_salt,
       ))
       use clean_scopes <- result.try(
         scope_math.normalize_scopes(requested_scopes)
@@ -144,7 +144,7 @@ pub fn from_stored(
       Ok(Rotated(
         rotated_at: rotated_at,
         successor_id: successor_id,
-        encrypted_successor_cache: encrypted_successor_cache,
+        rotation_salt: rotation_salt,
         requested_scopes: clean_scopes,
         requested_resources: scope_math.normalize_resources(requested_resources),
         resolved_aud: resolved_aud,
@@ -192,7 +192,7 @@ pub fn evaluate_presentation(
     Rotated(
       rotated_at:,
       successor_id:,
-      encrypted_successor_cache:,
+      rotation_salt:,
       requested_scopes: expected_scopes,
       requested_resources: expected_resources,
       resolved_aud: expected_aud,
@@ -247,7 +247,7 @@ pub fn evaluate_presentation(
                                 True ->
                                   Ok(ReplayWithinGrace(
                                     successor_id: successor_id,
-                                    encrypted_successor_cache: encrypted_successor_cache,
+                                    rotation_salt: rotation_salt,
                                     resolved_aud: resolved_aud,
                                   ))
                                 False ->
@@ -269,13 +269,13 @@ pub fn evaluate_presentation(
   }
 }
 
-/// Marks an `Unused` refresh token as `Rotated` with its single encrypted successor cache
+/// Marks an `Unused` refresh token as `Rotated` with its 32-byte `rotation_salt`
 /// and bound parameters (`requested_scopes`, `requested_resources`, `resolved_aud`).
 pub fn mark_rotated(
   record record: RefreshTokenRecord,
   rotated_at rotated_at: Timestamp,
   successor_id successor_id: RefreshTokenId,
-  encrypted_successor_cache encrypted_successor_cache: BitArray,
+  rotation_salt rotation_salt: BitArray,
   requested_scopes requested_scopes: List(Scope),
   requested_resources requested_resources: List(ResourceUri),
   resolved_aud resolved_aud: ResourceUri,
@@ -289,7 +289,7 @@ pub fn mark_rotated(
         rotated_at,
         record.idle_expires_at,
         successor_id,
-        encrypted_successor_cache,
+        rotation_salt,
       ))
       use clean_scopes <- result.try(
         scope_math.normalize_scopes(requested_scopes)
@@ -301,7 +301,7 @@ pub fn mark_rotated(
           state: Rotated(
             rotated_at: rotated_at,
             successor_id: successor_id,
-            encrypted_successor_cache: encrypted_successor_cache,
+            rotation_salt: rotation_salt,
             requested_scopes: clean_scopes,
             requested_resources: scope_math.normalize_resources(
               requested_resources,
@@ -361,7 +361,7 @@ fn validate_rotation_invariants(
   rotated_at: Timestamp,
   idle_expires_at: Timestamp,
   successor_id: RefreshTokenId,
-  encrypted_successor_cache: BitArray,
+  rotation_salt: BitArray,
 ) -> Result(Nil, RefreshError) {
   use _ <- result.try(
     case
@@ -376,8 +376,8 @@ fn validate_rotation_invariants(
     True -> Ok(Nil)
     False -> Error(InvalidSuccessorId)
   })
-  case bit_array.byte_size(encrypted_successor_cache) > 0 {
+  case bit_array.bit_size(rotation_salt) == 256 {
     True -> Ok(Nil)
-    False -> Error(EmptySuccessorCache)
+    False -> Error(InvalidRotationSalt)
   }
 }

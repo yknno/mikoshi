@@ -296,6 +296,15 @@ pub fn build_id_token_claims(
   )
   use _ <- result.try(validate_jti(claims.jti))
   use _ <- result.try(validate_timestamps(claims.iat, claims.exp))
+  use _ <- result.try(
+    case
+      mikoshi_kernel.timestamp_to_unix_seconds(claims.auth_time) == 0
+      || mikoshi_kernel.timestamp_is_after(claims.auth_time, claims.iat)
+    {
+      True -> Error(InvalidTokenTimestamps)
+      False -> Ok(Nil)
+    },
+  )
   use _ <- result.try(validate_id_token_strings(claims))
 
   let base =

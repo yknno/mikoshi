@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleeunit
 import kukuri_keyring
@@ -18,7 +19,13 @@ fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
 }
 
 fn jwk(suffix: String) -> kukuri_keyring.PublicKeyJwk {
-  kukuri_keyring.EcP256PublicKey(x: "x-" <> suffix, y: "y-" <> suffix)
+  let suffix_bytes = <<suffix:utf8>>
+  let pad_bits = { 255 - bit_array.byte_size(suffix_bytes) } * 8
+  let mod_bytes = <<0x80, suffix_bytes:bits, 0:size(pad_bits)>>
+  kukuri_keyring.RsaPublicKey(
+    n: bit_array.base64_url_encode(mod_bytes, False),
+    e: "AQAB",
+  )
 }
 
 pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
@@ -34,8 +41,11 @@ pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
   let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t1)
 
   // PublishOnly key appears in JWKS, but k1 remains the signing key.
-  assert list.map(kukuri_keyring.public_jwks(ring, t1), fn(e) { e.kid })
-    == [k1, k2]
+  let jwks_t1 = kukuri_keyring.public_jwks(ring, t1)
+  assert list.map(jwks_t1, fn(e) { e.kid }) == [k1, k2]
+  assert list.all(jwks_t1, fn(e) {
+    e.kty == "RSA" && e.use_ == "sig" && e.alg == "RS256" && e.e == "AQAB"
+  })
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k1
 
@@ -146,7 +156,7 @@ pub fn invalid_transitions_and_hydration_checks_test() {
     ))
   assert kukuri_keyring.revoke_compromised(ring, k2, ts(1100), "   ")
     == Error(kukuri_keyring.EmptyRevocationReason)
-  assert kukuri_keyring.new(k1, kukuri_keyring.EcP256PublicKey("", "y"), t0)
+  assert kukuri_keyring.new(k1, kukuri_keyring.RsaPublicKey("", "AQAB"), t0)
     == Error(kukuri_keyring.EmptyKeyMaterial)
 
   // Hydration invariants.
@@ -169,4 +179,64 @@ pub fn invalid_transitions_and_hydration_checks_test() {
   let assert Ok(hydrated) =
     kukuri_keyring.from_stored(kukuri_keyring.to_records(ring))
   assert kukuri_keyring.to_records(hydrated) == kukuri_keyring.to_records(ring)
+
+  // RFC 7518 RSA public key validation (empty, whitespace, non-canonical base64url, <2048-bit, invalid e).
+  let valid_jwk = jwk("valid")
+  let kukuri_keyring.RsaPublicKey(n: valid_n, e: valid_e) = valid_jwk
+  assert kukuri_keyring.new(k1, kukuri_keyring.RsaPublicKey(valid_n, ""), t0)
+    == Error(kukuri_keyring.EmptyKeyMaterial)
+  assert kukuri_keyring.new(
+      k1,
+      kukuri_keyring.RsaPublicKey(" " <> valid_n, valid_e),
+      t0,
+    )
+    == Error(kukuri_keyring.EmptyKeyMaterial)
+  assert kukuri_keyring.new(
+      k1,
+      kukuri_keyring.RsaPublicKey(valid_n, valid_e <> " "),
+      t0,
+    )
+    == Error(kukuri_keyring.EmptyKeyMaterial)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.new(k1, kukuri_keyring.RsaPublicKey("not!b64", valid_e), t0)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.add_publish_only(
+      ring,
+      kid("key-bad-pad"),
+      kukuri_keyring.RsaPublicKey(valid_n <> "=", valid_e),
+      t0,
+    )
+  let leading_zero_n = bit_array.base64_url_encode(<<0, 0x80, 0:2040>>, False)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.from_stored([
+      kukuri_keyring.KeyRecord(
+        k1,
+        kukuri_keyring.RsaPublicKey(leading_zero_n, valid_e),
+        kukuri_keyring.ActiveSigning(t0, t0),
+      ),
+    ])
+  let small_1024_n = bit_array.base64_url_encode(<<0x80, 0:1016>>, False)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.validate_public_key(kukuri_keyring.RsaPublicKey(
+      small_1024_n,
+      valid_e,
+    ))
+  let mod_2047_n = bit_array.base64_url_encode(<<0x7f, 0:2040>>, False)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.validate_public_key(kukuri_keyring.RsaPublicKey(
+      mod_2047_n,
+      valid_e,
+    ))
+  let even_e = bit_array.base64_url_encode(<<1, 0, 2>>, False)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.validate_public_key(kukuri_keyring.RsaPublicKey(
+      valid_n,
+      even_e,
+    ))
+  let small_e3 = bit_array.base64_url_encode(<<3>>, False)
+  let assert Error(kukuri_keyring.InvalidRsaPublicKey(_)) =
+    kukuri_keyring.validate_public_key(kukuri_keyring.RsaPublicKey(
+      valid_n,
+      small_e3,
+    ))
 }

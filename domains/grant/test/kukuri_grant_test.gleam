@@ -427,7 +427,7 @@ pub fn grant_single_audience_resolution_test() {
 pub fn refresh_token_grace_period_and_replay_detection_test() {
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
-  let cache = <<"encrypted-successor-rt2":utf8>>
+  let cache = <<1:256>>
 
   let assert Ok(rt1) =
     refresh.new(
@@ -465,7 +465,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(999),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -475,7 +475,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1500),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -494,7 +494,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt_idle,
       rotated_at: ts(1200),
       successor_id: rtid("rt-idle-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -504,7 +504,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-1"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -514,17 +514,27 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: <<>>,
+      rotation_salt: <<>>,
       requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
-    == Error(refresh.EmptySuccessorCache)
+    == Error(refresh.InvalidRotationSalt)
   assert refresh.mark_rotated(
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: <<1:128>>,
+      requested_scopes: [scope("openid")],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationSalt)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      rotation_salt: cache,
       requested_scopes: [],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -536,7 +546,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("items:read"), scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -547,7 +557,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       rotated_at: ts(1101),
       successor_id: rtid("rt-3"),
-      encrypted_successor_cache: <<"x":utf8>>,
+      rotation_salt: <<"x":utf8>>,
       requested_scopes: [scope("openid")],
       requested_resources: [],
       resolved_aud: api_a,
@@ -565,7 +575,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
   assert refresh.evaluate_presentation(
@@ -578,7 +588,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
 
@@ -604,7 +614,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     )
     == Ok(refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       resolved_aud: api_a,
     ))
 
@@ -723,7 +733,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       rotated_at: ts(1498),
       successor_id: rtid("rt-near-abs"),
-      encrypted_successor_cache: cache,
+      rotation_salt: cache,
       requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolved_aud: api_a,
@@ -1190,4 +1200,115 @@ pub fn scopes_for_audience_isolates_issuer_and_api_scopes_test() {
   assert grant.resolve_audience(oauth_only, Some(issuer))
     == Error(grant.ResourceNotGranted(issuer))
   assert grant.resolve_audience(oauth_only, Some(api_a)) == Ok(api_a)
+}
+
+pub fn review_hardening_bit_size_and_auth_time_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+
+  // Non-byte-aligned 249-bit salt is rejected in mark_rotated and from_stored.
+  let assert Ok(rt1) =
+    refresh.new(
+      id: rtid("rt-249"),
+      grant_id: gid("g-249"),
+      token_hash: hash(11),
+      issued_at: ts(1000),
+      idle_ttl_seconds: 500,
+      absolute_expires_at: ts(2000),
+    )
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-250"),
+      rotation_salt: <<0:249>>,
+      requested_scopes: [scope("openid")],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationSalt)
+  assert refresh.from_stored(
+      id: rtid("rt-249"),
+      grant_id: gid("g-249"),
+      token_hash: hash(11),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1500),
+      absolute_expires_at: ts(2000),
+      state: refresh.Rotated(
+        rotated_at: ts(1100),
+        successor_id: rtid("rt-250"),
+        rotation_salt: <<0:249>>,
+        requested_scopes: [scope("openid")],
+        requested_resources: [api_a],
+        resolved_aud: api_a,
+      ),
+    )
+    == Error(refresh.InvalidRotationSalt)
+
+  // Grant rejects epoch 0 auth_time and auth_time > created_at.
+  assert grant.new_auth_context(
+      sid: "sid-zero",
+      auth_time: ts(0),
+      amr: ["pwd"],
+      acr: None,
+    )
+    == Error(grant.InvalidGrantTimestamps)
+  let assert Ok(future_ctx) =
+    grant.new_auth_context(
+      sid: "sid-fut",
+      auth_time: ts(1005),
+      amr: ["pwd"],
+      acr: None,
+    )
+  assert grant.new(
+      id: gid("g-fut"),
+      subject: sub("user-1"),
+      client_id: cid("client-1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      auth_context: future_ctx,
+      created_at: ts(1000),
+    )
+    == Error(grant.InvalidGrantTimestamps)
+  assert grant.from_stored(
+      id: gid("g-fut"),
+      subject: sub("user-1"),
+      client_id: cid("client-1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), issuer)],
+      auth_context: future_ctx,
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+    == Error(grant.InvalidGrantTimestamps)
+
+  // ID token claim builder rejects auth_time == 0 and auth_time > iat.
+  let assert Ok(iss) = mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  let bad_zero_id =
+    claims.IdTokenClaims(
+      iss: iss,
+      sub: sub("user-1"),
+      aud: cid("client-1"),
+      iat: ts(1000),
+      exp: ts(1300),
+      jti: "jti-1",
+      auth_time: ts(0),
+      amr: [],
+      acr: None,
+      sid: None,
+      nonce: None,
+    )
+  assert claims.build_id_token_claims(
+      bad_zero_id,
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidTokenTimestamps)
+  let bad_future_id = claims.IdTokenClaims(..bad_zero_id, auth_time: ts(1001))
+  assert claims.build_id_token_claims(
+      bad_future_id,
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidTokenTimestamps)
 }

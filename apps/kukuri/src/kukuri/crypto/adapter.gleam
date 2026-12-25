@@ -1,61 +1,55 @@
 import gleam/bit_array
+import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/json
 import gleam/result
 import gleam/string
+import gose
+import gose/jose/jwk
+import gose/jose/jws
+import kukuri/port/crypto.{type Crypto, type RsaKeyPair, Crypto, RsaKeyPair} as _
 import kukuri_flow.{type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
+import kukuri_keyring.{type PublicKeyJwk, RsaPublicKey}
 import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type KeyId, type TokenHash}
 
-pub type Es256KeyPair {
-  Es256KeyPair(
-    private_key: BitArray,
-    public_key_x: BitArray,
-    public_key_y: BitArray,
+const rsa_modulus_bits = 2048
+
+const max_context_bytes = 0xffffffff
+
+pub fn default_crypto() -> Crypto {
+  Crypto(
+    sha256_hash: sha256_hash,
+    hash_equal: constant_time_hash_equal,
+    random_token: random_token,
+    random_bytes: random_bytes,
+    refresh_token_hash: refresh_token_lookup_hash,
+    derive_refresh_successor: derive_successor_refresh_token,
+    pkce_s256_verify: pkce_s256_verify,
+    generate_rsa_keypair: generate_rsa_keypair,
+    sign_rs256_jws: sign_rs256_jws,
+    verify_rs256_jws: verify_rs256_jws,
   )
 }
 
-@external(erlang, "kukuri_crypto_ffi", "sha256")
-pub fn sha256_bytes(data: BitArray) -> BitArray
+fn rs256_alg() -> gose.SigningAlg {
+  gose.DigitalSignature(gose.RsaPkcs1(gose.RsaPkcs1Sha256))
+}
 
-@external(erlang, "kukuri_crypto_ffi", "secure_equal")
-pub fn secure_equal_bytes(a: BitArray, b: BitArray) -> Bool
+pub fn sha256_bytes(data: BitArray) -> BitArray {
+  crypto.hash(crypto.Sha256, data)
+}
 
-@external(erlang, "kukuri_crypto_ffi", "random_bytes")
-pub fn random_bytes(length: Int) -> BitArray
+pub fn secure_equal_bytes(a: BitArray, b: BitArray) -> Bool {
+  bit_array.byte_size(a) == bit_array.byte_size(b)
+  && crypto.secure_compare(a, b)
+}
 
-@external(erlang, "kukuri_crypto_ffi", "aead_encrypt")
-fn ffi_aead_encrypt(
-  key: BitArray,
-  iv: BitArray,
-  plaintext: BitArray,
-  aad: BitArray,
-) -> Result(#(BitArray, BitArray), String)
-
-@external(erlang, "kukuri_crypto_ffi", "aead_decrypt")
-fn ffi_aead_decrypt(
-  key: BitArray,
-  iv: BitArray,
-  ciphertext: BitArray,
-  tag: BitArray,
-  aad: BitArray,
-) -> Result(BitArray, String)
-
-@external(erlang, "kukuri_crypto_ffi", "generate_es256_keypair")
-fn ffi_generate_es256_keypair() -> #(BitArray, BitArray, BitArray)
-
-@external(erlang, "kukuri_crypto_ffi", "sign_es256")
-pub fn sign_es256_raw(private_key: BitArray, message: BitArray) -> BitArray
-
-@external(erlang, "kukuri_crypto_ffi", "verify_es256")
-pub fn verify_es256_raw(
-  public_key_x: BitArray,
-  public_key_y: BitArray,
-  message: BitArray,
-  raw_sig64: BitArray,
-) -> Bool
+pub fn random_bytes(length: Int) -> BitArray {
+  crypto.strong_random_bytes(length)
+}
 
 pub fn sha256_hash(data: BitArray) -> TokenHash {
   let assert Ok(hash) = mikoshi_kernel.token_hash_from_bytes(sha256_bytes(data))
@@ -87,134 +81,168 @@ pub fn pkce_s256_verify(verifier: String, challenge: PkceChallenge) -> Bool {
   secure_equal_bytes(<<computed:utf8>>, <<expected:utf8>>)
 }
 
-/// Encrypts `plaintext` with AES-256-GCM and binds it to `aad`.
-/// Output wire layout: `<<iv:12-bytes, tag:16-bytes, ciphertext/bits>>`.
-pub fn aead_encrypt_with_aad(
-  key: BitArray,
-  plaintext: BitArray,
-  aad: BitArray,
-) -> Result(BitArray, String) {
-  let iv = random_bytes(12)
-  use #(ciphertext, tag) <- result.try(ffi_aead_encrypt(key, iv, plaintext, aad))
-  Ok(<<iv:bits, tag:bits, ciphertext:bits>>)
+/// Computes the domain-separated SHA-256 lookup hash for a refresh token.
+/// Persisted in storage without exposing the key derivation input.
+pub fn refresh_token_lookup_hash(raw_token: String) -> TokenHash {
+  sha256_hash(<<"kukuri:rt-lookup:v1:":utf8, raw_token:utf8>>)
 }
 
-/// Decrypts an AES-256-GCM blob created by `aead_encrypt_with_aad`.
-pub fn aead_decrypt_with_aad(
-  key: BitArray,
-  sealed: BitArray,
-  aad: BitArray,
-) -> Result(BitArray, String) {
-  case sealed {
-    <<iv:bytes-size(12), tag:bytes-size(16), ciphertext:bytes>> ->
-      ffi_aead_decrypt(key, iv, ciphertext, tag, aad)
-    _ -> Error("malformed aead envelope")
+/// Deterministically derives the successor refresh token from the presented
+/// raw refresh token, byte-aligned binding context, and a 256-bit random `rotation_salt`.
+/// Uses a domain-separated SHA-256 key so the stored lookup hash cannot derive successors.
+pub fn derive_successor_refresh_token(
+  raw_current_token: String,
+  context: BitArray,
+  rotation_salt: BitArray,
+) -> Result(String, String) {
+  let ctx_len = bit_array.byte_size(context)
+  let ctx_aligned = bit_array.bit_size(context) % 8 == 0
+  case
+    raw_current_token != "",
+    bit_array.bit_size(rotation_salt) == 256,
+    ctx_aligned && ctx_len <= max_context_bytes
+  {
+    False, _, _ -> Error("empty refresh token for derivation")
+    _, False, _ -> Error("invalid rotation salt length (expected 256 bits)")
+    _, _, False -> Error("invalid derivation context alignment or length")
+    True, True, True -> {
+      let derive_key =
+        sha256_bytes(<<"kukuri:rt-derive:v1:":utf8, raw_current_token:utf8>>)
+      let msg = <<
+        "kukuri:rt-successor:v1:":utf8,
+        ctx_len:32-big,
+        context:bits,
+        rotation_salt:bits,
+      >>
+      let mac = crypto.hmac(msg, crypto.Sha256, derive_key)
+      Ok(base64url_encode(mac))
+    }
   }
 }
 
-pub fn generate_es256_keypair() -> Es256KeyPair {
-  let #(priv, x, y) = ffi_generate_es256_keypair()
-  Es256KeyPair(private_key: priv, public_key_x: x, public_key_y: y)
-}
-
-/// Signs a compact ES256 JWS (`base64url(header).base64url(payload).base64url(sig64)`).
-pub fn sign_es256_jws(
-  kid: KeyId,
-  typ: JwtTyp,
-  private_key: BitArray,
-  claims_map: Dict(String, ClaimValue),
-) -> String {
-  let header =
-    json.object([
-      #("alg", json.string("ES256")),
-      #("typ", json.string(claims.jwt_typ_header(typ))),
-      #("kid", json.string(mikoshi_kernel.key_id_to_string(kid))),
-    ])
-    |> json.to_string
-  let payload = claims_to_json_string(claims_map)
-  let signing_input =
-    base64url_encode(<<header:utf8>>)
-    <> "."
-    <> base64url_encode(<<payload:utf8>>)
-  let raw_sig = sign_es256_raw(private_key, <<signing_input:utf8>>)
-  signing_input <> "." <> base64url_encode(raw_sig)
-}
-
-/// Verifies a compact ES256 JWS header (`alg == "ES256"` and `typ` in `["JWT", "at+jwt"]`)
-/// and raw 64B signature against the given P-256 public coordinates.
-pub fn verify_es256_jws(
-  jws: String,
-  public_key_x: BitArray,
-  public_key_y: BitArray,
-) -> Bool {
-  verify_es256_jws_with_typ_check(
-    jws,
-    fn(typ) { typ == "JWT" || typ == "at+jwt" },
-    public_key_x,
-    public_key_y,
+/// Generates a 2048-bit RSA keypair and exports PKCS#8 DER private key plus validated JWK `(n, e)`.
+pub fn generate_rsa_keypair() -> Result(RsaKeyPair, String) {
+  use priv_key <- result.try(
+    gose.generate_rsa(rsa_modulus_bits) |> result.map_error(gose.error_message),
   )
+  use der <- result.try(
+    gose.to_der(priv_key) |> result.map_error(gose.error_message),
+  )
+  use #(n, e) <- result.try(extract_rsa_ne(priv_key))
+  use _ <- result.try(
+    kukuri_keyring.validate_public_key(RsaPublicKey(n: n, e: e))
+    |> result.replace_error("generated RSA public key failed validation"),
+  )
+  Ok(RsaKeyPair(private_key_der: der, public_key_n: n, public_key_e: e))
 }
 
-/// Verifies a compact ES256 JWS header (`alg == "ES256"` and exact `typ` match)
-/// and raw 64B signature against the given P-256 public coordinates.
-pub fn verify_es256_jws_typed(
-  jws: String,
+/// Signs a compact RS256 JWS after verifying the DER private key satisfies RFC 7518
+/// key-size/exponent constraints and matches `expected_public_key` from the keyring.
+pub fn sign_rs256_jws(
+  kid: KeyId,
+  expected_public_key: PublicKeyJwk,
+  typ: JwtTyp,
+  private_key_der: BitArray,
+  claims_map: Dict(String, ClaimValue),
+) -> Result(String, String) {
+  use raw_key <- result.try(
+    gose.from_der(private_key_der) |> result.map_error(gose.error_message),
+  )
+  use #(n, e) <- result.try(extract_rsa_ne(raw_key))
+  let actual_pub = RsaPublicKey(n: n, e: e)
+  use _ <- result.try(
+    kukuri_keyring.validate_public_key(actual_pub)
+    |> result.replace_error("signing RSA key failed RFC 7518 validation"),
+  )
+  use _ <- result.try(case actual_pub == expected_public_key {
+    True -> Ok(Nil)
+    False -> Error("private key does not match keyring public key")
+  })
+  let kid_str = mikoshi_kernel.key_id_to_string(kid)
+  let key = gose.with_kid(raw_key, kid_str)
+  let payload = claims_to_json_string(claims_map)
+  use signed <- result.try(
+    jws.new(rs256_alg())
+    |> jws.with_kid(kid_str)
+    |> jws.with_typ(claims.jwt_typ_header(typ))
+    |> jws.sign(key: key, payload: <<payload:utf8>>)
+    |> result.map_error(gose.error_message),
+  )
+  jws.serialize_compact(signed) |> result.map_error(gose.error_message)
+}
+
+/// Verifies a compact RS256 JWS against an RFC 7518-validated RSA public JWK `(n, e)`,
+/// strictly pinning `alg == "RS256"`, exact `typ`, and base64url-encoded payloads
+/// (rejecting RFC 7797 `b64: false`).
+pub fn verify_rs256_jws(
+  token: String,
   expected_typ: JwtTyp,
-  public_key_x: BitArray,
-  public_key_y: BitArray,
+  public_key_n: String,
+  public_key_e: String,
 ) -> Bool {
   let expected = claims.jwt_typ_header(expected_typ)
-  verify_es256_jws_with_typ_check(
-    jws,
-    fn(typ) { typ == expected },
-    public_key_x,
-    public_key_y,
-  )
+  let pub_json =
+    json.object([
+      #("kty", json.string("RSA")),
+      #("n", json.string(public_key_n)),
+      #("e", json.string(public_key_e)),
+    ])
+    |> json.to_string
+  let verified = {
+    use _ <- result.try(
+      kukuri_keyring.validate_public_key(RsaPublicKey(
+        n: public_key_n,
+        e: public_key_e,
+      ))
+      |> result.replace_error(Nil),
+    )
+    use pub_key <- result.try(
+      jwk.from_json(pub_json) |> result.replace_error(Nil),
+    )
+    use verifier <- result.try(
+      jws.verifier(rs256_alg(), keys: [pub_key]) |> result.replace_error(Nil),
+    )
+    use parsed <- result.try(
+      jws.parse_compact(token) |> result.replace_error(Nil),
+    )
+    use _ <- result.try(case jws.has_unencoded_payload(parsed) {
+      True -> Error(Nil)
+      False -> Ok(Nil)
+    })
+    use typ <- result.try(jws.typ(parsed))
+    case typ == expected {
+      True -> jws.verify(verifier, parsed) |> result.replace_error(Nil)
+      False -> Error(Nil)
+    }
+  }
+  verified == Ok(Nil)
 }
 
-fn verify_es256_jws_with_typ_check(
-  jws: String,
-  typ_ok: fn(String) -> Bool,
-  public_key_x: BitArray,
-  public_key_y: BitArray,
-) -> Bool {
-  case string.split(jws, ".") {
-    [header_b64, payload_b64, sig_b64] -> {
-      let header_ok = case
-        decode_header_field(header_b64, "alg"),
-        decode_header_field(header_b64, "typ")
-      {
-        Ok("ES256"), Ok(typ) -> typ_ok(typ)
-        _, _ -> False
-      }
-      case header_ok, base64url_decode(sig_b64) {
-        True, Ok(sig) -> {
-          let signing_input = header_b64 <> "." <> payload_b64
-          verify_es256_raw(
-            public_key_x,
-            public_key_y,
-            <<signing_input:utf8>>,
-            sig,
-          )
-        }
-        _, _ -> False
-      }
-    }
-    _ -> False
+fn extract_rsa_ne(key: gose.Key(String)) -> Result(#(String, String), String) {
+  use pub_key <- result.try(
+    gose.public_key(key) |> result.map_error(gose.error_message),
+  )
+  let pub_json = jwk.to_json(pub_key) |> json.to_string
+  let ne_decoder = {
+    use n <- decode.field("n", decode.string)
+    use e <- decode.field("e", decode.string)
+    decode.success(#(n, e))
   }
+  json.parse(from: pub_json, using: ne_decoder)
+  |> result.replace_error("failed to decode RSA public JWK parameters")
 }
 
 /// Extracts the `typ` header field from a compact JWS string.
-pub fn extract_jws_typ(jws: String) -> Result(String, Nil) {
-  case string.split(jws, ".") {
+pub fn extract_jws_typ(jws_token: String) -> Result(String, Nil) {
+  case string.split(jws_token, ".") {
     [header_b64, _, _] -> decode_header_field(header_b64, "typ")
     _ -> Error(Nil)
   }
 }
 
 /// Extracts the `kid` header field from a compact JWS string.
-pub fn extract_jws_kid(jws: String) -> Result(String, Nil) {
-  case string.split(jws, ".") {
+pub fn extract_jws_kid(jws_token: String) -> Result(String, Nil) {
+  case string.split(jws_token, ".") {
     [header_b64, _, _] -> decode_header_field(header_b64, "kid")
     _ -> Error(Nil)
   }
@@ -230,8 +258,8 @@ fn decode_header_field(
   |> result.replace_error(Nil)
 }
 
-pub fn claims_to_json_string(claims: Dict(String, ClaimValue)) -> String {
-  json.dict(claims, fn(k) { k }, claim_value_to_json)
+pub fn claims_to_json_string(claims_map: Dict(String, ClaimValue)) -> String {
+  json.dict(claims_map, fn(k) { k }, claim_value_to_json)
   |> json.to_string
 }
 
