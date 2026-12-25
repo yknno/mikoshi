@@ -260,7 +260,9 @@ pub fn approve_consent_and_issue_code(
           consent.new(
             subject: subject,
             client_id: req.client_id,
-            issuer_resource: deps.config.issuer_resource,
+            issuer_resource: mikoshi_kernel.issuer_uri_to_resource_uri(
+              deps.config.issuer,
+            ),
             scopes: req.scopes,
             resources: req.resources,
             granted_at: now,

@@ -3,7 +3,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type Timestamp, type TokenHash,
+  type BackChannelLogoutUri, type ClientId, type RedirectUri, type Timestamp,
+  type TokenHash,
 }
 
 pub type ClientSecret {
@@ -40,9 +41,9 @@ pub type ClientError {
 pub opaque type Client {
   Client(
     id: ClientId,
-    redirect_uris: List(ResourceUri),
+    redirect_uris: List(RedirectUri),
     profile: ClientProfile,
-    backchannel_logout_uri: Option(ResourceUri),
+    backchannel_logout_uri: Option(BackChannelLogoutUri),
   )
 }
 
@@ -155,9 +156,9 @@ pub fn secret_hashes(secrets: ClientSecrets) -> List(TokenHash) {
 
 pub fn new_client(
   id id: ClientId,
-  redirect_uris redirect_uris: List(ResourceUri),
+  redirect_uris redirect_uris: List(RedirectUri),
   profile profile: ClientProfile,
-  backchannel_logout_uri backchannel_logout_uri: Option(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
 ) -> Result(Client, ClientError) {
   case redirect_uris {
     [] -> Error(EmptyRedirectUris)
@@ -173,9 +174,9 @@ pub fn new_client(
 
 pub fn client_from_stored(
   id id: ClientId,
-  redirect_uris redirect_uris: List(ResourceUri),
+  redirect_uris redirect_uris: List(RedirectUri),
   profile profile: ClientProfile,
-  backchannel_logout_uri backchannel_logout_uri: Option(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
 ) -> Result(Client, ClientError) {
   new_client(
     id: id,
@@ -189,7 +190,7 @@ pub fn client_id(client: Client) -> ClientId {
   client.id
 }
 
-pub fn client_redirect_uris(client: Client) -> List(ResourceUri) {
+pub fn client_redirect_uris(client: Client) -> List(RedirectUri) {
   client.redirect_uris
 }
 
@@ -197,12 +198,16 @@ pub fn client_profile(client: Client) -> ClientProfile {
   client.profile
 }
 
-pub fn client_backchannel_logout_uri(client: Client) -> Option(ResourceUri) {
+pub fn client_backchannel_logout_uri(
+  client: Client,
+) -> Option(BackChannelLogoutUri) {
   client.backchannel_logout_uri
 }
 
-pub fn is_allowed_redirect_uri(client: Client, uri: ResourceUri) -> Bool {
-  list.contains(client.redirect_uris, uri)
+pub fn is_allowed_redirect_uri(client: Client, uri: RedirectUri) -> Bool {
+  list.any(client.redirect_uris, fn(reg) {
+    mikoshi_kernel.redirect_uri_matches_registered(reg, uri)
+  })
 }
 
 pub fn is_confidential(client: Client) -> Bool {

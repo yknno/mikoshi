@@ -17,8 +17,8 @@ import kukuri_keyring
 import kukuri_session
 import mikoshi_contracts.{type ClaimMaterial}
 import mikoshi_kernel.{
-  type AuthFlowId, type ClientId, type GrantId, type RefreshTokenId,
-  type ResourceUri, type Timestamp,
+  type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
+  type RefreshTokenId, type ResourceUri, type Timestamp,
 }
 
 type RefreshTxOutcome {
@@ -37,7 +37,7 @@ pub fn exchange_authorization_code(
   raw_code raw_code: String,
   pkce_verifier pkce_verifier: String,
   client_id client_id: ClientId,
-  redirect_uri redirect_uri: ResourceUri,
+  redirect_uri redirect_uri: RedirectUri,
   raw_client_secret raw_client_secret: Option(String),
   requested_resource requested_resource: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
@@ -133,7 +133,9 @@ pub fn exchange_authorization_code(
               id: grant_id,
               subject: subject,
               client_id: client_id,
-              issuer_resource: deps.config.issuer_resource,
+              issuer_resource: mikoshi_kernel.issuer_uri_to_resource_uri(
+                deps.config.issuer,
+              ),
               scopes: consumed.request.scopes,
               resources: consumed.request.resources,
               created_at: now,
@@ -559,7 +561,7 @@ fn sign_jwt(
   )
   let standard =
     claims.StandardClaims(
-      iss: deps.config.issuer_resource,
+      iss: deps.config.issuer,
       sub: grant.grant_subject(g),
       aud: aud,
       iat: now,

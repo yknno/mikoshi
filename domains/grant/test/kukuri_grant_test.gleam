@@ -559,9 +559,11 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
 }
 
 pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
   let standard =
     claims.StandardClaims(
-      iss: uri("https://id.example.com"),
+      iss: issuer,
       sub: sub("user-1"),
       aud: claims.ResourceAudience(uri("https://api.example.com")),
       iat: ts(1000),

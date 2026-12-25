@@ -34,6 +34,21 @@ fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
   u
 }
 
+fn iss_uri(raw: String) -> mikoshi_kernel.IssuerUri {
+  let assert Ok(u) = mikoshi_kernel.new_issuer_uri(raw)
+  u
+}
+
+fn cb_uri(raw: String) -> mikoshi_kernel.RedirectUri {
+  let assert Ok(u) = mikoshi_kernel.new_redirect_uri(raw)
+  u
+}
+
+fn bcl_uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
+  let assert Ok(u) = mikoshi_kernel.new_backchannel_logout_uri(raw)
+  u
+}
+
 fn cid(raw: String) -> mikoshi_kernel.ClientId {
   let assert Ok(c) = mikoshi_kernel.new_client_id(raw)
   c
@@ -65,7 +80,7 @@ fn setup_env() -> #(
   kukuri_client.Client,
   String,
 ) {
-  let issuer = uri("https://id.example.com")
+  let issuer = iss_uri("https://id.example.com")
   let clock = fake_clock.new(ts(1_700_000_000))
   let aead_key = adapter.random_bytes(32)
   let c = crypto.default_crypto(aead_key)
@@ -90,11 +105,11 @@ fn setup_env() -> #(
   let assert Ok(client) =
     kukuri_client.new_client(
       id: cid("conf-app"),
-      redirect_uris: [uri("https://app.example.com/cb")],
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         secret,
       )),
-      backchannel_logout_uri: Some(uri("https://app.example.com/bcl")),
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
     )
   let assert Ok(Nil) = admin_service.register_client(deps, client)
   #(deps, clock, client, raw_secret)
@@ -102,7 +117,7 @@ fn setup_env() -> #(
 
 fn make_auth_request(
   client_id: mikoshi_kernel.ClientId,
-  redirect_uri: mikoshi_kernel.ResourceUri,
+  redirect_uri: mikoshi_kernel.RedirectUri,
   scopes: List(String),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
@@ -167,7 +182,7 @@ fn complete_par_to_code(
   deps: types.Deps,
   flow_name: String,
   client_id: mikoshi_kernel.ClientId,
-  cb: mikoshi_kernel.ResourceUri,
+  cb: mikoshi_kernel.RedirectUri,
   raw_secret: String,
   subject: mikoshi_kernel.Subject,
   scopes: List(String),
@@ -215,7 +230,7 @@ fn complete_par_to_tokens(
   deps: types.Deps,
   flow_name: String,
   client_id: mikoshi_kernel.ClientId,
-  cb: mikoshi_kernel.ResourceUri,
+  cb: mikoshi_kernel.RedirectUri,
   raw_secret: String,
   subject: mikoshi_kernel.Subject,
   scopes: List(String),
@@ -333,7 +348,7 @@ pub fn crypto_ffi_sha256_constant_time_aead_and_es256_test() {
 /// -> JWT (kid matched) + RT -> 2nd authorization skips consent.
 pub fn scenario_happy_path_and_consent_skip_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let pkce_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
   let req =
@@ -494,7 +509,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
 /// Scenario 2 (10秒猶予と盗難検知: 後継使用済み + パラメータ不一致).
 pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
   let #(_sid, initial) =
@@ -603,7 +618,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
 /// Scenario 2b (11秒後の再利用失効): unused successor still revokes Grant past 10s grace.
 pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
   let #(_sid, initial) =
@@ -661,13 +676,13 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
   let assert Ok(client_b) =
     kukuri_client.new_client(
       id: cid("other-pub"),
-      redirect_uris: [uri("https://other.example.com/cb")],
+      redirect_uris: [cb_uri("https://other.example.com/cb")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
   let assert Ok(Nil) = admin_service.register_client(deps, client_b)
 
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
   let #(_sid, initial) =
@@ -717,7 +732,7 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
 /// revocation even when `requested_aud` is omitted on a multi-API grant or ungranted.
 pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
@@ -877,7 +892,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
 /// clock lags behind grant.created_at, and grace replay stops at absolute_expires_at.
 pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
 
@@ -1031,7 +1046,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
 /// -> key-1 disappears from JWKS (old JWT no longer verifies, key-2 JWT verifies).
 pub fn scenario_zero_downtime_key_rotation_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
 
   let #(_sid, old_tokens) =
@@ -1096,7 +1111,7 @@ pub fn scenario_zero_downtime_key_rotation_test() {
 /// Scenario 4: 2-generation client_secret rotation (old & new accepted, old rejected after finish).
 pub fn scenario_client_secret_two_generation_rotation_test() {
   let #(deps, _clock, _client, secret_v1) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let req =
     make_auth_request(
@@ -1140,7 +1155,7 @@ pub fn scenario_client_secret_two_generation_rotation_test() {
 /// and account-switch re-authentication terminates the old session with BCL.
 pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
   let #(deps, _clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let pkce = "pkce-bcl-verifier-0123456789abcdef0123456"
 
@@ -1223,7 +1238,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
 /// Scenario 6: CSRF mismatch & verifier expiry commit FlowTerminated (no retry allowed).
 pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let req =
     make_auth_request(
       cid("conf-app"),
@@ -1309,7 +1324,7 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
 /// Scenario 7: Public client flow works without client_secret and rejects offline_access.
 pub fn scenario_public_client_flow_test() {
   let #(deps, _clock, _client, _secret) = setup_env()
-  let cb = uri("https://spa.example.com/cb")
+  let cb = cb_uri("https://spa.example.com/cb")
   let assert Ok(pub_client) =
     kukuri_client.new_client(
       id: cid("spa"),
@@ -1381,7 +1396,7 @@ pub fn store_transaction_rolls_back_on_error_test() {
   let assert Ok(pub_client) =
     kukuri_client.new_client(
       id: cid("rolled-back"),
-      redirect_uris: [uri("https://rb.example.com/cb")],
+      redirect_uris: [cb_uri("https://rb.example.com/cb")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -1403,8 +1418,8 @@ pub fn store_transaction_rolls_back_on_error_test() {
 /// invalid requests with exact error variants.
 pub fn scenario_authorization_and_token_guard_rejections_test() {
   let #(deps, _clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
-  let evil_cb = uri("https://evil.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
+  let evil_cb = cb_uri("https://evil.example.com/cb")
   let api = uri("https://api.example.com")
   let issuer = uri("https://id.example.com")
   let pkce = "pkce-r08-guard-verifier-0123456789abcdef"
@@ -1415,7 +1430,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let assert Ok(pub_client) =
     kukuri_client.new_client(
       id: cid("spa-guard"),
-      redirect_uris: [uri("https://spa.example.com/cb")],
+      redirect_uris: [cb_uri("https://spa.example.com/cb")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -1568,7 +1583,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_code: code1,
       pkce_verifier: "wrong-pkce",
       client_id: cid("spa-guard"),
-      redirect_uri: uri("https://spa.example.com/cb"),
+      redirect_uri: cb_uri("https://spa.example.com/cb"),
       raw_client_secret: None,
       requested_resource: None,
     )
@@ -1661,8 +1676,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     )
 
   // 6) Mismatched redirect_uri at token exchange rejected even when both URIs are registered.
-  let cb1 = uri("https://multi.example.com/cb1")
-  let cb2 = uri("https://multi.example.com/cb2")
+  let cb1 = cb_uri("https://multi.example.com/cb1")
+  let cb2 = cb_uri("https://multi.example.com/cb2")
   let multi_secret = "multi-cb-secret-v1"
   let assert Ok(secret_obj) =
     kukuri_client.new_client_secret(
@@ -1710,7 +1725,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
 /// parameters by defaulting to the grant's values while still rejecting explicit empty scope.
 pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let api_b = uri("https://api-b.example.com")
   let issuer = uri("https://id.example.com")
@@ -1949,7 +1964,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
 /// inside the 10s grace window, and still trigger compromised replay revocation past 10s.
 pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = ["openid", "items:read", "offline_access"]
 

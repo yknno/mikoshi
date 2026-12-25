@@ -6,8 +6,8 @@ import kukuri_client.{type Client}
 import kukuri_session.{type Session, type TerminationReason}
 import mikoshi_contracts.{type ExternalLoginResult}
 import mikoshi_kernel.{
-  type AuthFlowId, type ClientId, type GrantId, type ResourceUri, type SessionId,
-  type Subject, type Timestamp, type TokenHash,
+  type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
+  type ResourceUri, type SessionId, type Subject, type Timestamp, type TokenHash,
 }
 
 /// Constant-time (in production) token hash comparator injected by the app shell.
@@ -26,7 +26,7 @@ pub opaque type PkceChallenge {
 pub type AuthorizationRequest {
   AuthorizationRequest(
     client_id: ClientId,
-    redirect_uri: ResourceUri,
+    redirect_uri: RedirectUri,
     scopes: List(String),
     resources: List(ResourceUri),
     state: Option(String),
@@ -131,7 +131,7 @@ pub type FlowError {
   InvalidTtlSeconds(Int)
   InvalidFlowTimestamps
   ClientMismatch(expected: ClientId, actual: ClientId)
-  RedirectUriNotAllowed(ResourceUri)
+  RedirectUriNotAllowed(RedirectUri)
   ParRequiredForConfidentialClient(ClientId)
   InvalidRequestUri
   ScopePolicyRejected(kukuri_client.ClientError)
@@ -456,7 +456,7 @@ pub fn consume_authorization_code(
   pkce_verifier pkce_verifier: String,
   session session: Option(Session),
   client_id client_id: ClientId,
-  redirect_uri redirect_uri: ResourceUri,
+  redirect_uri redirect_uri: RedirectUri,
   grant_id grant_id: GrantId,
   now now: Timestamp,
   hash_equal hash_equal: HashEqual,
