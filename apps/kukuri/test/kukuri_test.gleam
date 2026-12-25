@@ -5559,4 +5559,103 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       requested_aud: Some(api),
     )
     == Error(types.NotFound("refresh_token"))
+
+  // Wave 2 anti-oracle: Cross-grant RefreshToken confusion (valid rt_id + valid secret from grant A
+  // paired with another existing grant_id) returns NotFound("refresh_token").
+  let assert Ok(wrong_gid) = mikoshi_kernel.new_grant_id("grant-other")
+  let assert Ok(cross_grant_rt) =
+    credential.new_refresh_token(
+      wrong_gid,
+      credential.refresh_token_id(rt_a),
+      credential.refresh_token_secret(rt_a),
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(cross_grant_rt),
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.NotFound("refresh_token"))
+
+  // Wave 2 anti-oracle: Forged AuthorizationCode targeting a CodeConsumed flow returns
+  // InvalidAuthorizationCode for both owning client and cross-client (never ClientMismatch).
+  let assert Ok(forged_consumed_code) =
+    credential.new_authorization_code(start_a.auth_flow_id, "wrong-code-secret")
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(forged_consumed_code),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(forged_consumed_code),
+      pkce_verifier: pkce,
+      client_id: cid("other-conf"),
+      redirect_uri: cb_uri("https://other.example.com/cb"),
+      raw_client_secret: Some(other_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
+
+  // Wave 2 anti-oracle: Forged ParRequestUri targeting a ParStaged flow with wrong secret
+  // returns InvalidRequestUri for cross-client and even after expiration.
+  let assert Ok(forged_par_uri) =
+    credential.new_par_request_uri(par_staged.auth_flow_id, "wrong-par-secret")
+  assert authorize_service.start_authorization_from_par(
+      deps,
+      cid("other-conf"),
+      credential.par_request_uri_to_string(forged_par_uri),
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidRequestUri))
+
+  // Wave 2 R-65: Matching flow_id with wrong FlowBrowserCookie secret rejects without terminating flow.
+  let assert Ok(par_c) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_c) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_c.request_uri),
+      None,
+    )
+  let assert Ok(login_c) =
+    authorize_service.complete_external_login(
+      deps,
+      start_c.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-c"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(wrong_secret_cookie_c) =
+    credential.new_flow_browser_cookie(
+      start_c.auth_flow_id,
+      "wrong-cookie-secret",
+    )
+  assert authorize_service.verify_login_return(
+      deps,
+      wrong_secret_cookie_c,
+      login_c.verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  let assert Ok(_) =
+    authorize_service.verify_login_return(
+      deps,
+      start_c.browser_cookie,
+      login_c.verifier,
+      None,
+    )
 }

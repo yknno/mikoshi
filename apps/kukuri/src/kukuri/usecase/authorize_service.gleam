@@ -105,7 +105,11 @@ pub fn start_authorization_from_par(
     use flow <- result.try(case repos.get_flow(flow_id) {
       Ok(Some(f)) ->
         case kukuri_flow.flow_state(f) {
-          kukuri_flow.ParStaged(..) -> Ok(f)
+          kukuri_flow.ParStaged(request_uri_hash:, ..) ->
+            case deps.crypto.hash_equal(presented_uri_hash, request_uri_hash) {
+              True -> Ok(f)
+              False -> Error(types.Flow(kukuri_flow.InvalidRequestUri))
+            }
           _ -> {
             types.dummy_hash_check(deps, uri_secret)
             Error(types.Flow(kukuri_flow.InvalidRequestUri))
@@ -599,6 +603,32 @@ pub fn issue_code_with_skipped_consent(
       "auth_flow",
     ))
     use login_result <- result.try(require_consent_satisfied_login_result(flow))
+    use _ <- result.try(case kukuri_flow.flow_state(flow) {
+      kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash:,
+        session_id: expected_sid,
+        ..,
+      ) -> {
+        use _ <- result.try(
+          case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+            True -> Ok(Nil)
+            False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+          },
+        )
+        let actual_sid = kukuri_session.session_id(touched)
+        case actual_sid == expected_sid {
+          True -> Ok(Nil)
+          False ->
+            Error(
+              types.Flow(kukuri_flow.SessionIdMismatch(
+                expected: expected_sid,
+                actual: actual_sid,
+              )),
+            )
+        }
+      }
+      _ -> Ok(Nil)
+    })
     let subject = mikoshi_contracts.external_login_subject(login_result)
     let req = kukuri_flow.flow_request(flow)
     use covered <- result.try(is_consent_covered(repos, subject, req))

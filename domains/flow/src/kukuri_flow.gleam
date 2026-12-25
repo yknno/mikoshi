@@ -256,14 +256,14 @@ pub fn start_authorization_from_par(
 ) -> Result(AuthFlow, FlowError) {
   case flow.state {
     ParStaged(request_uri_hash:, expires_at:) -> {
-      use _ <- result.try(ensure_client_matches(flow.request, client))
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(
         case hash_equal(presented_request_uri_hash, request_uri_hash) {
           True -> Ok(Nil)
           False -> Error(InvalidRequestUri)
         },
       )
+      use _ <- result.try(ensure_client_matches(flow.request, client))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(validate_request(client, flow.request))
       let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use login_expires_at <- result.try(add_positive_ttl(
@@ -305,14 +305,14 @@ pub fn start_authorization_from_par_with_session(
 ) -> Result(#(AuthFlow, PostLoginStep), FlowError) {
   case flow.state {
     ParStaged(request_uri_hash:, expires_at:) -> {
-      use _ <- result.try(ensure_client_matches(flow.request, client))
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(
         case hash_equal(presented_request_uri_hash, request_uri_hash) {
           True -> Ok(Nil)
           False -> Error(InvalidRequestUri)
         },
       )
+      use _ <- result.try(ensure_client_matches(flow.request, client))
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(validate_request(client, flow.request))
       use login_result <- result.try(login_result_from_session(
         flow.id,
@@ -724,6 +724,10 @@ pub fn consume_authorization_code(
       session_id: expected_sid,
       login_result:,
     ) -> {
+      use _ <- result.try(case hash_equal(presented_code_hash, code_hash) {
+        True -> Ok(Nil)
+        False -> Error(InvalidAuthorizationCode)
+      })
       use _ <- result.try(case client_id == flow.request.client_id {
         True -> Ok(Nil)
         False ->
@@ -741,10 +745,6 @@ pub fn consume_authorization_code(
         now,
         AuthorizationCodeExpired,
       ))
-      use _ <- result.try(case hash_equal(presented_code_hash, code_hash) {
-        True -> Ok(Nil)
-        False -> Error(InvalidAuthorizationCode)
-      })
       use sess <- result.try(case session {
         Some(s) -> Ok(s)
         None -> Error(SessionNotActiveForCodeExchange)
@@ -791,6 +791,10 @@ pub fn consume_authorization_code(
       )
     }
     FlowTerminated(reason: CodeConsumed(code_hash:, grant_id:), ..) -> {
+      use _ <- result.try(case hash_equal(presented_code_hash, code_hash) {
+        True -> Ok(Nil)
+        False -> Error(InvalidAuthorizationCode)
+      })
       use _ <- result.try(case client_id == flow.request.client_id {
         True -> Ok(Nil)
         False ->
@@ -799,14 +803,7 @@ pub fn consume_authorization_code(
             actual: client_id,
           ))
       })
-      case hash_equal(presented_code_hash, code_hash) {
-        True -> Ok(AuthorizationCodeReused(grant_id: grant_id))
-        False ->
-          Error(InvalidFlowState(
-            expected: AuthorizationCodeIssuedState,
-            actual: FlowTerminatedState,
-          ))
-      }
+      Ok(AuthorizationCodeReused(grant_id: grant_id))
     }
     state ->
       Error(InvalidFlowState(

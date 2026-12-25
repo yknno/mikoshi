@@ -406,7 +406,8 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
     )
     == Ok(kukuri_flow.AuthorizationCodeReused(grant_id: gid("g-1")))
 
-  // Presenting a different code hash against a consumed flow returns InvalidFlowState.
+  // Presenting a different code hash against a consumed flow returns InvalidAuthorizationCode
+  // (no flow-state or owning-client oracle for callers without the real code secret).
   assert kukuri_flow.consume_authorization_code(
       flow: consumed.flow,
       presented_code_hash: hash(99),
@@ -419,10 +420,20 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       hash_equal: eq_hash,
       pkce_verify: pkce_match,
     )
-    == Error(kukuri_flow.InvalidFlowState(
-      expected: kukuri_flow.AuthorizationCodeIssuedState,
-      actual: kukuri_flow.FlowTerminatedState,
-    ))
+    == Error(kukuri_flow.InvalidAuthorizationCode)
+  assert kukuri_flow.consume_authorization_code(
+      flow: consumed.flow,
+      presented_code_hash: hash(99),
+      pkce_verifier: "valid-verifier",
+      session: None,
+      client_id: cid("pub-1"),
+      redirect_uri: cb,
+      grant_id: gid("g-new"),
+      now: ts(1041),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.InvalidAuthorizationCode)
 }
 
 pub fn public_and_confidential_entry_rules_test() {
