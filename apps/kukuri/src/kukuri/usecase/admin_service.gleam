@@ -1,5 +1,4 @@
 import gleam/result
-import kukuri/port/store
 import kukuri/usecase/types.{type Deps, type UsecaseError}
 import kukuri_client.{type Client}
 import kukuri_keyring.{type JwkEntry}
@@ -15,15 +14,17 @@ pub fn init_signing_key(
   )
   let pub_jwk =
     kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(
       kukuri_keyring.new(key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_private_key(key_id, pair.private_key_der)
-    repos.save_keyring(ring)
-    Ok(Nil)
+    use _ <- result.try(
+      repos.save_private_key(key_id, pair.private_key_der)
+      |> result.map_error(types.Storage),
+    )
+    repos.save_keyring(ring) |> result.map_error(types.Storage)
   })
 }
 
@@ -36,35 +37,30 @@ pub fn add_publish_only_key(
   )
   let pub_jwk =
     kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_private_key(key_id, pair.private_key_der)
-    repos.save_keyring(next)
-    Ok(Nil)
+    use _ <- result.try(
+      repos.save_private_key(key_id, pair.private_key_der)
+      |> result.map_error(types.Storage),
+    )
+    repos.save_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
 pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
       kukuri_keyring.promote(ring, key_id, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next)
-    Ok(Nil)
+    repos.save_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
@@ -73,18 +69,14 @@ pub fn retire_key(
   key_id: KeyId,
   retain_until: Timestamp,
 ) -> Result(Nil, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
       kukuri_keyring.retire(ring, key_id, now, retain_until)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next)
-    Ok(Nil)
+    repos.save_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
@@ -93,38 +85,28 @@ pub fn revoke_key_compromised(
   key_id: KeyId,
   reason: String,
 ) -> Result(Nil, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
       kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next)
-    Ok(Nil)
+    repos.save_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
 pub fn public_jwks(deps: Deps) -> Result(List(JwkEntry), UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     Ok(kukuri_keyring.public_jwks(ring, now))
   })
 }
 
 pub fn active_signing_key_id(deps: Deps) -> Result(KeyId, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
-    use ring <- result.try(
-      repos.get_keyring()
-      |> result.replace_error(types.NotFound("keyring")),
-    )
+  types.with_tx(deps, fn(repos) {
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use active <- result.try(
       kukuri_keyring.signing_key(ring)
       |> result.map_error(types.Keyring),
@@ -137,9 +119,8 @@ pub fn register_client(
   deps: Deps,
   client: Client,
 ) -> Result(Nil, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
-    repos.save_client(client)
-    Ok(Nil)
+  types.with_tx(deps, fn(repos) {
+    repos.save_client(client) |> result.map_error(types.Storage)
   })
 }
 
@@ -150,7 +131,7 @@ pub fn start_client_secret_rotation(
   raw_new_secret: String,
 ) -> Result(Nil, UsecaseError) {
   let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
     use secret <- result.try(
@@ -161,8 +142,7 @@ pub fn start_client_secret_rotation(
       kukuri_client.start_client_secret_rotation(client, secret, now)
       |> result.map_error(types.ClientPolicy),
     )
-    repos.save_client(updated)
-    Ok(Nil)
+    repos.save_client(updated) |> result.map_error(types.Storage)
   })
 }
 
@@ -170,14 +150,13 @@ pub fn complete_client_secret_rotation(
   deps: Deps,
   client_id: ClientId,
 ) -> Result(Nil, UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     use client <- result.try(types.require_client(repos, client_id))
     use updated <- result.try(
       kukuri_client.finish_client_secret_rotation(client)
       |> result.map_error(types.ClientPolicy),
     )
-    repos.save_client(updated)
-    Ok(Nil)
+    repos.save_client(updated) |> result.map_error(types.Storage)
   })
 }
 
@@ -187,18 +166,22 @@ pub fn force_terminate_session(
   session_id: SessionId,
   reason: TerminationReason,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) {
+  types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use session <- result.try(
-      repos.get_session(session_id)
-      |> result.replace_error(types.NotFound("session")),
-    )
+    use session <- result.try(types.require_present(
+      repos.get_session(session_id),
+      "session",
+    ))
     use #(terminated, jobs) <- result.try(
       kukuri_session.terminate(session, now, reason)
       |> result.map_error(types.Session),
     )
-    repos.save_session(terminated)
-    repos.enqueue_bcl_jobs(jobs)
+    use _ <- result.try(
+      repos.save_session(terminated) |> result.map_error(types.Storage),
+    )
+    use _ <- result.try(
+      repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
+    )
     Ok(jobs)
   })
 }
@@ -206,5 +189,7 @@ pub fn force_terminate_session(
 pub fn list_bcl_jobs(
   deps: Deps,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  store.with_transaction(deps.store, fn(repos) { Ok(repos.list_bcl_jobs()) })
+  types.with_tx(deps, fn(repos) {
+    repos.list_bcl_jobs() |> result.map_error(types.Storage)
+  })
 }

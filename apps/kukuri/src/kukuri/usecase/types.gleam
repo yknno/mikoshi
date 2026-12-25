@@ -4,7 +4,7 @@ import gleam/result
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
-import kukuri/port/store.{type Repositories, type Store}
+import kukuri/port/store.{type Repositories, type Store, type StoreError}
 import kukuri_client.{type Client, type ClientError}
 import kukuri_flow.{type FlowError, type PostLoginStep}
 import kukuri_grant/claims.{type ClaimError}
@@ -194,6 +194,7 @@ pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {
 
 pub type UsecaseError {
   InvalidConfig(ConfigError)
+  Storage(StoreError)
   NotFound(String)
   InvalidClientSecret(ClientId)
   ClientSecretRequired(ClientId)
@@ -272,12 +273,27 @@ pub fn verify_client_authentication(
   }
 }
 
+pub fn with_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(a, UsecaseError),
+) -> Result(a, UsecaseError) {
+  store.with_transaction(deps.store, Storage, body)
+}
+
+pub fn require_present(
+  res: Result(Option(a), StoreError),
+  label: String,
+) -> Result(a, UsecaseError) {
+  case res {
+    Ok(Some(value)) -> Ok(value)
+    Ok(None) -> Error(NotFound(label))
+    Error(err) -> Error(Storage(err))
+  }
+}
+
 pub fn require_client(
   repos: Repositories,
   client_id: ClientId,
 ) -> Result(Client, UsecaseError) {
-  case repos.get_client(client_id) {
-    Ok(client) -> Ok(client)
-    Error(_) -> Error(NotFound("client"))
-  }
+  require_present(repos.get_client(client_id), "client")
 }

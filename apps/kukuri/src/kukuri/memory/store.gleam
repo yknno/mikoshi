@@ -1,7 +1,12 @@
 import gleam/dict.{type Dict}
+import gleam/erlang/process.{type Subject}
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import kukuri/port/store.{type Store, Repositories, Store, Transaction}
+import gleam/otp/actor
+import kukuri/port/store.{
+  type Store, type StoreError, AbortedByCallback, Conflict, Repositories, Store,
+  TransactionStoreError,
+}
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent.{type Consent}
@@ -11,12 +16,10 @@ import kukuri_keyring.{type Keyring}
 import kukuri_session.{type BackChannelLogoutJob, type Session}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type KeyId, type RefreshTokenId,
-  type SessionId, type Subject, type TokenHash,
+  type SessionId, type Subject as UserSubject, type TokenHash,
 }
 
-type StatePid
-
-type TxRef
+const actor_timeout_ms = 5000
 
 pub type MemoryDb {
   MemoryDb(
@@ -25,7 +28,7 @@ pub type MemoryDb {
     private_keys: Dict(KeyId, BitArray),
     flows: Dict(AuthFlowId, AuthFlow),
     sessions: Dict(SessionId, Session),
-    consents: Dict(#(Subject, ClientId), Consent),
+    consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
     refresh_tokens: Dict(RefreshTokenId, RefreshTokenRecord),
     refresh_token_ids_by_hash: Dict(TokenHash, RefreshTokenId),
@@ -33,23 +36,20 @@ pub type MemoryDb {
   )
 }
 
-@external(erlang, "kukuri_store_ffi", "start_state")
-fn ffi_start_state(initial: MemoryDb) -> StatePid
+type StoreMessage {
+  GetSnapshot(reply: Subject(#(Int, MemoryDb)))
+  CommitSnapshot(
+    expected_version: Int,
+    next_db: MemoryDb,
+    reply: Subject(Result(Nil, StoreError)),
+  )
+}
 
-@external(erlang, "kukuri_store_ffi", "begin_tx")
-fn ffi_begin_tx(pid: StatePid) -> TxRef
-
-@external(erlang, "kukuri_store_ffi", "tx_get")
-fn ffi_tx_get(pid: StatePid, ref: TxRef) -> MemoryDb
-
-@external(erlang, "kukuri_store_ffi", "tx_set")
-fn ffi_tx_set(pid: StatePid, ref: TxRef, state: MemoryDb) -> Nil
-
-@external(erlang, "kukuri_store_ffi", "tx_commit")
-fn ffi_tx_commit(pid: StatePid, ref: TxRef) -> Nil
-
-@external(erlang, "kukuri_store_ffi", "tx_rollback")
-fn ffi_tx_rollback(pid: StatePid, ref: TxRef) -> Nil
+type WorkingMessage {
+  ReadWorking(reply: Subject(MemoryDb))
+  WriteWorking(updater: fn(MemoryDb) -> MemoryDb, reply: Subject(Nil))
+  StopWorking
+}
 
 fn empty_db() -> MemoryDb {
   MemoryDb(
@@ -66,19 +66,90 @@ fn empty_db() -> MemoryDb {
   )
 }
 
-/// Starts an isolated per-test in-memory store backed by a serialized Erlang process.
+fn handle_store_message(
+  state: #(Int, MemoryDb),
+  message: StoreMessage,
+) -> actor.Next(#(Int, MemoryDb), StoreMessage) {
+  let #(version, _db) = state
+  case message {
+    GetSnapshot(reply:) -> {
+      process.send(reply, state)
+      actor.continue(state)
+    }
+    CommitSnapshot(expected_version:, next_db:, reply:) ->
+      case expected_version == version {
+        True -> {
+          process.send(reply, Ok(Nil))
+          actor.continue(#(version + 1, next_db))
+        }
+        False -> {
+          process.send(
+            reply,
+            Error(Conflict("concurrent_transaction_conflict")),
+          )
+          actor.continue(state)
+        }
+      }
+  }
+}
+
+fn handle_working_message(
+  db: MemoryDb,
+  message: WorkingMessage,
+) -> actor.Next(MemoryDb, WorkingMessage) {
+  case message {
+    ReadWorking(reply:) -> {
+      process.send(reply, db)
+      actor.continue(db)
+    }
+    WriteWorking(updater:, reply:) -> {
+      let next = updater(db)
+      process.send(reply, Nil)
+      actor.continue(next)
+    }
+    StopWorking -> actor.stop()
+  }
+}
+
+fn lookup(dict_val: Dict(k, v), key: k) -> Result(Option(v), StoreError) {
+  Ok(option.from_result(dict.get(dict_val, key)))
+}
+
+/// Starts an isolated in-memory store backed by pure-Gleam OTP actors (zero FFI).
+/// Intended as a lightweight unit-test fake implementing the callback `Store` port;
+/// real row-level locking and concurrency guarantees are tested against PostgreSQL.
 pub fn new_store() -> Store {
-  let pid = ffi_start_state(empty_db())
-  Store(begin_transaction: fn() {
-    let ref = ffi_begin_tx(pid)
-    let read = fn() { ffi_tx_get(pid, ref) }
+  let assert Ok(started) =
+    actor.new(#(0, empty_db()))
+    |> actor.on_message(handle_store_message)
+    |> actor.start
+  let store_subject = started.data
+  Store(run_transaction: fn(callback) {
+    let #(version, snapshot) =
+      actor.call(store_subject, waiting: actor_timeout_ms, sending: GetSnapshot)
+    let assert Ok(working_started) =
+      actor.new(snapshot)
+      |> actor.on_message(handle_working_message)
+      |> actor.start
+    let working_subject = working_started.data
+    let read = fn() {
+      actor.call(
+        working_subject,
+        waiting: actor_timeout_ms,
+        sending: ReadWorking,
+      )
+    }
     let write = fn(updater: fn(MemoryDb) -> MemoryDb) {
-      let current = ffi_tx_get(pid, ref)
-      ffi_tx_set(pid, ref, updater(current))
+      actor.call(
+        working_subject,
+        waiting: actor_timeout_ms,
+        sending: WriteWorking(updater, _),
+      )
+      Ok(Nil)
     }
     let repos =
       Repositories(
-        get_client: fn(id) { dict.get(read().clients, id) },
+        get_client: fn(id) { lookup(read().clients, id) },
         save_client: fn(client) {
           write(fn(db) {
             MemoryDb(
@@ -91,16 +162,11 @@ pub fn new_store() -> Store {
             )
           })
         },
-        get_keyring: fn() {
-          case read().keyring {
-            Some(ring) -> Ok(ring)
-            None -> Error(Nil)
-          }
-        },
+        get_keyring: fn() { Ok(read().keyring) },
         save_keyring: fn(ring) {
           write(fn(db) { MemoryDb(..db, keyring: Some(ring)) })
         },
-        get_private_key: fn(kid) { dict.get(read().private_keys, kid) },
+        get_private_key: fn(kid) { lookup(read().private_keys, kid) },
         save_private_key: fn(kid, priv) {
           write(fn(db) {
             MemoryDb(
@@ -109,7 +175,7 @@ pub fn new_store() -> Store {
             )
           })
         },
-        get_flow: fn(id) { dict.get(read().flows, id) },
+        get_flow: fn(id) { lookup(read().flows, id) },
         save_flow: fn(flow) {
           write(fn(db) {
             MemoryDb(
@@ -118,7 +184,7 @@ pub fn new_store() -> Store {
             )
           })
         },
-        get_session: fn(id) { dict.get(read().sessions, id) },
+        get_session: fn(id) { lookup(read().sessions, id) },
         save_session: fn(session) {
           write(fn(db) {
             MemoryDb(
@@ -132,7 +198,7 @@ pub fn new_store() -> Store {
           })
         },
         get_consent: fn(subject, client_id) {
-          dict.get(read().consents, #(subject, client_id))
+          lookup(read().consents, #(subject, client_id))
         },
         save_consent: fn(c) {
           write(fn(db) {
@@ -143,18 +209,18 @@ pub fn new_store() -> Store {
             MemoryDb(..db, consents: dict.insert(db.consents, key, c))
           })
         },
-        get_grant: fn(id) { dict.get(read().grants, id) },
+        get_grant: fn(id) { lookup(read().grants, id) },
         save_grant: fn(g) {
           write(fn(db) {
             MemoryDb(..db, grants: dict.insert(db.grants, grant.grant_id(g), g))
           })
         },
-        get_refresh_token: fn(id) { dict.get(read().refresh_tokens, id) },
+        get_refresh_token: fn(id) { lookup(read().refresh_tokens, id) },
         get_refresh_token_by_hash: fn(token_hash) {
           let db = read()
           case dict.get(db.refresh_token_ids_by_hash, token_hash) {
-            Ok(id) -> dict.get(db.refresh_tokens, id)
-            Error(_) -> Error(Nil)
+            Ok(id) -> lookup(db.refresh_tokens, id)
+            Error(_) -> Ok(None)
           }
         },
         save_refresh_token: fn(rt) {
@@ -177,12 +243,31 @@ pub fn new_store() -> Store {
             MemoryDb(..db, bcl_jobs: list.append(db.bcl_jobs, jobs))
           })
         },
-        list_bcl_jobs: fn() { read().bcl_jobs },
+        list_bcl_jobs: fn() { Ok(read().bcl_jobs) },
       )
-    Transaction(
-      repos: repos,
-      commit: fn() { ffi_tx_commit(pid, ref) },
-      rollback: fn() { ffi_tx_rollback(pid, ref) },
-    )
+    // If `callback` panics, the linked working actor exits and `CommitSnapshot`
+    // is never sent, preserving the store actor's committed state untouched.
+    case callback(repos) {
+      Ok(Nil) -> {
+        let final_db = read()
+        process.send(working_subject, StopWorking)
+        case
+          actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
+            CommitSnapshot(
+              expected_version: version,
+              next_db: final_db,
+              reply: r,
+            )
+          })
+        {
+          Ok(Nil) -> Ok(Nil)
+          Error(err) -> Error(TransactionStoreError(err))
+        }
+      }
+      Error(_) -> {
+        process.send(working_subject, StopWorking)
+        Error(AbortedByCallback)
+      }
+    }
   })
 }

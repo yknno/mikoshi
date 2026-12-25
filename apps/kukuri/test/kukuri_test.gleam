@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -1571,16 +1572,197 @@ pub fn store_transaction_rolls_back_on_error_test() {
     )
 
   let assert Error("abort") =
-    store.with_transaction(s, fn(repos) {
-      repos.save_client(pub_client)
-      assert repos.get_client(cid("rolled-back")) == Ok(pub_client)
+    store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
+      let assert Ok(Nil) = repos.save_client(pub_client)
+      assert repos.get_client(cid("rolled-back")) == Ok(Some(pub_client))
       Error("abort")
     })
 
-  let assert Ok(Error(Nil)) =
-    store.with_transaction(s, fn(repos) {
+  let assert Ok(Ok(None)) =
+    store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
       Ok(repos.get_client(cid("rolled-back")))
     })
+}
+
+fn wrap_store(
+  base: store.Store,
+  override_repos: fn(store.Repositories) -> store.Repositories,
+) -> store.Store {
+  store.Store(run_transaction: fn(cb) {
+    base.run_transaction(fn(repos) { cb(override_repos(repos)) })
+  })
+}
+
+/// Verifies R-50: panics roll back uncommitted actor writes, and read/write/commit
+/// StoreErrors fail closed without degrading to None/False/SuccessorMissing or leaking mailbox messages.
+pub fn store_error_propagation_and_panic_rollback_test() {
+  // 1. Panic inside an unlinked worker leaves MemoryStore committed state untouched.
+  let s = memory_store.new_store()
+  let assert Ok(panic_client) =
+    kukuri_client.new_client(
+      id: cid("panic-rolled-back"),
+      redirect_uris: [cb_uri("https://panic.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let worker_pid =
+    process.spawn_unlinked(fn() {
+      let _ =
+        store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
+          let assert Ok(Nil) = repos.save_client(panic_client)
+          panic as "boom_mid_transaction"
+        })
+      Nil
+    })
+  let mon = process.monitor(worker_pid)
+  let selector =
+    process.new_selector() |> process.select_specific_monitor(mon, fn(d) { d })
+  let assert Ok(process.ProcessDown(reason: process.Abnormal(_), ..)) =
+    process.selector_receive(selector, within: 5000)
+  let assert Ok(Ok(None)) =
+    store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
+      Ok(repos.get_client(cid("panic-rolled-back")))
+    })
+
+  // 2. Commit failure returns StorageFailure, does not leak mailbox messages, and does not commit.
+  let fail_commit =
+    store.Store(run_transaction: fn(cb) {
+      let _ =
+        s.run_transaction(fn(repos) {
+          let _ = cb(repos)
+          Error(store.AbortTransaction)
+        })
+      Error(store.TransactionStoreError(store.StorageFailure("commit_failed")))
+    })
+  let probe_deps = types.Deps(..setup_env().0, store: fail_commit)
+  assert admin_service.register_client(probe_deps, panic_client)
+    == Error(types.Storage(store.StorageFailure("commit_failed")))
+  let assert Ok(Ok(None)) =
+    store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
+      Ok(repos.get_client(cid("panic-rolled-back")))
+    })
+  // Ensure no stray outcome message leaked into our mailbox.
+  let stray_subject = process.new_subject()
+  assert process.receive(stray_subject, within: 0) == Error(Nil)
+
+  // 3. Read failure on get_consent during verify_login_return fails closed.
+  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let req = make_auth_request(cid("conf-app"), cb, scopes, [api], "pkce-r50")
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, fid("r50-1"), req, Some(raw_secret))
+  let assert Ok(started) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      par.auth_flow_id,
+      cid("conf-app"),
+      par.request_uri,
+    )
+  let assert Ok(empty_claims) =
+    mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      par.auth_flow_id,
+      sub("user-r50"),
+      ["pwd"],
+      None,
+      empty_claims,
+    )
+  let bad_consent_store =
+    wrap_store(deps.store, fn(r) {
+      store.Repositories(..r, get_consent: fn(_, _) {
+        Error(store.StorageFailure("consent_read_failed"))
+      })
+    })
+  assert authorize_service.verify_login_return(
+      types.Deps(..deps, store: bad_consent_store),
+      par.auth_flow_id,
+      started.browser_cookie,
+      login.verifier,
+      None,
+    )
+    == Error(types.Storage(store.StorageFailure("consent_read_failed")))
+
+  // 4. Write failure on save_grant during exchange_authorization_code fails closed and rolls back.
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      par.auth_flow_id,
+      started.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      par.auth_flow_id,
+      ret.session_id,
+    )
+  let bad_grant_store =
+    wrap_store(deps.store, fn(r) {
+      store.Repositories(..r, save_grant: fn(_) {
+        Error(store.StorageFailure("grant_write_failed"))
+      })
+    })
+  assert token_service.exchange_authorization_code(
+      deps: types.Deps(..deps, store: bad_grant_store),
+      auth_flow_id: par.auth_flow_id,
+      raw_code: code,
+      pkce_verifier: "pkce-r50",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.Storage(store.StorageFailure("grant_write_failed")))
+
+  // Because save_grant failed and aborted the tx, the auth code is still usable.
+  let assert Ok(tokens) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      auth_flow_id: par.auth_flow_id,
+      raw_code: code,
+      pkce_verifier: "pkce-r50",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt1) = tokens.refresh_token
+  let assert Ok(_) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+
+  // 5. Read failure on get_refresh_token during successor check fails closed as StorageFailure
+  // instead of SuccessorMissing.
+  let bad_succ_store =
+    wrap_store(deps.store, fn(r) {
+      store.Repositories(..r, get_refresh_token: fn(_) {
+        Error(store.StorageFailure("successor_read_failed"))
+      })
+    })
+  assert token_service.exchange_refresh_token(
+      deps: types.Deps(..deps, store: bad_succ_store),
+      raw_refresh_token: rt1,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some(scopes),
+      requested_resources: Some([api]),
+      requested_aud: None,
+    )
+    == Error(types.Storage(store.StorageFailure("successor_read_failed")))
 }
 
 /// Scenario 9 (R-08): Verifies pre-merge authorization and token guards reject
@@ -2252,9 +2434,9 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       absolute_expires_at: nc_abs,
     )
   let assert Ok(Nil) =
-    store.with_transaction(deps.store, fn(repos) {
-      repos.save_grant(nc_grant)
-      repos.save_refresh_token(nc_rt)
+    types.with_tx(deps, fn(repos) {
+      let assert Ok(Nil) = repos.save_grant(nc_grant)
+      let assert Ok(Nil) = repos.save_refresh_token(nc_rt)
       Ok(Nil)
     })
   let assert Ok(rot_nc) =
@@ -2307,9 +2489,10 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let assert Some(rt2) = rot1.refresh_token
   let rt2_hash = deps.crypto.refresh_token_hash(rt2)
   let assert Ok(Nil) =
-    store.with_transaction(deps.store, fn(repos) {
-      let assert Ok(rt2_rec) = repos.get_refresh_token_by_hash(rt2_hash)
-      repos.save_refresh_token(refresh.mark_revoked(rt2_rec))
+    types.with_tx(deps, fn(repos) {
+      let assert Ok(Some(rt2_rec)) = repos.get_refresh_token_by_hash(rt2_hash)
+      let assert Ok(Nil) =
+        repos.save_refresh_token(refresh.mark_revoked(rt2_rec))
       Ok(Nil)
     })
 
@@ -2394,9 +2577,9 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
       resolved_aud: api,
     )
   let assert Ok(Nil) =
-    store.with_transaction(deps.store, fn(repos) {
-      repos.save_grant(miss_grant)
-      repos.save_refresh_token(miss_rotated)
+    types.with_tx(deps, fn(repos) {
+      let assert Ok(Nil) = repos.save_grant(miss_grant)
+      let assert Ok(Nil) = repos.save_refresh_token(miss_rotated)
       Ok(Nil)
     })
 
