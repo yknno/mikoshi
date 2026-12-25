@@ -1,6 +1,7 @@
 import gleam/dict.{type Dict}
 import kukuri/crypto/adapter.{type Es256KeyPair}
 import kukuri_flow.{type HashEqual, type PkceChallenge}
+import kukuri_grant/claims.{type JwtTyp}
 import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type KeyId, type TokenHash}
 
@@ -13,7 +14,8 @@ pub type Crypto {
     aead_decrypt: fn(BitArray, BitArray) -> Result(BitArray, String),
     pkce_s256_verify: fn(String, PkceChallenge) -> Bool,
     generate_es256_keypair: fn() -> Es256KeyPair,
-    sign_es256_jws: fn(KeyId, BitArray, Dict(String, ClaimValue)) -> String,
+    sign_es256_jws: fn(KeyId, JwtTyp, BitArray, Dict(String, ClaimValue)) ->
+      String,
     verify_es256_jws: fn(String, BitArray, BitArray) -> Bool,
   )
 }

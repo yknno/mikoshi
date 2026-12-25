@@ -8,6 +8,8 @@ import mikoshi_kernel.{
 
 pub type ConsentError {
   EmptyScope
+  OfflineAccessRequiresPrimaryScope
+  InvalidScopeResourceBinding
   ResourceRequiresApiScope
   InvalidConsentTimestamp
 }
@@ -35,6 +37,10 @@ pub fn new(
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
   )
+  use _ <- result.try(case scope_math.has_non_offline_scope(clean_scopes) {
+    True -> Ok(Nil)
+    False -> Error(OfflineAccessRequiresPrimaryScope)
+  })
   let has_external_resource =
     list.any(resources, fn(r) { r != issuer_resource })
   use _ <- result.try(
@@ -63,10 +69,18 @@ pub fn from_stored(
   granted_at granted_at: Timestamp,
   updated_at updated_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
-  use _ <- result.try(case permissions {
-    [] -> Error(EmptyScope)
-    _ -> Ok(Nil)
-  })
+  use _ <- result.try(
+    scope_math.validate_stored_permissions(issuer_resource, permissions)
+    |> result.map_error(fn(err) {
+      case err {
+        scope_math.EmptyStoredPermissions -> EmptyScope
+        scope_math.OfflineOnlyStoredPermissions ->
+          OfflineAccessRequiresPrimaryScope
+        scope_math.InvalidStoredScopeResourceBinding ->
+          InvalidScopeResourceBinding
+      }
+    }),
+  )
   case mikoshi_kernel.timestamp_is_before(updated_at, granted_at) {
     True -> Error(InvalidConsentTimestamp)
     False ->
@@ -97,6 +111,10 @@ pub fn record_approval(
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
   )
+  use _ <- result.try(case scope_math.has_non_offline_scope(clean_scopes) {
+    True -> Ok(Nil)
+    False -> Error(OfflineAccessRequiresPrimaryScope)
+  })
   let has_external_resource =
     list.any(resources, fn(r) { r != consent.issuer_resource })
   use _ <- result.try(

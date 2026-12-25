@@ -1,8 +1,9 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri_grant/internal/scope_math
-import kukuri_grant/scope.{type ScopeGrant}
+import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{
   type ClientId, type GrantId, type ResourceUri, type Scope, type Subject,
   type Timestamp,
@@ -23,12 +24,27 @@ pub type GrantStatus {
 
 pub type GrantError {
   EmptyScope
+  OfflineAccessRequiresPrimaryScope
+  InvalidScopeResourceBinding
   ResourceRequiresApiScope
+  EmptyGrantSid
+  EmptyGrantAmr
+  EmptyGrantAcr
   GrantAlreadyRevoked(GrantId)
   GrantIsRevoked(GrantId)
   ResourceNotGranted(ResourceUri)
   AmbiguousAudience(List(ResourceUri))
   InvalidGrantTimestamps
+}
+
+/// Authentication context captured when a `Grant` is issued.
+pub opaque type GrantAuthContext {
+  GrantAuthContext(
+    sid: String,
+    auth_time: Timestamp,
+    amr: List(String),
+    acr: Option(String),
+  )
 }
 
 pub opaque type Grant {
@@ -38,9 +54,55 @@ pub opaque type Grant {
     client_id: ClientId,
     issuer_resource: ResourceUri,
     permissions: List(ScopeGrant),
+    auth_context: GrantAuthContext,
     created_at: Timestamp,
     status: GrantStatus,
   )
+}
+
+pub fn new_auth_context(
+  sid sid: String,
+  auth_time auth_time: Timestamp,
+  amr amr: List(String),
+  acr acr: Option(String),
+) -> Result(GrantAuthContext, GrantError) {
+  use _ <- result.try(case sid != "" && string.trim(sid) == sid {
+    True -> Ok(Nil)
+    False -> Error(EmptyGrantSid)
+  })
+  use _ <- result.try(
+    list.try_each(amr, fn(entry) {
+      case entry != "" && string.trim(entry) == entry {
+        True -> Ok(Nil)
+        False -> Error(EmptyGrantAmr)
+      }
+    }),
+  )
+  use _ <- result.try(case acr {
+    None -> Ok(Nil)
+    Some(value) ->
+      case value != "" && string.trim(value) == value {
+        True -> Ok(Nil)
+        False -> Error(EmptyGrantAcr)
+      }
+  })
+  Ok(GrantAuthContext(sid: sid, auth_time: auth_time, amr: amr, acr: acr))
+}
+
+pub fn auth_context_sid(ctx: GrantAuthContext) -> String {
+  ctx.sid
+}
+
+pub fn auth_context_auth_time(ctx: GrantAuthContext) -> Timestamp {
+  ctx.auth_time
+}
+
+pub fn auth_context_amr(ctx: GrantAuthContext) -> List(String) {
+  ctx.amr
+}
+
+pub fn auth_context_acr(ctx: GrantAuthContext) -> Option(String) {
+  ctx.acr
 }
 
 pub fn new(
@@ -50,9 +112,14 @@ pub fn new(
   issuer_resource issuer_resource: ResourceUri,
   scopes scopes: List(Scope),
   resources resources: List(ResourceUri),
+  auth_context auth_context: GrantAuthContext,
   created_at created_at: Timestamp,
 ) -> Result(Grant, GrantError) {
   use clean_scopes <- result.try(normalize_scopes(scopes))
+  use _ <- result.try(case scope_math.has_non_offline_scope(clean_scopes) {
+    True -> Ok(Nil)
+    False -> Error(OfflineAccessRequiresPrimaryScope)
+  })
   let has_external_resource =
     list.any(resources, fn(r) { r != issuer_resource })
   use _ <- result.try(
@@ -69,6 +136,7 @@ pub fn new(
     client_id: client_id,
     issuer_resource: issuer_resource,
     permissions: permissions,
+    auth_context: auth_context,
     created_at: created_at,
     status: GrantActive,
   ))
@@ -80,13 +148,22 @@ pub fn from_stored(
   client_id client_id: ClientId,
   issuer_resource issuer_resource: ResourceUri,
   permissions permissions: List(ScopeGrant),
+  auth_context auth_context: GrantAuthContext,
   created_at created_at: Timestamp,
   status status: GrantStatus,
 ) -> Result(Grant, GrantError) {
-  use _ <- result.try(case permissions {
-    [] -> Error(EmptyScope)
-    _ -> Ok(Nil)
-  })
+  use _ <- result.try(
+    scope_math.validate_stored_permissions(issuer_resource, permissions)
+    |> result.map_error(fn(err) {
+      case err {
+        scope_math.EmptyStoredPermissions -> EmptyScope
+        scope_math.OfflineOnlyStoredPermissions ->
+          OfflineAccessRequiresPrimaryScope
+        scope_math.InvalidStoredScopeResourceBinding ->
+          InvalidScopeResourceBinding
+      }
+    }),
+  )
   use _ <- result.try(case status {
     GrantActive -> Ok(Nil)
     GrantRevoked(revoked_at:, ..) ->
@@ -101,6 +178,7 @@ pub fn from_stored(
     client_id: client_id,
     issuer_resource: issuer_resource,
     permissions: scope_math.sort_and_dedupe(permissions),
+    auth_context: auth_context,
     created_at: created_at,
     status: status,
   ))
@@ -135,7 +213,7 @@ pub fn is_active(grant: Grant) -> Bool {
 
 /// Resolves a single `aud` claim for token issuance:
 /// - rejects revoked grants
-/// - when `requested_resource` is `Some(r)`, verifies `r` is granted
+/// - when `requested_resource` is `Some(r)`, verifies `r` has at least one non-`offline_access` scope granted
 /// - when `None`: auto-selects the sole external API resource if exactly 1 exists,
 ///   falls back to `issuer_resource` if 0 external APIs exist, and returns
 ///   `AmbiguousAudience` if 2 or more external APIs are granted.
@@ -151,7 +229,10 @@ pub fn resolve_audience(
   case requested_resource {
     Some(resource) -> {
       let has_resource =
-        list.any(grant.permissions, fn(p) { p.resource == resource })
+        list.any(grant.permissions, fn(p) {
+          p.resource == resource
+          && !mikoshi_kernel.is_offline_access_scope(p.scope)
+        })
       case has_resource {
         True -> Ok(resource)
         False -> Error(ResourceNotGranted(resource))
@@ -184,10 +265,13 @@ pub fn allows_scope_resource(
     list.any(clean_resources, fn(r) { r != grant.issuer_resource })
   let all_resources_granted =
     list.all(clean_resources, fn(r) {
-      list.any(grant.permissions, fn(p) { p.resource == r })
+      list.any(grant.permissions, fn(p) {
+        p.resource == r && !mikoshi_kernel.is_offline_access_scope(p.scope)
+      })
     })
   case
-    all_resources_granted
+    scope_math.has_non_offline_scope(clean_scopes)
+    && all_resources_granted
     && { !has_external_resource || mikoshi_kernel.has_api_scope(clean_scopes) }
   {
     False -> Ok(False)
@@ -241,6 +325,25 @@ pub fn granted_scopes_for_resources(
   })
 }
 
+/// Returns only the normalized, sorted non-`offline_access` scopes bound directly to `audience`.
+/// `offline_access` is a token-endpoint directive, never an Access Token permission.
+pub fn scopes_for_audience(
+  grant: Grant,
+  candidate_scopes: List(Scope),
+  audience: ResourceUri,
+) -> List(Scope) {
+  candidate_scopes
+  |> list.unique
+  |> list.sort(mikoshi_kernel.scope_compare)
+  |> list.filter(fn(s) {
+    !mikoshi_kernel.is_offline_access_scope(s)
+    && list.contains(
+      grant.permissions,
+      ScopeGrant(scope: s, resource: audience),
+    )
+  })
+}
+
 /// Returns the normalized external API resources granted on this grant
 /// (empty list when the grant only covers `issuer_resource`).
 pub fn granted_resources(grant: Grant) -> List(ResourceUri) {
@@ -273,6 +376,26 @@ pub fn grant_issuer_resource(grant: Grant) -> ResourceUri {
 
 pub fn grant_permissions(grant: Grant) -> List(ScopeGrant) {
   grant.permissions
+}
+
+pub fn grant_auth_context(grant: Grant) -> GrantAuthContext {
+  grant.auth_context
+}
+
+pub fn grant_sid(grant: Grant) -> String {
+  grant.auth_context.sid
+}
+
+pub fn grant_auth_time(grant: Grant) -> Timestamp {
+  grant.auth_context.auth_time
+}
+
+pub fn grant_amr(grant: Grant) -> List(String) {
+  grant.auth_context.amr
+}
+
+pub fn grant_acr(grant: Grant) -> Option(String) {
+  grant.auth_context.acr
 }
 
 pub fn grant_created_at(grant: Grant) -> Timestamp {

@@ -149,14 +149,69 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       updated_at: ts(1050),
     )
     == Error(consent.EmptyScope)
+  assert consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("offline_access")],
+      resources: [],
+      granted_at: ts(1000),
+    )
+    == Error(consent.OfflineAccessRequiresPrimaryScope)
+  assert consent.record_approval(c2, [scope("offline_access")], [], ts(1200))
+    == Error(consent.OfflineAccessRequiresPrimaryScope)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), api_a)],
+      granted_at: ts(1000),
+      updated_at: ts(1050),
+    )
+    == Error(consent.InvalidScopeResourceBinding)
+}
+
+fn default_auth_ctx() -> grant.GrantAuthContext {
+  let assert Ok(ctx) =
+    grant.new_auth_context(
+      sid: "sid-default",
+      auth_time: ts(995),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+    )
+  ctx
 }
 
 pub fn grant_single_audience_resolution_test() {
   let issuer = uri("https://id.example.com")
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
+  let auth_ctx = default_auth_ctx()
 
-  // Empty scope list rejected.
+  // Auth context validates sid/amr/acr.
+  assert grant.new_auth_context(
+      sid: " ",
+      auth_time: ts(995),
+      amr: ["pwd"],
+      acr: None,
+    )
+    == Error(grant.EmptyGrantSid)
+  assert grant.new_auth_context(
+      sid: "sid-1",
+      auth_time: ts(995),
+      amr: [""],
+      acr: None,
+    )
+    == Error(grant.EmptyGrantAmr)
+  assert grant.new_auth_context(
+      sid: "sid-1",
+      auth_time: ts(995),
+      amr: ["pwd"],
+      acr: Some("  "),
+    )
+    == Error(grant.EmptyGrantAcr)
+
+  // Empty and offline_access-only scope lists rejected.
   assert grant.new(
       gid("g-empty"),
       sub("u1"),
@@ -164,9 +219,21 @@ pub fn grant_single_audience_resolution_test() {
       issuer,
       [],
       [],
+      auth_ctx,
       ts(1000),
     )
     == Error(grant.EmptyScope)
+  assert grant.new(
+      gid("g-offline-only"),
+      sub("u1"),
+      cid("c1"),
+      issuer,
+      [scope("offline_access")],
+      [],
+      auth_ctx,
+      ts(1000),
+    )
+    == Error(grant.OfflineAccessRequiresPrimaryScope)
 
   // 0 external APIs -> falls back to issuer (self) resource when omitted.
   let assert Ok(self_only) =
@@ -177,8 +244,13 @@ pub fn grant_single_audience_resolution_test() {
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("profile")],
       resources: [],
+      auth_context: auth_ctx,
       created_at: ts(1000),
     )
+  assert grant.grant_sid(self_only) == "sid-default"
+  assert grant.grant_auth_time(self_only) == ts(995)
+  assert grant.grant_amr(self_only) == ["pwd"]
+  assert grant.grant_acr(self_only) == Some("urn:mikoshi:aal1")
   assert grant.resolve_audience(self_only, None) == Ok(issuer)
   assert grant.resolve_audience(self_only, Some(issuer)) == Ok(issuer)
   assert grant.resolve_audience(self_only, Some(api_a))
@@ -192,6 +264,7 @@ pub fn grant_single_audience_resolution_test() {
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("profile"), scope("offline_access")],
       resources: [api_a],
+      auth_context: auth_ctx,
       created_at: ts(1000),
     )
     == Error(grant.ResourceRequiresApiScope)
@@ -203,6 +276,7 @@ pub fn grant_single_audience_resolution_test() {
       issuer_resource: issuer,
       scopes: [scope("openid")],
       resources: [issuer],
+      auth_context: auth_ctx,
       created_at: ts(1000),
     )
 
@@ -215,6 +289,7 @@ pub fn grant_single_audience_resolution_test() {
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("items:read")],
       resources: [api_a],
+      auth_context: auth_ctx,
       created_at: ts(1000),
     )
   assert grant.resolve_audience(single_api, None) == Ok(api_a)
@@ -243,10 +318,33 @@ pub fn grant_single_audience_resolution_test() {
       client_id: cid("c1"),
       issuer_resource: issuer,
       permissions: [],
+      auth_context: auth_ctx,
       created_at: ts(1000),
       status: grant.GrantActive,
     )
     == Error(grant.EmptyScope)
+  assert grant.from_stored(
+      id: gid("g-offline-stored"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("offline_access"), issuer)],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+    == Error(grant.OfflineAccessRequiresPrimaryScope)
+  assert grant.from_stored(
+      id: gid("g-bad-binding-stored"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), api_a)],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+    == Error(grant.InvalidScopeResourceBinding)
   assert grant.allows_scope_resource(single_api, [], [])
     == Error(grant.EmptyScope)
   assert grant.granted_scopes(single_api)
@@ -268,6 +366,7 @@ pub fn grant_single_audience_resolution_test() {
         ScopeGrant(scope("items:read"), api_a),
         ScopeGrant(scope("billing:read"), api_b),
       ],
+      auth_context: auth_ctx,
       created_at: ts(1000),
       status: grant.GrantActive,
     )
@@ -299,6 +398,7 @@ pub fn grant_single_audience_resolution_test() {
       issuer_resource: issuer,
       scopes: [scope("openid"), scope("items:read")],
       resources: [api_a, api_b],
+      auth_context: auth_ctx,
       created_at: ts(1000),
     )
   assert grant.granted_scopes(multi_api)
@@ -651,39 +751,21 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
     == Ok(refresh.RejectedRevoked)
 }
 
-pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
+pub fn claims_profiles_and_validation_test() {
   let assert Ok(issuer) =
     mikoshi_kernel.new_issuer_uri("https://id.example.com")
-  let standard =
-    claims.StandardClaims(
-      iss: issuer,
-      sub: sub("user-1"),
-      aud: claims.ResourceAudience(uri("https://api.example.com")),
-      iat: ts(1000),
-      exp: ts(1300),
-      jti: "jti-123",
-      client_id: cid("client-1"),
-      scope: "openid items:read",
-      sid: Some("oidc-sid-1"),
-      nonce: None,
-    )
+  let api = uri("https://api.example.com")
+  let auth_ctx = default_auth_ctx()
 
-  let assert Ok(bad_material) =
-    mikoshi_contracts.new_claim_material(
-      1,
-      dict.from_list([
-        #("sub", mikoshi_contracts.StringClaim("attacker")),
-        #("aud", mikoshi_contracts.StringClaim("https://evil.example.com")),
-        #("nonce", mikoshi_contracts.StringClaim("evil-nonce")),
-        #("role", mikoshi_contracts.StringClaim("member")),
-      ]),
-    )
-  assert claims.build_token_claims(standard, bad_material)
-    == Error(claims.ReservedClaimCollision(["aud", "nonce", "sub"]))
+  assert claims.jwt_typ_header(claims.AccessTokenJwt) == "at+jwt"
+  assert claims.jwt_typ_header(claims.IdTokenJwt) == "JWT"
 
+  // All 25 protocol-reserved claims are rejected.
   let all_reserved = [
     "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "azp", "scope", "client_id",
-    "sid", "amr", "acr", "auth_time", "nonce", "at_hash", "c_hash",
+    "sid", "amr", "acr", "auth_time", "nonce", "at_hash", "c_hash", "s_hash",
+    "cnf", "act", "may_act", "events", "sub_jwk", "_claim_names",
+    "_claim_sources",
   ]
   list.each(all_reserved, fn(name) {
     let assert Ok(mat) =
@@ -691,49 +773,421 @@ pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
         1,
         dict.from_list([#(name, mikoshi_contracts.StringClaim("collision"))]),
       )
-    assert claims.build_token_claims(standard, mat)
+    assert claims.validate_login_reserved_claims(mat)
+      == Error(claims.ReservedClaimCollision([name]))
+    assert claims.validate_oidc_claim_material(mat)
       == Error(claims.ReservedClaimCollision([name]))
   })
 
-  let assert Ok(good_material) =
+  // Multiple reserved collisions return sorted keys.
+  let assert Ok(bad_material) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("sub", mikoshi_contracts.StringClaim("attacker")),
+        #("cnf", mikoshi_contracts.StringClaim("evil-cnf")),
+        #("nonce", mikoshi_contracts.StringClaim("evil-nonce")),
+        #("role", mikoshi_contracts.StringClaim("admin")),
+      ]),
+    )
+  assert claims.validate_login_reserved_claims(bad_material)
+    == Error(claims.ReservedClaimCollision(["cnf", "nonce", "sub"]))
+  assert claims.validate_oidc_claim_material(bad_material)
+    == Error(claims.ReservedClaimCollision(["cnf", "nonce", "sub"]))
+
+  // Non-reserved custom claims pass validate_login_reserved_claims (allowing DI policies)
+  // but fail the default OIDC §5.4 allowlist.
+  let assert Ok(unmapped_material) =
     mikoshi_contracts.new_claim_material(
       1,
       dict.from_list([
         #("email", mikoshi_contracts.StringClaim("alice@example.com")),
-        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+        #("is_admin", mikoshi_contracts.BoolClaim(True)),
+        #("department", mikoshi_contracts.StringClaim("eng")),
       ]),
     )
-  let assert Ok(built) = claims.build_token_claims(standard, good_material)
-  assert dict.get(built, "iss")
-    == Ok(mikoshi_contracts.StringClaim("https://id.example.com"))
-  assert dict.get(built, "sub") == Ok(mikoshi_contracts.StringClaim("user-1"))
-  assert dict.get(built, "aud")
-    == Ok(mikoshi_contracts.StringClaim("https://api.example.com"))
-  assert dict.get(built, "iat") == Ok(mikoshi_contracts.IntClaim(1000))
-  assert dict.get(built, "exp") == Ok(mikoshi_contracts.IntClaim(1300))
-  assert dict.get(built, "jti") == Ok(mikoshi_contracts.StringClaim("jti-123"))
-  assert dict.get(built, "client_id")
-    == Ok(mikoshi_contracts.StringClaim("client-1"))
-  assert dict.get(built, "scope")
-    == Ok(mikoshi_contracts.StringClaim("openid items:read"))
-  assert dict.get(built, "sid")
-    == Ok(mikoshi_contracts.StringClaim("oidc-sid-1"))
-  assert dict.get(built, "nonce") == Error(Nil)
-  assert dict.get(built, "email")
-    == Ok(mikoshi_contracts.StringClaim("alice@example.com"))
-  assert dict.get(built, "email_verified")
-    == Ok(mikoshi_contracts.BoolClaim(True))
+  assert claims.validate_login_reserved_claims(unmapped_material) == Ok(Nil)
+  assert claims.validate_oidc_claim_material(unmapped_material)
+    == Error(claims.UnsupportedUserClaims(["department", "is_admin"]))
 
-  let id_standard =
-    claims.StandardClaims(
-      ..standard,
-      aud: claims.ClientAudience(cid("client-1")),
+  // H-1: OIDC §5.1 / §5.1.1 value type checks (no nested object smuggling, no "false" strings, no NullClaim).
+  let type_cases = [
+    #(
+      "email_verified",
+      mikoshi_contracts.StringClaim("false"),
+      claims.InvalidUserClaimValue("email_verified", "boolean"),
+    ),
+    #(
+      "phone_number_verified",
+      mikoshi_contracts.IntClaim(1),
+      claims.InvalidUserClaimValue("phone_number_verified", "boolean"),
+    ),
+    #(
+      "updated_at",
+      mikoshi_contracts.StringClaim("2026-01-01"),
+      claims.InvalidUserClaimValue("updated_at", "non-negative integer"),
+    ),
+    #(
+      "updated_at",
+      mikoshi_contracts.IntClaim(-1),
+      claims.InvalidUserClaimValue("updated_at", "non-negative integer"),
+    ),
+    #(
+      "name",
+      mikoshi_contracts.ObjectClaim(
+        dict.from_list([#("ssn", mikoshi_contracts.StringClaim("123"))]),
+      ),
+      claims.InvalidUserClaimValue("name", "string"),
+    ),
+    #(
+      "email",
+      mikoshi_contracts.NullClaim,
+      claims.InvalidUserClaimValue("email", "string"),
+    ),
+  ]
+  list.each(type_cases, fn(tc) {
+    let #(key, bad_val, expected_err) = tc
+    let assert Ok(mat) =
+      mikoshi_contracts.new_claim_material(1, dict.from_list([#(key, bad_val)]))
+    assert claims.validate_oidc_claim_material(mat) == Error(expected_err)
+  })
+
+  // Address claim validation enforces OIDC §5.1.1 object shape, all 6 keys, and string values.
+  let assert Ok(bad_addr_type) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("address", mikoshi_contracts.StringClaim("123 Main St")),
+      ]),
+    )
+  assert claims.validate_oidc_claim_material(bad_addr_type)
+    == Error(claims.InvalidAddressClaim("address claim must be an object"))
+
+  let assert Ok(bad_addr_field) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #(
+          "address",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([
+              #("country", mikoshi_contracts.StringClaim("JP")),
+              #("secret_code", mikoshi_contracts.StringClaim("x")),
+            ]),
+          ),
+        ),
+      ]),
+    )
+  assert claims.validate_oidc_claim_material(bad_addr_field)
+    == Error(claims.InvalidAddressClaim(
+      "unsupported address field: secret_code",
+    ))
+
+  let assert Ok(bad_addr_val) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #(
+          "address",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([
+              #(
+                "formatted",
+                mikoshi_contracts.ObjectClaim(
+                  dict.from_list([#("raw", mikoshi_contracts.StringClaim("x"))]),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ]),
+    )
+  assert claims.validate_oidc_claim_material(bad_addr_val)
+    == Error(claims.InvalidAddressClaim(
+      "address field must be string: formatted",
+    ))
+
+  // Human text with Unicode/spaces/newlines is preserved untrimmed.
+  let valid_address =
+    mikoshi_contracts.ObjectClaim(
+      dict.from_list([
+        #("formatted", mikoshi_contracts.StringClaim("東京都千代田区\n1-1-1")),
+        #("street_address", mikoshi_contracts.StringClaim("1-1-1")),
+        #("locality", mikoshi_contracts.StringClaim("千代田区")),
+        #("region", mikoshi_contracts.StringClaim("東京都")),
+        #("postal_code", mikoshi_contracts.StringClaim("100-0001")),
+        #("country", mikoshi_contracts.StringClaim("JP")),
+      ]),
+    )
+
+  // H-3b: Table-test all 19 OIDC §5.4 claims in isolated scope checks.
+  let oidc_claims_table = [
+    #("name", "profile", mikoshi_contracts.StringClaim(" Alice Tanaka ")),
+    #("family_name", "profile", mikoshi_contracts.StringClaim("Tanaka")),
+    #("given_name", "profile", mikoshi_contracts.StringClaim("Alice")),
+    #("middle_name", "profile", mikoshi_contracts.StringClaim("M")),
+    #("nickname", "profile", mikoshi_contracts.StringClaim("Ali")),
+    #("preferred_username", "profile", mikoshi_contracts.StringClaim("alice")),
+    #(
+      "profile",
+      "profile",
+      mikoshi_contracts.StringClaim("https://example.com/alice"),
+    ),
+    #(
+      "picture",
+      "profile",
+      mikoshi_contracts.StringClaim("https://example.com/alice.png"),
+    ),
+    #(
+      "website",
+      "profile",
+      mikoshi_contracts.StringClaim("https://alice.example.com"),
+    ),
+    #("gender", "profile", mikoshi_contracts.StringClaim("female")),
+    #("birthdate", "profile", mikoshi_contracts.StringClaim("2000-01-01")),
+    #("zoneinfo", "profile", mikoshi_contracts.StringClaim("Asia/Tokyo")),
+    #("locale", "profile", mikoshi_contracts.StringClaim("ja-JP")),
+    #("updated_at", "profile", mikoshi_contracts.IntClaim(1_700_000_000)),
+    #("email", "email", mikoshi_contracts.StringClaim("alice@example.com")),
+    #("email_verified", "email", mikoshi_contracts.BoolClaim(True)),
+    #("address", "address", valid_address),
+    #(
+      "phone_number",
+      "phone",
+      mikoshi_contracts.StringClaim("+81-90-0000-0000"),
+    ),
+    #("phone_number_verified", "phone", mikoshi_contracts.BoolClaim(False)),
+  ]
+  let assert Ok(full_material) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      oidc_claims_table
+        |> list.map(fn(entry) { #(entry.0, entry.2) })
+        |> dict.from_list,
+    )
+  assert claims.validate_oidc_claim_material(full_material) == Ok(Nil)
+
+  let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer)
+  let all_oidc_scopes = ["profile", "email", "address", "phone"]
+  list.each(all_oidc_scopes, fn(granted_scope_name) {
+    let assert Ok(g) =
+      grant.new(
+        id: gid("g-scope-" <> granted_scope_name),
+        subject: sub("user-1"),
+        client_id: cid("client-1"),
+        issuer_resource: issuer_res,
+        scopes: [scope("openid"), scope(granted_scope_name)],
+        resources: [],
+        auth_context: auth_ctx,
+        created_at: ts(1000),
+      )
+    let assert Ok(projected) =
+      claims.project_oidc_id_token_claims(g, full_material)
+    list.each(oidc_claims_table, fn(entry) {
+      let #(claim_key, req_scope, expected_val) = entry
+      case req_scope == granted_scope_name {
+        True -> {
+          assert dict.get(projected, claim_key) == Ok(expected_val)
+        }
+        False -> {
+          assert dict.get(projected, claim_key) == Error(Nil)
+        }
+      }
+    })
+  })
+
+  // AccessTokenClaims emits only RFC 9068 standard claims (no user PII, sid, nonce).
+  let access_claims =
+    claims.AccessTokenClaims(
+      iss: issuer,
+      sub: sub("user-1"),
+      aud: api,
+      iat: ts(1000),
+      exp: ts(1300),
+      jti: "jti-at-1",
+      client_id: cid("client-1"),
+      scopes: [scope("items:write"), scope("items:read"), scope("items:read")],
+    )
+  let assert Ok(at_map) = claims.build_access_token_claims(access_claims)
+  assert dict.size(at_map) == 8
+  assert dict.get(at_map, "iss")
+    == Ok(mikoshi_contracts.StringClaim("https://id.example.com"))
+  assert dict.get(at_map, "sub") == Ok(mikoshi_contracts.StringClaim("user-1"))
+  assert dict.get(at_map, "aud")
+    == Ok(mikoshi_contracts.StringClaim("https://api.example.com"))
+  assert dict.get(at_map, "iat") == Ok(mikoshi_contracts.IntClaim(1000))
+  assert dict.get(at_map, "exp") == Ok(mikoshi_contracts.IntClaim(1300))
+  assert dict.get(at_map, "jti")
+    == Ok(mikoshi_contracts.StringClaim("jti-at-1"))
+  assert dict.get(at_map, "client_id")
+    == Ok(mikoshi_contracts.StringClaim("client-1"))
+  assert dict.get(at_map, "scope")
+    == Ok(mikoshi_contracts.StringClaim("items:read items:write"))
+  assert dict.get(at_map, "sid") == Error(Nil)
+  assert dict.get(at_map, "nonce") == Error(Nil)
+  assert dict.get(at_map, "email") == Error(Nil)
+
+  assert claims.build_access_token_claims(
+      claims.AccessTokenClaims(..access_claims, scopes: []),
+    )
+    == Error(claims.EmptyAccessTokenScope)
+  assert claims.build_access_token_claims(
+      claims.AccessTokenClaims(..access_claims, jti: "  "),
+    )
+    == Error(claims.EmptyJti)
+  assert claims.build_access_token_claims(
+      claims.AccessTokenClaims(..access_claims, exp: ts(1000)),
+    )
+    == Error(claims.InvalidTokenTimestamps)
+
+  // IdTokenClaims derives auth context from Grant and enforces H-3a guards.
+  let assert Ok(g_id) =
+    grant.new(
+      id: gid("g-id"),
+      subject: sub("user-1"),
+      client_id: cid("client-1"),
+      issuer_resource: issuer_res,
+      scopes: [scope("openid"), scope("email")],
+      resources: [],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+    )
+  let id_claims =
+    claims.id_token_claims_from_grant(
+      grant: g_id,
+      iss: issuer,
+      iat: ts(1000),
+      exp: ts(1300),
+      jti: "jti-id-1",
       nonce: Some("nonce-123"),
     )
-  let assert Ok(id_built) =
-    claims.build_token_claims(id_standard, good_material)
-  assert dict.get(id_built, "aud")
+  let assert Ok(email_claims) =
+    claims.project_oidc_id_token_claims(g_id, full_material)
+  assert claims.build_id_token_claims(id_claims, [scope("email")], email_claims)
+    == Error(claims.MissingOpenidScope)
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, jti: ""),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.EmptyJti)
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, exp: ts(1000)),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidTokenTimestamps)
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, sid: Some("")),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidIdTokenClaim("sid"))
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, acr: Some("  ")),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidIdTokenClaim("acr"))
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, amr: ["pwd", ""]),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidIdTokenClaim("amr"))
+  assert claims.build_id_token_claims(
+      claims.IdTokenClaims(..id_claims, nonce: Some("   ")),
+      [scope("openid")],
+      dict.new(),
+    )
+    == Error(claims.InvalidIdTokenClaim("nonce"))
+  assert claims.build_id_token_claims(
+      id_claims,
+      [scope("openid")],
+      dict.from_list([#("cnf", mikoshi_contracts.StringClaim("evil"))]),
+    )
+    == Error(claims.ReservedClaimCollision(["cnf"]))
+  assert claims.build_id_token_claims(
+      id_claims,
+      [scope("openid")],
+      dict.from_list([#("tenant_id", mikoshi_contracts.NullClaim)]),
+    )
+    == Error(claims.InvalidUserClaimValue("tenant_id", "non-null claim value"))
+
+  let assert Ok(id_email_only) =
+    claims.build_id_token_claims(
+      id_claims,
+      grant.granted_scopes(g_id),
+      email_claims,
+    )
+  assert dict.get(id_email_only, "aud")
     == Ok(mikoshi_contracts.StringClaim("client-1"))
-  assert dict.get(id_built, "nonce")
+  assert dict.get(id_email_only, "auth_time")
+    == Ok(mikoshi_contracts.IntClaim(995))
+  assert dict.get(id_email_only, "amr")
+    == Ok(mikoshi_contracts.ListClaim([mikoshi_contracts.StringClaim("pwd")]))
+  assert dict.get(id_email_only, "acr")
+    == Ok(mikoshi_contracts.StringClaim("urn:mikoshi:aal1"))
+  assert dict.get(id_email_only, "sid")
+    == Ok(mikoshi_contracts.StringClaim("sid-default"))
+  assert dict.get(id_email_only, "nonce")
     == Ok(mikoshi_contracts.StringClaim("nonce-123"))
+  assert dict.get(id_email_only, "scope") == Error(Nil)
+  assert dict.get(id_email_only, "client_id") == Error(Nil)
+  assert dict.get(id_email_only, "email")
+    == Ok(mikoshi_contracts.StringClaim("alice@example.com"))
+  assert dict.get(id_email_only, "email_verified")
+    == Ok(mikoshi_contracts.BoolClaim(True))
+  assert dict.get(id_email_only, "name") == Error(Nil)
+}
+
+pub fn scopes_for_audience_isolates_issuer_and_api_scopes_test() {
+  let issuer = uri("https://id.example.com")
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let auth_ctx = default_auth_ctx()
+  let assert Ok(g) =
+    grant.from_stored(
+      id: gid("g-aud-iso"),
+      subject: sub("user-1"),
+      client_id: cid("client-1"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant(scope("openid"), issuer),
+        ScopeGrant(scope("offline_access"), issuer),
+        ScopeGrant(scope("items:read"), api_a),
+        ScopeGrant(scope("billing:read"), api_b),
+      ],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+
+  let all = grant.granted_scopes(g)
+  assert grant.scopes_for_audience(g, all, api_a) == [scope("items:read")]
+  assert grant.scopes_for_audience(g, all, api_b) == [scope("billing:read")]
+  assert grant.scopes_for_audience(g, all, issuer) == [scope("openid")]
+  // Deduplicates, sorts, and excludes offline_access.
+  assert grant.scopes_for_audience(
+      g,
+      [scope("openid"), scope("offline_access"), scope("openid")],
+      issuer,
+    )
+    == [scope("openid")]
+
+  // H-2b: Pure OAuth grant [items:read, offline_access] on [api_a] cannot resolve issuer as an audience.
+  let assert Ok(oauth_only) =
+    grant.new(
+      id: gid("g-oauth-only"),
+      subject: sub("user-1"),
+      client_id: cid("client-1"),
+      issuer_resource: issuer,
+      scopes: [scope("items:read"), scope("offline_access")],
+      resources: [api_a],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+    )
+  assert grant.resolve_audience(oauth_only, Some(issuer))
+    == Error(grant.ResourceNotGranted(issuer))
+  assert grant.resolve_audience(oauth_only, Some(api_a)) == Ok(api_a)
 }

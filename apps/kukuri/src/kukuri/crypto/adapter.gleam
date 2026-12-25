@@ -5,6 +5,7 @@ import gleam/json
 import gleam/result
 import gleam/string
 import kukuri_flow.{type PkceChallenge}
+import kukuri_grant/claims.{type JwtTyp}
 import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type KeyId, type TokenHash}
 
@@ -119,17 +120,18 @@ pub fn generate_es256_keypair() -> Es256KeyPair {
 /// Signs a compact ES256 JWS (`base64url(header).base64url(payload).base64url(sig64)`).
 pub fn sign_es256_jws(
   kid: KeyId,
+  typ: JwtTyp,
   private_key: BitArray,
-  claims: Dict(String, ClaimValue),
+  claims_map: Dict(String, ClaimValue),
 ) -> String {
   let header =
     json.object([
       #("alg", json.string("ES256")),
-      #("typ", json.string("JWT")),
+      #("typ", json.string(claims.jwt_typ_header(typ))),
       #("kid", json.string(mikoshi_kernel.key_id_to_string(kid))),
     ])
     |> json.to_string
-  let payload = claims_to_json_string(claims)
+  let payload = claims_to_json_string(claims_map)
   let signing_input =
     base64url_encode(<<header:utf8>>)
     <> "."
@@ -138,18 +140,52 @@ pub fn sign_es256_jws(
   signing_input <> "." <> base64url_encode(raw_sig)
 }
 
-/// Verifies a compact ES256 JWS header (`alg == "ES256"`) and raw 64B signature
-/// against the given P-256 public coordinates.
+/// Verifies a compact ES256 JWS header (`alg == "ES256"` and `typ` in `["JWT", "at+jwt"]`)
+/// and raw 64B signature against the given P-256 public coordinates.
 pub fn verify_es256_jws(
   jws: String,
   public_key_x: BitArray,
   public_key_y: BitArray,
 ) -> Bool {
+  verify_es256_jws_with_typ_check(
+    jws,
+    fn(typ) { typ == "JWT" || typ == "at+jwt" },
+    public_key_x,
+    public_key_y,
+  )
+}
+
+/// Verifies a compact ES256 JWS header (`alg == "ES256"` and exact `typ` match)
+/// and raw 64B signature against the given P-256 public coordinates.
+pub fn verify_es256_jws_typed(
+  jws: String,
+  expected_typ: JwtTyp,
+  public_key_x: BitArray,
+  public_key_y: BitArray,
+) -> Bool {
+  let expected = claims.jwt_typ_header(expected_typ)
+  verify_es256_jws_with_typ_check(
+    jws,
+    fn(typ) { typ == expected },
+    public_key_x,
+    public_key_y,
+  )
+}
+
+fn verify_es256_jws_with_typ_check(
+  jws: String,
+  typ_ok: fn(String) -> Bool,
+  public_key_x: BitArray,
+  public_key_y: BitArray,
+) -> Bool {
   case string.split(jws, ".") {
     [header_b64, payload_b64, sig_b64] -> {
-      let header_ok = case decode_header_field(header_b64, "alg") {
-        Ok("ES256") -> True
-        _ -> False
+      let header_ok = case
+        decode_header_field(header_b64, "alg"),
+        decode_header_field(header_b64, "typ")
+      {
+        Ok("ES256"), Ok(typ) -> typ_ok(typ)
+        _, _ -> False
       }
       case header_ok, base64url_decode(sig_b64) {
         True, Ok(sig) -> {
@@ -165,6 +201,14 @@ pub fn verify_es256_jws(
       }
     }
     _ -> False
+  }
+}
+
+/// Extracts the `typ` header field from a compact JWS string.
+pub fn extract_jws_typ(jws: String) -> Result(String, Nil) {
+  case string.split(jws, ".") {
+    [header_b64, _, _] -> decode_header_field(header_b64, "typ")
+    _ -> Error(Nil)
   }
 }
 

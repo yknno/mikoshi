@@ -16,6 +16,39 @@ pub fn has_api_scope(scopes: List(Scope)) -> Bool {
   mikoshi_kernel.has_api_scope(scopes)
 }
 
+pub fn has_non_offline_scope(scopes: List(Scope)) -> Bool {
+  list.any(scopes, fn(s) { !is_offline_access(s) })
+}
+
+pub type StoredPermissionError {
+  EmptyStoredPermissions
+  OfflineOnlyStoredPermissions
+  InvalidStoredScopeResourceBinding
+}
+
+pub fn validate_stored_permissions(
+  issuer_resource: ResourceUri,
+  permissions: List(ScopeGrant),
+) -> Result(Nil, StoredPermissionError) {
+  case permissions {
+    [] -> Error(EmptyStoredPermissions)
+    _ ->
+      case list.any(permissions, fn(p) { !is_offline_access(p.scope) }) {
+        False -> Error(OfflineOnlyStoredPermissions)
+        True ->
+          case
+            list.any(permissions, fn(p) {
+              { is_identity_scope(p.scope) || is_offline_access(p.scope) }
+              && p.resource != issuer_resource
+            })
+          {
+            True -> Error(InvalidStoredScopeResourceBinding)
+            False -> Ok(Nil)
+          }
+      }
+  }
+}
+
 /// Validates and normalizes a non-empty list of RFC 6749 scopes.
 pub fn normalize_scopes(scopes: List(Scope)) -> Result(List(Scope), Nil) {
   case scopes {

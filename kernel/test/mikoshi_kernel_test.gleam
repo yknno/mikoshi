@@ -1,3 +1,4 @@
+import gleam/list
 import gleam/order
 import gleam/string
 import gleeunit
@@ -345,6 +346,56 @@ pub fn backchannel_logout_uri_validation_test() {
     mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl#f")
   let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
     mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl\t")
+
+  // Public IPv4/IPv6 and boundary neighbors outside non-public ranges are allowed.
+  let allowed = [
+    "https://93.184.216.34/bcl",
+    "https://172.15.255.254/bcl",
+    "https://172.32.0.1/bcl",
+    "https://100.63.255.254/bcl",
+    "https://100.128.0.1/bcl",
+    "https://192.167.1.1/bcl",
+    "https://[2606:2800:220:1:248:1893:25c8:1946]/bcl",
+    "https://[::ffff:93.184.216.34]/bcl",
+  ]
+  list.each(allowed, fn(raw) {
+    let assert Ok(_) = mikoshi_kernel.new_backchannel_logout_uri(raw)
+  })
+
+  // Private, link-local, metadata, CGNAT, special-use, IPv4-mapped, NAT64, ULA, and .invalid hosts are rejected.
+  let disallowed = [
+    "https://10.0.0.1/bcl",
+    "https://172.16.0.1/bcl",
+    "https://172.31.255.254/bcl",
+    "https://192.168.1.1/bcl",
+    "https://169.254.169.254/bcl",
+    "https://[fd00:ec2::254]/bcl",
+    "https://[fe80::1]/bcl",
+    "https://100.64.0.1/bcl",
+    "https://100.127.255.254/bcl",
+    "https://192.0.0.1/bcl",
+    "https://192.0.2.1/bcl",
+    "https://198.18.0.1/bcl",
+    "https://198.19.255.254/bcl",
+    "https://198.51.100.1/bcl",
+    "https://203.0.113.1/bcl",
+    "https://224.0.0.1/bcl",
+    "https://255.255.255.255/bcl",
+    "https://[::ffff:10.0.0.1]/bcl",
+    "https://[::ffff:169.254.169.254]/bcl",
+    "https://[64:ff9b::169.254.169.254]/bcl",
+    "https://[64:ff9b:1::1]/bcl",
+    "https://[fc00::1]/bcl",
+    "https://[ff02::1]/bcl",
+    "https://[2001:db8::1]/bcl",
+    "https://[100::1]/bcl",
+    "https://invalid/bcl",
+    "https://rp.invalid/bcl",
+  ]
+  list.each(disallowed, fn(raw) {
+    let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+      mikoshi_kernel.new_backchannel_logout_uri(raw)
+  })
 }
 
 pub fn scope_validation_and_predicates_test() {
