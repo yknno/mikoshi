@@ -50,6 +50,21 @@ fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
   v
 }
 
+fn cb_uri(raw: String) -> mikoshi_kernel.RedirectUri {
+  let assert Ok(v) = mikoshi_kernel.new_redirect_uri(raw)
+  v
+}
+
+fn bcl_uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
+  let assert Ok(v) = mikoshi_kernel.new_backchannel_logout_uri(raw)
+  v
+}
+
+fn scope(raw: String) -> mikoshi_kernel.Scope {
+  let assert Ok(v) = mikoshi_kernel.new_scope(raw)
+  v
+}
+
 fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
   let assert Ok(v) = mikoshi_kernel.timestamp_from_unix_seconds(seconds)
   v
@@ -71,11 +86,18 @@ fn conf_client() -> kukuri_client.Client {
   let assert Ok(client) =
     kukuri_client.new_client(
       id: cid("conf-1"),
-      redirect_uris: [uri("https://app.example.com/cb")],
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [uri("https://api.example.com")],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         secret,
       )),
-      backchannel_logout_uri: Some(uri("https://app.example.com/bcl")),
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
     )
   client
 }
@@ -84,7 +106,9 @@ fn pub_client() -> kukuri_client.Client {
   let assert Ok(client) =
     kukuri_client.new_client(
       id: cid("pub-1"),
-      redirect_uris: [uri("https://spa.example.com/cb")],
+      redirect_uris: [cb_uri("https://spa.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [uri("https://api.example.com")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -93,8 +117,8 @@ fn pub_client() -> kukuri_client.Client {
 
 fn make_request(
   client_id: mikoshi_kernel.ClientId,
-  redirect_uri: mikoshi_kernel.ResourceUri,
-  scopes: List(String),
+  redirect_uri: mikoshi_kernel.RedirectUri,
+  scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
 ) -> kukuri_flow.AuthorizationRequest {
   let assert Ok(challenge) =
@@ -154,18 +178,21 @@ fn make_session(
 
 pub fn happy_path_confidential_flow_with_consent_skip_test() {
   let client = conf_client()
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let issuer = uri("https://id.example.com")
   let flow_id = fid("flow-1")
-  let req = make_request(cid("conf-1"), cb, ["openid", "items:read"], [api])
+  let req =
+    make_request(cid("conf-1"), cb, [scope("openid"), scope("items:read")], [
+      api,
+    ])
 
   let assert Ok(stored_consent) =
     consent.new(
       subject: sub("user-1"),
       client_id: cid("conf-1"),
       issuer_resource: issuer,
-      scopes: ["openid", "items:read", "profile"],
+      scopes: [scope("openid"), scope("items:read"), scope("profile")],
       resources: [api],
       granted_at: ts(900),
     )
@@ -287,7 +314,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
     == Error(kukuri_flow.InvalidAuthorizationCode)
 
   // Mismatched redirect_uri at code exchange is rejected.
-  let other_cb = uri("https://app.example.com/other-cb")
+  let other_cb = cb_uri("https://app.example.com/other-cb")
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
@@ -399,8 +426,8 @@ pub fn public_and_confidential_entry_rules_test() {
       client: conf,
       request: make_request(
         cid("conf-1"),
-        uri("https://app.example.com/cb"),
-        ["openid"],
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid")],
         [],
       ),
       browser_cookie_hash: hash(2),
@@ -414,8 +441,8 @@ pub fn public_and_confidential_entry_rules_test() {
       client: pub_c,
       request: make_request(
         cid("pub-1"),
-        uri("https://spa.example.com/cb"),
-        ["openid", "offline_access"],
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid"), scope("offline_access")],
         [],
       ),
       browser_cookie_hash: hash(2),
@@ -426,11 +453,11 @@ pub fn public_and_confidential_entry_rules_test() {
       kukuri_client.OfflineAccessNotAllowedForPublicClient,
     ))
 
-  let evil_cb = uri("https://evil.example.com/cb")
+  let evil_cb = cb_uri("https://evil.example.com/cb")
   assert kukuri_flow.stage_par(
       id: fid("f-conf-bad-cb"),
       client: conf,
-      request: make_request(cid("conf-1"), evil_cb, ["openid"], []),
+      request: make_request(cid("conf-1"), evil_cb, [scope("openid")], []),
       request_uri_hash: hash(1),
       now: ts(1000),
       ttl_seconds: 60,
@@ -440,7 +467,7 @@ pub fn public_and_confidential_entry_rules_test() {
   assert kukuri_flow.start_public_authorization(
       id: fid("f-pub-bad-cb"),
       client: pub_c,
-      request: make_request(cid("pub-1"), evil_cb, ["openid"], []),
+      request: make_request(cid("pub-1"), evil_cb, [scope("openid")], []),
       browser_cookie_hash: hash(2),
       now: ts(1000),
       ttl_seconds: 300,
@@ -453,13 +480,258 @@ pub fn public_and_confidential_entry_rules_test() {
       client: pub_c,
       request: make_request(
         cid("pub-1"),
-        uri("https://spa.example.com/cb"),
-        ["openid"],
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid")],
         [],
       ),
       browser_cookie_hash: hash(2),
       now: ts(1000),
       ttl_seconds: 300,
+    )
+
+  // R-16: Per-client allowed_scopes and allowed_resources are enforced.
+  let disallowed_scope = scope("admin:all")
+  let disallowed_resource = uri("https://secret-api.example.com")
+  assert kukuri_flow.stage_par(
+      id: fid("f-conf-bad-scope"),
+      client: conf,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid"), disallowed_scope],
+        [],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(
+      kukuri_flow.ScopePolicyRejected(kukuri_client.ScopeNotAllowed(
+        disallowed_scope,
+      )),
+    )
+  assert kukuri_flow.stage_par(
+      id: fid("f-conf-bad-res"),
+      client: conf,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid"), scope("items:read")],
+        [disallowed_resource],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(
+      kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(
+        disallowed_resource,
+      )),
+    )
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-bad-scope"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid"), disallowed_scope],
+        [],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(
+      kukuri_flow.ScopePolicyRejected(kukuri_client.ScopeNotAllowed(
+        disallowed_scope,
+      )),
+    )
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-bad-res"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid"), scope("items:read")],
+        [disallowed_resource],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(
+      kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(
+        disallowed_resource,
+      )),
+    )
+
+  // R-11: Resources require at least one API scope (identity/offline-only rejected).
+  let api = uri("https://api.example.com")
+  let no_api_conf_req =
+    make_request(
+      cid("conf-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid"), scope("offline_access")],
+      [api],
+    )
+  assert kukuri_flow.stage_par(
+      id: fid("f-conf-no-api"),
+      client: conf,
+      request: no_api_conf_req,
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+  assert kukuri_flow.start_public_authorization(
+      id: fid("f-pub-no-api"),
+      client: pub_c,
+      request: make_request(
+        cid("pub-1"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid")],
+        [api],
+      ),
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+  assert kukuri_flow.from_stored(
+      fid("f-stored-no-api"),
+      no_api_conf_req,
+      ts(1000),
+      kukuri_flow.ParStaged(hash(1), ts(1060)),
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret("s1", hash(99), ts(900))
+  let assert Ok(conf_with_all_id) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("address"),
+        scope("phone"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.stage_par(
+      id: fid("f-all-id-no-api"),
+      client: conf_with_all_id,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [
+          scope("profile"),
+          scope("email"),
+          scope("address"),
+          scope("phone"),
+          scope("offline_access"),
+        ],
+        [api],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+    == Error(kukuri_flow.ResourceRequiresApiScope)
+
+  // Narrowing client policy after stage_par rejects start_authorization_from_par.
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(
+      id: fid("f-par-narrow"),
+      client: conf,
+      request: make_request(
+        cid("conf-1"),
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid"), scope("items:read")],
+        [api],
+      ),
+      request_uri_hash: hash(1),
+      now: ts(1000),
+      ttl_seconds: 60,
+    )
+  let assert Ok(narrow_scope) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_scope,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.ScopePolicyRejected(
+        kukuri_client.ScopeNotAllowed(scope("items:read")),
+      ),
+    )
+  let assert Ok(narrow_res) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_res,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(api)),
+    )
+  let assert Ok(narrow_cb) =
+    kukuri_client.new_client(
+      id: cid("conf-1"),
+      redirect_uris: [cb_uri("https://other.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        secret,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert kukuri_flow.start_authorization_from_par(
+      staged,
+      narrow_cb,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+    == Error(
+      kukuri_flow.RedirectUriNotAllowed(cb_uri("https://app.example.com/cb")),
     )
 }
 
@@ -468,8 +740,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
   let req =
     make_request(
       cid("conf-1"),
-      uri("https://app.example.com/cb"),
-      ["openid"],
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid")],
       [],
     )
   let flow_id = fid("flow-sec")
@@ -603,8 +875,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
 
 pub fn logout_rejects_unused_authorization_code_exchange_test() {
   let client = conf_client()
-  let cb = uri("https://app.example.com/cb")
-  let req = make_request(cid("conf-1"), cb, ["openid"], [])
+  let cb = cb_uri("https://app.example.com/cb")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
   let flow_id = fid("flow-logout")
 
   let assert Ok(flow) =
@@ -682,7 +954,7 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
 }
 
 pub fn from_stored_enforces_invariants_test() {
-  let cb = uri("https://app.example.com/cb")
+  let cb = cb_uri("https://app.example.com/cb")
   let empty_req = make_request(cid("conf-1"), cb, [], [])
   assert kukuri_flow.from_stored(
       fid("f1"),
@@ -692,7 +964,7 @@ pub fn from_stored_enforces_invariants_test() {
     )
     == Error(kukuri_flow.EmptyScope)
 
-  let req = make_request(cid("conf-1"), cb, ["openid"], [])
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
   assert kukuri_flow.from_stored(
       fid("f1"),
       req,
@@ -737,5 +1009,88 @@ pub fn from_stored_enforces_invariants_test() {
       kukuri_flow.flow_request(skew_terminated),
       kukuri_flow.flow_created_at(skew_terminated),
       kukuri_flow.flow_state(skew_terminated),
+    )
+}
+
+pub fn loopback_dynamic_port_exact_exchange_match_test() {
+  let assert Ok(native_pub) =
+    kukuri_client.new_client(
+      id: cid("native-1"),
+      redirect_uris: [cb_uri("http://127.0.0.1/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let dyn_cb = cb_uri("http://127.0.0.1:49152/cb")
+  let wrong_port_cb = cb_uri("http://127.0.0.1:49153/cb")
+  let flow_id = fid("flow-loopback")
+  let req = make_request(cid("native-1"), dyn_cb, [scope("openid")], [])
+
+  let assert Ok(flow) =
+    kukuri_flow.start_public_authorization(
+      id: flow_id,
+      client: native_pub,
+      request: req,
+      browser_cookie_hash: hash(2),
+      now: ts(1000),
+      ttl_seconds: 300,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1010)),
+      hash(3),
+      ts(1010),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      None,
+      sid("sess-loop"),
+      False,
+      ts(1020),
+      300,
+      eq_hash,
+    )
+  let assert Ok(issued) =
+    kukuri_flow.issue_authorization_code(
+      decision.flow,
+      sid("sess-loop"),
+      hash(4),
+      ts(1021),
+      60,
+    )
+  let session = make_session(sid("sess-loop"), sub("user-1"), ts(1020))
+
+  assert kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(4),
+      pkce_verifier: "valid-verifier",
+      session: Some(session),
+      client_id: cid("native-1"),
+      redirect_uri: wrong_port_cb,
+      grant_id: gid("g-loop"),
+      now: ts(1030),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
+    )
+    == Error(kukuri_flow.RedirectUriNotAllowed(wrong_port_cb))
+
+  let assert Ok(kukuri_flow.CodeConsumedAccepted(_)) =
+    kukuri_flow.consume_authorization_code(
+      flow: issued,
+      presented_code_hash: hash(4),
+      pkce_verifier: "valid-verifier",
+      session: Some(session),
+      client_id: cid("native-1"),
+      redirect_uri: dyn_cb,
+      grant_id: gid("g-loop"),
+      now: ts(1030),
+      hash_equal: eq_hash,
+      pkce_verify: pkce_match,
     )
 }

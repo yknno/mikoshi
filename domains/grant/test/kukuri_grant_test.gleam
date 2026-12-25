@@ -39,6 +39,11 @@ fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
   v
 }
 
+fn scope(raw: String) -> mikoshi_kernel.Scope {
+  let assert Ok(v) = mikoshi_kernel.new_scope(raw)
+  v
+}
+
 fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
   let assert Ok(v) = mikoshi_kernel.timestamp_from_unix_seconds(seconds)
   v
@@ -68,33 +73,44 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       subject: sub("u1"),
       client_id: cid("c1"),
       issuer_resource: issuer,
-      scopes: ["openid", "profile", "items:read", "offline_access"],
+      scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
       resources: [api_a],
       granted_at: ts(1000),
     )
 
   // Subset requests skip consent even when requested resources differ for identity scopes.
-  assert consent.should_skip_consent(c, ["openid", "items:read"], [api_a])
+  assert consent.should_skip_consent(c, [scope("openid"), scope("items:read")], [
+      api_a,
+    ])
     == Ok(True)
-  assert consent.should_skip_consent(c, ["openid", "profile"], [api_b])
+  assert consent.should_skip_consent(c, [scope("openid"), scope("profile")], [
+      api_b,
+    ])
     == Ok(True)
-  assert consent.should_skip_consent(c, ["openid"], []) == Ok(True)
+  assert consent.should_skip_consent(c, [scope("openid")], []) == Ok(True)
   assert consent.should_skip_consent(c, [], []) == Error(consent.EmptyScope)
 
   // Unapproved scope or external resource requires consent.
-  assert consent.should_skip_consent(c, ["items:write"], [api_a]) == Ok(False)
-  assert consent.should_skip_consent(c, ["items:read"], [api_b]) == Ok(False)
+  assert consent.should_skip_consent(c, [scope("items:write")], [api_a])
+    == Ok(False)
+  assert consent.should_skip_consent(c, [scope("items:read")], [api_b])
+    == Ok(False)
 
   // Recording additional approval expands the stored subset.
   let assert Ok(c2) =
-    consent.record_approval(c, ["items:write"], [api_a, api_b], ts(1100))
-  assert consent.should_skip_consent(c2, ["items:write"], [api_b]) == Ok(True)
+    consent.record_approval(c, [scope("items:write")], [api_a, api_b], ts(1100))
+  assert consent.should_skip_consent(c2, [scope("items:write")], [api_b])
+    == Ok(True)
   assert consent.consent_updated_at(c2) == ts(1100)
 
   // Cannot rewind approval timestamp or pass empty scope.
-  assert consent.record_approval(c2, ["openid"], [], ts(1050))
+  assert consent.record_approval(c2, [scope("openid")], [], ts(1050))
     == Error(consent.InvalidConsentTimestamp)
-  assert consent.should_skip_consent(c2, [""], []) == Error(consent.EmptyScope)
 
   // Hydration works purely via public kukuri_grant/scope.ScopeGrant.
   let assert Ok(hydrated) =
@@ -103,14 +119,36 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
       client_id: cid("c1"),
       issuer_resource: issuer,
       permissions: [
-        ScopeGrant("openid", issuer),
-        ScopeGrant("items:read", api_a),
+        ScopeGrant(scope("openid"), issuer),
+        ScopeGrant(scope("items:read"), api_a),
       ],
       granted_at: ts(1000),
       updated_at: ts(1050),
     )
-  assert consent.should_skip_consent(hydrated, ["items:read"], [api_a])
+  assert consent.should_skip_consent(hydrated, [scope("items:read")], [api_a])
     == Ok(True)
+
+  // R-11 & hydration: external resources require an API scope; empty permissions rejected.
+  assert consent.new(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("offline_access")],
+      resources: [api_a],
+      granted_at: ts(1000),
+    )
+    == Error(consent.ResourceRequiresApiScope)
+  assert consent.record_approval(c2, [scope("openid")], [api_a], ts(1200))
+    == Error(consent.ResourceRequiresApiScope)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [],
+      granted_at: ts(1000),
+      updated_at: ts(1050),
+    )
+    == Error(consent.EmptyScope)
 }
 
 pub fn grant_single_audience_resolution_test() {
@@ -137,7 +175,7 @@ pub fn grant_single_audience_resolution_test() {
       subject: sub("u1"),
       client_id: cid("c1"),
       issuer_resource: issuer,
-      scopes: ["openid", "profile"],
+      scopes: [scope("openid"), scope("profile")],
       resources: [],
       created_at: ts(1000),
     )
@@ -146,6 +184,28 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.resolve_audience(self_only, Some(api_a))
     == Error(grant.ResourceNotGranted(api_a))
 
+  // R-11: External resources require at least one API scope; self-resource is allowed.
+  assert grant.new(
+      id: gid("g-no-api"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid"), scope("profile"), scope("offline_access")],
+      resources: [api_a],
+      created_at: ts(1000),
+    )
+    == Error(grant.ResourceRequiresApiScope)
+  let assert Ok(_) =
+    grant.new(
+      id: gid("g-self-explicit"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [issuer],
+      created_at: ts(1000),
+    )
+
   // 1 external API -> auto-selected when omitted.
   let assert Ok(single_api) =
     grant.new(
@@ -153,26 +213,49 @@ pub fn grant_single_audience_resolution_test() {
       subject: sub("u1"),
       client_id: cid("c1"),
       issuer_resource: issuer,
-      scopes: ["openid", "items:read"],
+      scopes: [scope("openid"), scope("items:read")],
       resources: [api_a],
       created_at: ts(1000),
     )
   assert grant.resolve_audience(single_api, None) == Ok(api_a)
   assert grant.resolve_audience(single_api, Some(api_a)) == Ok(api_a)
   assert grant.resolve_audience(single_api, Some(issuer)) == Ok(issuer)
-  assert grant.allows_scope_resource(single_api, ["items:read"], [api_a])
+  assert grant.allows_scope_resource(single_api, [scope("items:read")], [api_a])
     == Ok(True)
-  assert grant.allows_scope_resource(single_api, ["items:write"], [api_a])
+  assert grant.allows_scope_resource(single_api, [scope("items:write")], [api_a])
     == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("openid")], [api_a])
+    == Ok(False)
+  assert grant.allows_scope_for_audience(single_api, [scope("openid")], api_a)
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("openid")], [api_b])
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [scope("items:read")], [
+      api_a,
+      api_b,
+    ])
+    == Ok(False)
+  assert grant.allows_scope_resource(self_only, [scope("openid")], [api_a])
+    == Ok(False)
+  assert grant.from_stored(
+      id: gid("g-empty-stored"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [],
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+    == Error(grant.EmptyScope)
   assert grant.allows_scope_resource(single_api, [], [])
     == Error(grant.EmptyScope)
-  assert grant.granted_scopes(single_api) == ["items:read", "openid"]
+  assert grant.granted_scopes(single_api)
+    == [scope("items:read"), scope("openid")]
   assert grant.granted_resources(single_api) == [api_a]
   assert grant.granted_resources(self_only) == []
-  assert grant.normalize_scopes(["b", "a", "b"]) == Ok(["a", "b"])
+  assert grant.normalize_scopes([scope("b"), scope("a"), scope("b")])
+    == Ok([scope("a"), scope("b")])
   assert grant.normalize_scopes([]) == Error(grant.EmptyScope)
-  assert grant.normalize_scopes([""]) == Error(grant.EmptyScope)
-  assert grant.normalize_scopes([" openid"]) == Error(grant.EmptyScope)
 
   // Non-Cartesian hydrated grant enforces scope × audience pairing.
   let assert Ok(non_cartesian) =
@@ -182,21 +265,30 @@ pub fn grant_single_audience_resolution_test() {
       client_id: cid("c1"),
       issuer_resource: issuer,
       permissions: [
-        ScopeGrant("items:read", api_a),
-        ScopeGrant("billing:read", api_b),
+        ScopeGrant(scope("items:read"), api_a),
+        ScopeGrant(scope("billing:read"), api_b),
       ],
       created_at: ts(1000),
       status: grant.GrantActive,
     )
-  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_a)
+  assert grant.allows_scope_for_audience(
+      non_cartesian,
+      [scope("items:read")],
+      api_a,
+    )
     == Ok(True)
-  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_b)
+  assert grant.allows_scope_for_audience(
+      non_cartesian,
+      [scope("items:read")],
+      api_b,
+    )
     == Ok(False)
   assert grant.granted_scopes_for_resources(non_cartesian, [api_a])
-    == ["items:read"]
+    == [scope("items:read")]
   assert grant.granted_scopes_for_resources(non_cartesian, [api_b])
-    == ["billing:read"]
-  assert grant.granted_scopes_for_resources(single_api, [issuer]) == ["openid"]
+    == [scope("billing:read")]
+  assert grant.granted_scopes_for_resources(single_api, [issuer])
+    == [scope("openid")]
 
   // 2+ external APIs -> AmbiguousAudience when omitted.
   let assert Ok(multi_api) =
@@ -205,11 +297,12 @@ pub fn grant_single_audience_resolution_test() {
       subject: sub("u1"),
       client_id: cid("c1"),
       issuer_resource: issuer,
-      scopes: ["openid", "items:read"],
+      scopes: [scope("openid"), scope("items:read")],
       resources: [api_a, api_b],
       created_at: ts(1000),
     )
-  assert grant.granted_scopes(multi_api) == ["items:read", "openid"]
+  assert grant.granted_scopes(multi_api)
+    == [scope("items:read"), scope("openid")]
   assert grant.resolve_audience(multi_api, None)
     == Error(grant.AmbiguousAudience([api_a, api_b]))
   assert grant.resolve_audience(multi_api, Some(api_b)) == Ok(api_b)
@@ -252,7 +345,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       now: ts(1499),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
     )
@@ -261,7 +354,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1,
       now: ts(1500),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -273,7 +366,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(999),
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -283,7 +376,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1500),
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -302,7 +395,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1200),
       successor_id: rtid("rt-idle-2"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -312,7 +405,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1100),
       successor_id: rtid("rt-1"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -322,7 +415,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: <<>>,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -344,7 +437,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1100),
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["items:read", "openid"],
+      requested_scopes: [scope("items:read"), scope("openid")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -355,7 +448,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1101),
       successor_id: rtid("rt-3"),
       encrypted_successor_cache: <<"x":utf8>>,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [],
       resolved_aud: api_a,
     )
@@ -366,7 +459,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1099),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
     )
@@ -379,7 +472,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1095),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
     )
@@ -394,7 +487,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1094),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -405,7 +498,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1110),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_a) },
     )
@@ -420,12 +513,12 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:write"],
+      requested_scopes: [scope("openid"), scope("items:write")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.GraceParameterMismatch(
-      expected_scopes: ["items:read", "openid"],
+      expected_scopes: [scope("items:read"), scope("openid")],
       expected_resources: [api_a],
       expected_aud: api_a,
     ))
@@ -433,12 +526,12 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_b],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
     == Ok(refresh.GraceParameterMismatch(
-      expected_scopes: ["items:read", "openid"],
+      expected_scopes: [scope("items:read"), scope("openid")],
       expected_resources: [api_a],
       expected_aud: api_a,
     ))
@@ -446,12 +539,12 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Ok(api_b) },
     )
     == Ok(refresh.GraceParameterMismatch(
-      expected_scopes: ["items:read", "openid"],
+      expected_scopes: [scope("items:read"), scope("openid")],
       expected_resources: [api_a],
       expected_aud: api_a,
     ))
@@ -463,7 +556,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorUsed,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("ambiguous_or_ungranted") },
     )
@@ -476,7 +569,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1111),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("ambiguous_or_ungranted") },
     )
@@ -488,7 +581,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorRevoked,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -498,7 +591,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1111),
       successor_status: refresh.SuccessorRevoked,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -508,7 +601,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1105),
       successor_status: refresh.SuccessorMissing,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -518,7 +611,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_rotated,
       now: ts(1111),
       successor_status: refresh.SuccessorMissing,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -531,7 +624,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       rotated_at: ts(1498),
       successor_id: rtid("rt-near-abs"),
       encrypted_successor_cache: cache,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolved_aud: api_a,
     )
@@ -539,7 +632,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt_near_abs,
       now: ts(1500),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid", "items:read"],
+      requested_scopes: [scope("openid"), scope("items:read")],
       requested_resources: [api_a],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -551,7 +644,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       record: rt1_revoked,
       now: ts(1101),
       successor_status: refresh.SuccessorUnused,
-      requested_scopes: ["openid"],
+      requested_scopes: [scope("openid")],
       requested_resources: [],
       resolve_aud: fn() { Error("must_not_be_called") },
     )
@@ -559,9 +652,11 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
 }
 
 pub fn claims_builder_rejects_reserved_collisions_and_merges_custom_test() {
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
   let standard =
     claims.StandardClaims(
-      iss: uri("https://id.example.com"),
+      iss: issuer,
       sub: sub("user-1"),
       aud: claims.ResourceAudience(uri("https://api.example.com")),
       iat: ts(1000),

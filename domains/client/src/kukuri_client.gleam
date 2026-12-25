@@ -3,7 +3,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type Timestamp, type TokenHash,
+  type BackChannelLogoutUri, type ClientId, type RedirectUri, type ResourceUri,
+  type Scope, type Timestamp, type TokenHash,
 }
 
 pub type ClientSecret {
@@ -27,6 +28,7 @@ pub type ClientProfile {
 
 pub type ClientError {
   EmptyRedirectUris
+  EmptyAllowedScopes
   EmptySecretId
   DuplicateSecretId(String)
   SecretRotationAlreadyInProgress
@@ -34,15 +36,19 @@ pub type ClientError {
   CannotRemoveLastSecret
   InvalidSecretCount(Int)
   OfflineAccessNotAllowedForPublicClient
+  ScopeNotAllowed(Scope)
+  ResourceNotAllowed(ResourceUri)
   ClientIsNotConfidential(ClientId)
 }
 
 pub opaque type Client {
   Client(
     id: ClientId,
-    redirect_uris: List(ResourceUri),
+    redirect_uris: List(RedirectUri),
+    allowed_scopes: List(Scope),
+    allowed_resources: List(ResourceUri),
     profile: ClientProfile,
-    backchannel_logout_uri: Option(ResourceUri),
+    backchannel_logout_uri: Option(BackChannelLogoutUri),
   )
 }
 
@@ -155,31 +161,59 @@ pub fn secret_hashes(secrets: ClientSecrets) -> List(TokenHash) {
 
 pub fn new_client(
   id id: ClientId,
-  redirect_uris redirect_uris: List(ResourceUri),
+  redirect_uris redirect_uris: List(RedirectUri),
+  allowed_scopes allowed_scopes: List(Scope),
+  allowed_resources allowed_resources: List(ResourceUri),
   profile profile: ClientProfile,
-  backchannel_logout_uri backchannel_logout_uri: Option(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
 ) -> Result(Client, ClientError) {
-  case redirect_uris {
+  use _ <- result.try(case redirect_uris {
     [] -> Error(EmptyRedirectUris)
-    _ ->
-      Ok(Client(
-        id: id,
-        redirect_uris: list.unique(redirect_uris),
-        profile: profile,
-        backchannel_logout_uri: backchannel_logout_uri,
-      ))
-  }
+    _ -> Ok(Nil)
+  })
+  use _ <- result.try(case allowed_scopes {
+    [] -> Error(EmptyAllowedScopes)
+    _ -> Ok(Nil)
+  })
+  let clean_scopes =
+    allowed_scopes
+    |> list.unique
+    |> list.sort(mikoshi_kernel.scope_compare)
+  let clean_resources =
+    allowed_resources
+    |> list.unique
+    |> list.sort(mikoshi_kernel.resource_uri_compare)
+  use _ <- result.try(case profile {
+    ConfidentialClient(..) -> Ok(Nil)
+    PublicClient ->
+      case list.any(clean_scopes, mikoshi_kernel.is_offline_access_scope) {
+        True -> Error(OfflineAccessNotAllowedForPublicClient)
+        False -> Ok(Nil)
+      }
+  })
+  Ok(Client(
+    id: id,
+    redirect_uris: list.unique(redirect_uris),
+    allowed_scopes: clean_scopes,
+    allowed_resources: clean_resources,
+    profile: profile,
+    backchannel_logout_uri: backchannel_logout_uri,
+  ))
 }
 
 pub fn client_from_stored(
   id id: ClientId,
-  redirect_uris redirect_uris: List(ResourceUri),
+  redirect_uris redirect_uris: List(RedirectUri),
+  allowed_scopes allowed_scopes: List(Scope),
+  allowed_resources allowed_resources: List(ResourceUri),
   profile profile: ClientProfile,
-  backchannel_logout_uri backchannel_logout_uri: Option(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
 ) -> Result(Client, ClientError) {
   new_client(
     id: id,
     redirect_uris: redirect_uris,
+    allowed_scopes: allowed_scopes,
+    allowed_resources: allowed_resources,
     profile: profile,
     backchannel_logout_uri: backchannel_logout_uri,
   )
@@ -189,20 +223,32 @@ pub fn client_id(client: Client) -> ClientId {
   client.id
 }
 
-pub fn client_redirect_uris(client: Client) -> List(ResourceUri) {
+pub fn client_redirect_uris(client: Client) -> List(RedirectUri) {
   client.redirect_uris
+}
+
+pub fn client_allowed_scopes(client: Client) -> List(Scope) {
+  client.allowed_scopes
+}
+
+pub fn client_allowed_resources(client: Client) -> List(ResourceUri) {
+  client.allowed_resources
 }
 
 pub fn client_profile(client: Client) -> ClientProfile {
   client.profile
 }
 
-pub fn client_backchannel_logout_uri(client: Client) -> Option(ResourceUri) {
+pub fn client_backchannel_logout_uri(
+  client: Client,
+) -> Option(BackChannelLogoutUri) {
   client.backchannel_logout_uri
 }
 
-pub fn is_allowed_redirect_uri(client: Client, uri: ResourceUri) -> Bool {
-  list.contains(client.redirect_uris, uri)
+pub fn is_allowed_redirect_uri(client: Client, uri: RedirectUri) -> Bool {
+  list.any(client.redirect_uris, fn(reg) {
+    mikoshi_kernel.redirect_uri_matches_registered(reg, uri)
+  })
 }
 
 pub fn is_confidential(client: Client) -> Bool {
@@ -229,19 +275,38 @@ pub fn has_rotation_warning(client: Client) -> Bool {
   }
 }
 
-/// Rejects plain `offline_access` for public clients.
+/// Rejects plain `offline_access` for public clients and any scope not in `allowed_scopes`.
 pub fn validate_requested_scopes(
   client: Client,
-  scopes: List(String),
+  scopes: List(Scope),
 ) -> Result(Nil, ClientError) {
-  case client.profile {
+  use _ <- result.try(case client.profile {
     ConfidentialClient(..) -> Ok(Nil)
     PublicClient ->
-      case list.contains(scopes, "offline_access") {
+      case list.any(scopes, mikoshi_kernel.is_offline_access_scope) {
         True -> Error(OfflineAccessNotAllowedForPublicClient)
         False -> Ok(Nil)
       }
-  }
+  })
+  list.try_each(scopes, fn(scope) {
+    case list.contains(client.allowed_scopes, scope) {
+      True -> Ok(Nil)
+      False -> Error(ScopeNotAllowed(scope))
+    }
+  })
+}
+
+/// Rejects any requested resource not in `allowed_resources`.
+pub fn validate_requested_resources(
+  client: Client,
+  resources: List(ResourceUri),
+) -> Result(Nil, ClientError) {
+  list.try_each(resources, fn(resource) {
+    case list.contains(client.allowed_resources, resource) {
+      True -> Ok(Nil)
+      False -> Error(ResourceNotAllowed(resource))
+    }
+  })
 }
 
 pub fn start_client_secret_rotation(

@@ -1,4 +1,3 @@
-import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -6,8 +5,9 @@ import kukuri_client.{type Client}
 import kukuri_session.{type Session, type TerminationReason}
 import mikoshi_contracts.{type ExternalLoginResult}
 import mikoshi_kernel.{
-  type AuthFlowId, type ClientId, type GrantId, type ResourceUri, type SessionId,
-  type Subject, type Timestamp, type TokenHash,
+  type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
+  type ResourceUri, type Scope, type SessionId, type Subject, type Timestamp,
+  type TokenHash,
 }
 
 /// Constant-time (in production) token hash comparator injected by the app shell.
@@ -26,8 +26,8 @@ pub opaque type PkceChallenge {
 pub type AuthorizationRequest {
   AuthorizationRequest(
     client_id: ClientId,
-    redirect_uri: ResourceUri,
-    scopes: List(String),
+    redirect_uri: RedirectUri,
+    scopes: List(Scope),
     resources: List(ResourceUri),
     state: Option(String),
     nonce: Option(String),
@@ -131,10 +131,12 @@ pub type FlowError {
   InvalidTtlSeconds(Int)
   InvalidFlowTimestamps
   ClientMismatch(expected: ClientId, actual: ClientId)
-  RedirectUriNotAllowed(ResourceUri)
+  RedirectUriNotAllowed(RedirectUri)
   ParRequiredForConfidentialClient(ClientId)
   InvalidRequestUri
   ScopePolicyRejected(kukuri_client.ClientError)
+  ResourcePolicyRejected(kukuri_client.ClientError)
+  ResourceRequiresApiScope
   AuthFlowIdMismatch(expected: AuthFlowId, actual: AuthFlowId)
   SessionIdMismatch(expected: SessionId, actual: SessionId)
   SubjectMismatch(expected: Subject, actual: Subject)
@@ -241,6 +243,7 @@ pub fn start_authorization_from_par(
           False -> Error(InvalidRequestUri)
         },
       )
+      use _ <- result.try(validate_request(client, flow.request))
       use login_expires_at <- result.try(add_positive_ttl(now, ttl_seconds))
       Ok(
         AuthFlow(
@@ -456,7 +459,7 @@ pub fn consume_authorization_code(
   pkce_verifier pkce_verifier: String,
   session session: Option(Session),
   client_id client_id: ClientId,
-  redirect_uri redirect_uri: ResourceUri,
+  redirect_uri redirect_uri: RedirectUri,
   grant_id grant_id: GrantId,
   now now: Timestamp,
   hash_equal hash_equal: HashEqual,
@@ -581,6 +584,10 @@ pub fn from_stored(
   state state: FlowState,
 ) -> Result(AuthFlow, FlowError) {
   use _ <- result.try(validate_scopes(request.scopes))
+  use _ <- result.try(validate_resource_scope_binding(
+    request.scopes,
+    request.resources,
+  ))
   use _ <- result.try(case state {
     ParStaged(expires_at:, ..) | AwaitingExternalLogin(expires_at:, ..) ->
       ensure_not_before(expires_at, created_at)
@@ -678,20 +685,35 @@ fn validate_request(
     },
   )
   use _ <- result.try(validate_scopes(request.scopes))
-  kukuri_client.validate_requested_scopes(client, request.scopes)
-  |> result.map_error(ScopePolicyRejected)
+  use _ <- result.try(
+    kukuri_client.validate_requested_scopes(client, request.scopes)
+    |> result.map_error(ScopePolicyRejected),
+  )
+  use _ <- result.try(
+    kukuri_client.validate_requested_resources(client, request.resources)
+    |> result.map_error(ResourcePolicyRejected),
+  )
+  validate_resource_scope_binding(request.scopes, request.resources)
 }
 
-fn validate_scopes(scopes: List(String)) -> Result(Nil, FlowError) {
+fn validate_scopes(scopes: List(Scope)) -> Result(Nil, FlowError) {
   case scopes {
     [] -> Error(EmptyScope)
+    _ -> Ok(Nil)
+  }
+}
+
+fn validate_resource_scope_binding(
+  scopes: List(Scope),
+  resources: List(ResourceUri),
+) -> Result(Nil, FlowError) {
+  case resources {
+    [] -> Ok(Nil)
     _ ->
-      list.try_each(scopes, fn(scope) {
-        case scope != "" && string.trim(scope) == scope {
-          True -> Ok(Nil)
-          False -> Error(EmptyScope)
-        }
-      })
+      case mikoshi_kernel.has_api_scope(scopes) {
+        True -> Ok(Nil)
+        False -> Error(ResourceRequiresApiScope)
+      }
   }
 }
 

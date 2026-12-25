@@ -28,8 +28,8 @@ fn cid(raw: String) -> mikoshi_kernel.ClientId {
   c
 }
 
-fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
-  let assert Ok(u) = mikoshi_kernel.new_resource_uri(raw)
+fn uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
+  let assert Ok(u) = mikoshi_kernel.new_backchannel_logout_uri(raw)
   u
 }
 

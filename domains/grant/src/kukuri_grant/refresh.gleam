@@ -3,8 +3,8 @@ import gleam/result
 import kukuri_grant/internal/scope_math
 import kukuri_grant/internal/ttl
 import mikoshi_kernel.{
-  type GrantId, type RefreshTokenId, type ResourceUri, type Timestamp,
-  type TokenHash,
+  type GrantId, type RefreshTokenId, type ResourceUri, type Scope,
+  type Timestamp, type TokenHash,
 }
 
 /// Window in seconds during which an unused successor refresh token can be
@@ -21,7 +21,7 @@ pub type RefreshTokenState {
     rotated_at: Timestamp,
     successor_id: RefreshTokenId,
     encrypted_successor_cache: BitArray,
-    requested_scopes: List(String),
+    requested_scopes: List(Scope),
     requested_resources: List(ResourceUri),
     resolved_aud: ResourceUri,
   )
@@ -53,7 +53,7 @@ pub type PresentationOutcome {
     resolved_aud: ResourceUri,
   )
   GraceParameterMismatch(
-    expected_scopes: List(String),
+    expected_scopes: List(Scope),
     expected_resources: List(ResourceUri),
     expected_aud: ResourceUri,
   )
@@ -175,7 +175,7 @@ pub fn evaluate_presentation(
   record record: RefreshTokenRecord,
   now now: Timestamp,
   successor_status successor_status: SuccessorStatus,
-  requested_scopes requested_scopes: List(String),
+  requested_scopes requested_scopes: List(Scope),
   requested_resources requested_resources: List(ResourceUri),
   resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
 ) -> Result(PresentationOutcome, e) {
@@ -276,7 +276,7 @@ pub fn mark_rotated(
   rotated_at rotated_at: Timestamp,
   successor_id successor_id: RefreshTokenId,
   encrypted_successor_cache encrypted_successor_cache: BitArray,
-  requested_scopes requested_scopes: List(String),
+  requested_scopes requested_scopes: List(Scope),
   requested_resources requested_resources: List(ResourceUri),
   resolved_aud resolved_aud: ResourceUri,
 ) -> Result(RefreshTokenRecord, RefreshError) {

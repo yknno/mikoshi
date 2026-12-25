@@ -12,9 +12,24 @@ fn client_id(raw: String) -> mikoshi_kernel.ClientId {
   id
 }
 
-fn uri(raw: String) -> mikoshi_kernel.ResourceUri {
+fn cb_uri(raw: String) -> mikoshi_kernel.RedirectUri {
+  let assert Ok(u) = mikoshi_kernel.new_redirect_uri(raw)
+  u
+}
+
+fn res_uri(raw: String) -> mikoshi_kernel.ResourceUri {
   let assert Ok(u) = mikoshi_kernel.new_resource_uri(raw)
   u
+}
+
+fn bcl_uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
+  let assert Ok(u) = mikoshi_kernel.new_backchannel_logout_uri(raw)
+  u
+}
+
+fn scope(raw: String) -> mikoshi_kernel.Scope {
+  let assert Ok(s) = mikoshi_kernel.new_scope(raw)
+  s
 }
 
 fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
@@ -34,13 +49,25 @@ fn hash(byte: Int) -> mikoshi_kernel.TokenHash {
 
 pub fn confidential_and_public_client_policies_test() {
   let assert Ok(s1) = kukuri_client.new_client_secret("s1", hash(1), ts(100))
-  let cb = uri("https://app.example.com/callback")
-  let bcl = uri("https://app.example.com/backchannel-logout")
+  let cb = cb_uri("https://app.example.com/callback")
+  let native_cb = cb_uri("com.example.app:/oauth/cb")
+  let loopback_reg = cb_uri("http://127.0.0.1/cb")
+  let loopback_dyn = cb_uri("http://127.0.0.1:49152/cb")
+  let bcl = bcl_uri("https://app.example.com/backchannel-logout")
+  let api_a = res_uri("https://api-a.example.com")
+  let api_b = res_uri("https://api-b.example.com")
 
   let assert Ok(conf) =
     kukuri_client.new_client(
       id: client_id("conf-1"),
-      redirect_uris: [cb],
+      redirect_uris: [cb, native_cb, loopback_reg],
+      allowed_scopes: [
+        scope("openid"),
+        scope("offline_access"),
+        scope("api"),
+        scope("openid"),
+      ],
+      allowed_resources: [res_uri("https://z.example.com"), api_a, api_a],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         s1,
       )),
@@ -50,34 +77,68 @@ pub fn confidential_and_public_client_policies_test() {
   assert kukuri_client.requires_par(conf)
   assert kukuri_client.requires_pkce_s256(conf)
   assert kukuri_client.is_allowed_redirect_uri(conf, cb)
+  assert kukuri_client.is_allowed_redirect_uri(conf, native_cb)
+  assert kukuri_client.is_allowed_redirect_uri(conf, loopback_dyn)
   assert !kukuri_client.is_allowed_redirect_uri(
     conf,
-    uri("https://evil.example.com/cb"),
+    cb_uri("https://evil.example.com/cb"),
   )
+  assert kukuri_client.client_allowed_scopes(conf)
+    == [scope("api"), scope("offline_access"), scope("openid")]
+  assert kukuri_client.client_allowed_resources(conf)
+    == [api_a, res_uri("https://z.example.com")]
   assert kukuri_client.validate_requested_scopes(conf, [
-      "openid",
-      "offline_access",
+      scope("openid"),
+      scope("offline_access"),
     ])
     == Ok(Nil)
+  assert kukuri_client.validate_requested_scopes(conf, [
+      scope("openid"),
+      scope("admin:all"),
+    ])
+    == Error(kukuri_client.ScopeNotAllowed(scope("admin:all")))
+  assert kukuri_client.validate_requested_resources(conf, [api_a]) == Ok(Nil)
+  assert kukuri_client.validate_requested_resources(conf, [api_b])
+    == Error(kukuri_client.ResourceNotAllowed(api_b))
   assert kukuri_client.client_backchannel_logout_uri(conf) == Some(bcl)
+
+  // Public client cannot register offline_access in allowed_scopes.
+  assert kukuri_client.new_client(
+      id: client_id("pub-offline"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("offline_access")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+    == Error(kukuri_client.OfflineAccessNotAllowedForPublicClient)
 
   let assert Ok(pub_client) =
     kukuri_client.new_client(
       id: client_id("pub-1"),
       redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("api")],
+      allowed_resources: [api_a],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
 
   assert !kukuri_client.requires_par(pub_client)
   assert kukuri_client.requires_pkce_s256(pub_client)
-  assert kukuri_client.validate_requested_scopes(pub_client, ["openid", "api"])
+  assert kukuri_client.validate_requested_scopes(pub_client, [
+      scope("openid"),
+      scope("api"),
+    ])
     == Ok(Nil)
   assert kukuri_client.validate_requested_scopes(pub_client, [
-      "openid",
-      "offline_access",
+      scope("openid"),
+      scope("offline_access"),
     ])
     == Error(kukuri_client.OfflineAccessNotAllowedForPublicClient)
+  assert kukuri_client.validate_requested_scopes(pub_client, [scope("other")])
+    == Error(kukuri_client.ScopeNotAllowed(scope("other")))
+  assert kukuri_client.validate_requested_resources(pub_client, [api_b])
+    == Error(kukuri_client.ResourceNotAllowed(api_b))
 }
 
 pub fn secret_rotation_prevents_zero_and_three_secrets_test() {
@@ -117,22 +178,35 @@ pub fn secret_rotation_prevents_zero_and_three_secrets_test() {
 pub fn client_rotation_helpers_and_validation_test() {
   let assert Ok(s1) = kukuri_client.new_client_secret("s1", hash(1), ts(100))
   let assert Ok(s2) = kukuri_client.new_client_secret("s2", hash(2), ts(200))
-  let cb = uri("https://app.example.com/callback")
+  let cb = cb_uri("https://app.example.com/callback")
 
   assert kukuri_client.new_client_secret("  ", hash(1), ts(100))
     == Error(kukuri_client.EmptySecretId)
   assert kukuri_client.new_client(
       id: client_id("c1"),
       redirect_uris: [],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
     == Error(kukuri_client.EmptyRedirectUris)
+  assert kukuri_client.new_client(
+      id: client_id("c1"),
+      redirect_uris: [cb],
+      allowed_scopes: [],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+    == Error(kukuri_client.EmptyAllowedScopes)
 
   let assert Ok(conf) =
     kukuri_client.new_client(
       id: client_id("conf-1"),
       redirect_uris: [cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         s1,
       )),
@@ -150,6 +224,8 @@ pub fn client_rotation_helpers_and_validation_test() {
     kukuri_client.new_client(
       id: client_id("pub-1"),
       redirect_uris: [cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )

@@ -3,8 +3,8 @@ import gleam/order
 import gleam/result
 import gleam/string
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type SessionId, type Subject, type Timestamp,
-  type TokenHash,
+  type BackChannelLogoutUri, type ClientId, type SessionId, type Subject,
+  type Timestamp, type TokenHash,
 }
 
 /// Separate OIDC `sid` claim value, never derived from or equal to the cookie hash.
@@ -26,7 +26,7 @@ pub type SessionStatus {
 }
 
 pub type BackChannelLogoutTarget {
-  BackChannelLogoutTarget(client_id: ClientId, logout_uri: ResourceUri)
+  BackChannelLogoutTarget(client_id: ClientId, logout_uri: BackChannelLogoutUri)
 }
 
 pub type BackChannelLogoutJob {
@@ -35,7 +35,7 @@ pub type BackChannelLogoutJob {
     oidc_sid: OidcSid,
     subject: Subject,
     client_id: ClientId,
-    logout_uri: ResourceUri,
+    logout_uri: BackChannelLogoutUri,
     triggered_at: Timestamp,
     reason: TerminationReason,
   )

@@ -59,14 +59,16 @@ pub fn resource_uri_valid_cases_test() {
     == "https://api.example.com/v1/items?env=prod"
 
   let assert Ok(uri3) =
-    mikoshi_kernel.new_resource_uri("http://localhost:8080/api")
-  assert mikoshi_kernel.resource_uri_to_string(uri3)
-    == "http://localhost:8080/api"
+    mikoshi_kernel.new_resource_uri("https://api.example.com/items?a=%2F")
+  assert mikoshi_kernel.resource_uri_compare(uri1, uri2) == order.Lt
+  assert mikoshi_kernel.resource_uri_compare(uri3, uri2) == order.Lt
 }
 
 pub fn resource_uri_invalid_cases_test() {
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
     mikoshi_kernel.new_resource_uri("")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("http://localhost:8080/api")
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
     mikoshi_kernel.new_resource_uri("ftp://api.example.com")
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
@@ -76,9 +78,333 @@ pub fn resource_uri_invalid_cases_test() {
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
     mikoshi_kernel.new_resource_uri("https://:8080/path")
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com:")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com:0/path")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com:65536/path")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://user:pass@api.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://@api.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
     mikoshi_kernel.new_resource_uri("https://api.example.com#section")
   let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
     mikoshi_kernel.new_resource_uri("https://api.example.com/a b")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\n")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\r")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\t")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\u{0000}")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\u{007F}")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/日本語")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/a\\b")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/\"q\"")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/<tag>")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/a%2")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/a%ZZ")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://api.example.com/[x]")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://-bad.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://bad-.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://a..b.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://bad_host.example.com")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://[::1/path")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://[bad:ip]/path")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://[:::]")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://[1:2:3:4:5:6:7:8:9]")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://999.999.999.999")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://0177.0.0.1")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://127.1")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://2130706433")
+  let assert Error(mikoshi_kernel.InvalidResourceUri(_)) =
+    mikoshi_kernel.new_resource_uri("https://0x7f000001")
+}
+
+pub fn issuer_uri_validation_test() {
+  let assert Ok(iss1) = mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  assert mikoshi_kernel.issuer_uri_to_string(iss1) == "https://id.example.com"
+  assert mikoshi_kernel.resource_uri_to_string(
+      mikoshi_kernel.issuer_uri_to_resource_uri(iss1),
+    )
+    == "https://id.example.com"
+
+  let assert Ok(iss2) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com/tenant1")
+  assert mikoshi_kernel.issuer_uri_to_string(iss2)
+    == "https://id.example.com/tenant1"
+
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("http://id.example.com")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com?a=1")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com#frag")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://user@id.example.com")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://@id.example.com")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https:///path")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://:443/path")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com:0")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com/a b")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com/\n")
+  let assert Error(mikoshi_kernel.InvalidIssuerUri(_)) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com/\u{0000}")
+}
+
+pub fn redirect_uri_validation_test() {
+  let assert Ok(https_cb) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com/cb")
+  assert mikoshi_kernel.redirect_uri_to_string(https_cb)
+    == "https://app.example.com/cb"
+  let assert Ok(_) = mikoshi_kernel.new_redirect_uri("http://localhost:8080/cb")
+  let assert Ok(_) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:49152/cb")
+  let assert Ok(_) = mikoshi_kernel.new_redirect_uri("http://[::1]:54321/cb")
+  let assert Ok(native_single) =
+    mikoshi_kernel.new_redirect_uri("com.example.app:/oauth/cb")
+  let assert Ok(native_double) =
+    mikoshi_kernel.new_redirect_uri("com.example.app://callback")
+  assert mikoshi_kernel.redirect_uri_to_string(native_single)
+    == "com.example.app:/oauth/cb"
+  assert mikoshi_kernel.redirect_uri_to_string(native_double)
+    == "com.example.app://callback"
+
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https:///cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("http:///cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("http://app.example.com/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.2/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("http://[::ffff:127.0.0.1]/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("javascript:alert(1)")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("data:text/html,x")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("custom:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("1.example.app:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("a.-b:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("a.b+c:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri(".bad.scheme:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("bad..scheme:/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("com.example.app:")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("com.example.app:relative")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("com.example.app://-bad")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https://user@app.example.com/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https://@app.example.com/cb")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com/cb#frag")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com/cb a")
+  let assert Error(mikoshi_kernel.InvalidRedirectUri(_)) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com/cb\n")
+}
+
+pub fn redirect_uri_loopback_matching_test() {
+  let assert Ok(https_cb) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com/cb")
+  let assert Ok(https_p1) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com:8443/cb")
+  let assert Ok(https_p2) =
+    mikoshi_kernel.new_redirect_uri("https://app.example.com:9443/cb")
+  let assert Ok(lh_cb) =
+    mikoshi_kernel.new_redirect_uri("http://localhost:8080/cb")
+  let assert Ok(lh_upper_cb) =
+    mikoshi_kernel.new_redirect_uri("http://LOCALHOST:8080/cb")
+  let assert Ok(lh_noport) =
+    mikoshi_kernel.new_redirect_uri("http://localhost/cb")
+  let assert Ok(lh_dyn) =
+    mikoshi_kernel.new_redirect_uri("http://localhost:54321/cb")
+  let assert Ok(lh_upper_dyn) =
+    mikoshi_kernel.new_redirect_uri("http://LOCALHOST:54321/cb")
+  let assert Ok(lh_https) =
+    mikoshi_kernel.new_redirect_uri("https://localhost:54321/cb")
+  let assert Ok(v4_reg) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:8080/cb")
+  let assert Ok(v4_noport) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1/cb")
+  let assert Ok(v4_dyn) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:49152/cb")
+  let assert Ok(v4_other_path) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:49152/other")
+  let assert Ok(v4_query) =
+    mikoshi_kernel.new_redirect_uri("http://127.0.0.1:49152/cb?x=1")
+  let assert Ok(v6_reg) =
+    mikoshi_kernel.new_redirect_uri("http://[::1]:8080/cb")
+  let assert Ok(v6_noport) = mikoshi_kernel.new_redirect_uri("http://[::1]/cb")
+  let assert Ok(v6_dyn) =
+    mikoshi_kernel.new_redirect_uri("http://[::1]:54321/cb")
+  let assert Ok(v6_full_dyn) =
+    mikoshi_kernel.new_redirect_uri("http://[0:0:0:0:0:0:0:1]:54321/cb")
+
+  assert mikoshi_kernel.redirect_uri_matches_registered(https_cb, https_cb)
+  assert mikoshi_kernel.redirect_uri_matches_registered(v4_noport, v4_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(v4_reg, v4_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(v6_noport, v6_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(v6_reg, v6_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(v6_reg, v6_full_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(lh_noport, lh_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(lh_noport, lh_upper_dyn)
+  assert mikoshi_kernel.redirect_uri_matches_registered(lh_cb, lh_upper_cb)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(lh_cb, lh_dyn)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(v4_noport, lh_dyn)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(v4_noport, v6_dyn)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(v4_reg, v4_other_path)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(v4_reg, v4_query)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(lh_noport, lh_https)
+  assert !mikoshi_kernel.redirect_uri_matches_registered(https_p1, https_p2)
+}
+
+pub fn backchannel_logout_uri_validation_test() {
+  let assert Ok(bcl) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl")
+  assert mikoshi_kernel.backchannel_logout_uri_to_string(bcl)
+    == "https://app.example.com/bcl"
+
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("http://app.example.com/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://localhost/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://foo.localhost/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://127.0.0.1/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://127.0.0.2/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://127.1/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://2130706433/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://0x7f000001/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://0177.0.0.1/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://0.0.0.0/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[::1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[0:0:0:0:0:0:0:1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[::]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[::ffff:127.0.0.1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[::ffff:7f00:1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri(
+      "https://user@app.example.com/bcl",
+    )
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl#f")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl\t")
+}
+
+pub fn scope_validation_and_predicates_test() {
+  let assert Ok(s1) = mikoshi_kernel.new_scope("openid")
+  assert mikoshi_kernel.scope_to_string(s1) == "openid"
+  let assert Ok(s2) = mikoshi_kernel.new_scope("items:read")
+  assert mikoshi_kernel.scope_to_string(s2) == "items:read"
+  let assert Ok(s3) = mikoshi_kernel.new_scope("api/v1.read_write-all")
+  assert mikoshi_kernel.scope_to_string(s3) == "api/v1.read_write-all"
+  let assert Ok(s4) = mikoshi_kernel.new_scope("!#[]~")
+  assert mikoshi_kernel.scope_to_string(s4) == "!#[]~"
+  assert mikoshi_kernel.scope_compare(s2, s1) == order.Lt
+
+  let assert Ok(profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(address) = mikoshi_kernel.new_scope("address")
+  let assert Ok(phone) = mikoshi_kernel.new_scope("phone")
+  let assert Ok(offline) = mikoshi_kernel.new_scope("offline_access")
+
+  assert mikoshi_kernel.is_openid_scope(s1)
+  assert !mikoshi_kernel.is_openid_scope(profile)
+  assert mikoshi_kernel.is_identity_scope(s1)
+  assert mikoshi_kernel.is_identity_scope(profile)
+  assert mikoshi_kernel.is_identity_scope(email)
+  assert mikoshi_kernel.is_identity_scope(address)
+  assert mikoshi_kernel.is_identity_scope(phone)
+  assert !mikoshi_kernel.is_identity_scope(offline)
+  assert !mikoshi_kernel.is_identity_scope(s2)
+  assert mikoshi_kernel.is_offline_access_scope(offline)
+  assert !mikoshi_kernel.is_offline_access_scope(s1)
+  assert !mikoshi_kernel.has_api_scope([
+    s1,
+    profile,
+    email,
+    address,
+    phone,
+    offline,
+  ])
+  assert mikoshi_kernel.has_api_scope([s1, s2])
+
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope(" ")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope(" openid")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read offline_access admin:all")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\toffline_access")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\"write")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\\write")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\nwrite")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\u{007F}write")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("スコープ")
 }
 
 pub fn timestamp_arithmetic_and_comparison_test() {

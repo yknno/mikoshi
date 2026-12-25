@@ -1,45 +1,33 @@
 import gleam/list
 import gleam/order
-import gleam/string
 import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
-import mikoshi_kernel.{type ResourceUri}
+import mikoshi_kernel.{type ResourceUri, type Scope}
 
 /// Standard OIDC identity scopes that are always bound to the issuer (self) resource.
-pub fn is_identity_scope(scope: String) -> Bool {
-  case scope {
-    "openid" | "profile" | "email" | "address" | "phone" -> True
-    _ -> False
-  }
+pub fn is_identity_scope(scope: Scope) -> Bool {
+  mikoshi_kernel.is_identity_scope(scope)
 }
 
-pub fn normalize_scope(scope: String) -> Result(String, Nil) {
-  case scope != "" && string.trim(scope) == scope {
-    True -> Ok(scope)
-    False -> Error(Nil)
-  }
+pub fn is_offline_access(scope: Scope) -> Bool {
+  mikoshi_kernel.is_offline_access_scope(scope)
 }
 
-/// Validates and normalizes a non-empty list of scope strings.
-pub fn normalize_scopes(scopes: List(String)) -> Result(List(String), Nil) {
+pub fn has_api_scope(scopes: List(Scope)) -> Bool {
+  mikoshi_kernel.has_api_scope(scopes)
+}
+
+/// Validates and normalizes a non-empty list of RFC 6749 scopes.
+pub fn normalize_scopes(scopes: List(Scope)) -> Result(List(Scope), Nil) {
   case scopes {
     [] -> Error(Nil)
-    _ ->
-      case list.try_map(scopes, normalize_scope) {
-        Error(_) -> Error(Nil)
-        Ok(clean) -> Ok(clean |> list.unique |> list.sort(string.compare))
-      }
+    _ -> Ok(scopes |> list.unique |> list.sort(mikoshi_kernel.scope_compare))
   }
 }
 
 pub fn normalize_resources(resources: List(ResourceUri)) -> List(ResourceUri) {
   resources
   |> list.unique
-  |> list.sort(fn(a, b) {
-    string.compare(
-      mikoshi_kernel.resource_uri_to_string(a),
-      mikoshi_kernel.resource_uri_to_string(b),
-    )
-  })
+  |> list.sort(mikoshi_kernel.resource_uri_compare)
 }
 
 /// Expands `(scopes, resources)` into normalized, sorted, deduplicated `ScopeGrant` pairs.
@@ -47,13 +35,13 @@ pub fn normalize_resources(resources: List(ResourceUri)) -> List(ResourceUri) {
 /// API scopes bind to each requested resource, or `issuer_resource` when `resources` is empty.
 pub fn expand_permissions(
   issuer_resource: ResourceUri,
-  scopes: List(String),
+  scopes: List(Scope),
   resources: List(ResourceUri),
 ) -> List(ScopeGrant) {
   let clean_resources = normalize_resources(resources)
   let pairs =
     list.flat_map(scopes, fn(scope) {
-      case is_identity_scope(scope) || scope == "offline_access" {
+      case is_identity_scope(scope) || is_offline_access(scope) {
         True -> [ScopeGrant(scope: scope, resource: issuer_resource)]
         False ->
           case clean_resources {
@@ -93,13 +81,8 @@ pub fn external_resources(
 }
 
 fn compare_scope_grant(a: ScopeGrant, b: ScopeGrant) {
-  case
-    string.compare(
-      mikoshi_kernel.resource_uri_to_string(a.resource),
-      mikoshi_kernel.resource_uri_to_string(b.resource),
-    )
-  {
-    order.Eq -> string.compare(a.scope, b.scope)
+  case mikoshi_kernel.resource_uri_compare(a.resource, b.resource) {
+    order.Eq -> mikoshi_kernel.scope_compare(a.scope, b.scope)
     other -> other
   }
 }

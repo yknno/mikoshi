@@ -4,7 +4,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import mikoshi_contracts.{type ClaimMaterial, type ClaimValue}
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type Subject, type Timestamp,
+  type ClientId, type IssuerUri, type ResourceUri, type Subject, type Timestamp,
 }
 
 pub type ClaimError {
@@ -21,7 +21,7 @@ pub type TokenAudience {
 /// Authoritative OAuth/OIDC claims controlled exclusively by `kukuri`.
 pub type StandardClaims {
   StandardClaims(
-    iss: ResourceUri,
+    iss: IssuerUri,
     sub: Subject,
     aud: TokenAudience,
     iat: Timestamp,
@@ -83,7 +83,7 @@ pub fn build_token_claims(
         dict.from_list([
           #(
             "iss",
-            mikoshi_contracts.StringClaim(mikoshi_kernel.resource_uri_to_string(
+            mikoshi_contracts.StringClaim(mikoshi_kernel.issuer_uri_to_string(
               standard.iss,
             )),
           ),

@@ -13,13 +13,13 @@ import kukuri_keyring.{type KeyringError}
 import kukuri_session.{type SessionError}
 import mikoshi_contracts.{type ContractError}
 import mikoshi_kernel.{
-  type AuthFlowId, type ClientId, type GrantId, type KernelError,
+  type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
   type ResourceUri, type SessionId, type TokenHash,
 }
 
 pub type Config {
   Config(
-    issuer_resource: ResourceUri,
+    issuer: IssuerUri,
     par_ttl_seconds: Int,
     login_ttl_seconds: Int,
     verifier_ttl_seconds: Int,
@@ -34,9 +34,9 @@ pub type Config {
   )
 }
 
-pub fn default_config(issuer_resource: ResourceUri) -> Config {
+pub fn default_config(issuer: IssuerUri) -> Config {
   Config(
-    issuer_resource: issuer_resource,
+    issuer: issuer,
     par_ttl_seconds: 60,
     login_ttl_seconds: 300,
     verifier_ttl_seconds: 60,

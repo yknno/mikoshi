@@ -1,12 +1,14 @@
+import gleam/list
 import gleam/result
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type Subject, type Timestamp,
+  type ClientId, type ResourceUri, type Scope, type Subject, type Timestamp,
 }
 
 pub type ConsentError {
   EmptyScope
+  ResourceRequiresApiScope
   InvalidConsentTimestamp
 }
 
@@ -26,12 +28,20 @@ pub fn new(
   subject subject: Subject,
   client_id client_id: ClientId,
   issuer_resource issuer_resource: ResourceUri,
-  scopes scopes: List(String),
+  scopes scopes: List(Scope),
   resources resources: List(ResourceUri),
   granted_at granted_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
+  )
+  let has_external_resource =
+    list.any(resources, fn(r) { r != issuer_resource })
+  use _ <- result.try(
+    case has_external_resource && !mikoshi_kernel.has_api_scope(clean_scopes) {
+      True -> Error(ResourceRequiresApiScope)
+      False -> Ok(Nil)
+    },
   )
   let permissions =
     scope_math.expand_permissions(issuer_resource, clean_scopes, resources)
@@ -53,6 +63,10 @@ pub fn from_stored(
   granted_at granted_at: Timestamp,
   updated_at updated_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
+  use _ <- result.try(case permissions {
+    [] -> Error(EmptyScope)
+    _ -> Ok(Nil)
+  })
   case mikoshi_kernel.timestamp_is_before(updated_at, granted_at) {
     True -> Error(InvalidConsentTimestamp)
     False ->
@@ -70,7 +84,7 @@ pub fn from_stored(
 /// Merges newly approved `(scope, resource)` pairs into an existing consent.
 pub fn record_approval(
   consent: Consent,
-  scopes: List(String),
+  scopes: List(Scope),
   resources: List(ResourceUri),
   approved_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
@@ -82,6 +96,14 @@ pub fn record_approval(
   )
   use clean_scopes <- result.try(
     scope_math.normalize_scopes(scopes) |> result.replace_error(EmptyScope),
+  )
+  let has_external_resource =
+    list.any(resources, fn(r) { r != consent.issuer_resource })
+  use _ <- result.try(
+    case has_external_resource && !mikoshi_kernel.has_api_scope(clean_scopes) {
+      True -> Error(ResourceRequiresApiScope)
+      False -> Ok(Nil)
+    },
   )
   let added =
     scope_math.expand_permissions(
@@ -102,7 +124,7 @@ pub fn record_approval(
 /// completely covered by this consent, allowing the consent prompt to be skipped.
 pub fn should_skip_consent(
   consent: Consent,
-  requested_scopes: List(String),
+  requested_scopes: List(Scope),
   requested_resources: List(ResourceUri),
 ) -> Result(Bool, ConsentError) {
   use clean_scopes <- result.try(
