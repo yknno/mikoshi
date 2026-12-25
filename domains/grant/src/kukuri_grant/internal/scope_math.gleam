@@ -1,12 +1,8 @@
 import gleam/list
 import gleam/order
 import gleam/string
+import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{type ResourceUri}
-
-/// A single normalized `(scope, resource)` permission pair.
-pub type ScopeGrant {
-  ScopeGrant(scope: String, resource: ResourceUri)
-}
 
 /// Standard OIDC identity scopes that are always bound to the issuer (self) resource.
 pub fn is_identity_scope(scope: String) -> Bool {
@@ -23,11 +19,15 @@ pub fn normalize_scope(scope: String) -> Result(String, Nil) {
   }
 }
 
+/// Validates and normalizes a non-empty list of scope strings.
 pub fn normalize_scopes(scopes: List(String)) -> Result(List(String), Nil) {
-  let validated = list.try_map(scopes, normalize_scope)
-  case validated {
-    Error(_) -> Error(Nil)
-    Ok(clean) -> Ok(clean |> list.unique |> list.sort(string.compare))
+  case scopes {
+    [] -> Error(Nil)
+    _ ->
+      case list.try_map(scopes, normalize_scope) {
+        Error(_) -> Error(Nil)
+        Ok(clean) -> Ok(clean |> list.unique |> list.sort(string.compare))
+      }
   }
 }
 

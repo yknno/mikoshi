@@ -5,6 +5,7 @@ import kukuri_grant/claims
 import kukuri_grant/consent
 import kukuri_grant/grant
 import kukuri_grant/refresh
+import kukuri_grant/scope.{ScopeGrant}
 import mikoshi_contracts
 import mikoshi_kernel
 
@@ -57,6 +58,10 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
 
+  // Empty scope lists are rejected.
+  assert consent.new(sub("u1"), cid("c1"), issuer, [], [api_a], ts(1000))
+    == Error(consent.EmptyScope)
+
   let assert Ok(c) =
     consent.new(
       subject: sub("u1"),
@@ -73,6 +78,7 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
   assert consent.should_skip_consent(c, ["openid", "profile"], [api_b])
     == Ok(True)
   assert consent.should_skip_consent(c, ["openid"], []) == Ok(True)
+  assert consent.should_skip_consent(c, [], []) == Error(consent.EmptyScope)
 
   // Unapproved scope or external resource requires consent.
   assert consent.should_skip_consent(c, ["items:write"], [api_a]) == Ok(False)
@@ -88,12 +94,40 @@ pub fn consent_normalizes_identity_scopes_and_skips_subsets_test() {
   assert consent.record_approval(c2, ["openid"], [], ts(1050))
     == Error(consent.InvalidConsentTimestamp)
   assert consent.should_skip_consent(c2, [""], []) == Error(consent.EmptyScope)
+
+  // Hydration works purely via public kukuri_grant/scope.ScopeGrant.
+  let assert Ok(hydrated) =
+    consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant("openid", issuer),
+        ScopeGrant("items:read", api_a),
+      ],
+      granted_at: ts(1000),
+      updated_at: ts(1050),
+    )
+  assert consent.should_skip_consent(hydrated, ["items:read"], [api_a])
+    == Ok(True)
 }
 
 pub fn grant_single_audience_resolution_test() {
   let issuer = uri("https://id.example.com")
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
+
+  // Empty scope list rejected.
+  assert grant.new(
+      gid("g-empty"),
+      sub("u1"),
+      cid("c1"),
+      issuer,
+      [],
+      [],
+      ts(1000),
+    )
+    == Error(grant.EmptyScope)
 
   // 0 external APIs -> falls back to issuer (self) resource when omitted.
   let assert Ok(self_only) =
@@ -128,6 +162,27 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.allows_scope_resource(single_api, ["items:read"], [api_a])
     == Ok(True)
   assert grant.allows_scope_resource(single_api, ["items:write"], [api_a])
+    == Ok(False)
+  assert grant.allows_scope_resource(single_api, [], [])
+    == Error(grant.EmptyScope)
+
+  // Non-Cartesian hydrated grant enforces scope × audience pairing.
+  let assert Ok(non_cartesian) =
+    grant.from_stored(
+      id: gid("g-nc"),
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [
+        ScopeGrant("items:read", api_a),
+        ScopeGrant("billing:read", api_b),
+      ],
+      created_at: ts(1000),
+      status: grant.GrantActive,
+    )
+  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_a)
+    == Ok(True)
+  assert grant.allows_scope_for_audience(non_cartesian, ["items:read"], api_b)
     == Ok(False)
 
   // 2+ external APIs -> AmbiguousAudience when omitted.
@@ -178,6 +233,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
     == refresh.RotateNew
   assert refresh.evaluate_presentation(
@@ -186,8 +242,51 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
     == refresh.RejectedExpired
+
+  // Rotation invariants enforced.
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(999),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidRotationTimestamp)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-1"),
+      encrypted_successor_cache: cache,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.InvalidSuccessorId)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: <<>>,
+      requested_scopes: ["openid"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.EmptySuccessorCache)
+  assert refresh.mark_rotated(
+      record: rt1,
+      rotated_at: ts(1100),
+      successor_id: rtid("rt-2"),
+      encrypted_successor_cache: cache,
+      requested_scopes: [],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == Error(refresh.EmptyScope)
 
   let assert Ok(rt1_rotated) =
     refresh.mark_rotated(
@@ -197,6 +296,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       encrypted_successor_cache: cache,
       requested_scopes: ["items:read", "openid"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
 
   // Cannot rotate twice.
@@ -207,33 +307,48 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       encrypted_successor_cache: <<"x":utf8>>,
       requested_scopes: ["openid"],
       requested_resources: [],
+      resolved_aud: api_a,
     )
     == Error(refresh.InvalidRotationState)
 
-  // Within 10s (inclusive), unused successor, matching normalized params -> cache hit.
+  // Negative clock skew does not revoke grant.
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1099),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolved_aud: api_a,
+    )
+    == refresh.GraceClockSkew
+
+  // Within 10s (inclusive), unused successor, matching normalized params & aud -> cache hit.
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1110),
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
     == refresh.ReplayWithinGrace(
       successor_id: rtid("rt-2"),
       encrypted_successor_cache: cache,
     )
 
-  // Within grace but mismatched scope or resource -> rejected without returning cache.
+  // Within grace but mismatched scope, resource, or aud -> rejected without returning cache.
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
       now: ts(1105),
       successor_used: False,
       requested_scopes: ["openid", "items:write"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
     == refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
       expected_resources: [api_a],
+      expected_aud: api_a,
     )
   assert refresh.evaluate_presentation(
       record: rt1_rotated,
@@ -241,10 +356,25 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_b],
+      resolved_aud: api_a,
     )
     == refresh.GraceParameterMismatch(
       expected_scopes: ["items:read", "openid"],
       expected_resources: [api_a],
+      expected_aud: api_a,
+    )
+  assert refresh.evaluate_presentation(
+      record: rt1_rotated,
+      now: ts(1105),
+      successor_used: False,
+      requested_scopes: ["openid", "items:read"],
+      requested_resources: [api_a],
+      resolved_aud: api_b,
+    )
+    == refresh.GraceParameterMismatch(
+      expected_scopes: ["items:read", "openid"],
+      expected_resources: [api_a],
+      expected_aud: api_a,
     )
 
   // Even at +5s (inside 10s), if successor RT2 was already used -> compromised replay!
@@ -255,6 +385,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: True,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
   assert detected_gid == gid("g-1")
 
@@ -266,6 +397,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid", "items:read"],
       requested_resources: [api_a],
+      resolved_aud: api_a,
     )
   assert detected_gid2 == gid("g-1")
 
@@ -277,6 +409,7 @@ pub fn refresh_token_grace_period_and_replay_detection_test() {
       successor_used: False,
       requested_scopes: ["openid"],
       requested_resources: [],
+      resolved_aud: api_a,
     )
     == refresh.RejectedRevoked
 }

@@ -1,5 +1,6 @@
 import gleam/result
-import kukuri_grant/internal/scope_math.{type ScopeGrant}
+import kukuri_grant/internal/scope_math
+import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
   type ClientId, type ResourceUri, type Subject, type Timestamp,
 }

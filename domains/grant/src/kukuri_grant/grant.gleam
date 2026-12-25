@@ -1,7 +1,8 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import kukuri_grant/internal/scope_math.{type ScopeGrant}
+import kukuri_grant/internal/scope_math
+import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
   type ClientId, type GrantId, type ResourceUri, type Subject, type Timestamp,
 }
@@ -176,6 +177,16 @@ pub fn allows_scope_resource(
       requested_resources,
     )
   Ok(scope_math.is_subset(required, grant.permissions))
+}
+
+/// Checks whether non-identity API scopes requested with `requested_scopes` are
+/// granted specifically for `audience` (or `issuer_resource` for identity/offline scopes).
+pub fn allows_scope_for_audience(
+  grant: Grant,
+  requested_scopes: List(String),
+  audience: ResourceUri,
+) -> Result(Bool, GrantError) {
+  allows_scope_resource(grant, requested_scopes, [audience])
 }
 
 pub fn grant_id(grant: Grant) -> GrantId {
