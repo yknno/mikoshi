@@ -14,6 +14,7 @@ const sha256_hex_length = 64
 /// Validation errors returned when constructing kernel value objects.
 pub type KernelError {
   EmptyIdentifier(field: String)
+  InvalidScope(reason: String)
   InvalidIssuerUri(reason: String)
   InvalidResourceUri(reason: String)
   InvalidRedirectUri(reason: String)
@@ -49,6 +50,10 @@ pub opaque type RefreshTokenId {
 
 pub opaque type KeyId {
   KeyId(String)
+}
+
+pub opaque type Scope {
+  Scope(String)
 }
 
 pub opaque type IssuerUri {
@@ -138,6 +143,28 @@ pub fn new_key_id(value: String) -> Result(KeyId, KernelError) {
 pub fn key_id_to_string(key_id: KeyId) -> String {
   let KeyId(value) = key_id
   value
+}
+
+/// Validates a single RFC 6749 §3.3 scope token (`NQCHAR`):
+/// non-empty and every character in `%x21 / %x23-5B / %x5D-7E`
+/// (rejects whitespace, `"`, `\`, control chars, and non-ASCII).
+pub fn new_scope(value: String) -> Result(Scope, KernelError) {
+  case value != "" && is_rfc6749_nqchars(value) {
+    True -> Ok(Scope(value))
+    False ->
+      Error(InvalidScope(
+        "must be non-empty RFC 6749 NQCHAR without whitespace, quotes, or backslash",
+      ))
+  }
+}
+
+pub fn scope_to_string(scope: Scope) -> String {
+  let Scope(value) = scope
+  value
+}
+
+pub fn scope_compare(a: Scope, b: Scope) -> Order {
+  string.compare(scope_to_string(a), scope_to_string(b))
 }
 
 /// Validates an RFC 8414 §2 issuer identifier URI:
@@ -445,6 +472,16 @@ fn has_only_visible_ascii(value: String) -> Bool {
   |> list.all(fn(cp) {
     let code = string.utf_codepoint_to_int(cp)
     code >= 0x21 && code <= 0x7E
+  })
+}
+
+fn is_rfc6749_nqchars(value: String) -> Bool {
+  string.to_utf_codepoints(value)
+  |> list.all(fn(cp) {
+    let code = string.utf_codepoint_to_int(cp)
+    code == 0x21
+    || { code >= 0x23 && code <= 0x5B }
+    || { code >= 0x5D && code <= 0x7E }
   })
 }
 

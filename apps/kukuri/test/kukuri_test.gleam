@@ -49,6 +49,11 @@ fn bcl_uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
   u
 }
 
+fn scope(raw: String) -> mikoshi_kernel.Scope {
+  let assert Ok(s) = mikoshi_kernel.new_scope(raw)
+  s
+}
+
 fn cid(raw: String) -> mikoshi_kernel.ClientId {
   let assert Ok(c) = mikoshi_kernel.new_client_id(raw)
   c
@@ -106,6 +111,17 @@ fn setup_env() -> #(
     kukuri_client.new_client(
       id: cid("conf-app"),
       redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [
+        uri("https://api.example.com"),
+        uri("https://api-a.example.com"),
+        uri("https://api-b.example.com"),
+      ],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         secret,
       )),
@@ -118,7 +134,7 @@ fn setup_env() -> #(
 fn make_auth_request(
   client_id: mikoshi_kernel.ClientId,
   redirect_uri: mikoshi_kernel.RedirectUri,
-  scopes: List(String),
+  scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
 ) -> kukuri_flow.AuthorizationRequest {
@@ -185,7 +201,7 @@ fn complete_par_to_code(
   cb: mikoshi_kernel.RedirectUri,
   raw_secret: String,
   subject: mikoshi_kernel.Subject,
-  scopes: List(String),
+  scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
 ) -> #(mikoshi_kernel.SessionId, String) {
@@ -233,7 +249,7 @@ fn complete_par_to_tokens(
   cb: mikoshi_kernel.RedirectUri,
   raw_secret: String,
   subject: mikoshi_kernel.Subject,
-  scopes: List(String),
+  scopes: List(mikoshi_kernel.Scope),
   resources: List(mikoshi_kernel.ResourceUri),
   pkce_verifier: String,
 ) -> #(mikoshi_kernel.SessionId, types.TokenResponse) {
@@ -355,7 +371,11 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     make_auth_request(
       cid("conf-app"),
       cb,
-      ["openid", "items:read", "offline_access"],
+      [
+        scope("openid"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
       [api],
       pkce_verifier,
     )
@@ -454,7 +474,7 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     make_auth_request(
       cid("conf-app"),
       cb,
-      ["openid", "items:read"],
+      [scope("openid"), scope("items:read")],
       [api],
       pkce_verifier,
     )
@@ -511,7 +531,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let #(_sid, initial) =
     complete_par_to_tokens(
       deps,
@@ -547,7 +567,7 @@ pub fn scenario_refresh_grace_period_and_replay_revokes_grant_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["openid"]),
+      requested_scopes: Some([scope("openid")]),
       requested_resources: Some([api]),
       requested_aud: None,
     )
@@ -620,7 +640,7 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let #(_sid, initial) =
     complete_par_to_tokens(
       deps,
@@ -677,6 +697,8 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
     kukuri_client.new_client(
       id: cid("other-pub"),
       redirect_uris: [cb_uri("https://other.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [uri("https://api.example.com")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -684,7 +706,7 @@ pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
 
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let #(_sid, initial) =
     complete_par_to_tokens(
       deps,
@@ -735,7 +757,7 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
   let cb = cb_uri("https://app.example.com/cb")
   let api_a = uri("https://api-a.example.com")
   let api_b = uri("https://api-b.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
 
   // 1) Multi-API grant: issue RT1 by requesting api_a explicitly at code exchange.
   let req =
@@ -894,7 +916,7 @@ pub fn scenario_refresh_clock_skew_and_absolute_expiry_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
 
   let #(_sid, initial) =
     complete_par_to_tokens(
@@ -1057,7 +1079,7 @@ pub fn scenario_zero_downtime_key_rotation_test() {
       cb,
       raw_secret,
       sub("user-k"),
-      ["openid", "items:read"],
+      [scope("openid"), scope("items:read")],
       [api],
       "pkce-k1-verifier-0123456789abcdef01234567",
     )
@@ -1082,7 +1104,7 @@ pub fn scenario_zero_downtime_key_rotation_test() {
       cb,
       raw_secret,
       sub("user-k"),
-      ["openid", "items:read"],
+      [scope("openid"), scope("items:read")],
       [api],
       "pkce-k2-verifier-0123456789abcdef01234567",
     )
@@ -1117,7 +1139,7 @@ pub fn scenario_client_secret_two_generation_rotation_test() {
     make_auth_request(
       cid("conf-app"),
       cb,
-      ["openid"],
+      [scope("openid")],
       [api],
       "pkce-secret-rot-0123456789abcdef012345678",
     )
@@ -1168,13 +1190,14 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
       cb,
       raw_secret,
       sub("user-a"),
-      ["openid"],
+      [scope("openid")],
       [api],
       pkce,
     )
 
   // Switch account to user-b using existing sess_a -> terminates sess_a + enqueues BCL job.
-  let req_b = make_auth_request(cid("conf-app"), cb, ["openid"], [api], pkce)
+  let req_b =
+    make_auth_request(cid("conf-app"), cb, [scope("openid")], [api], pkce)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(par_b) =
     authorize_service.submit_par(deps, fid("flow-b"), req_b, Some(raw_secret))
@@ -1243,7 +1266,7 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     make_auth_request(
       cid("conf-app"),
       cb,
-      ["openid"],
+      [scope("openid")],
       [],
       "pkce-csrf-verifier-0123456789abcdef012345",
     )
@@ -1329,6 +1352,8 @@ pub fn scenario_public_client_flow_test() {
     kukuri_client.new_client(
       id: cid("spa"),
       redirect_uris: [cb],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [uri("https://api.example.com")],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -1336,7 +1361,13 @@ pub fn scenario_public_client_flow_test() {
 
   let pkce = "pkce-spa-verifier-0123456789abcdef0123456"
   let req_offline =
-    make_auth_request(cid("spa"), cb, ["openid", "offline_access"], [], pkce)
+    make_auth_request(
+      cid("spa"),
+      cb,
+      [scope("openid"), scope("offline_access")],
+      [],
+      pkce,
+    )
   assert authorize_service.start_public_authorization(
       deps,
       fid("spa-offline"),
@@ -1348,7 +1379,7 @@ pub fn scenario_public_client_flow_test() {
       )),
     )
 
-  let req_ok = make_auth_request(cid("spa"), cb, ["openid"], [], pkce)
+  let req_ok = make_auth_request(cid("spa"), cb, [scope("openid")], [], pkce)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(start) =
     authorize_service.start_public_authorization(deps, fid("spa-ok"), req_ok)
@@ -1397,6 +1428,8 @@ pub fn store_transaction_rolls_back_on_error_test() {
     kukuri_client.new_client(
       id: cid("rolled-back"),
       redirect_uris: [cb_uri("https://rb.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
@@ -1423,7 +1456,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let api = uri("https://api.example.com")
   let issuer = uri("https://id.example.com")
   let pkce = "pkce-r08-guard-verifier-0123456789abcdef"
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
 
   // 1) Unregistered redirect_uri rejected at PAR and public authorization entry.
@@ -1431,13 +1464,15 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     kukuri_client.new_client(
       id: cid("spa-guard"),
       redirect_uris: [cb_uri("https://spa.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
   let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
 
   let bad_conf_req =
-    make_auth_request(cid("conf-app"), evil_cb, ["openid"], [api], pkce)
+    make_auth_request(cid("conf-app"), evil_cb, [scope("openid")], [api], pkce)
   assert authorize_service.submit_par(
       deps,
       fid("f-bad-par-cb"),
@@ -1447,13 +1482,91 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(evil_cb)))
 
   let bad_pub_req =
-    make_auth_request(cid("spa-guard"), evil_cb, ["openid"], [], pkce)
+    make_auth_request(cid("spa-guard"), evil_cb, [scope("openid")], [], pkce)
   assert authorize_service.start_public_authorization(
       deps,
       fid("f-bad-pub-cb"),
       bad_pub_req,
     )
     == Error(types.Flow(kukuri_flow.RedirectUriNotAllowed(evil_cb)))
+
+  // 1b) R-16: Unallowed scope and resource rejected at PAR and public authorization entry.
+  let disallowed_scope = scope("admin:all")
+  let disallowed_resource = uri("https://secret-api.example.com")
+  assert authorize_service.submit_par(
+      deps,
+      fid("f-bad-par-scope"),
+      make_auth_request(
+        cid("conf-app"),
+        cb,
+        [scope("openid"), disallowed_scope],
+        [],
+        pkce,
+      ),
+      Some(raw_secret),
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.ScopePolicyRejected(kukuri_client.ScopeNotAllowed(
+          disallowed_scope,
+        )),
+      ),
+    )
+  assert authorize_service.submit_par(
+      deps,
+      fid("f-bad-par-res"),
+      make_auth_request(
+        cid("conf-app"),
+        cb,
+        [scope("openid"), scope("items:read")],
+        [disallowed_resource],
+        pkce,
+      ),
+      Some(raw_secret),
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(
+          disallowed_resource,
+        )),
+      ),
+    )
+  assert authorize_service.start_public_authorization(
+      deps,
+      fid("f-bad-pub-scope"),
+      make_auth_request(
+        cid("spa-guard"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid"), disallowed_scope],
+        [],
+        pkce,
+      ),
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.ScopePolicyRejected(kukuri_client.ScopeNotAllowed(
+          disallowed_scope,
+        )),
+      ),
+    )
+  assert authorize_service.start_public_authorization(
+      deps,
+      fid("f-bad-pub-res"),
+      make_auth_request(
+        cid("spa-guard"),
+        cb_uri("https://spa.example.com/cb"),
+        [scope("openid")],
+        [disallowed_resource],
+        pkce,
+      ),
+    )
+    == Error(
+      types.Flow(
+        kukuri_flow.ResourcePolicyRejected(kukuri_client.ResourceNotAllowed(
+          disallowed_resource,
+        )),
+      ),
+    )
 
   // 2) Missing client_secret rejected for confidential client on PAR, code exchange, and refresh.
   let valid_req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
@@ -1546,7 +1659,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["openid", "items:write"]),
+      requested_scopes: Some([scope("openid"), scope("items:write")]),
       requested_resources: Some([api]),
       requested_aud: None,
     )
@@ -1557,7 +1670,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["items:read"]),
+      requested_scopes: Some([scope("items:read")]),
       requested_resources: Some([api]),
       requested_aud: Some(issuer),
     )
@@ -1569,7 +1682,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt1,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["openid", "items:read"]),
+      requested_scopes: Some([scope("openid"), scope("items:read")]),
       requested_resources: Some([api]),
       requested_aud: None,
     )
@@ -1612,7 +1725,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       raw_refresh_token: rt2,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["openid", "items:read"]),
+      requested_scopes: Some([scope("openid"), scope("items:read")]),
       requested_resources: Some([api]),
       requested_aud: None,
     )
@@ -1689,6 +1802,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
     kukuri_client.new_client(
       id: cid("multi-cb"),
       redirect_uris: [cb1, cb2],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
       profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
         secret_obj,
       )),
@@ -1704,7 +1819,7 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
       cb1,
       multi_secret,
       sub("user-multi"),
-      ["openid"],
+      [scope("openid")],
       [],
       pkce,
     )
@@ -1729,7 +1844,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
   let api = uri("https://api.example.com")
   let api_b = uri("https://api-b.example.com")
   let issuer = uri("https://id.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
 
   // 1) Single-API grant: refresh with (None, None, None) succeeds and normalizes JWT scope.
   let #(_sid1, initial1) =
@@ -1813,7 +1928,11 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       raw_refresh_token: rt3,
       client_id: cid("conf-app"),
       raw_client_secret: Some(raw_secret),
-      requested_scopes: Some(["items:read", "openid", "items:read"]),
+      requested_scopes: Some([
+        scope("items:read"),
+        scope("openid"),
+        scope("items:read"),
+      ]),
       requested_resources: None,
       requested_aud: None,
     )
@@ -1829,7 +1948,7 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       cb,
       raw_secret,
       sub("user-r09-2"),
-      ["openid", "offline_access"],
+      [scope("openid"), scope("offline_access")],
       [],
       "pkce-r09-self-verifier-0123456789abcdef0",
     )
@@ -1921,10 +2040,10 @@ pub fn scenario_refresh_omitted_scope_and_resource_test() {
       client_id: cid("conf-app"),
       issuer_resource: issuer,
       permissions: [
-        ScopeGrant("openid", issuer),
-        ScopeGrant("offline_access", issuer),
-        ScopeGrant("items:read", api),
-        ScopeGrant("billing:read", api_b),
+        ScopeGrant(scope("openid"), issuer),
+        ScopeGrant(scope("offline_access"), issuer),
+        ScopeGrant(scope("items:read"), api),
+        ScopeGrant(scope("billing:read"), api_b),
       ],
       created_at: now,
       status: grant.GrantActive,
@@ -1966,7 +2085,7 @@ pub fn scenario_successor_revoked_and_missing_fail_closed_test() {
   let #(deps, clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
-  let scopes = ["openid", "items:read", "offline_access"]
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
 
   // 1) Successor individually marked Revoked while grant stays active.
   let #(_sid1, initial1) =

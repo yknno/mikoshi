@@ -226,6 +226,37 @@ pub fn backchannel_logout_uri_validation_test() {
     mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl\t")
 }
 
+pub fn scope_validation_test() {
+  let assert Ok(s1) = mikoshi_kernel.new_scope("openid")
+  assert mikoshi_kernel.scope_to_string(s1) == "openid"
+  let assert Ok(s2) = mikoshi_kernel.new_scope("items:read")
+  assert mikoshi_kernel.scope_to_string(s2) == "items:read"
+  let assert Ok(s3) = mikoshi_kernel.new_scope("api/v1.read_write-all")
+  assert mikoshi_kernel.scope_to_string(s3) == "api/v1.read_write-all"
+  let assert Ok(s4) = mikoshi_kernel.new_scope("!#[]")
+  assert mikoshi_kernel.scope_to_string(s4) == "!#[]"
+  assert mikoshi_kernel.scope_compare(s2, s1) == order.Lt
+
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope(" ")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope(" openid")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read offline_access admin:all")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\toffline_access")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\"write")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\\write")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("read\nwrite")
+  let assert Error(mikoshi_kernel.InvalidScope(_)) =
+    mikoshi_kernel.new_scope("スコープ")
+}
+
 pub fn timestamp_arithmetic_and_comparison_test() {
   assert mikoshi_kernel.timestamp_from_unix_seconds(-1)
     == Error(mikoshi_kernel.NegativeTimestamp(-1))

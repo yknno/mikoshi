@@ -18,7 +18,7 @@ import kukuri_session
 import mikoshi_contracts.{type ClaimMaterial}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
-  type RefreshTokenId, type ResourceUri, type Timestamp,
+  type RefreshTokenId, type ResourceUri, type Scope, type Timestamp,
 }
 
 type RefreshTxOutcome {
@@ -170,7 +170,11 @@ pub fn exchange_authorization_code(
             now,
           ))
           use id_token <- result.try(
-            case list.contains(normalized_scopes, "openid") {
+            case
+              list.any(normalized_scopes, fn(s) {
+                mikoshi_kernel.scope_to_string(s) == "openid"
+              })
+            {
               False -> Ok(None)
               True ->
                 sign_jwt(
@@ -190,7 +194,11 @@ pub fn exchange_authorization_code(
           )
 
           use refresh_token <- result.try(
-            case list.contains(consumed.request.scopes, "offline_access") {
+            case
+              list.any(consumed.request.scopes, fn(s) {
+                mikoshi_kernel.scope_to_string(s) == "offline_access"
+              })
+            {
               False -> Ok(None)
               True -> {
                 let raw_rt = deps.crypto.random_token()
@@ -255,7 +263,7 @@ pub fn exchange_refresh_token(
   raw_refresh_token raw_refresh_token: String,
   client_id client_id: ClientId,
   raw_client_secret raw_client_secret: Option(String),
-  requested_scopes requested_scopes: Option(List(String)),
+  requested_scopes requested_scopes: Option(List(Scope)),
   requested_resources requested_resources: Option(List(ResourceUri)),
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
@@ -536,7 +544,7 @@ fn sign_jwt(
   repos: Repositories,
   g: Grant,
   aud: claims.TokenAudience,
-  scopes: List(String),
+  scopes: List(Scope),
   sid: Option(String),
   nonce: Option(String),
   material: ClaimMaterial,
@@ -568,7 +576,9 @@ fn sign_jwt(
       exp: exp,
       jti: "jti-" <> deps.crypto.random_token(),
       client_id: grant.grant_client_id(g),
-      scope: string.join(scopes, " "),
+      scope: scopes
+        |> list.map(mikoshi_kernel.scope_to_string)
+        |> string.join(" "),
       sid: sid,
       nonce: nonce,
     )

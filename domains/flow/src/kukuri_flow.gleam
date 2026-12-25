@@ -1,4 +1,3 @@
-import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -7,7 +6,8 @@ import kukuri_session.{type Session, type TerminationReason}
 import mikoshi_contracts.{type ExternalLoginResult}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
-  type ResourceUri, type SessionId, type Subject, type Timestamp, type TokenHash,
+  type ResourceUri, type Scope, type SessionId, type Subject, type Timestamp,
+  type TokenHash,
 }
 
 /// Constant-time (in production) token hash comparator injected by the app shell.
@@ -27,7 +27,7 @@ pub type AuthorizationRequest {
   AuthorizationRequest(
     client_id: ClientId,
     redirect_uri: RedirectUri,
-    scopes: List(String),
+    scopes: List(Scope),
     resources: List(ResourceUri),
     state: Option(String),
     nonce: Option(String),
@@ -135,6 +135,7 @@ pub type FlowError {
   ParRequiredForConfidentialClient(ClientId)
   InvalidRequestUri
   ScopePolicyRejected(kukuri_client.ClientError)
+  ResourcePolicyRejected(kukuri_client.ClientError)
   AuthFlowIdMismatch(expected: AuthFlowId, actual: AuthFlowId)
   SessionIdMismatch(expected: SessionId, actual: SessionId)
   SubjectMismatch(expected: Subject, actual: Subject)
@@ -678,20 +679,18 @@ fn validate_request(
     },
   )
   use _ <- result.try(validate_scopes(request.scopes))
-  kukuri_client.validate_requested_scopes(client, request.scopes)
-  |> result.map_error(ScopePolicyRejected)
+  use _ <- result.try(
+    kukuri_client.validate_requested_scopes(client, request.scopes)
+    |> result.map_error(ScopePolicyRejected),
+  )
+  kukuri_client.validate_requested_resources(client, request.resources)
+  |> result.map_error(ResourcePolicyRejected)
 }
 
-fn validate_scopes(scopes: List(String)) -> Result(Nil, FlowError) {
+fn validate_scopes(scopes: List(Scope)) -> Result(Nil, FlowError) {
   case scopes {
     [] -> Error(EmptyScope)
-    _ ->
-      list.try_each(scopes, fn(scope) {
-        case scope != "" && string.trim(scope) == scope {
-          True -> Ok(Nil)
-          False -> Error(EmptyScope)
-        }
-      })
+    _ -> Ok(Nil)
   }
 }
 

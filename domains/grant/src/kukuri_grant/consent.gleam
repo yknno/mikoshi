@@ -2,7 +2,7 @@ import gleam/result
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
-  type ClientId, type ResourceUri, type Subject, type Timestamp,
+  type ClientId, type ResourceUri, type Scope, type Subject, type Timestamp,
 }
 
 pub type ConsentError {
@@ -26,7 +26,7 @@ pub fn new(
   subject subject: Subject,
   client_id client_id: ClientId,
   issuer_resource issuer_resource: ResourceUri,
-  scopes scopes: List(String),
+  scopes scopes: List(Scope),
   resources resources: List(ResourceUri),
   granted_at granted_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
@@ -70,7 +70,7 @@ pub fn from_stored(
 /// Merges newly approved `(scope, resource)` pairs into an existing consent.
 pub fn record_approval(
   consent: Consent,
-  scopes: List(String),
+  scopes: List(Scope),
   resources: List(ResourceUri),
   approved_at: Timestamp,
 ) -> Result(Consent, ConsentError) {
@@ -102,7 +102,7 @@ pub fn record_approval(
 /// completely covered by this consent, allowing the consent prompt to be skipped.
 pub fn should_skip_consent(
   consent: Consent,
-  requested_scopes: List(String),
+  requested_scopes: List(Scope),
   requested_resources: List(ResourceUri),
 ) -> Result(Bool, ConsentError) {
   use clean_scopes <- result.try(

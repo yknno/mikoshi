@@ -1,11 +1,11 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import gleam/string
 import kukuri_grant/internal/scope_math
 import kukuri_grant/scope.{type ScopeGrant}
 import mikoshi_kernel.{
-  type ClientId, type GrantId, type ResourceUri, type Subject, type Timestamp,
+  type ClientId, type GrantId, type ResourceUri, type Scope, type Subject,
+  type Timestamp,
 }
 
 pub type GrantRevocationReason {
@@ -47,7 +47,7 @@ pub fn new(
   subject subject: Subject,
   client_id client_id: ClientId,
   issuer_resource issuer_resource: ResourceUri,
-  scopes scopes: List(String),
+  scopes scopes: List(Scope),
   resources resources: List(ResourceUri),
   created_at created_at: Timestamp,
 ) -> Result(Grant, GrantError) {
@@ -158,7 +158,7 @@ pub fn resolve_audience(
 /// Checks whether the requested `(scopes, resources)` are covered by this active grant.
 pub fn allows_scope_resource(
   grant: Grant,
-  requested_scopes: List(String),
+  requested_scopes: List(Scope),
   requested_resources: List(ResourceUri),
 ) -> Result(Bool, GrantError) {
   use _ <- result.try(case grant.status {
@@ -179,18 +179,18 @@ pub fn allows_scope_resource(
 /// granted specifically for `audience` (or `issuer_resource` for identity/offline scopes).
 pub fn allows_scope_for_audience(
   grant: Grant,
-  requested_scopes: List(String),
+  requested_scopes: List(Scope),
   audience: ResourceUri,
 ) -> Result(Bool, GrantError) {
   allows_scope_resource(grant, requested_scopes, [audience])
 }
 
 /// Returns the normalized, sorted list of all scopes granted on this grant.
-pub fn granted_scopes(grant: Grant) -> List(String) {
+pub fn granted_scopes(grant: Grant) -> List(Scope) {
   grant.permissions
   |> list.map(fn(p) { p.scope })
   |> list.unique
-  |> list.sort(string.compare)
+  |> list.sort(mikoshi_kernel.scope_compare)
 }
 
 /// Returns the normalized, sorted scopes granted for `resources`
@@ -199,7 +199,7 @@ pub fn granted_scopes(grant: Grant) -> List(String) {
 pub fn granted_scopes_for_resources(
   grant: Grant,
   resources: List(ResourceUri),
-) -> List(String) {
+) -> List(Scope) {
   let clean_resources = scope_math.normalize_resources(resources)
   granted_scopes(grant)
   |> list.filter(fn(scope) {
@@ -219,10 +219,10 @@ pub fn granted_resources(grant: Grant) -> List(ResourceUri) {
   scope_math.external_resources(grant.permissions, grant.issuer_resource)
 }
 
-/// Normalizes and validates a non-empty list of scope strings.
+/// Normalizes and validates a non-empty list of scopes.
 pub fn normalize_scopes(
-  scopes: List(String),
-) -> Result(List(String), GrantError) {
+  scopes: List(Scope),
+) -> Result(List(Scope), GrantError) {
   scope_math.normalize_scopes(scopes)
   |> result.replace_error(EmptyScope)
 }
