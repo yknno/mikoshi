@@ -25,6 +25,7 @@ pub fn submit_par(
   request: AuthorizationRequest,
   raw_client_secret: Option(String),
 ) -> Result(ParResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let raw_request_uri =
     "urn:ietf:params:oauth:request_uri:" <> deps.crypto.random_token()
   let request_uri_hash = deps.crypto.sha256_hash(<<raw_request_uri:utf8>>)
@@ -58,6 +59,7 @@ pub fn start_authorization_from_par(
   client_id: ClientId,
   raw_request_uri: String,
 ) -> Result(AuthStartResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let presented_uri_hash = deps.crypto.sha256_hash(<<raw_request_uri:utf8>>)
   let raw_cookie = deps.crypto.random_token()
   let cookie_hash = deps.crypto.sha256_hash(<<raw_cookie:utf8>>)
@@ -90,6 +92,7 @@ pub fn start_public_authorization(
   auth_flow_id: AuthFlowId,
   request: AuthorizationRequest,
 ) -> Result(AuthStartResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let raw_cookie = deps.crypto.random_token()
   let cookie_hash = deps.crypto.sha256_hash(<<raw_cookie:utf8>>)
   store.with_transaction(deps.store, fn(repos) {
@@ -119,6 +122,7 @@ pub fn complete_external_login(
   acr: Option(String),
   claim_material: ClaimMaterial,
 ) -> Result(LoginCompleteResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let raw_verifier = deps.crypto.random_token()
   let verifier_hash = deps.crypto.sha256_hash(<<raw_verifier:utf8>>)
   store.with_transaction(deps.store, fn(repos) {
@@ -160,6 +164,7 @@ pub fn verify_login_return(
   raw_verifier: String,
   existing_session_id: Option(SessionId),
 ) -> Result(LoginReturnResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let cookie_hash = deps.crypto.sha256_hash(<<raw_browser_cookie:utf8>>)
   let verifier_hash = deps.crypto.sha256_hash(<<raw_verifier:utf8>>)
   use new_sid <- result.try(
@@ -240,6 +245,7 @@ pub fn approve_consent_and_issue_code(
   auth_flow_id: AuthFlowId,
   session_id: SessionId,
 ) -> Result(String, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let raw_code = deps.crypto.random_token()
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   store.with_transaction(deps.store, fn(repos) {
@@ -291,6 +297,7 @@ pub fn issue_code_with_skipped_consent(
   auth_flow_id: AuthFlowId,
   session_id: SessionId,
 ) -> Result(String, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let raw_code = deps.crypto.random_token()
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   store.with_transaction(deps.store, fn(repos) {

@@ -39,6 +39,7 @@ pub fn exchange_authorization_code(
   raw_client_secret raw_client_secret: Option(String),
   requested_resource requested_resource: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let code_hash = deps.crypto.sha256_hash(<<raw_code:utf8>>)
   let tx_result =
     store.with_transaction(deps.store, fn(repos) {
@@ -284,6 +285,7 @@ pub fn exchange_refresh_token(
   requested_resources requested_resources: Option(List(ResourceUri)),
   requested_aud requested_aud: Option(ResourceUri),
 ) -> Result(TokenResponse, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let rt_hash = deps.crypto.sha256_hash(<<raw_refresh_token:utf8>>)
   let tx_result =
     store.with_transaction(deps.store, fn(repos) {

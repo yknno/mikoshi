@@ -91,8 +91,8 @@ fn setup_env() -> #(
   let aead_key = adapter.random_bytes(32)
   let c = crypto.default_crypto(aead_key)
   let s = memory_store.new_store()
-  let deps =
-    types.Deps(
+  let assert Ok(deps) =
+    types.new_deps(
       config: types.default_config(issuer),
       store: s,
       clock: fake_clock.as_clock(clock),
@@ -2955,4 +2955,128 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
         ),
       ),
     )
+}
+
+pub fn config_ttl_validation_startup_and_entrypoints_test() {
+  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let base_cfg = deps.config
+
+  assert types.new_deps(
+      config: types.Config(..base_cfg, access_token_ttl_seconds: 0),
+      store: deps.store,
+      clock: deps.clock,
+      crypto: deps.crypto,
+    )
+    |> result_error_eq(
+      types.InvalidConfig(types.NonPositiveTtl("access_token_ttl_seconds", 0)),
+    )
+  assert types.new_deps(
+      config: types.Config(..base_cfg, id_token_ttl_seconds: -5),
+      store: deps.store,
+      clock: deps.clock,
+      crypto: deps.crypto,
+    )
+    |> result_error_eq(
+      types.InvalidConfig(types.NonPositiveTtl("id_token_ttl_seconds", -5)),
+    )
+  assert types.new_deps(
+      config: types.Config(..base_cfg, par_ttl_seconds: 0),
+      store: deps.store,
+      clock: deps.clock,
+      crypto: deps.crypto,
+    )
+    |> result_error_eq(
+      types.InvalidConfig(types.NonPositiveTtl("par_ttl_seconds", 0)),
+    )
+  assert types.new_deps(
+      config: types.Config(
+        ..base_cfg,
+        session_idle_ttl_seconds: 90_000,
+        session_absolute_ttl_seconds: 86_400,
+      ),
+      store: deps.store,
+      clock: deps.clock,
+      crypto: deps.crypto,
+    )
+    |> result_error_eq(
+      types.InvalidConfig(types.IdleExceedsAbsoluteTtl(
+        kind: "session",
+        idle_seconds: 90_000,
+        absolute_seconds: 86_400,
+      )),
+    )
+  assert types.new_deps(
+      config: types.Config(
+        ..base_cfg,
+        refresh_idle_ttl_seconds: 90_000,
+        refresh_absolute_ttl_seconds: 86_400,
+      ),
+      store: deps.store,
+      clock: deps.clock,
+      crypto: deps.crypto,
+    )
+    |> result_error_eq(
+      types.InvalidConfig(types.IdleExceedsAbsoluteTtl(
+        kind: "refresh",
+        idle_seconds: 90_000,
+        absolute_seconds: 86_400,
+      )),
+    )
+
+  // Defense-in-depth: even if Deps is constructed directly bypassing new_deps,
+  // authorize_service and token_service entrypoints reject invalid TTL configs.
+  let bad_deps =
+    types.Deps(
+      ..deps,
+      config: types.Config(..base_cfg, access_token_ttl_seconds: 0),
+    )
+  let cb = cb_uri("https://app.example.com/cb")
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb,
+      [scope("openid")],
+      [],
+      "pkce-bad-cfg-verifier-0123456789abcdef",
+    )
+  let expected_err =
+    types.InvalidConfig(types.NonPositiveTtl("access_token_ttl_seconds", 0))
+  assert authorize_service.submit_par(
+      bad_deps,
+      fid("f-bad-cfg"),
+      req,
+      Some(raw_secret),
+    )
+    |> result_error_eq(expected_err)
+  assert token_service.exchange_authorization_code(
+      deps: bad_deps,
+      auth_flow_id: fid("f-bad-cfg"),
+      raw_code: "unused",
+      pkce_verifier: "unused",
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: None,
+    )
+    |> result_error_eq(expected_err)
+  assert token_service.exchange_refresh_token(
+      deps: bad_deps,
+      raw_refresh_token: "unused",
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+    |> result_error_eq(expected_err)
+}
+
+fn result_error_eq(
+  value: Result(a, types.UsecaseError),
+  expected: types.UsecaseError,
+) -> Bool {
+  case value {
+    Error(actual) -> actual == expected
+    Ok(_) -> False
+  }
 }

@@ -1,5 +1,6 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
 import kukuri/port/store.{type Repositories, type Store}
@@ -51,11 +52,119 @@ pub fn default_config(issuer: IssuerUri) -> Config {
   )
 }
 
+pub type ConfigError {
+  NonPositiveTtl(field: String, seconds: Int)
+  IdleExceedsAbsoluteTtl(kind: String, idle_seconds: Int, absolute_seconds: Int)
+}
+
+pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
+  use _ <- result.try(require_positive_ttl(
+    "par_ttl_seconds",
+    config.par_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "login_ttl_seconds",
+    config.login_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "verifier_ttl_seconds",
+    config.verifier_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "consent_ttl_seconds",
+    config.consent_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "code_ttl_seconds",
+    config.code_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "session_idle_ttl_seconds",
+    config.session_idle_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "session_absolute_ttl_seconds",
+    config.session_absolute_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "access_token_ttl_seconds",
+    config.access_token_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "id_token_ttl_seconds",
+    config.id_token_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "refresh_idle_ttl_seconds",
+    config.refresh_idle_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "refresh_absolute_ttl_seconds",
+    config.refresh_absolute_ttl_seconds,
+  ))
+  use _ <- result.try(
+    case
+      config.session_idle_ttl_seconds <= config.session_absolute_ttl_seconds
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(IdleExceedsAbsoluteTtl(
+          kind: "session",
+          idle_seconds: config.session_idle_ttl_seconds,
+          absolute_seconds: config.session_absolute_ttl_seconds,
+        ))
+    },
+  )
+  use _ <- result.try(
+    case
+      config.refresh_idle_ttl_seconds <= config.refresh_absolute_ttl_seconds
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(IdleExceedsAbsoluteTtl(
+          kind: "refresh",
+          idle_seconds: config.refresh_idle_ttl_seconds,
+          absolute_seconds: config.refresh_absolute_ttl_seconds,
+        ))
+    },
+  )
+  Ok(config)
+}
+
+fn require_positive_ttl(
+  field: String,
+  seconds: Int,
+) -> Result(Nil, ConfigError) {
+  case seconds > 0 {
+    True -> Ok(Nil)
+    False -> Error(NonPositiveTtl(field: field, seconds: seconds))
+  }
+}
+
 pub type Deps {
   Deps(config: Config, store: Store, clock: Clock, crypto: Crypto)
 }
 
+pub fn new_deps(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+) -> Result(Deps, UsecaseError) {
+  use valid_config <- result.try(
+    validate_config(config) |> result.map_error(InvalidConfig),
+  )
+  Ok(Deps(config: valid_config, store: store, clock: clock, crypto: crypto))
+}
+
+pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {
+  validate_config(deps.config)
+  |> result.replace(Nil)
+  |> result.map_error(InvalidConfig)
+}
+
 pub type UsecaseError {
+  InvalidConfig(ConfigError)
   NotFound(String)
   InvalidClientSecret(ClientId)
   ClientSecretRequired(ClientId)
