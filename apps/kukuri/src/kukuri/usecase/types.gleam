@@ -1,10 +1,12 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import kukuri/crypto/adapter
 import kukuri/port/authn.{type AuthnError, type AuthnPort}
 import kukuri/port/clock.{type Clock}
 import kukuri/port/crypto.{type Crypto}
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
+import kukuri/port/key_protector.{type KeyProtectorPort}
 import kukuri/port/store.{type Repositories, type Store, type StoreError}
 import kukuri_client.{type Client, type ClientError}
 import kukuri_flow.{type FlowError, type PostLoginStep}
@@ -151,6 +153,7 @@ pub type Deps {
     crypto: Crypto,
     id_token_claims: IdTokenClaimsPort,
     authn: AuthnPort,
+    key_protector: KeyProtectorPort,
   )
 }
 
@@ -195,6 +198,30 @@ pub fn new_deps_with_ports(
   id_token_claims id_token_claims: IdTokenClaimsPort,
   authn authn: AuthnPort,
 ) -> Result(Deps, UsecaseError) {
+  use key_protector <- result.try(
+    adapter.jwe_aes256_gcm_key_protector(crypto.random_bytes(32))
+    |> result.map_error(CryptoFailure),
+  )
+  new_deps_with_all_ports(
+    config: config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+    authn: authn,
+    key_protector: key_protector,
+  )
+}
+
+pub fn new_deps_with_all_ports(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  authn authn: AuthnPort,
+  key_protector key_protector: KeyProtectorPort,
+) -> Result(Deps, UsecaseError) {
   use valid_config <- result.try(
     validate_config(config) |> result.map_error(InvalidConfig),
   )
@@ -205,6 +232,7 @@ pub fn new_deps_with_ports(
     crypto: crypto,
     id_token_claims: id_token_claims,
     authn: authn,
+    key_protector: key_protector,
   ))
 }
 

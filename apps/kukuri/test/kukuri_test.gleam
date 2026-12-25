@@ -14,6 +14,7 @@ import kukuri/memory/store as memory_store
 import kukuri/port/authn
 import kukuri/port/crypto
 import kukuri/port/id_token_claims
+import kukuri/port/key_protector
 import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
@@ -3650,7 +3651,7 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
   let api = uri("https://api.example.com")
   let cb = cb_uri("https://app.example.com/cb")
   let assert Ok(deps) =
-    types.new_deps(
+    types.new_deps_with_all_ports(
       config: types.Config(
         ..deps_base.config,
         access_token_ttl_seconds: 120,
@@ -3659,6 +3660,9 @@ pub fn scenario_refresh_normalization_and_distinct_ttls_test() {
       store: deps_base.store,
       clock: deps_base.clock,
       crypto: deps_base.crypto,
+      id_token_claims: deps_base.id_token_claims,
+      authn: deps_base.authn,
+      key_protector: deps_base.key_protector,
     )
 
   // M-4: Distinct access_token vs id_token TTLs are never swapped.
@@ -4128,9 +4132,11 @@ fn dummy_repositories() -> store.Repositories {
     get_client: fn(_) { Error(err) },
     save_client: fn(_) { Error(err) },
     get_keyring: fn() { Error(err) },
-    save_keyring: fn(_) { Error(err) },
+    init_keyring: fn(_) { Error(err) },
+    update_keyring: fn(_) { Error(err) },
     get_private_key: fn(_) { Error(err) },
     save_private_key: fn(_, _) { Error(err) },
+    delete_private_key: fn(_) { Error(err) },
     get_flow: fn(_) { Error(err) },
     save_flow: fn(_) { Error(err) },
     get_session: fn(_) { Error(err) },
@@ -4573,4 +4579,217 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
     )
   let assert Some(rt3) = rot2.refresh_token
   assert rt3 != rt2
+}
+
+/// Covers Stage 5 Commit 2 (R-53, R-54, R-61):
+/// 1. Calling `init_signing_key` twice returns Conflict without replacing the keyring.
+/// 2. Persisted private keys are JWE A256GCM ciphertext bound to `KeyId` and KEK.
+/// 3. Custom `KeyProtectorPort` injected via `new_deps_with_all_ports` signs & verifies.
+/// 4. Emergency compromise revocation drops key from JWKS, deletes private key,
+///    preserves `activated_at` & `reason`, and invalidates previously issued JWTs.
+/// 5. Retiring a key deletes its private key while keeping its public JWK until `retain_until`.
+pub fn key_protection_double_init_and_emergency_revocation_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+
+  let #(_sid1, tokens1) =
+    complete_par_to_tokens(
+      deps,
+      "f-kp-1",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-kp"),
+      scopes,
+      [api],
+      "pkce-kp-verifier-0123456789abcdef012345",
+    )
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  // R-53: Double init_signing_key fails with Conflict and leaves existing tokens valid.
+  assert admin_service.init_signing_key(deps, kid("key-overwrite"))
+    == Error(types.Storage(store.Conflict("keyring_already_initialized")))
+  assert admin_service.active_signing_key_id(deps) == Ok(kid("key-1"))
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  // R-54: Persisted private key is encrypted JWE ciphertext, not raw DER, and bound to KeyId & KEK.
+  let assert Ok(Some(wrapped_k1)) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("key-1"))
+    })
+  assert case gose.from_der(wrapped_k1) {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  assert case
+    deps.key_protector.unwrap_private_key(kid("other-key"), wrapped_k1)
+  {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+  let assert Ok(other_protector) =
+    adapter.jwe_aes256_gcm_key_protector(deps.crypto.random_bytes(32))
+  assert case other_protector.unwrap_private_key(kid("key-1"), wrapped_k1) {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+
+  // R-61 + R-54 + R-25: Promote key-2, revoke key-1 as compromised -> private key deleted,
+  // prior activated_at & reason preserved, old JWT rejected, new JWT signed with key-2.
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-2"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("key-2"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(
+      deps,
+      kid("key-1"),
+      "key_compromise_drill",
+    )
+  assert admin_service.active_signing_key_id(deps) == Ok(kid("key-2"))
+  let assert Ok(jwks_after_revoke) = admin_service.public_jwks(deps)
+  assert list.map(jwks_after_revoke, fn(e) { e.kid }) == [kid("key-2")]
+  let assert Ok(None) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("key-1"))
+    })
+  let assert Ok(Some(ring_after)) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_keyring()
+    })
+  let assert Ok(k1_record) = kukuri_keyring.get_key(ring_after, kid("key-1"))
+  assert k1_record.status
+    == kukuri_keyring.RevokedCompromised(
+      published_at: ts(1_700_000_000),
+      activated_at: Some(ts(1_700_000_000)),
+      retired_at: None,
+      retain_until: None,
+      revoked_at: ts(1_700_000_030),
+      reason: "key_compromise_drill",
+    )
+  assert !verify_typed_jwt_with_jwks(
+    deps,
+    tokens1.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  let #(_sid2, tokens2) =
+    complete_par_to_tokens(
+      deps,
+      "f-kp-2",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-kp-2"),
+      scopes,
+      [api],
+      "pkce-kp-verifier-2-0123456789abcdef012",
+    )
+  assert adapter.extract_jws_kid(tokens2.access_token) == Ok("key-2")
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens2.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  // Retiring key-2 after promoting key-3 deletes key-2's private key while retaining JWK in JWKS.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-3"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("key-3"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("key-2"), ts(1_700_001_000))
+  let assert Ok(None) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("key-2"))
+    })
+  let assert Ok(jwks_after_retire) = admin_service.public_jwks(deps)
+  assert list.map(jwks_after_retire, fn(e) { e.kid })
+    == [kid("key-2"), kid("key-3")]
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tokens2.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  // Custom KeyProtectorPort injected via new_deps_with_all_ports signs & verifies end-to-end.
+  let assert Ok(kms_base) =
+    adapter.jwe_aes256_gcm_key_protector(deps.crypto.random_bytes(32))
+  let kms_protector =
+    key_protector.KeyProtectorPort(
+      wrap_private_key: fn(k, bytes) {
+        case kms_base.wrap_private_key(k, bytes) {
+          Ok(wrapped) -> Ok(<<"kms:":utf8, wrapped:bits>>)
+          Error(e) -> Error(e)
+        }
+      },
+      unwrap_private_key: fn(k, stored) {
+        case stored {
+          <<"kms:":utf8, inner:bits>> -> kms_base.unwrap_private_key(k, inner)
+          _ -> Error("missing kms envelope prefix")
+        }
+      },
+    )
+  let assert Ok(kms_deps) =
+    types.new_deps_with_all_ports(
+      config: types.default_config(iss_uri("https://id.example.com")),
+      store: memory_store.new_store(),
+      clock: fake_clock.as_clock(fake_clock.new(ts(1_700_000_000))),
+      crypto: adapter.default_crypto(),
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.default_direct_authn(),
+      key_protector: kms_protector,
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(kms_deps, kid("kms-k1"))
+  let assert Ok(Some(<<"kms:":utf8, _:bits>>)) =
+    store.with_transaction(kms_deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("kms-k1"))
+    })
+  let raw_sec = "kms-secret"
+  let assert Ok(sec) =
+    kukuri_client.new_client_secret(
+      "s1",
+      kms_deps.crypto.sha256_hash(<<raw_sec:utf8>>),
+      ts(1_700_000_000),
+    )
+  let assert Ok(kms_client) =
+    kukuri_client.new_client(
+      id: cid("kms-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        sec,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(kms_deps, kms_client)
+  let #(_kms_sid, kms_tokens) =
+    complete_par_to_tokens(
+      kms_deps,
+      "f-kms-1",
+      cid("kms-app"),
+      cb,
+      raw_sec,
+      sub("user-kms"),
+      scopes,
+      [api],
+      "pkce-kms-verifier-0123456789abcdef0123",
+    )
+  assert verify_typed_jwt_with_jwks(
+    kms_deps,
+    kms_tokens.access_token,
+    claims.AccessTokenJwt,
+  )
 }

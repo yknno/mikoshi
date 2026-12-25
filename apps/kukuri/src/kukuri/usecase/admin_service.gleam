@@ -1,4 +1,6 @@
+import gleam/option.{None, Some}
 import gleam/result
+import kukuri/port/store
 import kukuri/usecase/types.{type Deps, type UsecaseError}
 import kukuri_client.{type Client}
 import kukuri_keyring.{type JwkEntry}
@@ -15,16 +17,28 @@ pub fn init_signing_key(
   let pub_jwk =
     kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
   types.with_tx(deps, fn(repos) {
+    use existing <- result.try(
+      repos.get_keyring() |> result.map_error(types.Storage),
+    )
+    use _ <- result.try(case existing {
+      Some(_) ->
+        Error(types.Storage(store.Conflict("keyring_already_initialized")))
+      None -> Ok(Nil)
+    })
     let now = deps.clock.now()
     use ring <- result.try(
       kukuri_keyring.new(key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
+    use wrapped <- result.try(
+      deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
+      |> result.map_error(types.CryptoFailure),
+    )
     use _ <- result.try(
-      repos.save_private_key(key_id, pair.private_key_der)
+      repos.save_private_key(key_id, wrapped)
       |> result.map_error(types.Storage),
     )
-    repos.save_keyring(ring) |> result.map_error(types.Storage)
+    repos.init_keyring(ring) |> result.map_error(types.Storage)
   })
 }
 
@@ -44,11 +58,15 @@ pub fn add_publish_only_key(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
     )
+    use wrapped <- result.try(
+      deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
+      |> result.map_error(types.CryptoFailure),
+    )
     use _ <- result.try(
-      repos.save_private_key(key_id, pair.private_key_der)
+      repos.save_private_key(key_id, wrapped)
       |> result.map_error(types.Storage),
     )
-    repos.save_keyring(next) |> result.map_error(types.Storage)
+    repos.update_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
@@ -60,7 +78,7 @@ pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
       kukuri_keyring.promote(ring, key_id, now)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next) |> result.map_error(types.Storage)
+    repos.update_keyring(next) |> result.map_error(types.Storage)
   })
 }
 
@@ -76,7 +94,10 @@ pub fn retire_key(
       kukuri_keyring.retire(ring, key_id, now, retain_until)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next) |> result.map_error(types.Storage)
+    use _ <- result.try(
+      repos.update_keyring(next) |> result.map_error(types.Storage),
+    )
+    repos.delete_private_key(key_id) |> result.map_error(types.Storage)
   })
 }
 
@@ -92,7 +113,10 @@ pub fn revoke_key_compromised(
       kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
       |> result.map_error(types.Keyring),
     )
-    repos.save_keyring(next) |> result.map_error(types.Storage)
+    use _ <- result.try(
+      repos.update_keyring(next) |> result.map_error(types.Storage),
+    )
+    repos.delete_private_key(key_id) |> result.map_error(types.Storage)
   })
 }
 

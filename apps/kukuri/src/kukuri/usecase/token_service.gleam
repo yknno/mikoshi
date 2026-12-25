@@ -213,7 +213,7 @@ pub fn exchange_authorization_code(
             mikoshi_contracts.external_login_claim_material(
               consumed.login_result,
             )
-          use signing_key <- result.try(load_active_signing_key(repos))
+          use signing_key <- result.try(load_active_signing_key(deps, repos))
           use access_token <- result.try(sign_access_token(
             deps,
             signing_key,
@@ -493,7 +493,7 @@ pub fn exchange_refresh_token(
                 ))
             },
           )
-          use signing_key <- result.try(load_active_signing_key(repos))
+          use signing_key <- result.try(load_active_signing_key(deps, repos))
           use access_token <- result.try(sign_access_token(
             deps,
             signing_key,
@@ -581,7 +581,7 @@ pub fn exchange_refresh_token(
             |> result.map_error(types.Storage),
           )
 
-          use signing_key <- result.try(load_active_signing_key(repos))
+          use signing_key <- result.try(load_active_signing_key(deps, repos))
           use access_token <- result.try(sign_access_token(
             deps,
             signing_key,
@@ -758,6 +758,7 @@ fn refresh_context(rt_id: RefreshTokenId, grant_id: GrantId) -> BitArray {
 }
 
 fn load_active_signing_key(
+  deps: Deps,
   repos: Repositories,
 ) -> Result(
   #(mikoshi_kernel.KeyId, kukuri_keyring.PublicKeyJwk, BitArray),
@@ -768,10 +769,14 @@ fn load_active_signing_key(
     kukuri_keyring.signing_key(ring)
     |> result.map_error(types.Keyring),
   )
-  use priv <- result.try(types.require_present(
+  use wrapped <- result.try(types.require_present(
     repos.get_private_key(active.id),
     "private_key",
   ))
+  use priv <- result.try(
+    deps.key_protector.unwrap_private_key(active.id, wrapped)
+    |> result.map_error(types.CryptoFailure),
+  )
   Ok(#(active.id, active.public_key, priv))
 }
 

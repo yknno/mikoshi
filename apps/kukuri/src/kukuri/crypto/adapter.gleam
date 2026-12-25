@@ -6,9 +6,11 @@ import gleam/json
 import gleam/result
 import gleam/string
 import gose
+import gose/jose/jwe
 import gose/jose/jwk
 import gose/jose/jws
 import kukuri/port/crypto.{type Crypto, type RsaKeyPair, Crypto, RsaKeyPair} as _
+import kukuri/port/key_protector.{type KeyProtectorPort, KeyProtectorPort}
 import kukuri_flow.{type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
 import kukuri_keyring.{type PublicKeyJwk, RsaPublicKey}
@@ -274,4 +276,74 @@ pub fn claim_value_to_json(value: ClaimValue) -> json.Json {
       json.dict(obj, fn(k) { k }, claim_value_to_json)
     mikoshi_contracts.NullClaim -> json.null()
   }
+}
+
+/// Pure-Gleam JWE (`dir` + `A256GCM`) envelope key protector binding wrapped
+/// PKCS#8 DER signing private keys to `KeyId` and `cty: "pkcs8-der"`.
+pub fn jwe_aes256_gcm_key_protector(
+  kek_bytes: BitArray,
+) -> Result(KeyProtectorPort, String) {
+  use _ <- result.try(case bit_array.bit_size(kek_bytes) == 256 {
+    True -> Ok(Nil)
+    False -> Error("invalid KEK length (expected 256 bits)")
+  })
+  use kek <- result.try(
+    gose.from_octet_bits(kek_bytes) |> result.map_error(gose.error_message),
+  )
+  Ok(
+    KeyProtectorPort(
+      wrap_private_key: fn(key_id, private_key_der) {
+        use _ <- result.try(case bit_array.byte_size(private_key_der) > 0 {
+          True -> Ok(Nil)
+          False -> Error("empty private key material")
+        })
+        let kid_str = mikoshi_kernel.key_id_to_string(key_id)
+        use encrypted <- result.try(
+          jwe.new_direct(gose.AesGcm(gose.Aes256))
+          |> jwe.with_kid(kid_str)
+          |> jwe.with_cty("pkcs8-der")
+          |> jwe.encrypt(key: kek, plaintext: private_key_der)
+          |> result.map_error(gose.error_message),
+        )
+        use compact <- result.try(
+          jwe.serialize_compact(encrypted)
+          |> result.map_error(gose.error_message),
+        )
+        Ok(<<compact:utf8>>)
+      },
+      unwrap_private_key: fn(expected_key_id, wrapped_bytes) {
+        use compact <- result.try(
+          bit_array.to_string(wrapped_bytes)
+          |> result.replace_error("wrapped private key is not valid UTF-8"),
+        )
+        use parsed <- result.try(
+          jwe.parse_compact(compact) |> result.map_error(gose.error_message),
+        )
+        use _ <- result.try(
+          case
+            !jwe.has_shared_unprotected_header(parsed)
+            && !jwe.has_unprotected_header(parsed)
+          {
+            True -> Ok(Nil)
+            False ->
+              Error("unexpected unprotected header in wrapped private key")
+          },
+        )
+        let expected_kid = mikoshi_kernel.key_id_to_string(expected_key_id)
+        use _ <- result.try(case jwe.kid(parsed) == Ok(expected_kid) {
+          True -> Ok(Nil)
+          False -> Error("wrapped private key kid mismatch")
+        })
+        use _ <- result.try(case jwe.cty(parsed) == Ok("pkcs8-der") {
+          True -> Ok(Nil)
+          False -> Error("wrapped private key cty mismatch")
+        })
+        use decryptor <- result.try(
+          jwe.key_decryptor(gose.Direct, gose.AesGcm(gose.Aes256), keys: [kek])
+          |> result.map_error(gose.error_message),
+        )
+        jwe.decrypt(decryptor, parsed) |> result.map_error(gose.error_message)
+      },
+    ),
+  )
 }

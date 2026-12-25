@@ -215,8 +215,21 @@ pub fn new_store() -> Store {
               })
             },
             get_keyring: fn() { Ok(read().keyring) },
-            save_keyring: fn(ring) {
-              write(fn(db) { MemoryDb(..db, keyring: Some(ring)) })
+            init_keyring: fn(ring) {
+              try_write(fn(db) {
+                case db.keyring {
+                  Some(_) -> Error(Conflict("keyring_already_initialized"))
+                  None -> Ok(MemoryDb(..db, keyring: Some(ring)))
+                }
+              })
+            },
+            update_keyring: fn(ring) {
+              try_write(fn(db) {
+                case db.keyring {
+                  None -> Error(StorageFailure("keyring_not_initialized"))
+                  Some(_) -> Ok(MemoryDb(..db, keyring: Some(ring)))
+                }
+              })
             },
             get_private_key: fn(kid) { lookup(read().private_keys, kid) },
             save_private_key: fn(kid, priv) {
@@ -225,6 +238,11 @@ pub fn new_store() -> Store {
                   ..db,
                   private_keys: dict.insert(db.private_keys, kid, priv),
                 )
+              })
+            },
+            delete_private_key: fn(kid) {
+              write(fn(db) {
+                MemoryDb(..db, private_keys: dict.delete(db.private_keys, kid))
               })
             },
             get_flow: fn(id) { lookup(read().flows, id) },
