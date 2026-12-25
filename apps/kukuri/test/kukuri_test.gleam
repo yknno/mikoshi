@@ -1,7 +1,9 @@
 import gleam/bit_array
 import gleam/dict
+import gleam/dynamic/decode
+import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import gleeunit
 import kukuri/crypto/adapter
@@ -139,6 +141,23 @@ fn verify_jwt_with_jwks(deps: types.Deps, jwt: String) -> Bool {
       }
     }
   }
+}
+
+fn decode_jws_string_claim(
+  jwt: String,
+  field: String,
+) -> Result(Option(String), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(
+      field,
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
 }
 
 fn complete_par_to_tokens(
@@ -374,8 +393,15 @@ pub fn scenario_happy_path_and_consent_skip_test() {
     )
   assert tokens1.aud == api
   assert verify_jwt_with_jwks(deps, tokens1.access_token)
+  assert decode_jws_string_claim(tokens1.access_token, "aud")
+    == Ok(Some("https://api.example.com"))
+  assert decode_jws_string_claim(tokens1.access_token, "nonce") == Ok(None)
   let assert Some(id_token) = tokens1.id_token
   assert verify_jwt_with_jwks(deps, id_token)
+  assert decode_jws_string_claim(id_token, "iss")
+    == Ok(Some("https://id.example.com"))
+  assert decode_jws_string_claim(id_token, "aud") == Ok(Some("conf-app"))
+  assert decode_jws_string_claim(id_token, "nonce") == Ok(Some("nonce-1"))
   let assert Some(_) = tokens1.refresh_token
 
   // 2nd authorization with subset scope skips consent automatically.
