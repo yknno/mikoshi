@@ -388,11 +388,53 @@ pub type AuthStartStep {
   )
 }
 
+pub type FlowCookieDirective {
+  SetFlowBrowserCookie(FlowBrowserCookie)
+  KeepFlowBrowserCookie
+  ClearFlowBrowserCookie
+}
+
+pub type SessionCookieDirective {
+  SetSessionCookie(SessionCookie)
+  KeepSessionCookie
+  ClearSessionCookie
+}
+
+pub type CookieDirectives {
+  CookieDirectives(
+    flow_cookie: FlowCookieDirective,
+    session_cookie: SessionCookieDirective,
+  )
+}
+
+pub type AuthorizationRedirectErrorCode {
+  RedirectAccessDenied
+  RedirectLoginRequired
+  RedirectInvalidRequest
+  RedirectInvalidScope
+  RedirectTemporarilyUnavailable
+  RedirectServerError
+}
+
+pub fn redirect_error_code_to_string(
+  code: AuthorizationRedirectErrorCode,
+) -> String {
+  case code {
+    RedirectAccessDenied -> "access_denied"
+    RedirectLoginRequired -> "login_required"
+    RedirectInvalidRequest -> "invalid_request"
+    RedirectInvalidScope -> "invalid_scope"
+    RedirectTemporarilyUnavailable -> "temporarily_unavailable"
+    RedirectServerError -> "server_error"
+  }
+}
+
 pub type AuthStartResult {
   AuthStartResult(
     auth_flow_id: AuthFlowId,
     browser_cookie: FlowBrowserCookie,
     step: AuthStartStep,
+    cookies: CookieDirectives,
   )
 }
 
@@ -406,6 +448,7 @@ pub type LoginReturnResult {
     session_cookie: SessionCookie,
     next_step: PostLoginStep,
     consent_csrf_token: Option(ConsentCsrfToken),
+    cookies: CookieDirectives,
   )
 }
 
@@ -415,6 +458,7 @@ pub type AuthorizationCodeResult {
     redirect_uri: RedirectUri,
     state: Option(String),
     issuer: IssuerUri,
+    cookies: CookieDirectives,
   )
 }
 
@@ -423,7 +467,8 @@ pub type ConsentDenialResult {
     redirect_uri: RedirectUri,
     state: Option(String),
     issuer: IssuerUri,
-    error: String,
+    error: AuthorizationRedirectErrorCode,
+    cookies: CookieDirectives,
   )
 }
 
@@ -451,7 +496,12 @@ pub type ConsentPromptStatus {
     remaining_seconds: Int,
   )
   ConsentCodeAlreadyIssued(redirect_uri: RedirectUri, state: Option(String))
-  ConsentPromptExpired(redirect_uri: RedirectUri, state: Option(String))
+  ConsentPromptExpired(
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    issuer: IssuerUri,
+    cookies: CookieDirectives,
+  )
 }
 
 pub type FlowExtensionResult {
@@ -486,6 +536,22 @@ pub type TokenResponse {
   )
 }
 
+/// Computes the fixed dummy digest outside any DB transaction so constant-time
+/// anti-oracle comparisons inside transactions perform zero hashing.
+pub fn precompute_dummy_hash(deps: Deps) -> TokenHash {
+  deps.crypto.sha256_hash(<<"kukuri:dummy:v1":utf8>>)
+}
+
+/// Performs a constant-time compare against a precomputed dummy digest.
+pub fn dummy_compare_with(
+  crypto: Crypto,
+  presented_hash: TokenHash,
+  dummy_hash: TokenHash,
+) -> Nil {
+  let _ = crypto.hash_equal(presented_hash, dummy_hash)
+  Nil
+}
+
 /// Performs a dummy SHA-256 + constant-time compare to avoid timing oracles
 /// when credential parsing fails before the secret is hashed.
 pub fn dummy_hash_check(deps: Deps, raw_input: String) -> Nil {
@@ -496,24 +562,33 @@ pub fn dummy_hash_check(deps: Deps, raw_input: String) -> Nil {
 /// Performs a constant-time compare against a fixed dummy digest when the
 /// caller has already computed `presented_hash` (avoids double-hashing misses).
 pub fn dummy_compare_hash(deps: Deps, presented_hash: TokenHash) -> Nil {
-  let dummy = deps.crypto.sha256_hash(<<"kukuri:dummy:v1":utf8>>)
-  let _ = deps.crypto.hash_equal(presented_hash, dummy)
-  Nil
+  let dummy = precompute_dummy_hash(deps)
+  dummy_compare_with(deps.crypto, presented_hash, dummy)
 }
 
-pub fn verify_client_authentication(
+/// Hashes an optional raw client secret outside any DB transaction.
+pub fn prehash_client_secret(
+  deps: Deps,
+  raw_client_secret: Option(String),
+) -> Option(TokenHash) {
+  option.map(raw_client_secret, fn(raw) {
+    deps.crypto.sha256_hash(<<raw:utf8>>)
+  })
+}
+
+/// Verifies client authentication using a pre-hashed secret (zero hashing in tx).
+pub fn verify_client_authentication_with_hash(
   crypto: Crypto,
   client: Client,
-  raw_client_secret: Option(String),
+  presented_secret_hash: Option(TokenHash),
   now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
   case kukuri_client.client_profile(client) {
     kukuri_client.PublicClient -> Ok(Nil)
     kukuri_client.ConfidentialClient(secrets:) ->
-      case raw_client_secret {
+      case presented_secret_hash {
         None -> Error(ClientSecretRequired(kukuri_client.client_id(client)))
-        Some(raw) -> {
-          let presented_hash = crypto.sha256_hash(<<raw:utf8>>)
+        Some(presented_hash) -> {
           let matched =
             kukuri_client.active_secret_hashes(secrets, now)
             |> list.fold(False, fn(acc, expected: TokenHash) {
@@ -527,6 +602,22 @@ pub fn verify_client_authentication(
         }
       }
   }
+}
+
+pub fn verify_client_authentication(
+  crypto: Crypto,
+  client: Client,
+  raw_client_secret: Option(String),
+  now: Timestamp,
+) -> Result(Nil, UsecaseError) {
+  let presented_secret_hash =
+    option.map(raw_client_secret, fn(raw) { crypto.sha256_hash(<<raw:utf8>>) })
+  verify_client_authentication_with_hash(
+    crypto,
+    client,
+    presented_secret_hash,
+    now,
+  )
 }
 
 pub fn with_tx(
@@ -562,7 +653,8 @@ pub fn require_client(
 }
 
 /// Revokes all active grants bound to `session_id` and all non-revoked refresh
-/// tokens belonging to those grants (R-21).
+/// tokens belonging to those grants (R-21) in two monotonic DAG passes:
+/// Pass 1 updates all `Grant` rows (rank 5), Pass 2 updates all `RefreshToken` rows (rank 6).
 pub fn revoke_session_grants_and_tokens(
   repos: Repositories,
   session_id: SessionId,
@@ -571,17 +663,21 @@ pub fn revoke_session_grants_and_tokens(
   use grants <- result.try(
     repos.list_grants_by_session(session_id) |> result.map_error(Storage),
   )
-  list.try_each(grants, fn(g) {
-    use _ <- result.try(case grant.is_active(g) {
-      False -> Ok(Nil)
-      True -> {
-        use revoked <- result.try(
-          grant.revoke(g, now, grant.SessionTerminated)
-          |> result.map_error(Grant),
-        )
-        repos.update_grant(revoked) |> result.map_error(Storage)
+  use _ <- result.try(
+    list.try_each(grants, fn(g) {
+      case grant.is_active(g) {
+        False -> Ok(Nil)
+        True -> {
+          use revoked <- result.try(
+            grant.revoke(g, now, grant.SessionTerminated)
+            |> result.map_error(Grant),
+          )
+          repos.update_grant(revoked) |> result.map_error(Storage)
+        }
       }
-    })
+    }),
+  )
+  list.try_each(grants, fn(g) {
     revoke_grant_refresh_tokens(
       repos,
       grant.grant_id(g),

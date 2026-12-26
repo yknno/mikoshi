@@ -1,5 +1,6 @@
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
@@ -57,8 +58,76 @@ type StoreMessage {
   )
 }
 
+const rank_client = 1
+
+const rank_flow = 2
+
+const rank_session = 3
+
+const rank_consent = 4
+
+const rank_grant = 5
+
+const rank_refresh_token = 6
+
+const rank_bcl_outbox = 7
+
+const rank_keyring = 8
+
+const rank_private_key = 9
+
+const rank_purge = 99
+
+type LockTracker {
+  LockTracker(
+    max_rank: Int,
+    locked_clients: set.Set(ClientId),
+    locked_flows: set.Set(AuthFlowId),
+    locked_sessions: set.Set(SessionId),
+    locked_consents: set.Set(#(UserSubject, ClientId)),
+    locked_grants: set.Set(GrantId),
+    last_grant_id: Option(String),
+    locked_rts: set.Set(RefreshTokenId),
+    last_point_rt_id: Option(String),
+  )
+}
+
+fn empty_lock_tracker() -> LockTracker {
+  LockTracker(
+    max_rank: 0,
+    locked_clients: set.new(),
+    locked_flows: set.new(),
+    locked_sessions: set.new(),
+    locked_consents: set.new(),
+    locked_grants: set.new(),
+    last_grant_id: None,
+    locked_rts: set.new(),
+    last_point_rt_id: None,
+  )
+}
+
+fn advance_rank(
+  tracker: LockTracker,
+  rank: Int,
+) -> Result(LockTracker, StoreError) {
+  case rank < tracker.max_rank {
+    True ->
+      Error(StorageFailure(
+        "lock_dag_violation: rank "
+        <> int.to_string(rank)
+        <> " after rank "
+        <> int.to_string(tracker.max_rank),
+      ))
+    False -> Ok(LockTracker(..tracker, max_rank: rank))
+  }
+}
+
 type WorkingMessage {
   ReadWorking(reply: Subject(MemoryDb))
+  LockWorking(
+    updater: fn(LockTracker) -> Result(LockTracker, StoreError),
+    reply: Subject(Result(Nil, StoreError)),
+  )
   WriteWorking(
     updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
     reply: Subject(Result(Nil, StoreError)),
@@ -144,20 +213,31 @@ fn handle_store_message(
 }
 
 fn handle_working_message(
-  state: #(Bool, MemoryDb),
+  state: #(Bool, MemoryDb, LockTracker),
   message: WorkingMessage,
-) -> actor.Next(#(Bool, MemoryDb), WorkingMessage) {
-  let #(_dirty, db) = state
+) -> actor.Next(#(Bool, MemoryDb, LockTracker), WorkingMessage) {
+  let #(dirty, db, tracker) = state
   case message {
     ReadWorking(reply:) -> {
       process.send(reply, db)
       actor.continue(state)
     }
+    LockWorking(updater:, reply:) ->
+      case updater(tracker) {
+        Ok(next_tracker) -> {
+          process.send(reply, Ok(Nil))
+          actor.continue(#(dirty, db, next_tracker))
+        }
+        Error(err) -> {
+          process.send(reply, Error(err))
+          actor.continue(state)
+        }
+      }
     WriteWorking(updater:, reply:) ->
       case updater(db) {
         Ok(next_db) -> {
           process.send(reply, Ok(Nil))
-          actor.continue(#(True, next_db))
+          actor.continue(#(True, next_db, tracker))
         }
         Error(err) -> {
           process.send(reply, Error(err))
@@ -165,7 +245,7 @@ fn handle_working_message(
         }
       }
     FinishWorking(reply:) -> {
-      process.send(reply, state)
+      process.send(reply, #(dirty, db))
       actor.stop()
     }
     StopWorking -> actor.stop()
@@ -473,7 +553,7 @@ pub fn new_store() -> Store {
         Error(err) -> Error(TransactionStoreError(err))
         Ok(#(version, snapshot)) -> {
           let assert Ok(working_started) =
-            actor.new(#(False, snapshot))
+            actor.new(#(False, snapshot, empty_lock_tracker()))
             |> actor.on_message(handle_working_message)
             |> actor.start
           let working_subject = working_started.data
@@ -482,6 +562,15 @@ pub fn new_store() -> Store {
               working_subject,
               waiting: actor_timeout_ms,
               sending: ReadWorking,
+            )
+          }
+          let lock = fn(
+            updater: fn(LockTracker) -> Result(LockTracker, StoreError),
+          ) {
+            actor.call(
+              working_subject,
+              waiting: actor_timeout_ms,
+              sending: LockWorking(updater, _),
             )
           }
           let write = fn(updater: fn(MemoryDb) -> MemoryDb) {
@@ -500,7 +589,7 @@ pub fn new_store() -> Store {
               sending: WriteWorking(updater, _),
             )
           }
-          let repos = build_repos(read, write, try_write)
+          let repos = build_repos(read, lock, write, try_write)
           // If `callback` exits abnormally, the linked working actor exits and
           // `CommitSnapshot` is never sent, preserving committed state untouched.
           case callback(repos) {
@@ -559,6 +648,11 @@ pub fn new_store() -> Store {
         Error(err) -> Error(TransactionStoreError(err))
         Ok(snapshot) -> {
           let read = fn() { snapshot }
+          let no_lock = fn(
+            _updater: fn(LockTracker) -> Result(LockTracker, StoreError),
+          ) {
+            Ok(Nil)
+          }
           let reject_write = fn(_updater: fn(MemoryDb) -> MemoryDb) {
             Error(StorageFailure("write_not_allowed_in_read_transaction"))
           }
@@ -567,7 +661,7 @@ pub fn new_store() -> Store {
           ) {
             Error(StorageFailure("write_not_allowed_in_read_transaction"))
           }
-          let repos = build_repos(read, reject_write, reject_try_write)
+          let repos = build_repos(read, no_lock, reject_write, reject_try_write)
           let result = callback(repos)
           process.send(store_subject, ReleaseOwner(caller_pid))
           case result {
@@ -582,25 +676,200 @@ pub fn new_store() -> Store {
 
 fn build_repos(
   read: fn() -> MemoryDb,
+  lock: fn(fn(LockTracker) -> Result(LockTracker, StoreError)) ->
+    Result(Nil, StoreError),
   write: fn(fn(MemoryDb) -> MemoryDb) -> Result(Nil, StoreError),
   try_write: fn(fn(MemoryDb) -> Result(MemoryDb, StoreError)) ->
     Result(Nil, StoreError),
 ) -> Repositories {
+  let lock_rank = fn(rank: Int) { lock(fn(t) { advance_rank(t, rank) }) }
+  let lock_client = fn(id: ClientId) {
+    lock(fn(t) {
+      case set.contains(t.locked_clients, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_client))
+          Ok(
+            LockTracker(..t2, locked_clients: set.insert(t2.locked_clients, id)),
+          )
+        }
+      }
+    })
+  }
+  let lock_flow = fn(id: AuthFlowId) {
+    lock(fn(t) {
+      case set.contains(t.locked_flows, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_flow))
+          Ok(LockTracker(..t2, locked_flows: set.insert(t2.locked_flows, id)))
+        }
+      }
+    })
+  }
+  let lock_session = fn(id: SessionId) {
+    lock(fn(t) {
+      case set.contains(t.locked_sessions, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_session))
+          Ok(
+            LockTracker(
+              ..t2,
+              locked_sessions: set.insert(t2.locked_sessions, id),
+            ),
+          )
+        }
+      }
+    })
+  }
+  let lock_sessions = fn(ids: List(SessionId)) {
+    lock(fn(t) {
+      use t2 <- result.try(advance_rank(t, rank_session))
+      let locked =
+        list.fold(ids, t2.locked_sessions, fn(acc, id) { set.insert(acc, id) })
+      Ok(LockTracker(..t2, locked_sessions: locked))
+    })
+  }
+  let lock_consent = fn(key: #(UserSubject, ClientId)) {
+    lock(fn(t) {
+      case set.contains(t.locked_consents, key) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_consent))
+          Ok(
+            LockTracker(
+              ..t2,
+              locked_consents: set.insert(t2.locked_consents, key),
+            ),
+          )
+        }
+      }
+    })
+  }
+  let lock_grant_point = fn(id: GrantId) {
+    lock(fn(t) {
+      case set.contains(t.locked_grants, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_grant))
+          let id_str = mikoshi_kernel.grant_id_to_string(id)
+          use _ <- result.try(case t2.last_grant_id {
+            Some(prev) ->
+              case string.compare(id_str, prev) {
+                order.Lt ->
+                  Error(StorageFailure(
+                    "lock_dag_violation: grant intra-table order "
+                    <> id_str
+                    <> " after "
+                    <> prev,
+                  ))
+                order.Eq | order.Gt -> Ok(Nil)
+              }
+            None -> Ok(Nil)
+          })
+          Ok(
+            LockTracker(
+              ..t2,
+              locked_grants: set.insert(t2.locked_grants, id),
+              last_grant_id: Some(id_str),
+            ),
+          )
+        }
+      }
+    })
+  }
+  let lock_grant_update = fn(id: GrantId) {
+    lock(fn(t) {
+      case set.contains(t.locked_grants, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_grant))
+          Ok(LockTracker(..t2, locked_grants: set.insert(t2.locked_grants, id)))
+        }
+      }
+    })
+  }
+  let lock_grants = fn(ids: List(GrantId)) {
+    lock(fn(t) {
+      use t2 <- result.try(advance_rank(t, rank_grant))
+      let locked =
+        list.fold(ids, t2.locked_grants, fn(acc, id) { set.insert(acc, id) })
+      Ok(LockTracker(..t2, locked_grants: locked))
+    })
+  }
+  let lock_rt_point = fn(id: RefreshTokenId) {
+    lock(fn(t) {
+      case set.contains(t.locked_rts, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_refresh_token))
+          let id_str = mikoshi_kernel.refresh_token_id_to_string(id)
+          use _ <- result.try(case t2.last_point_rt_id {
+            Some(prev) ->
+              case string.compare(id_str, prev) {
+                order.Lt ->
+                  Error(StorageFailure(
+                    "lock_dag_violation: refresh_token intra-table order "
+                    <> id_str
+                    <> " after "
+                    <> prev,
+                  ))
+                order.Eq | order.Gt -> Ok(Nil)
+              }
+            None -> Ok(Nil)
+          })
+          Ok(
+            LockTracker(
+              ..t2,
+              locked_rts: set.insert(t2.locked_rts, id),
+              last_point_rt_id: Some(id_str),
+            ),
+          )
+        }
+      }
+    })
+  }
+  let lock_rt_update = fn(id: RefreshTokenId) {
+    lock(fn(t) {
+      case set.contains(t.locked_rts, id) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_refresh_token))
+          Ok(LockTracker(..t2, locked_rts: set.insert(t2.locked_rts, id)))
+        }
+      }
+    })
+  }
+  let lock_rts = fn(ids: List(RefreshTokenId)) {
+    lock(fn(t) {
+      use t2 <- result.try(advance_rank(t, rank_refresh_token))
+      let locked =
+        list.fold(ids, t2.locked_rts, fn(acc, id) { set.insert(acc, id) })
+      Ok(LockTracker(..t2, locked_rts: locked))
+    })
+  }
   Repositories(
     get_client: fn(id) { lookup(read().clients, id) },
     insert_client: fn(client) {
-      try_write(fn(db) {
-        let id = kukuri_client.client_id(client)
-        case dict.has_key(db.clients, id) {
-          True -> Error(Conflict("duplicate_client_id"))
-          False ->
-            Ok(MemoryDb(..db, clients: dict.insert(db.clients, id, client)))
-        }
+      let id = kukuri_client.client_id(client)
+      use _ <- result.try(
+        try_write(fn(db) {
+          case dict.has_key(db.clients, id) {
+            True -> Error(Conflict("duplicate_client_id"))
+            False ->
+              Ok(MemoryDb(..db, clients: dict.insert(db.clients, id, client)))
+          }
+        }),
+      )
+      lock(fn(t) {
+        Ok(LockTracker(..t, locked_clients: set.insert(t.locked_clients, id)))
       })
     },
     update_client: fn(client) {
+      let id = kukuri_client.client_id(client)
+      use _ <- result.try(lock_client(id))
       try_write(fn(db) {
-        let id = kukuri_client.client_id(client)
         case dict.has_key(db.clients, id) {
           False -> Error(NotFound("client_not_found"))
           True ->
@@ -608,8 +877,12 @@ fn build_repos(
         }
       })
     },
-    get_keyring: fn() { Ok(read().keyring) },
+    get_keyring: fn() {
+      use _ <- result.try(lock_rank(rank_keyring))
+      Ok(read().keyring)
+    },
     init_keyring: fn(ring) {
+      use _ <- result.try(lock_rank(rank_keyring))
       try_write(fn(db) {
         case db.keyring {
           Some(_) -> Error(Conflict("keyring_already_initialized"))
@@ -618,6 +891,7 @@ fn build_repos(
       })
     },
     update_keyring: fn(ring) {
+      use _ <- result.try(lock_rank(rank_keyring))
       try_write(fn(db) {
         case db.keyring {
           None -> Error(NotFound("keyring_not_initialized"))
@@ -625,8 +899,12 @@ fn build_repos(
         }
       })
     },
-    get_private_key: fn(kid) { lookup(read().private_keys, kid) },
+    get_private_key: fn(kid) {
+      use _ <- result.try(lock_rank(rank_private_key))
+      lookup(read().private_keys, kid)
+    },
     insert_private_key: fn(kid, priv) {
+      use _ <- result.try(lock_rank(rank_private_key))
       try_write(fn(db) {
         case dict.has_key(db.private_keys, kid) {
           True -> Error(Conflict("duplicate_private_key_id"))
@@ -641,32 +919,45 @@ fn build_repos(
       })
     },
     delete_private_key: fn(kid) {
+      use _ <- result.try(lock_rank(rank_private_key))
       write(fn(db) {
         MemoryDb(..db, private_keys: dict.delete(db.private_keys, kid))
       })
     },
-    get_flow: fn(id) { lookup(read().flows, id) },
+    get_flow: fn(id) {
+      use _ <- result.try(lock_flow(id))
+      lookup(read().flows, id)
+    },
     insert_flow: fn(flow) {
-      try_write(fn(db) {
-        let id = kukuri_flow.flow_id(flow)
-        case dict.has_key(db.flows, id) {
-          True -> Error(Conflict("duplicate_flow_id"))
-          False -> Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
-        }
+      let id = kukuri_flow.flow_id(flow)
+      use _ <- result.try(
+        try_write(fn(db) {
+          case dict.has_key(db.flows, id) {
+            True -> Error(Conflict("duplicate_flow_id"))
+            False -> Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
+          }
+        }),
+      )
+      lock(fn(t) {
+        Ok(LockTracker(..t, locked_flows: set.insert(t.locked_flows, id)))
       })
     },
     update_flow: fn(flow) {
+      let id = kukuri_flow.flow_id(flow)
+      use _ <- result.try(lock_flow(id))
       try_write(fn(db) {
-        let id = kukuri_flow.flow_id(flow)
         case dict.has_key(db.flows, id) {
           False -> Error(NotFound("flow_not_found"))
           True -> Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
         }
       })
     },
-    get_session: fn(id) { lookup(read().sessions, id) },
+    get_session: fn(id) {
+      use _ <- result.try(lock_session(id))
+      lookup(read().sessions, id)
+    },
     list_sessions_by_subject: fn(subject) {
-      Ok(
+      let rows =
         dict.values(read().sessions)
         |> list.filter(fn(s) { kukuri_session.session_subject(s) == subject })
         |> list.sort(fn(a, b) {
@@ -674,15 +965,18 @@ fn build_repos(
             mikoshi_kernel.session_id_to_string(kukuri_session.session_id(a)),
             mikoshi_kernel.session_id_to_string(kukuri_session.session_id(b)),
           )
-        }),
+        })
+      use _ <- result.try(
+        lock_sessions(list.map(rows, kukuri_session.session_id)),
       )
+      Ok(rows)
     },
     list_expired_active_sessions: fn(now, limit) {
       use _ <- result.try(try_write(fn(db) { Ok(db) }))
       case limit <= 0 {
         True -> Ok([])
-        False ->
-          Ok(
+        False -> {
+          let rows =
             dict.values(read().sessions)
             |> list.filter(fn(s) {
               kukuri_session.session_status(s) == kukuri_session.Active
@@ -694,23 +988,35 @@ fn build_repos(
                 mikoshi_kernel.session_id_to_string(kukuri_session.session_id(b)),
               )
             })
-            |> list.take(limit),
+            |> list.take(limit)
+          use _ <- result.try(
+            lock_sessions(list.map(rows, kukuri_session.session_id)),
           )
+          Ok(rows)
+        }
       }
     },
     insert_session: fn(session) {
-      try_write(fn(db) {
-        let id = kukuri_session.session_id(session)
-        case dict.has_key(db.sessions, id) {
-          True -> Error(Conflict("duplicate_session_id"))
-          False ->
-            Ok(MemoryDb(..db, sessions: dict.insert(db.sessions, id, session)))
-        }
+      let id = kukuri_session.session_id(session)
+      use _ <- result.try(
+        try_write(fn(db) {
+          case dict.has_key(db.sessions, id) {
+            True -> Error(Conflict("duplicate_session_id"))
+            False ->
+              Ok(
+                MemoryDb(..db, sessions: dict.insert(db.sessions, id, session)),
+              )
+          }
+        }),
+      )
+      lock(fn(t) {
+        Ok(LockTracker(..t, locked_sessions: set.insert(t.locked_sessions, id)))
       })
     },
     update_session: fn(session) {
+      let id = kukuri_session.session_id(session)
+      use _ <- result.try(lock_session(id))
       try_write(fn(db) {
-        let id = kukuri_session.session_id(session)
         case dict.has_key(db.sessions, id) {
           False -> Error(NotFound("session_not_found"))
           True ->
@@ -719,15 +1025,18 @@ fn build_repos(
       })
     },
     get_consent: fn(subject, client_id) {
+      use _ <- result.try(lock_consent(#(subject, client_id)))
       lookup(read().consents, #(subject, client_id))
     },
     save_consent: fn(c) {
+      let key = #(consent.consent_subject(c), consent.consent_client_id(c))
+      use _ <- result.try(lock_consent(key))
       write(fn(db) {
-        let key = #(consent.consent_subject(c), consent.consent_client_id(c))
         MemoryDb(..db, consents: dict.insert(db.consents, key, c))
       })
     },
     delete_consent: fn(subject, client_id) {
+      use _ <- result.try(lock_consent(#(subject, client_id)))
       write(fn(db) {
         MemoryDb(
           ..db,
@@ -736,6 +1045,7 @@ fn build_repos(
       })
     },
     delete_consents_by_subject: fn(subject) {
+      use _ <- result.try(lock_rank(rank_consent))
       let snapshot = read()
       let #(kept, deleted) =
         list.fold(dict.to_list(snapshot.consents), #([], 0), fn(acc, entry) {
@@ -752,9 +1062,12 @@ fn build_repos(
         Error(err) -> Error(err)
       }
     },
-    get_grant: fn(id) { lookup(read().grants, id) },
+    get_grant: fn(id) {
+      use _ <- result.try(lock_grant_point(id))
+      lookup(read().grants, id)
+    },
     list_grants_by_session: fn(session_id) {
-      Ok(
+      let rows =
         dict.values(read().grants)
         |> list.filter(fn(g) { grant.grant_session_id(g) == session_id })
         |> list.sort(fn(a, b) {
@@ -762,11 +1075,12 @@ fn build_repos(
             mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
             mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
           )
-        }),
-      )
+        })
+      use _ <- result.try(lock_grants(list.map(rows, grant.grant_id)))
+      Ok(rows)
     },
     list_grants_by_subject_and_client: fn(subject, client_id) {
-      Ok(
+      let rows =
         dict.values(read().grants)
         |> list.filter(fn(g) {
           grant.grant_subject(g) == subject
@@ -777,11 +1091,12 @@ fn build_repos(
             mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
             mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
           )
-        }),
-      )
+        })
+      use _ <- result.try(lock_grants(list.map(rows, grant.grant_id)))
+      Ok(rows)
     },
     list_grants_by_subject: fn(subject) {
-      Ok(
+      let rows =
         dict.values(read().grants)
         |> list.filter(fn(g) { grant.grant_subject(g) == subject })
         |> list.sort(fn(a, b) {
@@ -789,30 +1104,40 @@ fn build_repos(
             mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
             mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
           )
-        }),
-      )
+        })
+      use _ <- result.try(lock_grants(list.map(rows, grant.grant_id)))
+      Ok(rows)
     },
     insert_grant: fn(g) {
-      try_write(fn(db) {
-        let id = grant.grant_id(g)
-        case dict.has_key(db.grants, id) {
-          True -> Error(Conflict("duplicate_grant_id"))
-          False -> Ok(MemoryDb(..db, grants: dict.insert(db.grants, id, g)))
-        }
+      let id = grant.grant_id(g)
+      use _ <- result.try(
+        try_write(fn(db) {
+          case dict.has_key(db.grants, id) {
+            True -> Error(Conflict("duplicate_grant_id"))
+            False -> Ok(MemoryDb(..db, grants: dict.insert(db.grants, id, g)))
+          }
+        }),
+      )
+      lock(fn(t) {
+        Ok(LockTracker(..t, locked_grants: set.insert(t.locked_grants, id)))
       })
     },
     update_grant: fn(g) {
+      let id = grant.grant_id(g)
+      use _ <- result.try(lock_grant_update(id))
       try_write(fn(db) {
-        let id = grant.grant_id(g)
         case dict.has_key(db.grants, id) {
           False -> Error(NotFound("grant_not_found"))
           True -> Ok(MemoryDb(..db, grants: dict.insert(db.grants, id, g)))
         }
       })
     },
-    get_refresh_token: fn(id) { lookup(read().refresh_tokens, id) },
+    get_refresh_token: fn(id) {
+      use _ <- result.try(lock_rt_point(id))
+      lookup(read().refresh_tokens, id)
+    },
     list_refresh_tokens_by_grant: fn(grant_id) {
-      Ok(
+      let rows =
         dict.values(read().refresh_tokens)
         |> list.filter(fn(rt) { refresh.refresh_token_grant_id(rt) == grant_id })
         |> list.sort(fn(a, b) {
@@ -824,27 +1149,34 @@ fn build_repos(
               b,
             )),
           )
-        }),
-      )
+        })
+      use _ <- result.try(lock_rts(list.map(rows, refresh.refresh_token_id)))
+      Ok(rows)
     },
     insert_refresh_token: fn(rt) {
-      try_write(fn(db) {
-        let id = refresh.refresh_token_id(rt)
-        case dict.has_key(db.refresh_tokens, id) {
-          True -> Error(Conflict("duplicate_refresh_token_id"))
-          False ->
-            Ok(
-              MemoryDb(
-                ..db,
-                refresh_tokens: dict.insert(db.refresh_tokens, id, rt),
-              ),
-            )
-        }
+      let id = refresh.refresh_token_id(rt)
+      use _ <- result.try(
+        try_write(fn(db) {
+          case dict.has_key(db.refresh_tokens, id) {
+            True -> Error(Conflict("duplicate_refresh_token_id"))
+            False ->
+              Ok(
+                MemoryDb(
+                  ..db,
+                  refresh_tokens: dict.insert(db.refresh_tokens, id, rt),
+                ),
+              )
+          }
+        }),
+      )
+      lock(fn(t) {
+        Ok(LockTracker(..t, locked_rts: set.insert(t.locked_rts, id)))
       })
     },
     update_refresh_token: fn(rt) {
+      let id = refresh.refresh_token_id(rt)
+      use _ <- result.try(lock_rt_update(id))
       try_write(fn(db) {
-        let id = refresh.refresh_token_id(rt)
         case dict.has_key(db.refresh_tokens, id) {
           False -> Error(NotFound("refresh_token_not_found"))
           True ->
@@ -858,6 +1190,7 @@ fn build_repos(
       })
     },
     enqueue_bcl_jobs: fn(jobs) {
+      use _ <- result.try(lock_rank(rank_bcl_outbox))
       try_write(fn(db) {
         list.try_fold(jobs, db, fn(acc, job) {
           let key = #(job.session_id, job.client_id)
@@ -890,6 +1223,7 @@ fn build_repos(
     },
     claim_due_bcl_jobs: fn(now, lease_until, limit) {
       use _ <- result.try(try_write(fn(db) { Ok(db) }))
+      use _ <- result.try(lock_rank(rank_bcl_outbox))
       case mikoshi_kernel.timestamp_is_after(lease_until, now) {
         False -> Error(StorageFailure("invalid_bcl_lease_until"))
         True ->
@@ -943,6 +1277,7 @@ fn build_repos(
       expected_lease_token,
       delivered_at,
     ) {
+      use _ <- result.try(lock_rank(rank_bcl_outbox))
       try_write(fn(db) {
         let key = #(session_id, client_id)
         case dict.get(db.bcl_outbox, key) {
@@ -1004,6 +1339,7 @@ fn build_repos(
       retry_at,
       error_message,
     ) {
+      use _ <- result.try(lock_rank(rank_bcl_outbox))
       try_write(fn(db) {
         let key = #(session_id, client_id)
         case dict.get(db.bcl_outbox, key) {
@@ -1052,6 +1388,18 @@ fn build_repos(
       })
     },
     purge_expired: fn(cutoff) {
+      use _ <- result.try(
+        lock(fn(t) {
+          case t.max_rank == 0 {
+            True -> Ok(LockTracker(..t, max_rank: rank_purge))
+            False ->
+              Error(StorageFailure(
+                "lock_dag_violation: purge_expired after rank "
+                <> int.to_string(t.max_rank),
+              ))
+          }
+        }),
+      )
       let result_box = process.new_subject()
       let res =
         try_write(fn(db) {

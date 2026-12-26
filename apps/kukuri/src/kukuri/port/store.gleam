@@ -62,21 +62,34 @@ pub type PurgeStats {
 /// and outbox inspection).
 ///
 /// PostgreSQL locking & FK contract:
-/// - Live transactions lock existing rows strictly along the DAG:
-///   `Client -> Flow -> Session -> Consent -> Grant -> RefreshToken -> Keyring -> PrivateKey`
-///   (inserts of brand-new rows such as `insert_session` / `insert_grant` run
-///   before FK-referencing updates and lock no pre-existing rows).
-/// - `get_flow`, `get_session`, `get_consent`, `get_grant`, and `get_refresh_token`
-///   acquire row locks (`SELECT ... FOR UPDATE`) inside write transactions.
+/// - Live write transactions lock existing rows strictly along the 9-node DAG:
+///   `Client (1) -> Flow (2) -> Session (3) -> Consent (4) -> Grant (5) -> RefreshToken (6) -> BclOutbox (7) -> Keyring (8) -> PrivateKey (9)`
+/// - `get_client` uses a plain `SELECT` (no `FOR UPDATE`) in OAuth/OIDC request
+///   flows to avoid serializing all traffic per client; `update_client` locks
+///   `Client` (rank 1) in admin mutations.
+/// - `get_flow` (2), `get_session` (3), `get_consent` (4), `get_grant` (5), and
+///   `get_refresh_token` (6) acquire row locks (`SELECT ... FOR UPDATE`) inside
+///   write transactions (plain `SELECT` in `run_read_transaction`).
+/// - Brand-new row inserts (`insert_client`, `insert_flow`, `insert_session`,
+///   `insert_grant`, `insert_refresh_token`) lock no pre-existing rows and may
+///   run before FK-referencing updates on already-locked rows (for example,
+///   `insert_grant` immediately before `update_flow(CodeConsumed)`).
+/// - Updating an already-locked row (locked earlier in the same write
+///   transaction at its DAG rank, or inserted in the same transaction) does not
+///   acquire a new lock out of order.
 /// - `get_keyring` uses a plain `SELECT` in read transactions and token-signing
-///   reads, and `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE` inside
-///   keyring admin mutations.
+///   snapshot/verification reads, and `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE`
+///   inside keyring admin mutations (rank 8), before `PrivateKey` (rank 9).
 /// - `list_grants_by_session`, `list_grants_by_subject_and_client`,
 ///   `list_grants_by_subject`, `list_sessions_by_subject`, and
 ///   `list_refresh_tokens_by_grant` lock rows in deterministic
 ///   `ORDER BY id COLLATE "C"` order; `delete_consents_by_subject` locks
 ///   matching consent rows in deterministic `ORDER BY client_id COLLATE "C"`
 ///   order before deleting.
+/// - Intra-table `Grant` (rank 5) and `RefreshToken` (rank 6) point locks must
+///   be acquired in deterministic `ORDER BY id COLLATE "C"` order (token refresh
+///   uses a single `list_refresh_tokens_by_grant` call rather than separate
+///   point `get_refresh_token` calls for the presented token and its successor).
 /// - `list_expired_active_sessions(now, limit)` returns `Ok([])` when `limit <= 0`
 ///   (never passes a negative `LIMIT` to SQL); otherwise it selects active sessions
 ///   with `effective_expires_at <= now` in deterministic `ORDER BY id COLLATE "C"`

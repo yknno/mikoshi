@@ -27,6 +27,10 @@ pub fn init_signing_key(
   )
   let pub_jwk =
     kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
+  use wrapped <- result.try(
+    deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
+    |> result.map_error(types.CryptoFailure),
+  )
   types.with_tx(deps, fn(repos) {
     use existing <- result.try(
       repos.get_keyring() |> result.map_error(types.Storage),
@@ -40,10 +44,6 @@ pub fn init_signing_key(
     use ring <- result.try(
       kukuri_keyring.new(key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
-    )
-    use wrapped <- result.try(
-      deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
-      |> result.map_error(types.CryptoFailure),
     )
     use _ <- result.try(
       repos.init_keyring(ring) |> result.map_error(types.Storage),
@@ -63,16 +63,16 @@ pub fn add_publish_only_key(
   )
   let pub_jwk =
     kukuri_keyring.RsaPublicKey(n: pair.public_key_n, e: pair.public_key_e)
+  use wrapped <- result.try(
+    deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
+    |> result.map_error(types.CryptoFailure),
+  )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
-    )
-    use wrapped <- result.try(
-      deps.key_protector.wrap_private_key(key_id, pair.private_key_der)
-      |> result.map_error(types.CryptoFailure),
     )
     use _ <- result.try(
       repos.update_keyring(next) |> result.map_error(types.Storage),
@@ -457,50 +457,57 @@ pub fn mint_backchannel_logout_token(
   job: BackChannelLogoutJob,
 ) -> Result(String, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_read_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
-    use active <- result.try(
-      kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
-    )
-    use wrapped <- result.try(types.require_present(
-      repos.get_private_key(active.id),
-      "private_key",
-    ))
-    use priv <- result.try(
-      deps.key_protector.unwrap_private_key(active.id, wrapped)
-      |> result.map_error(types.CryptoFailure),
-    )
-    use exp <- result.try(
-      mikoshi_kernel.timestamp_add_seconds(
-        now,
-        deps.config.logout_token_ttl_seconds,
+  let jti = "jti-" <> deps.crypto.random_token()
+  use #(now, active_id, active_public_key, wrapped) <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      let now = deps.clock.now()
+      use ring <- result.try(types.require_present(
+        repos.get_keyring(),
+        "keyring",
+      ))
+      use active <- result.try(
+        kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
       )
-      |> result.map_error(types.Kernel),
+      use wrapped <- result.try(types.require_present(
+        repos.get_private_key(active.id),
+        "private_key",
+      ))
+      Ok(#(now, active.id, active.public_key, wrapped))
+    }),
+  )
+  use priv <- result.try(
+    deps.key_protector.unwrap_private_key(active_id, wrapped)
+    |> result.map_error(types.CryptoFailure),
+  )
+  use exp <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(
+      now,
+      deps.config.logout_token_ttl_seconds,
     )
-    let logout_claims =
-      claims.LogoutTokenClaims(
-        iss: deps.config.issuer,
-        sub: Some(job.subject),
-        aud: job.client_id,
-        iat: now,
-        exp: exp,
-        jti: "jti-" <> deps.crypto.random_token(),
-        sid: Some(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
-      )
-    use claim_map <- result.try(
-      claims.build_logout_token_claims(logout_claims)
-      |> result.map_error(types.Claim),
+    |> result.map_error(types.Kernel),
+  )
+  let logout_claims =
+    claims.LogoutTokenClaims(
+      iss: deps.config.issuer,
+      sub: Some(job.subject),
+      aud: job.client_id,
+      iat: now,
+      exp: exp,
+      jti: jti,
+      sid: Some(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
     )
-    deps.crypto.sign_rs256_jws(
-      active.id,
-      active.public_key,
-      claims.LogoutTokenJwt,
-      priv,
-      claim_map,
-    )
-    |> result.map_error(types.CryptoFailure)
-  })
+  use claim_map <- result.try(
+    claims.build_logout_token_claims(logout_claims)
+    |> result.map_error(types.Claim),
+  )
+  deps.crypto.sign_rs256_jws(
+    active_id,
+    active_public_key,
+    claims.LogoutTokenJwt,
+    priv,
+    claim_map,
+  )
+  |> result.map_error(types.CryptoFailure)
 }
 
 pub fn complete_bcl_job(
@@ -721,25 +728,31 @@ fn revoke_grants_and_tokens(
     grant.ReplayDetected | grant.CodeReuseDetected ->
       refresh.RevokedByGrantRevocation
   }
-  list.try_fold(grants, 0, fn(count, g) {
-    use next_count <- result.try(case grant.is_active(g) {
-      False -> Ok(count)
-      True -> {
-        use revoked <- result.try(
-          grant.revoke(g, now, reason) |> result.map_error(types.Grant),
-        )
-        use _ <- result.try(
-          repos.update_grant(revoked) |> result.map_error(types.Storage),
-        )
-        Ok(count + 1)
+  use revoked_count <- result.try(
+    list.try_fold(grants, 0, fn(count, g) {
+      case grant.is_active(g) {
+        False -> Ok(count)
+        True -> {
+          use revoked <- result.try(
+            grant.revoke(g, now, reason) |> result.map_error(types.Grant),
+          )
+          use _ <- result.try(
+            repos.update_grant(revoked) |> result.map_error(types.Storage),
+          )
+          Ok(count + 1)
+        }
       }
-    })
-    use _ <- result.try(types.revoke_grant_refresh_tokens(
-      repos,
-      grant.grant_id(g),
-      now,
-      rt_reason,
-    ))
-    Ok(next_count)
-  })
+    }),
+  )
+  use _ <- result.try(
+    list.try_each(grants, fn(g) {
+      types.revoke_grant_refresh_tokens(
+        repos,
+        grant.grant_id(g),
+        now,
+        rt_reason,
+      )
+    }),
+  )
+  Ok(revoked_count)
 }

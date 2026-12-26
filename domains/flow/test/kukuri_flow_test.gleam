@@ -1160,7 +1160,11 @@ pub fn from_stored_enforces_invariants_test() {
         hash(4),
         ts(1060),
         sid("s1"),
-        make_login(fid("f-other"), sub("u1"), ts(1010)),
+        kukuri_flow.FreshExternalLogin(make_login(
+          fid("f-other"),
+          sub("u1"),
+          ts(1010),
+        )),
       ),
     )
     == Error(kukuri_flow.AuthFlowIdMismatch(
@@ -1404,7 +1408,7 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
         hash(2),
         hash(5),
         sid("s-r66"),
-        cnf_login,
+        kukuri_flow.FreshExternalLogin(cnf_login),
         ts(1320),
       ),
     )
@@ -1421,7 +1425,7 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
         hash(2),
         hash(5),
         sid("s-r66"),
-        cnf_login,
+        kukuri_flow.FreshExternalLogin(cnf_login),
         ts(1320),
       ),
     )
@@ -1439,7 +1443,7 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
         hash(4),
         ts(1080),
         sid("s-r66"),
-        sub_jwk_login,
+        kukuri_flow.FreshExternalLogin(sub_jwk_login),
       ),
     )
     == Error(
@@ -1618,6 +1622,14 @@ pub fn flow_from_stored_round_trip_all_states_test() {
       api,
     ])
   let login = make_login(flow_id, sub("user-rt"), ts(1000))
+  let fresh_ctx = kukuri_flow.FreshExternalLogin(login)
+  let sso_ctx =
+    kukuri_flow.ReusedActiveSession(
+      subject: sub("user-rt"),
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: Some("urn:example:loa1"),
+    )
   let states = [
     kukuri_flow.ParStaged(request_uri_hash: hash(1), expires_at: ts(1060)),
     kukuri_flow.AwaitingExternalLogin(
@@ -1634,14 +1646,14 @@ pub fn flow_from_stored_round_trip_all_states_test() {
       browser_cookie_hash: hash(2),
       consent_csrf_hash: hash(5),
       session_id: sid("sess-rt"),
-      login_result: login,
+      auth_context: fresh_ctx,
       expires_at: ts(1300),
     ),
     kukuri_flow.ConsentSatisfied(
       browser_cookie_hash: hash(2),
       consent_csrf_hash: hash(5),
       session_id: sid("sess-rt"),
-      login_result: login,
+      auth_context: sso_ctx,
       expires_at: ts(1300),
     ),
     kukuri_flow.AuthorizationCodeIssued(
@@ -1649,7 +1661,7 @@ pub fn flow_from_stored_round_trip_all_states_test() {
       code_hash: hash(4),
       code_expires_at: ts(1060),
       session_id: sid("sess-rt"),
-      login_result: login,
+      auth_context: fresh_ctx,
     ),
     kukuri_flow.FlowTerminated(
       terminated_at: ts(1050),
@@ -1672,6 +1684,77 @@ pub fn flow_from_stored_round_trip_all_states_test() {
     assert kukuri_flow.flow_created_at(flow) == ts(1000)
     assert kukuri_flow.flow_state(flow) == st
   })
+
+  assert kukuri_flow.flow_auth_claim_material(fresh_ctx)
+    == Some(mikoshi_contracts.external_login_claim_material(login))
+  assert kukuri_flow.flow_auth_claim_material(sso_ctx) == None
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash: hash(2),
+        consent_csrf_hash: hash(5),
+        session_id: sid("sess-rt"),
+        auth_context: kukuri_flow.ReusedActiveSession(
+          subject: sub("user-rt"),
+          authenticated_at: ts(1000),
+          amr: [" "],
+          acr: None,
+        ),
+        expires_at: ts(1300),
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(kukuri_grant_claims.InvalidUserClaimValue(
+        key: "amr",
+        expected: "non_empty_trimmed_strings",
+      )),
+    )
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash: hash(2),
+        consent_csrf_hash: hash(5),
+        session_id: sid("sess-rt"),
+        auth_context: kukuri_flow.ReusedActiveSession(
+          subject: sub("user-rt"),
+          authenticated_at: ts(1000),
+          amr: ["pwd"],
+          acr: Some(""),
+        ),
+        expires_at: ts(1300),
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(kukuri_grant_claims.InvalidUserClaimValue(
+        key: "acr",
+        expected: "non_empty_trimmed_string",
+      )),
+    )
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash: hash(2),
+        consent_csrf_hash: hash(5),
+        session_id: sid("sess-rt"),
+        auth_context: kukuri_flow.ReusedActiveSession(
+          subject: sub("user-rt"),
+          authenticated_at: ts(1306),
+          amr: ["pwd"],
+          acr: None,
+        ),
+        expires_at: ts(1300),
+      ),
+    )
+    == Error(kukuri_flow.FutureAuthenticationTime(
+      authenticated_at: ts(1306),
+      now: ts(1300),
+    ))
 }
 
 pub fn start_authorization_with_session_sso_test() {
@@ -1715,12 +1798,13 @@ pub fn start_authorization_with_session_sso_test() {
   assert next_step == kukuri_flow.SkipConsentReadyToIssueCode
   let assert kukuri_flow.ConsentSatisfied(
     session_id: got_sid,
-    login_result: got_lr,
+    auth_context: got_ctx,
     ..,
   ) = kukuri_flow.flow_state(sso_flow)
   assert got_sid == sid("sess-sso")
-  assert mikoshi_contracts.external_login_subject(got_lr) == sub("user-sso")
-  assert mikoshi_contracts.external_login_authenticated_at(got_lr) == ts(1000)
+  assert kukuri_flow.flow_auth_subject(got_ctx) == sub("user-sso")
+  assert kukuri_flow.flow_auth_authenticated_at(got_ctx) == ts(1000)
+  assert kukuri_flow.flow_auth_claim_material(got_ctx) == None
 
   // PAR SSO with terminated session -> SessionNotActiveForCodeExchange
   assert kukuri_flow.start_authorization_from_par_with_session(
@@ -1766,9 +1850,13 @@ pub fn start_authorization_with_session_sso_test() {
       consent_ttl_seconds: 300,
     )
   assert pub_step == kukuri_flow.RequireConsent
-  let assert kukuri_flow.AwaitingExternalConsent(session_id: pub_sid, ..) =
-    kukuri_flow.flow_state(pub_flow)
+  let assert kukuri_flow.AwaitingExternalConsent(
+    session_id: pub_sid,
+    auth_context: pub_ctx,
+    ..,
+  ) = kukuri_flow.flow_state(pub_flow)
   assert pub_sid == sid("sess-sso")
+  assert kukuri_flow.flow_auth_claim_material(pub_ctx) == None
 
   // R-03: Public client SSO with uncovered consent (AwaitingExternalConsent) cannot issue code directly.
   assert kukuri_flow.issue_authorization_code(
