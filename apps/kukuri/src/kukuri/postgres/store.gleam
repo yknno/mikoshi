@@ -1,0 +1,2010 @@
+import exception
+import gleam/dynamic/decode
+import gleam/erlang/process.{type Pid, type Subject}
+import gleam/int
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/result
+import gleam/set
+import kukuri/internal/postgres/codec
+import kukuri/port/store.{
+  type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
+  type StoreError, type TxAbort, type TxError, AbortedByCallback, BclDelivered,
+  BclLeased, BclPending, Conflict, NotFound, PurgeStats, Repositories, Retryable,
+  StorageFailure, Store, TransactionStoreError,
+}
+import kukuri_client.{type Client}
+import kukuri_flow.{type AuthFlow}
+import kukuri_grant/consent
+import kukuri_grant/grant.{type Grant}
+import kukuri_grant/refresh.{type RefreshTokenRecord}
+import kukuri_keyring.{type KeyRecord, type Keyring}
+import kukuri_session.{type BackChannelLogoutJob, type Session}
+import mikoshi_contracts
+import mikoshi_kernel.{type Timestamp}
+import pog
+
+pub const default_database_url =
+  "postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi"
+
+const default_max_transient_retries = 3
+
+const ready_poll_interval_ms = 20
+
+const retry_backoff_step_ms = 5
+
+const read_only_error_msg = "write_not_allowed_in_read_transaction"
+
+const reentrant_error_msg = "reentrant_transaction_not_supported"
+
+type GuardMessage {
+  AcquireOwner(owner: Pid, reply: Subject(Result(Nil, StoreError)))
+  ReleaseOwner(owner: Pid)
+}
+
+fn handle_guard_message(
+  owners: List(Pid),
+  msg: GuardMessage,
+) -> actor.Next(List(Pid), GuardMessage) {
+  case msg {
+    AcquireOwner(owner:, reply:) -> {
+      let live = list.filter(owners, process.is_alive)
+      case list.contains(live, owner) {
+        True -> {
+          process.send(reply, Error(StorageFailure(reentrant_error_msg)))
+          actor.continue(live)
+        }
+        False -> {
+          process.send(reply, Ok(Nil))
+          actor.continue([owner, ..live])
+        }
+      }
+    }
+    ReleaseOwner(owner:) ->
+      actor.continue(list.filter(owners, fn(pid) { pid != owner }))
+  }
+}
+
+/// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone and
+/// tuple row decoding (`rows_as_map: False`).
+pub fn config_from_url(
+  pool_name: process.Name(pog.Message),
+  database_url: String,
+  pool_size: Int,
+) -> Result(pog.Config, String) {
+  use cfg <- result.try(
+    pog.url_config(pool_name, database_url)
+    |> result.replace_error("invalid_database_url"),
+  )
+  let safe_size = int.max(pool_size, 1)
+  Ok(
+    cfg
+    |> pog.pool_size(safe_size)
+    |> pog.rows_as_map(False)
+    |> pog.connection_parameter(name: "timezone", value: "UTC"),
+  )
+}
+
+/// Polls `SELECT 1` until the asynchronous `pog` connection pool becomes ready
+/// or `timeout_ms` elapses.
+pub fn wait_until_ready(
+  conn: pog.Connection,
+  timeout_ms: Int,
+) -> Result(Nil, StoreError) {
+  wait_until_ready_loop(conn, int.max(timeout_ms, 0))
+}
+
+fn wait_until_ready_loop(
+  conn: pog.Connection,
+  remaining_ms: Int,
+) -> Result(Nil, StoreError) {
+  case pog.query("SELECT 1") |> pog.execute(conn) {
+    Ok(_) -> Ok(Nil)
+    Error(pog.ConnectionUnavailable) if remaining_ms > 0 -> {
+      let wait = int.min(ready_poll_interval_ms, remaining_ms)
+      process.sleep(wait)
+      wait_until_ready_loop(conn, remaining_ms - wait)
+    }
+    Error(err) -> Error(StorageFailure(format_query_error(err)))
+  }
+}
+
+/// Creates a PostgreSQL-backed `Store` with default transient retry limit (3)
+/// for SQLSTATE `40001` (`serialization_failure`) and `40P01` (`deadlock_detected`).
+pub fn new_store(conn: pog.Connection) -> Store {
+  new_store_with_retry_limit(conn, default_max_transient_retries)
+}
+
+/// Creates a PostgreSQL-backed `Store` with an explicit transient retry limit
+/// for SQLSTATE `40001` and `40P01` (clamped to `>= 0`).
+pub fn new_store_with_retry_limit(
+  conn: pog.Connection,
+  max_transient_retries: Int,
+) -> Store {
+  let assert Ok(guard_started) =
+    actor.new([])
+    |> actor.on_message(handle_guard_message)
+    |> actor.start
+  let guard = guard_started.data
+  let retry_limit = int.max(max_transient_retries, 0)
+
+  Store(
+    run_transaction: fn(callback) {
+      let caller = process.self()
+      case
+        actor.call(guard, waiting: 5000, sending: fn(r) {
+          AcquireOwner(owner: caller, reply: r)
+        })
+      {
+        Error(err) -> Error(TransactionStoreError(err))
+        Ok(Nil) -> {
+          use <- exception.defer(fn() {
+            process.send(guard, ReleaseOwner(caller))
+          })
+          run_write_tx_with_retry(conn, callback, 1, retry_limit)
+        }
+      }
+    },
+    run_read_transaction: fn(callback) {
+      let caller = process.self()
+      case
+        actor.call(guard, waiting: 5000, sending: fn(r) {
+          AcquireOwner(owner: caller, reply: r)
+        })
+      {
+        Error(err) -> Error(TransactionStoreError(err))
+        Ok(Nil) -> {
+          use <- exception.defer(fn() {
+            process.send(guard, ReleaseOwner(caller))
+          })
+          let transient_box = process.new_subject()
+          let res =
+            pog.transaction(conn, fn(tx_conn) {
+              case
+                pog.query("SET TRANSACTION READ ONLY")
+                |> pog.execute(tx_conn)
+              {
+                Error(err) -> Error(map_tx_setup_error(err))
+                Ok(_) -> {
+                  let repos = build_repos(tx_conn, True, transient_box)
+                  case callback(repos) {
+                    Ok(Nil) -> Ok(Nil)
+                    Error(_) -> Error(TxCallbackAbort)
+                  }
+                }
+              }
+            })
+          case res {
+            Ok(Nil) -> Ok(Nil)
+            Error(pog.TransactionRolledBack(TxCallbackAbort)) ->
+              Error(AbortedByCallback)
+            Error(pog.TransactionRolledBack(TxSetupError(err))) ->
+              Error(TransactionStoreError(err))
+            Error(pog.TransactionQueryError(err)) ->
+              Error(TransactionStoreError(map_query_error(err, transient_box)))
+          }
+        }
+      }
+    },
+  )
+}
+
+type InternalTxAbort {
+  TxCallbackAbort
+  TxSetupError(StoreError)
+}
+
+fn run_write_tx_with_retry(
+  conn: pog.Connection,
+  callback: fn(Repositories) -> Result(Nil, TxAbort),
+  attempt: Int,
+  retries_left: Int,
+) -> Result(Nil, TxError) {
+  let transient_box = process.new_subject()
+  let res =
+    pog.transaction(conn, fn(tx_conn) {
+      let repos = build_repos(tx_conn, False, transient_box)
+      callback(repos) |> result.replace_error(TxCallbackAbort)
+    })
+  case res {
+    Ok(Nil) -> Ok(Nil)
+    Error(pog.TransactionRolledBack(TxCallbackAbort)) ->
+      case drain_last_reason(transient_box, None) {
+        Some(reason) ->
+          retry_or_fail(conn, callback, attempt, retries_left, reason)
+        None -> Error(AbortedByCallback)
+      }
+    Error(pog.TransactionRolledBack(TxSetupError(err))) ->
+      Error(TransactionStoreError(err))
+    Error(pog.TransactionQueryError(err)) ->
+      case transient_reason(err) {
+        Some(reason) ->
+          retry_or_fail(conn, callback, attempt, retries_left, reason)
+        None ->
+          Error(TransactionStoreError(map_query_error(err, transient_box)))
+      }
+  }
+}
+
+fn retry_or_fail(
+  conn: pog.Connection,
+  callback: fn(Repositories) -> Result(Nil, TxAbort),
+  attempt: Int,
+  retries_left: Int,
+  reason: String,
+) -> Result(Nil, TxError) {
+  case retries_left > 0 {
+    True -> {
+      process.sleep(retry_backoff_step_ms * attempt)
+      run_write_tx_with_retry(conn, callback, attempt + 1, retries_left - 1)
+    }
+    False -> Error(TransactionStoreError(Retryable(reason)))
+  }
+}
+
+fn drain_last_reason(
+  box: Subject(String),
+  last: Option(String),
+) -> Option(String) {
+  case process.receive(box, within: 0) {
+    Ok(next) -> drain_last_reason(box, Some(next))
+    Error(Nil) -> last
+  }
+}
+
+fn transient_reason(err: pog.QueryError) -> Option(String) {
+  case err {
+    pog.PostgresqlError(code: "40001", ..) -> Some("serialization_failure")
+    pog.PostgresqlError(code: "40P01", ..) -> Some("deadlock_detected")
+    _ -> None
+  }
+}
+
+fn map_tx_setup_error(err: pog.QueryError) -> InternalTxAbort {
+  case transient_reason(err) {
+    Some(reason) -> TxSetupError(Retryable(reason))
+    None -> TxSetupError(StorageFailure(format_query_error(err)))
+  }
+}
+
+fn map_query_error(
+  err: pog.QueryError,
+  transient_box: Subject(String),
+) -> StoreError {
+  case transient_reason(err) {
+    Some(reason) -> {
+      process.send(transient_box, reason)
+      Retryable(reason)
+    }
+    None ->
+      case err {
+        pog.ConstraintViolated(constraint:, message:, ..) ->
+          Conflict(constraint <> ": " <> message)
+        pog.QueryTimeout -> Retryable("query_timeout")
+        pog.ConnectionUnavailable -> Retryable("connection_unavailable")
+        _ -> StorageFailure(format_query_error(err))
+      }
+  }
+}
+
+fn map_insert_error(
+  err: pog.QueryError,
+  dup_label: String,
+  transient_box: Subject(String),
+) -> StoreError {
+  case err {
+    pog.ConstraintViolated(constraint:, ..) ->
+      case constraint {
+        "clients_pkey"
+        | "flows_pkey"
+        | "sessions_pkey"
+        | "grants_pkey"
+        | "refresh_tokens_pkey"
+        | "private_keys_pkey"
+        | "keyring_meta_pkey"
+        | "bcl_outbox_pkey" -> Conflict(dup_label)
+        _ -> map_query_error(err, transient_box)
+      }
+    _ -> map_query_error(err, transient_box)
+  }
+}
+
+fn format_query_error(err: pog.QueryError) -> String {
+  case err {
+    pog.ConstraintViolated(message:, constraint:, ..) ->
+      "constraint_violated(" <> constraint <> "): " <> message
+    pog.PostgresqlError(code:, name:, message:) ->
+      "pg_error(" <> code <> "/" <> name <> "): " <> message
+    pog.UnexpectedArgumentCount(..) -> "unexpected_argument_count"
+    pog.UnexpectedArgumentType(expected:, got:) ->
+      "unexpected_argument_type(" <> expected <> " vs " <> got <> ")"
+    pog.UnexpectedResultType(_) -> "unexpected_result_type"
+    pog.QueryTimeout -> "query_timeout"
+    pog.ConnectionUnavailable -> "connection_unavailable"
+  }
+}
+
+fn ensure_writable(is_read_only: Bool) -> Result(Nil, StoreError) {
+  case is_read_only {
+    True -> Error(StorageFailure(read_only_error_msg))
+    False -> Ok(Nil)
+  }
+}
+
+fn build_repos(
+  conn: pog.Connection,
+  is_read_only: Bool,
+  transient_box: Subject(String),
+) -> Repositories {
+  let exec_err = fn(err) { map_query_error(err, transient_box) }
+  let for_update = case is_read_only {
+    True -> ""
+    False -> " FOR UPDATE"
+  }
+  let for_share = case is_read_only {
+    True -> ""
+    False -> " FOR SHARE"
+  }
+
+  Repositories(
+    // -----------------------------------------------------------------------
+    // Clients (rank 1) — get_client uses plain SELECT; update_client locks.
+    // -----------------------------------------------------------------------
+    get_client: fn(id) {
+      let sql =
+        "SELECT id, redirect_uris, allowed_scopes, allowed_resources, backchannel_logout_uri, client_kind, current_secret_id, current_secret_hash, current_secret_created_at, previous_secret_id, previous_secret_hash, previous_secret_created_at, rotation_started_at, previous_secret_expires_at FROM clients WHERE id = $1"
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(id)))
+        |> pog.returning(codec.client_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_client(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    insert_client: fn(client) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      insert_client_row(conn, client, transient_box)
+    },
+    update_client: fn(client) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      update_client_row(conn, client, transient_box)
+    },
+    // -----------------------------------------------------------------------
+    // Keyring (rank 8) — FOR SHARE in write tx, FOR UPDATE in keyring admin.
+    // -----------------------------------------------------------------------
+    get_keyring: fn() { read_keyring(conn, for_share, transient_box) },
+    init_keyring: fn(ring) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      let sql =
+        "INSERT INTO keyring_meta (id, updated_at) VALUES (TRUE, 0) ON CONFLICT (id) DO NOTHING"
+      case pog.query(sql) |> pog.execute(conn) {
+        Ok(pog.Returned(count: 0, ..)) ->
+          Error(Conflict("keyring_already_initialized"))
+        Ok(_) ->
+          list.try_each(kukuri_keyring.to_records(ring), fn(rec) {
+            upsert_keyring_key(conn, rec, transient_box)
+          })
+        Error(err) ->
+          Error(map_insert_error(
+            err,
+            "keyring_already_initialized",
+            transient_box,
+          ))
+      }
+    },
+    update_keyring: fn(ring) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      case
+        pog.query("SELECT id FROM keyring_meta WHERE id = TRUE FOR UPDATE")
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) ->
+          Error(NotFound("keyring_not_initialized"))
+        Ok(_) -> {
+          let records = kukuri_keyring.to_records(ring)
+          let keep_ids =
+            list.map(records, fn(rec) {
+              mikoshi_kernel.key_id_to_string(rec.id)
+            })
+          use _ <- result.try(
+            case
+              pog.query(
+                "DELETE FROM keyring_keys WHERE NOT (id = ANY($1::text[]))",
+              )
+              |> pog.parameter(pog.array(pog.text, keep_ids))
+              |> pog.execute(conn)
+            {
+              Ok(_) -> Ok(Nil)
+              Error(err) -> Error(exec_err(err))
+            },
+          )
+          list.try_each(records, fn(rec) {
+            upsert_keyring_key(conn, rec, transient_box)
+          })
+        }
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    // -----------------------------------------------------------------------
+    // PrivateKeys (rank 9)
+    // -----------------------------------------------------------------------
+    get_private_key: fn(kid) {
+      let sql =
+        "SELECT wrapped_private_key FROM private_keys WHERE key_id = $1"
+        <> for_share
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(kid)))
+        |> pog.returning(decode.at([0], decode.bit_array))
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [bytes, ..], ..)) -> Ok(Some(bytes))
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    insert_private_key: fn(kid, priv) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      let sql =
+        "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ($1, $2::bytea) ON CONFLICT (key_id) DO NOTHING"
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(kid)))
+        |> pog.parameter(pog.bytea(priv))
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(count: 0, ..)) ->
+          Error(Conflict("duplicate_private_key_id"))
+        Ok(_) -> Ok(Nil)
+        Error(err) ->
+          Error(map_insert_error(err, "duplicate_private_key_id", transient_box))
+      }
+    },
+    delete_private_key: fn(kid) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      case
+        pog.query("DELETE FROM private_keys WHERE key_id = $1")
+        |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(kid)))
+        |> pog.execute(conn)
+      {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    // -----------------------------------------------------------------------
+    // AuthFlows (rank 2)
+    // -----------------------------------------------------------------------
+    get_flow: fn(id) {
+      let sql = flow_select_sql() <> " WHERE id = $1" <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.auth_flow_id_to_string(id)))
+        |> pog.returning(codec.flow_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_flow(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    insert_flow: fn(flow) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      insert_flow_row(conn, flow, transient_box)
+    },
+    update_flow: fn(flow) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      update_flow_row(conn, flow, transient_box)
+    },
+    // -----------------------------------------------------------------------
+    // Sessions (rank 3)
+    // -----------------------------------------------------------------------
+    get_session: fn(id) {
+      let sql = session_select_sql() <> " WHERE id = $1" <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(id)))
+        |> pog.returning(codec.session_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_session(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_sessions_by_subject: fn(subject) {
+      let sql =
+        session_select_sql()
+        <> " WHERE subject = $1 ORDER BY id COLLATE \"C\" ASC"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.returning(codec.session_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_session)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_expired_active_sessions: fn(now, limit) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      case limit <= 0 {
+        True -> Ok([])
+        False -> {
+          let sql =
+            session_select_sql()
+            <> " WHERE status = 'active' AND effective_expires_at <= $1::bigint ORDER BY id COLLATE \"C\" ASC LIMIT $2::integer FOR UPDATE SKIP LOCKED"
+          case
+            pog.query(sql)
+            |> pog.parameter(pog.int(codec.ts_to_int(now)))
+            |> pog.parameter(pog.int(limit))
+            |> pog.returning(codec.session_row_decoder())
+            |> pog.execute(conn)
+          {
+            Ok(pog.Returned(rows:, ..)) ->
+              list.try_map(rows, codec.hydrate_session)
+            Error(err) -> Error(exec_err(err))
+          }
+        }
+      }
+    },
+    insert_session: fn(session) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      insert_session_row(conn, session, transient_box)
+    },
+    update_session: fn(session) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      update_session_row(conn, session, transient_box)
+    },
+    // -----------------------------------------------------------------------
+    // Consents (rank 4)
+    // -----------------------------------------------------------------------
+    get_consent: fn(subject, client_id) {
+      let sql =
+        "SELECT subject, client_id, issuer_resource, permissions_json::text, granted_at, updated_at, expires_at FROM consents WHERE subject = $1 AND client_id = $2"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.client_id_to_string(client_id)),
+        )
+        |> pog.returning(codec.consent_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_consent(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    save_consent: fn(c) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      let sql =
+        "INSERT INTO consents (subject, client_id, issuer_resource, permissions_json, granted_at, updated_at, expires_at) VALUES ($1, $2, $3, $4::jsonb, $5::bigint, $6::bigint, $7::bigint) ON CONFLICT (subject, client_id) DO UPDATE SET issuer_resource = EXCLUDED.issuer_resource, permissions_json = EXCLUDED.permissions_json, granted_at = EXCLUDED.granted_at, updated_at = EXCLUDED.updated_at, expires_at = EXCLUDED.expires_at"
+      case
+        pog.query(sql)
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.subject_to_string(consent.consent_subject(c))),
+        )
+        |> pog.parameter(
+          pog.text(
+            mikoshi_kernel.client_id_to_string(consent.consent_client_id(c)),
+          ),
+        )
+        |> pog.parameter(
+          pog.text(
+            mikoshi_kernel.resource_uri_to_string(
+              consent.consent_issuer_resource(c),
+            ),
+          ),
+        )
+        |> pog.parameter(
+          pog.text(
+            codec.encode_scope_grants_json(consent.consent_permissions(c)),
+          ),
+        )
+        |> pog.parameter(
+          pog.int(codec.ts_to_int(consent.consent_granted_at(c))),
+        )
+        |> pog.parameter(
+          pog.int(codec.ts_to_int(consent.consent_updated_at(c))),
+        )
+        |> pog.parameter(pog.nullable(
+          fn(t) { pog.int(codec.ts_to_int(t)) },
+          consent.consent_expires_at(c),
+        ))
+        |> pog.execute(conn)
+      {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    delete_consent: fn(subject, client_id) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      case
+        pog.query("DELETE FROM consents WHERE subject = $1 AND client_id = $2")
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.client_id_to_string(client_id)),
+        )
+        |> pog.execute(conn)
+      {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    delete_consents_by_subject: fn(subject) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      let sql =
+        "WITH locked AS (SELECT subject, client_id FROM consents WHERE subject = $1 ORDER BY client_id COLLATE \"C\" ASC FOR UPDATE) DELETE FROM consents c USING locked l WHERE c.subject = l.subject AND c.client_id = l.client_id"
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(count:, ..)) -> Ok(count)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    // -----------------------------------------------------------------------
+    // Grants (rank 5)
+    // -----------------------------------------------------------------------
+    get_grant: fn(id) {
+      let sql = grant_select_sql() <> " WHERE id = $1" <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.grant_id_to_string(id)))
+        |> pog.returning(codec.grant_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_grant(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_grants_by_session: fn(session_id) {
+      let sql =
+        grant_select_sql()
+        <> " WHERE session_id = $1 ORDER BY id COLLATE \"C\" ASC"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.session_id_to_string(session_id)),
+        )
+        |> pog.returning(codec.grant_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_grant)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_grants_by_subject_and_client: fn(subject, client_id) {
+      let sql =
+        grant_select_sql()
+        <> " WHERE subject = $1 AND client_id = $2 ORDER BY id COLLATE \"C\" ASC"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.client_id_to_string(client_id)),
+        )
+        |> pog.returning(codec.grant_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_grant)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_grants_by_subject: fn(subject) {
+      let sql =
+        grant_select_sql()
+        <> " WHERE subject = $1 ORDER BY id COLLATE \"C\" ASC"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.returning(codec.grant_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_grant)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    insert_grant: fn(g) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      insert_grant_row(conn, g, transient_box)
+    },
+    update_grant: fn(g) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      update_grant_row(conn, g, transient_box)
+    },
+    // -----------------------------------------------------------------------
+    // RefreshTokens (rank 6)
+    // -----------------------------------------------------------------------
+    get_refresh_token: fn(id) {
+      let sql = refresh_token_select_sql() <> " WHERE id = $1" <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.refresh_token_id_to_string(id)),
+        )
+        |> pog.returning(codec.refresh_token_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [row, ..], ..)) ->
+          codec.hydrate_refresh_token(row) |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_refresh_tokens_by_grant: fn(grant_id) {
+      let sql =
+        refresh_token_select_sql()
+        <> " WHERE grant_id = $1 ORDER BY id COLLATE \"C\" ASC"
+        <> for_update
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.grant_id_to_string(grant_id)))
+        |> pog.returning(codec.refresh_token_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) ->
+          list.try_map(rows, codec.hydrate_refresh_token)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_refresh_tokens_by_grants: fn(grant_ids) {
+      case grant_ids {
+        [] -> Ok([])
+        _ -> {
+          let raw_ids = list.map(grant_ids, mikoshi_kernel.grant_id_to_string)
+          let sql =
+            refresh_token_select_sql()
+            <> " WHERE grant_id = ANY($1::text[]) ORDER BY id COLLATE \"C\" ASC"
+            <> for_update
+          case
+            pog.query(sql)
+            |> pog.parameter(pog.array(pog.text, raw_ids))
+            |> pog.returning(codec.refresh_token_row_decoder())
+            |> pog.execute(conn)
+          {
+            Ok(pog.Returned(rows:, ..)) ->
+              list.try_map(rows, codec.hydrate_refresh_token)
+            Error(err) -> Error(exec_err(err))
+          }
+        }
+      }
+    },
+    insert_refresh_token: fn(rt) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      insert_refresh_token_row(conn, rt, transient_box)
+    },
+    update_refresh_token: fn(rt) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      update_refresh_token_row(conn, rt, transient_box)
+    },
+    // -----------------------------------------------------------------------
+    // BCL Outbox (rank 7)
+    // -----------------------------------------------------------------------
+    enqueue_bcl_jobs: fn(jobs) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      enqueue_bcl_jobs_atomic(conn, jobs, transient_box)
+    },
+    list_bcl_jobs: fn() {
+      let sql = bcl_select_sql() <> " ORDER BY inserted_seq ASC"
+      case
+        pog.query(sql)
+        |> pog.returning(codec.bcl_outbox_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) ->
+          list.try_map(rows, codec.hydrate_bcl_outbox)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    list_due_bcl_jobs: fn(now, limit) {
+      case limit <= 0 {
+        True -> Ok([])
+        False -> {
+          let sql =
+            bcl_select_sql()
+            <> " WHERE (state = 'pending' AND next_attempt_at <= $1::bigint) OR (state = 'leased' AND lease_until <= $1::bigint) ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $2::integer"
+          case
+            pog.query(sql)
+            |> pog.parameter(pog.int(codec.ts_to_int(now)))
+            |> pog.parameter(pog.int(limit))
+            |> pog.returning(codec.bcl_outbox_row_decoder())
+            |> pog.execute(conn)
+          {
+            Ok(pog.Returned(rows:, ..)) ->
+              list.try_map(rows, codec.hydrate_bcl_outbox)
+            Error(err) -> Error(exec_err(err))
+          }
+        }
+      }
+    },
+    claim_due_bcl_jobs: fn(now, lease_until, limit) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      case mikoshi_kernel.timestamp_is_after(lease_until, now) {
+        False -> Error(StorageFailure("invalid_bcl_lease_until"))
+        True ->
+          case limit <= 0 {
+            True -> Ok([])
+            False ->
+              claim_due_bcl_jobs_sql(
+                conn,
+                now,
+                lease_until,
+                limit,
+                transient_box,
+              )
+          }
+      }
+    },
+    complete_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      delivered_at,
+    ) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      complete_bcl_job_sql(
+        conn,
+        session_id,
+        client_id,
+        expected_lease_token,
+        delivered_at,
+        transient_box,
+      )
+    },
+    retry_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      retry_at,
+      error_message,
+    ) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      retry_bcl_job_sql(
+        conn,
+        session_id,
+        client_id,
+        expected_lease_token,
+        retry_at,
+        error_message,
+        transient_box,
+      )
+    },
+    // -----------------------------------------------------------------------
+    // GC / Purge (6-step child-to-parent order, FK-safe)
+    // -----------------------------------------------------------------------
+    purge_expired: fn(cutoff) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      do_purge_expired(conn, cutoff, transient_box)
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// SQL helpers
+// ---------------------------------------------------------------------------
+
+fn client_params(query: pog.Query(a), client: Client) -> pog.Query(a) {
+  let redirect_uris =
+    list.map(
+      kukuri_client.client_redirect_uris(client),
+      mikoshi_kernel.redirect_uri_to_string,
+    )
+  let allowed_scopes =
+    list.map(
+      kukuri_client.client_allowed_scopes(client),
+      mikoshi_kernel.scope_to_string,
+    )
+  let allowed_resources =
+    list.map(
+      kukuri_client.client_allowed_resources(client),
+      mikoshi_kernel.resource_uri_to_string,
+    )
+  let bcl_uri =
+    option.map(
+      kukuri_client.client_backchannel_logout_uri(client),
+      mikoshi_kernel.backchannel_logout_uri_to_string,
+    )
+  let #(
+    kind,
+    cur_id,
+    cur_hash,
+    cur_created,
+    prev_id,
+    prev_hash,
+    prev_created,
+    rot_started,
+    prev_exp,
+  ) = case kukuri_client.client_profile(client) {
+    kukuri_client.PublicClient -> #(
+      "public",
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+    )
+    kukuri_client.ConfidentialClient(secrets:) -> {
+      let cur = kukuri_client.current_secret(secrets)
+      let prev = kukuri_client.previous_secret(secrets)
+      #(
+        "confidential",
+        Some(cur.id),
+        Some(codec.hash_to_bytes(cur.hash)),
+        Some(codec.ts_to_int(cur.created_at)),
+        option.map(prev, fn(s) { s.id }),
+        option.map(prev, fn(s) { codec.hash_to_bytes(s.hash) }),
+        option.map(prev, fn(s) { codec.ts_to_int(s.created_at) }),
+        option.map(
+          kukuri_client.secret_rotation_started_at(secrets),
+          codec.ts_to_int,
+        ),
+        option.map(
+          kukuri_client.secret_rotation_expires_at(secrets),
+          codec.ts_to_int,
+        ),
+      )
+    }
+  }
+  query
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.client_id_to_string(kukuri_client.client_id(client)),
+    ),
+  )
+  |> pog.parameter(pog.array(pog.text, redirect_uris))
+  |> pog.parameter(pog.array(pog.text, allowed_scopes))
+  |> pog.parameter(pog.array(pog.text, allowed_resources))
+  |> pog.parameter(pog.nullable(pog.text, bcl_uri))
+  |> pog.parameter(pog.text(kind))
+  |> pog.parameter(pog.nullable(pog.text, cur_id))
+  |> pog.parameter(pog.nullable(pog.bytea, cur_hash))
+  |> pog.parameter(pog.nullable(pog.int, cur_created))
+  |> pog.parameter(pog.nullable(pog.text, prev_id))
+  |> pog.parameter(pog.nullable(pog.bytea, prev_hash))
+  |> pog.parameter(pog.nullable(pog.int, prev_created))
+  |> pog.parameter(pog.nullable(pog.int, rot_started))
+  |> pog.parameter(pog.nullable(pog.int, prev_exp))
+}
+
+fn insert_client_row(
+  conn: pog.Connection,
+  client: Client,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "INSERT INTO clients (id, redirect_uris, allowed_scopes, allowed_resources, backchannel_logout_uri, client_kind, current_secret_id, current_secret_hash, current_secret_created_at, previous_secret_id, previous_secret_hash, previous_secret_created_at, rotation_started_at, previous_secret_expires_at) VALUES ($1, $2::text[], $3::text[], $4::text[], $5, $6, $7, $8::bytea, $9::bigint, $10, $11::bytea, $12::bigint, $13::bigint, $14::bigint) ON CONFLICT (id) DO NOTHING"
+  case pog.query(sql) |> client_params(client) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_client_id"))
+    Ok(_) -> Ok(Nil)
+    Error(err) ->
+      Error(map_insert_error(err, "duplicate_client_id", transient_box))
+  }
+}
+
+fn update_client_row(
+  conn: pog.Connection,
+  client: Client,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "UPDATE clients SET redirect_uris = $2::text[], allowed_scopes = $3::text[], allowed_resources = $4::text[], backchannel_logout_uri = $5, client_kind = $6, current_secret_id = $7, current_secret_hash = $8::bytea, current_secret_created_at = $9::bigint, previous_secret_id = $10, previous_secret_hash = $11::bytea, previous_secret_created_at = $12::bigint, rotation_started_at = $13::bigint, previous_secret_expires_at = $14::bigint WHERE id = $1"
+  case pog.query(sql) |> client_params(client) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(NotFound("client_not_found"))
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn read_keyring(
+  conn: pog.Connection,
+  for_share: String,
+  transient_box: Subject(String),
+) -> Result(Option(Keyring), StoreError) {
+  let meta_sql = "SELECT id FROM keyring_meta WHERE id = TRUE" <> for_share
+  case pog.query(meta_sql) |> pog.execute(conn) {
+    Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+    Ok(_) -> {
+      let keys_sql =
+        "SELECT id, public_key_n, public_key_e, status, published_at, activated_at, retired_at, retain_until, revoked_at, revocation_reason FROM keyring_keys ORDER BY id COLLATE \"C\" ASC"
+      case
+        pog.query(keys_sql)
+        |> pog.returning(codec.key_record_row_decoder())
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows:, ..)) ->
+          codec.hydrate_keyring(rows) |> result.map(Some)
+        Error(err) -> Error(map_query_error(err, transient_box))
+      }
+    }
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn upsert_keyring_key(
+  conn: pog.Connection,
+  rec: KeyRecord,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let kukuri_keyring.RsaPublicKey(n:, e:) = rec.public_key
+  let #(
+    status_str,
+    published_at,
+    activated_at,
+    retired_at,
+    retain_until,
+    revoked_at,
+    reason,
+  ) = case rec.status {
+    kukuri_keyring.PublishOnly(published_at:) -> #(
+      "publish_only",
+      published_at,
+      None,
+      None,
+      None,
+      None,
+      None,
+    )
+    kukuri_keyring.ActiveSigning(published_at:, activated_at:) -> #(
+      "active_signing",
+      published_at,
+      Some(activated_at),
+      None,
+      None,
+      None,
+      None,
+    )
+    kukuri_keyring.Retired(
+      published_at:,
+      activated_at:,
+      retired_at:,
+      retain_until:,
+    ) -> #(
+      "retired",
+      published_at,
+      Some(activated_at),
+      Some(retired_at),
+      Some(retain_until),
+      None,
+      None,
+    )
+    kukuri_keyring.RevokedCompromised(
+      published_at:,
+      activated_at:,
+      retired_at:,
+      retain_until:,
+      revoked_at:,
+      reason:,
+    ) -> #(
+      "revoked_compromised",
+      published_at,
+      activated_at,
+      retired_at,
+      retain_until,
+      Some(revoked_at),
+      Some(reason),
+    )
+  }
+  let sql =
+    "INSERT INTO keyring_keys (id, keyring_id, public_key_n, public_key_e, status, published_at, activated_at, retired_at, retain_until, revoked_at, revocation_reason) VALUES ($1, TRUE, $2, $3, $4, $5::bigint, $6::bigint, $7::bigint, $8::bigint, $9::bigint, $10) ON CONFLICT (id) DO UPDATE SET public_key_n = EXCLUDED.public_key_n, public_key_e = EXCLUDED.public_key_e, status = EXCLUDED.status, published_at = EXCLUDED.published_at, activated_at = EXCLUDED.activated_at, retired_at = EXCLUDED.retired_at, retain_until = EXCLUDED.retain_until, revoked_at = EXCLUDED.revoked_at, revocation_reason = EXCLUDED.revocation_reason"
+  case
+    pog.query(sql)
+    |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(rec.id)))
+    |> pog.parameter(pog.text(n))
+    |> pog.parameter(pog.text(e))
+    |> pog.parameter(pog.text(status_str))
+    |> pog.parameter(pog.int(codec.ts_to_int(published_at)))
+    |> pog.parameter(pog.nullable(
+      fn(t) { pog.int(codec.ts_to_int(t)) },
+      activated_at,
+    ))
+    |> pog.parameter(pog.nullable(
+      fn(t) { pog.int(codec.ts_to_int(t)) },
+      retired_at,
+    ))
+    |> pog.parameter(pog.nullable(
+      fn(t) { pog.int(codec.ts_to_int(t)) },
+      retain_until,
+    ))
+    |> pog.parameter(pog.nullable(
+      fn(t) { pog.int(codec.ts_to_int(t)) },
+      revoked_at,
+    ))
+    |> pog.parameter(pog.nullable(pog.text, reason))
+    |> pog.execute(conn)
+  {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn session_select_sql() -> String {
+  "SELECT id, oidc_sid, subject, cookie_hash, authenticated_at, amr, acr, created_at, last_seen_at, idle_timeout_seconds, absolute_timeout_seconds, status, terminated_at, termination_reason, bcl_targets_json::text FROM sessions"
+}
+
+fn session_params(query: pog.Query(a), session: Session) -> pog.Query(a) {
+  let #(status_str, terminated_at, termination_reason) = case
+    kukuri_session.session_status(session)
+  {
+    kukuri_session.Active -> #("active", None, None)
+    kukuri_session.Terminated(terminated_at:, reason:) -> #(
+      "terminated",
+      Some(codec.ts_to_int(terminated_at)),
+      Some(codec.termination_reason_to_string(reason)),
+    )
+  }
+  query
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.session_id_to_string(kukuri_session.session_id(session)),
+    ),
+  )
+  |> pog.parameter(
+    pog.text(
+      kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(session)),
+    ),
+  )
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.subject_to_string(kukuri_session.session_subject(session)),
+    ),
+  )
+  |> pog.parameter(
+    pog.bytea(codec.hash_to_bytes(kukuri_session.session_cookie_hash(session))),
+  )
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(kukuri_session.session_authenticated_at(session))),
+  )
+  |> pog.parameter(pog.array(pog.text, kukuri_session.session_amr(session)))
+  |> pog.parameter(pog.nullable(pog.text, kukuri_session.session_acr(session)))
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(kukuri_session.session_created_at(session))),
+  )
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(kukuri_session.session_last_seen_at(session))),
+  )
+  |> pog.parameter(
+    pog.int(kukuri_session.session_idle_timeout_seconds(session)),
+  )
+  |> pog.parameter(
+    pog.int(kukuri_session.session_absolute_timeout_seconds(session)),
+  )
+  |> pog.parameter(pog.text(status_str))
+  |> pog.parameter(pog.nullable(pog.int, terminated_at))
+  |> pog.parameter(pog.nullable(pog.text, termination_reason))
+  |> pog.parameter(
+    pog.text(
+      codec.encode_bcl_targets_json(kukuri_session.session_bcl_targets(session)),
+    ),
+  )
+}
+
+fn insert_session_row(
+  conn: pog.Connection,
+  session: Session,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "INSERT INTO sessions (id, oidc_sid, subject, cookie_hash, authenticated_at, amr, acr, created_at, last_seen_at, idle_timeout_seconds, absolute_timeout_seconds, status, terminated_at, termination_reason, bcl_targets_json) VALUES ($1, $2, $3, $4::bytea, $5::bigint, $6::text[], $7, $8::bigint, $9::bigint, $10::integer, $11::integer, $12, $13::bigint, $14, $15::jsonb) ON CONFLICT (id) DO NOTHING"
+  case pog.query(sql) |> session_params(session) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_session_id"))
+    Ok(_) -> Ok(Nil)
+    Error(err) ->
+      Error(map_insert_error(err, "duplicate_session_id", transient_box))
+  }
+}
+
+fn update_session_row(
+  conn: pog.Connection,
+  session: Session,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "UPDATE sessions SET oidc_sid = $2, subject = $3, cookie_hash = $4::bytea, authenticated_at = $5::bigint, amr = $6::text[], acr = $7, created_at = $8::bigint, last_seen_at = $9::bigint, idle_timeout_seconds = $10::integer, absolute_timeout_seconds = $11::integer, status = $12, terminated_at = $13::bigint, termination_reason = $14, bcl_targets_json = $15::jsonb WHERE id = $1"
+  case pog.query(sql) |> session_params(session) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(NotFound("session_not_found"))
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn grant_select_sql() -> String {
+  "SELECT id, subject, client_id, session_id, issuer_resource, permissions_json::text, auth_sid, auth_time, auth_amr, auth_acr, created_at, status, revoked_at, revocation_reason FROM grants"
+}
+
+fn grant_params(query: pog.Query(a), g: Grant) -> pog.Query(a) {
+  let #(status_str, revoked_at, reason) = case grant.grant_status(g) {
+    grant.GrantActive -> #("active", None, None)
+    grant.GrantRevoked(revoked_at:, reason:) -> #(
+      "revoked",
+      Some(codec.ts_to_int(revoked_at)),
+      Some(codec.grant_revocation_reason_to_string(reason)),
+    )
+  }
+  query
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.grant_id_to_string(grant.grant_id(g))),
+  )
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.subject_to_string(grant.grant_subject(g))),
+  )
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.client_id_to_string(grant.grant_client_id(g))),
+  )
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.session_id_to_string(grant.grant_session_id(g))),
+  )
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.resource_uri_to_string(grant.grant_issuer_resource(g)),
+    ),
+  )
+  |> pog.parameter(
+    pog.text(codec.encode_scope_grants_json(grant.grant_permissions(g))),
+  )
+  |> pog.parameter(pog.text(grant.grant_sid(g)))
+  |> pog.parameter(pog.int(codec.ts_to_int(grant.grant_auth_time(g))))
+  |> pog.parameter(pog.array(pog.text, grant.grant_amr(g)))
+  |> pog.parameter(pog.nullable(pog.text, grant.grant_acr(g)))
+  |> pog.parameter(pog.int(codec.ts_to_int(grant.grant_created_at(g))))
+  |> pog.parameter(pog.text(status_str))
+  |> pog.parameter(pog.nullable(pog.int, revoked_at))
+  |> pog.parameter(pog.nullable(pog.text, reason))
+}
+
+fn insert_grant_row(
+  conn: pog.Connection,
+  g: Grant,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "INSERT INTO grants (id, subject, client_id, session_id, issuer_resource, permissions_json, auth_sid, auth_time, auth_amr, auth_acr, created_at, status, revoked_at, revocation_reason) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::bigint, $9::text[], $10, $11::bigint, $12, $13::bigint, $14) ON CONFLICT (id) DO NOTHING"
+  case pog.query(sql) |> grant_params(g) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_grant_id"))
+    Ok(_) -> Ok(Nil)
+    Error(err) ->
+      Error(map_insert_error(err, "duplicate_grant_id", transient_box))
+  }
+}
+
+fn update_grant_row(
+  conn: pog.Connection,
+  g: Grant,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "UPDATE grants SET subject = $2, client_id = $3, session_id = $4, issuer_resource = $5, permissions_json = $6::jsonb, auth_sid = $7, auth_time = $8::bigint, auth_amr = $9::text[], auth_acr = $10, created_at = $11::bigint, status = $12, revoked_at = $13::bigint, revocation_reason = $14 WHERE id = $1"
+  case pog.query(sql) |> grant_params(g) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(NotFound("grant_not_found"))
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn flow_select_sql() -> String {
+  "SELECT id, client_id, redirect_uri, scopes, resources, state_param, nonce, pkce_challenge, created_at, flow_state, request_uri_hash, browser_cookie_hash, verifier_hash, consent_csrf_hash, code_hash, expires_at, session_id, auth_context_kind, auth_subject, authenticated_at, amr, acr, claim_schema_version, claim_material_json::text, terminated_at, termination_reason, consumed_grant_id FROM flows"
+}
+
+fn unpack_auth_context(
+  ctx: kukuri_flow.FlowAuthContext,
+) -> #(
+  Option(String),
+  Option(String),
+  Option(Int),
+  Option(List(String)),
+  Option(String),
+  Option(Int),
+  Option(String),
+) {
+  case ctx {
+    kukuri_flow.FreshExternalLogin(login_result:) -> {
+      let mat = mikoshi_contracts.external_login_claim_material(login_result)
+      #(
+        Some("fresh_external_login"),
+        Some(
+          mikoshi_kernel.subject_to_string(
+            mikoshi_contracts.external_login_subject(login_result),
+          ),
+        ),
+        Some(
+          codec.ts_to_int(mikoshi_contracts.external_login_authenticated_at(
+            login_result,
+          )),
+        ),
+        Some(mikoshi_contracts.external_login_amr(login_result)),
+        mikoshi_contracts.external_login_acr(login_result),
+        Some(mikoshi_contracts.claim_material_schema_version(mat)),
+        Some(codec.encode_claim_material_json(mat)),
+      )
+    }
+    kukuri_flow.ReusedActiveSession(subject:, authenticated_at:, amr:, acr:) -> #(
+      Some("reused_active_session"),
+      Some(mikoshi_kernel.subject_to_string(subject)),
+      Some(codec.ts_to_int(authenticated_at)),
+      Some(amr),
+      acr,
+      None,
+      None,
+    )
+  }
+}
+
+fn flow_params(query: pog.Query(a), flow: AuthFlow) -> pog.Query(a) {
+  let req = kukuri_flow.flow_request(flow)
+  let #(
+    state_str,
+    req_uri_hash,
+    bc_hash,
+    verifier_hash,
+    csrf_hash,
+    code_hash,
+    expires_at,
+    session_id,
+    auth_ctx_fields,
+    terminated_at,
+    termination_reason,
+    consumed_grant_id,
+  ) = case kukuri_flow.flow_state(flow) {
+    kukuri_flow.ParStaged(request_uri_hash:, expires_at:) -> #(
+      "par_staged",
+      Some(codec.hash_to_bytes(request_uri_hash)),
+      None,
+      None,
+      None,
+      None,
+      Some(codec.ts_to_int(expires_at)),
+      None,
+      #(None, None, None, None, None, None, None),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> #(
+      "awaiting_external_login",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      None,
+      None,
+      None,
+      Some(codec.ts_to_int(expires_at)),
+      None,
+      #(None, None, None, None, None, None, None),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.LoginCompletedPendingReturn(
+      browser_cookie_hash:,
+      verifier_hash:,
+      verifier_expires_at:,
+      login_result:,
+    ) -> #(
+      "login_completed_pending_return",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      Some(codec.hash_to_bytes(verifier_hash)),
+      None,
+      None,
+      Some(codec.ts_to_int(verifier_expires_at)),
+      None,
+      unpack_auth_context(kukuri_flow.FreshExternalLogin(login_result)),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.AwaitingExternalConsent(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id:,
+      auth_context:,
+      expires_at:,
+    ) -> #(
+      "awaiting_external_consent",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      None,
+      Some(codec.hash_to_bytes(consent_csrf_hash)),
+      None,
+      Some(codec.ts_to_int(expires_at)),
+      Some(mikoshi_kernel.session_id_to_string(session_id)),
+      unpack_auth_context(auth_context),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.ConsentSatisfied(
+      browser_cookie_hash:,
+      consent_csrf_hash:,
+      session_id:,
+      auth_context:,
+      expires_at:,
+    ) -> #(
+      "consent_satisfied",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      None,
+      Some(codec.hash_to_bytes(consent_csrf_hash)),
+      None,
+      Some(codec.ts_to_int(expires_at)),
+      Some(mikoshi_kernel.session_id_to_string(session_id)),
+      unpack_auth_context(auth_context),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.AuthorizationCodeIssued(
+      browser_cookie_hash:,
+      code_hash:,
+      code_expires_at:,
+      session_id:,
+      auth_context:,
+    ) -> #(
+      "authorization_code_issued",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      None,
+      None,
+      Some(codec.hash_to_bytes(code_hash)),
+      Some(codec.ts_to_int(code_expires_at)),
+      Some(mikoshi_kernel.session_id_to_string(session_id)),
+      unpack_auth_context(auth_context),
+      None,
+      None,
+      None,
+    )
+    kukuri_flow.FlowTerminated(terminated_at:, reason:) -> {
+      let #(ch, gid) = case reason {
+        kukuri_flow.CodeConsumed(code_hash:, grant_id:) -> #(
+          Some(codec.hash_to_bytes(code_hash)),
+          Some(mikoshi_kernel.grant_id_to_string(grant_id)),
+        )
+        _ -> #(None, None)
+      }
+      #(
+        "flow_terminated",
+        None,
+        None,
+        None,
+        None,
+        ch,
+        None,
+        None,
+        #(None, None, None, None, None, None, None),
+        Some(codec.ts_to_int(terminated_at)),
+        Some(codec.flow_termination_reason_to_string(reason)),
+        gid,
+      )
+    }
+  }
+  let #(auth_kind, auth_sub, auth_time, amr, acr, claim_ver, claim_json) =
+    auth_ctx_fields
+
+  query
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.auth_flow_id_to_string(kukuri_flow.flow_id(flow))),
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(req.client_id)))
+  |> pog.parameter(
+    pog.text(mikoshi_kernel.redirect_uri_to_string(req.redirect_uri)),
+  )
+  |> pog.parameter(pog.array(
+    pog.text,
+    list.map(req.scopes, mikoshi_kernel.scope_to_string),
+  ))
+  |> pog.parameter(pog.array(
+    pog.text,
+    list.map(req.resources, mikoshi_kernel.resource_uri_to_string),
+  ))
+  |> pog.parameter(pog.nullable(pog.text, req.state))
+  |> pog.parameter(pog.nullable(pog.text, req.nonce))
+  |> pog.parameter(
+    pog.text(kukuri_flow.pkce_challenge_to_string(req.pkce_challenge)),
+  )
+  |> pog.parameter(pog.int(codec.ts_to_int(kukuri_flow.flow_created_at(flow))))
+  |> pog.parameter(pog.text(state_str))
+  |> pog.parameter(pog.nullable(pog.bytea, req_uri_hash))
+  |> pog.parameter(pog.nullable(pog.bytea, bc_hash))
+  |> pog.parameter(pog.nullable(pog.bytea, verifier_hash))
+  |> pog.parameter(pog.nullable(pog.bytea, csrf_hash))
+  |> pog.parameter(pog.nullable(pog.bytea, code_hash))
+  |> pog.parameter(pog.nullable(pog.int, expires_at))
+  |> pog.parameter(pog.nullable(pog.text, session_id))
+  |> pog.parameter(pog.nullable(pog.text, auth_kind))
+  |> pog.parameter(pog.nullable(pog.text, auth_sub))
+  |> pog.parameter(pog.nullable(pog.int, auth_time))
+  |> pog.parameter(pog.nullable(fn(xs) { pog.array(pog.text, xs) }, amr))
+  |> pog.parameter(pog.nullable(pog.text, acr))
+  |> pog.parameter(pog.nullable(pog.int, claim_ver))
+  |> pog.parameter(pog.nullable(pog.text, claim_json))
+  |> pog.parameter(pog.nullable(pog.int, terminated_at))
+  |> pog.parameter(pog.nullable(pog.text, termination_reason))
+  |> pog.parameter(pog.nullable(pog.text, consumed_grant_id))
+}
+
+fn insert_flow_row(
+  conn: pog.Connection,
+  flow: AuthFlow,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "INSERT INTO flows (id, client_id, redirect_uri, scopes, resources, state_param, nonce, pkce_challenge, created_at, flow_state, request_uri_hash, browser_cookie_hash, verifier_hash, consent_csrf_hash, code_hash, expires_at, session_id, auth_context_kind, auth_subject, authenticated_at, amr, acr, claim_schema_version, claim_material_json, terminated_at, termination_reason, consumed_grant_id) VALUES ($1, $2, $3, $4::text[], $5::text[], $6, $7, $8, $9::bigint, $10, $11::bytea, $12::bytea, $13::bytea, $14::bytea, $15::bytea, $16::bigint, $17, $18, $19, $20::bigint, $21::text[], $22, $23::integer, $24::jsonb, $25::bigint, $26, $27) ON CONFLICT (id) DO NOTHING"
+  case pog.query(sql) |> flow_params(flow) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_flow_id"))
+    Ok(_) -> Ok(Nil)
+    Error(err) ->
+      Error(map_insert_error(err, "duplicate_flow_id", transient_box))
+  }
+}
+
+fn update_flow_row(
+  conn: pog.Connection,
+  flow: AuthFlow,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "UPDATE flows SET client_id = $2, redirect_uri = $3, scopes = $4::text[], resources = $5::text[], state_param = $6, nonce = $7, pkce_challenge = $8, created_at = $9::bigint, flow_state = $10, request_uri_hash = $11::bytea, browser_cookie_hash = $12::bytea, verifier_hash = $13::bytea, consent_csrf_hash = $14::bytea, code_hash = $15::bytea, expires_at = $16::bigint, session_id = $17, auth_context_kind = $18, auth_subject = $19, authenticated_at = $20::bigint, amr = $21::text[], acr = $22, claim_schema_version = $23::integer, claim_material_json = $24::jsonb, terminated_at = $25::bigint, termination_reason = $26, consumed_grant_id = $27 WHERE id = $1"
+  case pog.query(sql) |> flow_params(flow) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(NotFound("flow_not_found"))
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn refresh_token_select_sql() -> String {
+  "SELECT id, grant_id, token_hash, issued_at, idle_expires_at, absolute_expires_at, state, rotated_at, successor_id, rotation_salt, requested_scopes, requested_resources, resolved_aud, revoked_at, revocation_reason, prior_rotated_at, prior_successor_id FROM refresh_tokens"
+}
+
+fn refresh_token_params(
+  query: pog.Query(a),
+  rt: RefreshTokenRecord,
+) -> pog.Query(a) {
+  let #(
+    state_str,
+    rotated_at,
+    successor_id,
+    rotation_salt,
+    req_scopes,
+    req_resources,
+    resolved_aud,
+    revoked_at,
+    revocation_reason,
+    prior_rotated_at,
+    prior_successor_id,
+  ) = case refresh.refresh_token_state(rt) {
+    refresh.Unused -> #(
+      "unused",
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+    )
+    refresh.Rotated(
+      rotated_at:,
+      successor_id:,
+      rotation_salt:,
+      requested_scopes:,
+      requested_resources:,
+      resolved_aud:,
+    ) -> #(
+      "rotated",
+      Some(codec.ts_to_int(rotated_at)),
+      Some(mikoshi_kernel.refresh_token_id_to_string(successor_id)),
+      rotation_salt,
+      Some(list.map(requested_scopes, mikoshi_kernel.scope_to_string)),
+      Some(list.map(requested_resources, mikoshi_kernel.resource_uri_to_string)),
+      Some(mikoshi_kernel.resource_uri_to_string(resolved_aud)),
+      None,
+      None,
+      None,
+      None,
+    )
+    refresh.Revoked(
+      revoked_at:,
+      reason:,
+      prior_rotated_at:,
+      prior_successor_id:,
+    ) -> #(
+      "revoked",
+      None,
+      None,
+      None,
+      None,
+      None,
+      None,
+      Some(codec.ts_to_int(revoked_at)),
+      Some(codec.refresh_revocation_reason_to_string(reason)),
+      option.map(prior_rotated_at, codec.ts_to_int),
+      option.map(prior_successor_id, mikoshi_kernel.refresh_token_id_to_string),
+    )
+  }
+  query
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.refresh_token_id_to_string(refresh.refresh_token_id(rt)),
+    ),
+  )
+  |> pog.parameter(
+    pog.text(
+      mikoshi_kernel.grant_id_to_string(refresh.refresh_token_grant_id(rt)),
+    ),
+  )
+  |> pog.parameter(
+    pog.bytea(codec.hash_to_bytes(refresh.refresh_token_hash(rt))),
+  )
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(refresh.refresh_token_issued_at(rt))),
+  )
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(refresh.refresh_token_idle_expires_at(rt))),
+  )
+  |> pog.parameter(
+    pog.int(codec.ts_to_int(refresh.refresh_token_absolute_expires_at(rt))),
+  )
+  |> pog.parameter(pog.text(state_str))
+  |> pog.parameter(pog.nullable(pog.int, rotated_at))
+  |> pog.parameter(pog.nullable(pog.text, successor_id))
+  |> pog.parameter(pog.nullable(pog.bytea, rotation_salt))
+  |> pog.parameter(pog.nullable(fn(xs) { pog.array(pog.text, xs) }, req_scopes))
+  |> pog.parameter(pog.nullable(
+    fn(xs) { pog.array(pog.text, xs) },
+    req_resources,
+  ))
+  |> pog.parameter(pog.nullable(pog.text, resolved_aud))
+  |> pog.parameter(pog.nullable(pog.int, revoked_at))
+  |> pog.parameter(pog.nullable(pog.text, revocation_reason))
+  |> pog.parameter(pog.nullable(pog.int, prior_rotated_at))
+  |> pog.parameter(pog.nullable(pog.text, prior_successor_id))
+}
+
+fn insert_refresh_token_row(
+  conn: pog.Connection,
+  rt: RefreshTokenRecord,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "INSERT INTO refresh_tokens (id, grant_id, token_hash, issued_at, idle_expires_at, absolute_expires_at, state, rotated_at, successor_id, rotation_salt, requested_scopes, requested_resources, resolved_aud, revoked_at, revocation_reason, prior_rotated_at, prior_successor_id) VALUES ($1, $2, $3::bytea, $4::bigint, $5::bigint, $6::bigint, $7, $8::bigint, $9, $10::bytea, $11::text[], $12::text[], $13, $14::bigint, $15, $16::bigint, $17) ON CONFLICT (id) DO NOTHING"
+  case pog.query(sql) |> refresh_token_params(rt) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) ->
+      Error(Conflict("duplicate_refresh_token_id"))
+    Ok(_) -> Ok(Nil)
+    Error(err) ->
+      Error(map_insert_error(err, "duplicate_refresh_token_id", transient_box))
+  }
+}
+
+fn update_refresh_token_row(
+  conn: pog.Connection,
+  rt: RefreshTokenRecord,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  let sql =
+    "UPDATE refresh_tokens SET grant_id = $2, token_hash = $3::bytea, issued_at = $4::bigint, idle_expires_at = $5::bigint, absolute_expires_at = $6::bigint, state = $7, rotated_at = $8::bigint, successor_id = $9, rotation_salt = $10::bytea, requested_scopes = $11::text[], requested_resources = $12::text[], resolved_aud = $13, revoked_at = $14::bigint, revocation_reason = $15, prior_rotated_at = $16::bigint, prior_successor_id = $17 WHERE id = $1"
+  case pog.query(sql) |> refresh_token_params(rt) |> pog.execute(conn) {
+    Ok(pog.Returned(count: 0, ..)) -> Error(NotFound("refresh_token_not_found"))
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn bcl_select_sql() -> String {
+  "SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM bcl_outbox"
+}
+
+fn enqueue_bcl_jobs_atomic(
+  conn: pog.Connection,
+  jobs: List(BackChannelLogoutJob),
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  case jobs {
+    [] -> Ok(Nil)
+    _ -> {
+      // Check in-batch duplicate `(session_id, client_id)` before touching SQL.
+      let seen =
+        list.try_fold(jobs, set.new(), fn(acc, job) {
+          let key = #(job.session_id, job.client_id)
+          case set.contains(acc, key) {
+            True -> Error(Conflict("duplicate_bcl_job"))
+            False -> Ok(set.insert(acc, key))
+          }
+        })
+      use _ <- result.try(seen)
+      use _ <- result.try(
+        case pog.query("SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn) {
+          Ok(_) -> Ok(Nil)
+          Error(err) -> Error(map_query_error(err, transient_box))
+        },
+      )
+      let insert_sql =
+        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
+      let batch_res =
+        list.try_each(jobs, fn(job) {
+          case
+            pog.query(insert_sql)
+            |> pog.parameter(
+              pog.text(mikoshi_kernel.session_id_to_string(job.session_id)),
+            )
+            |> pog.parameter(
+              pog.text(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
+            )
+            |> pog.parameter(
+              pog.text(mikoshi_kernel.subject_to_string(job.subject)),
+            )
+            |> pog.parameter(
+              pog.text(mikoshi_kernel.client_id_to_string(job.client_id)),
+            )
+            |> pog.parameter(
+              pog.text(mikoshi_kernel.backchannel_logout_uri_to_string(
+                job.logout_uri,
+              )),
+            )
+            |> pog.parameter(pog.int(codec.ts_to_int(job.triggered_at)))
+            |> pog.parameter(
+              pog.text(codec.termination_reason_to_string(job.reason)),
+            )
+            |> pog.execute(conn)
+          {
+            Ok(pog.Returned(count: 0, ..)) ->
+              Error(Conflict("duplicate_bcl_job"))
+            Ok(_) -> Ok(Nil)
+            Error(err) ->
+              Error(map_insert_error(err, "duplicate_bcl_job", transient_box))
+          }
+        })
+      case batch_res {
+        Ok(Nil) ->
+          case
+            pog.query("RELEASE SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn)
+          {
+            Ok(_) -> Ok(Nil)
+            Error(err) -> Error(map_query_error(err, transient_box))
+          }
+        Error(orig_err) -> {
+          let _ =
+            pog.query("ROLLBACK TO SAVEPOINT kukuri_bcl_enq")
+            |> pog.execute(conn)
+          let _ =
+            pog.query("RELEASE SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn)
+          Error(orig_err)
+        }
+      }
+    }
+  }
+}
+
+fn claim_due_bcl_jobs_sql(
+  conn: pog.Connection,
+  now: Timestamp,
+  lease_until: Timestamp,
+  limit: Int,
+  transient_box: Subject(String),
+) -> Result(List(BclOutboxRecord), StoreError) {
+  let sql =
+    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE (state = 'pending' AND next_attempt_at <= $1::bigint) OR (state = 'leased' AND lease_until <= $1::bigint) ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
+  case
+    pog.query(sql)
+    |> pog.parameter(pog.int(codec.ts_to_int(now)))
+    |> pog.parameter(pog.int(codec.ts_to_int(lease_until)))
+    |> pog.parameter(pog.int(limit))
+    |> pog.returning(codec.bcl_outbox_row_decoder())
+    |> pog.execute(conn)
+  {
+    Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_bcl_outbox)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn lock_bcl_job(
+  conn: pog.Connection,
+  session_id: mikoshi_kernel.SessionId,
+  client_id: mikoshi_kernel.ClientId,
+  transient_box: Subject(String),
+) -> Result(BclOutboxRecord, StoreError) {
+  let sql =
+    bcl_select_sql() <> " WHERE session_id = $1 AND client_id = $2 FOR UPDATE"
+  case
+    pog.query(sql)
+    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
+    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
+    |> pog.returning(codec.bcl_outbox_row_decoder())
+    |> pog.execute(conn)
+  {
+    Ok(pog.Returned(rows: [], ..)) -> Error(NotFound("bcl_job_not_found"))
+    Ok(pog.Returned(rows: [row, ..], ..)) -> codec.hydrate_bcl_outbox(row)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn complete_bcl_job_sql(
+  conn: pog.Connection,
+  session_id: mikoshi_kernel.SessionId,
+  client_id: mikoshi_kernel.ClientId,
+  expected_lease_token: Option(Int),
+  delivered_at: Timestamp,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
+  let should_update = case rec.state, expected_lease_token {
+    BclDelivered(..), _ -> Ok(False)
+    BclPending(..), None -> Ok(True)
+    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+    BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
+    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(True)
+    BclLeased(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+  }
+  use do_update <- result.try(should_update)
+  case do_update {
+    False -> Ok(Nil)
+    True ->
+      case
+        pog.query(
+          "UPDATE bcl_outbox SET state = 'delivered', next_attempt_at = NULL, lease_until = NULL, delivered_at = $3::bigint WHERE session_id = $1 AND client_id = $2",
+        )
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.session_id_to_string(session_id)),
+        )
+        |> pog.parameter(
+          pog.text(mikoshi_kernel.client_id_to_string(client_id)),
+        )
+        |> pog.parameter(pog.int(codec.ts_to_int(delivered_at)))
+        |> pog.execute(conn)
+      {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(map_query_error(err, transient_box))
+      }
+  }
+}
+
+fn retry_bcl_job_sql(
+  conn: pog.Connection,
+  session_id: mikoshi_kernel.SessionId,
+  client_id: mikoshi_kernel.ClientId,
+  expected_lease_token: Option(Int),
+  retry_at: Timestamp,
+  error_message: String,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
+  use _ <- result.try(case rec.state, expected_lease_token {
+    BclDelivered(..), _ -> Error(Conflict("bcl_job_already_delivered"))
+    BclPending(..), None -> Ok(Nil)
+    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(Nil)
+    BclLeased(..), None | BclLeased(..), Some(_) ->
+      Error(Conflict("bcl_lease_mismatch"))
+  })
+  case
+    pog.query(
+      "UPDATE bcl_outbox SET state = 'pending', attempts = attempts + 1, last_error = $4, next_attempt_at = $3::bigint, lease_until = NULL, delivered_at = NULL WHERE session_id = $1 AND client_id = $2",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
+    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
+    |> pog.parameter(pog.int(codec.ts_to_int(retry_at)))
+    |> pog.parameter(pog.text(error_message))
+    |> pog.execute(conn)
+  {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn do_purge_expired(
+  conn: pog.Connection,
+  cutoff: Timestamp,
+  transient_box: Subject(String),
+) -> Result(PurgeStats, StoreError) {
+  let cutoff_int = codec.ts_to_int(cutoff)
+  let exec_count = fn(sql: String) {
+    case
+      pog.query(sql) |> pog.parameter(pog.int(cutoff_int)) |> pog.execute(conn)
+    {
+      Ok(pog.Returned(count:, ..)) -> Ok(count)
+      Error(err) -> Error(map_query_error(err, transient_box))
+    }
+  }
+
+  // 1. Delete delivered BCL outbox rows whose delivered_at <= cutoff.
+  use bcl_deleted <- result.try(exec_count(
+    "WITH to_delete AS (SELECT session_id, client_id FROM bcl_outbox WHERE state = 'delivered' AND delivered_at <= $1::bigint FOR UPDATE SKIP LOCKED) DELETE FROM bcl_outbox b USING to_delete d WHERE b.session_id = d.session_id AND b.client_id = d.client_id",
+  ))
+
+  // 2a. Delete eligible refresh tokens leaf-first so ON DELETE RESTRICT on
+  //     successor_id never rejects multi-hop expired chains.
+  use rt_deleted <- result.try(purge_refresh_tokens_leaf_loop(
+    conn,
+    cutoff_int,
+    0,
+    transient_box,
+  ))
+
+  // 2b. Scrub rotation_salt on surviving rotated tokens past max grace.
+  use _ <- result.try(
+    case
+      pog.query(
+        "UPDATE refresh_tokens SET rotation_salt = NULL WHERE state = 'rotated' AND rotation_salt IS NOT NULL AND ($1::bigint - rotated_at) > $2::bigint",
+      )
+      |> pog.parameter(pog.int(cutoff_int))
+      |> pog.parameter(pog.int(refresh.max_grace_period_seconds))
+      |> pog.execute(conn)
+    {
+      Ok(_) -> Ok(Nil)
+      Error(err) -> Error(map_query_error(err, transient_box))
+    },
+  )
+
+  // 3. Delete expired/terminated flows while retaining CodeConsumed tombstones for active grants (R-29).
+  use flows_deleted <- result.try(exec_count(
+    "WITH to_delete AS (SELECT f.id FROM flows f LEFT JOIN grants g ON g.id = f.consumed_grant_id WHERE (f.flow_state <> 'flow_terminated' AND f.expires_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason <> 'code_consumed' AND f.terminated_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason = 'code_consumed' AND f.terminated_at <= $1::bigint AND (g.id IS NULL OR g.status <> 'active')) FOR UPDATE OF f SKIP LOCKED) DELETE FROM flows f USING to_delete d WHERE f.id = d.id",
+  ))
+
+  // 4. Delete revoked grants at or before cutoff unreferenced by surviving refresh tokens or flows.
+  use grants_deleted <- result.try(exec_count(
+    "WITH to_delete AS (SELECT g.id FROM grants g WHERE g.status = 'revoked' AND g.revoked_at <= $1::bigint AND NOT EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.grant_id = g.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.consumed_grant_id = g.id) FOR UPDATE OF g SKIP LOCKED) DELETE FROM grants g USING to_delete d WHERE g.id = d.id",
+  ))
+
+  // 5. Delete terminated or targetless expired sessions unreferenced by surviving BCL/grants/flows.
+  use sessions_deleted <- result.try(exec_count(
+    "WITH to_delete AS (SELECT s.id FROM sessions s WHERE ((s.status = 'terminated' AND s.terminated_at <= $1::bigint) OR (s.status = 'active' AND s.effective_expires_at <= $1::bigint AND jsonb_array_length(s.bcl_targets_json) = 0)) AND NOT EXISTS (SELECT 1 FROM bcl_outbox b WHERE b.session_id = s.id) AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.session_id = s.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.session_id = s.id) FOR UPDATE OF s SKIP LOCKED) DELETE FROM sessions s USING to_delete d WHERE s.id = d.id",
+  ))
+
+  // 6. Delete expired consents whose expires_at <= cutoff.
+  use consents_deleted <- result.try(exec_count(
+    "WITH to_delete AS (SELECT subject, client_id FROM consents WHERE expires_at IS NOT NULL AND expires_at <= $1::bigint FOR UPDATE SKIP LOCKED) DELETE FROM consents c USING to_delete d WHERE c.subject = d.subject AND c.client_id = d.client_id",
+  ))
+
+  Ok(PurgeStats(
+    flows_deleted: flows_deleted,
+    sessions_deleted: sessions_deleted,
+    grants_deleted: grants_deleted,
+    refresh_tokens_deleted: rt_deleted,
+    bcl_jobs_deleted: bcl_deleted,
+    consents_deleted: consents_deleted,
+  ))
+}
+
+fn purge_refresh_tokens_leaf_loop(
+  conn: pog.Connection,
+  cutoff_int: Int,
+  acc: Int,
+  transient_box: Subject(String),
+) -> Result(Int, StoreError) {
+  let sql =
+    "WITH RECURSIVE base_kept AS (SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt LEFT JOIN grants g ON g.id = rt.grant_id WHERE NOT (rt.absolute_expires_at <= $1::bigint OR (rt.state = 'revoked' AND rt.revoked_at <= $1::bigint AND (g.id IS NULL OR (g.status = 'revoked' AND g.revoked_at <= $1::bigint))))), kept AS (SELECT id, state, successor_id FROM base_kept UNION SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt JOIN kept k ON k.state = 'rotated' AND k.successor_id = rt.id), to_delete AS (SELECT rt.id FROM refresh_tokens rt WHERE rt.id NOT IN (SELECT id FROM kept) AND NOT EXISTS (SELECT 1 FROM refresh_tokens parent WHERE parent.successor_id = rt.id) FOR UPDATE OF rt SKIP LOCKED) DELETE FROM refresh_tokens rt USING to_delete d WHERE rt.id = d.id"
+  case
+    pog.query(sql) |> pog.parameter(pog.int(cutoff_int)) |> pog.execute(conn)
+  {
+    Ok(pog.Returned(count: 0, ..)) -> Ok(acc)
+    Ok(pog.Returned(count:, ..)) ->
+      purge_refresh_tokens_leaf_loop(
+        conn,
+        cutoff_int,
+        acc + count,
+        transient_box,
+      )
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
