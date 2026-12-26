@@ -391,15 +391,24 @@ pub fn record_reauthentication(
   ))
   use _ <- result.try(validate_amr(amr))
   use _ <- result.try(validate_acr(acr))
-  Ok(
-    Session(
-      ..session,
-      authenticated_at: authenticated_at,
-      amr: amr,
-      acr: acr,
-      last_seen_at: next_last_seen,
-    ),
-  )
+  case
+    mikoshi_kernel.timestamp_is_before(
+      authenticated_at,
+      session.authenticated_at,
+    )
+  {
+    True -> Ok(Session(..session, last_seen_at: next_last_seen))
+    False ->
+      Ok(
+        Session(
+          ..session,
+          authenticated_at: authenticated_at,
+          amr: amr,
+          acr: acr,
+          last_seen_at: next_last_seen,
+        ),
+      )
+  }
 }
 
 fn validate_authenticated_at(

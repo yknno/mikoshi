@@ -528,7 +528,7 @@ pub fn record_reauthentication_test() {
     )
     == Error(kukuri_session.EmptyAcrValue)
 
-  // Rejects expired and terminated sessions.
+  // Rejects expired (idle and absolute) and terminated sessions.
   assert kukuri_session.record_reauthentication(
       session,
       authenticated_at: ts(1600),
@@ -537,6 +537,60 @@ pub fn record_reauthentication_test() {
       now: ts(1600),
     )
     == Error(kukuri_session.SessionExpiredIdle)
+  let assert Ok(kept_alive) =
+    kukuri_session.from_stored(
+      id: sid("sess-reauth"),
+      oidc_sid: oidc_sid("oidc-sid-reauth"),
+      subject: sub("user-reauth"),
+      cookie_hash: hash(77),
+      authenticated_at: ts(950),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+      created_at: ts(1000),
+      last_seen_at: ts(4500),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+      status: kukuri_session.Active,
+      bcl_targets: [],
+    )
+  assert kukuri_session.record_reauthentication(
+      kept_alive,
+      authenticated_at: ts(4600),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(4600),
+    )
+    == Error(kukuri_session.SessionExpiredAbsolute)
+
+  // Out-of-order older re-authentication advances last_seen_at without downgrading authenticated_at/amr/acr.
+  let assert Ok(out_of_order) =
+    kukuri_session.record_reauthentication(
+      reauth,
+      authenticated_at: ts(1190),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+      now: ts(1300),
+    )
+  assert kukuri_session.session_authenticated_at(out_of_order) == ts(1200)
+  assert kukuri_session.session_amr(out_of_order) == ["pwd", "hwk"]
+  assert kukuri_session.session_acr(out_of_order) == Some("urn:mikoshi:aal2")
+  assert kukuri_session.session_last_seen_at(out_of_order) == ts(1300)
+
+  // Same-second step-up (authenticated_at == session.authenticated_at) updates amr/acr.
+  let assert Ok(same_sec) =
+    kukuri_session.record_reauthentication(
+      out_of_order,
+      authenticated_at: ts(1200),
+      amr: ["pwd", "hwk", "user"],
+      acr: Some("urn:mikoshi:aal3"),
+      now: ts(1280),
+    )
+  assert kukuri_session.session_authenticated_at(same_sec) == ts(1200)
+  assert kukuri_session.session_amr(same_sec) == ["pwd", "hwk", "user"]
+  assert kukuri_session.session_acr(same_sec) == Some("urn:mikoshi:aal3")
+  // Backward clock skew (now=1280 < last_seen_at=1300) preserves last_seen_at.
+  assert kukuri_session.session_last_seen_at(same_sec) == ts(1300)
+
   let assert Ok(#(terminated, _)) =
     kukuri_session.terminate(session, ts(1100), kukuri_session.UserLogout)
   assert kukuri_session.record_reauthentication(

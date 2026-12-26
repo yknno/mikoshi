@@ -104,6 +104,20 @@ pub fn external_login_result_round_trip_and_validation_test() {
     == Some("urn:mikoshi:acr:aal2")
   assert mikoshi_contracts.external_login_claim_material(login) == material
 
+  let assert Ok(clamped_at) =
+    mikoshi_kernel.timestamp_from_unix_seconds(1_699_999_999)
+  let clamped_login =
+    mikoshi_contracts.with_external_login_authenticated_at(login, clamped_at)
+  assert mikoshi_contracts.external_login_authenticated_at(clamped_login)
+    == clamped_at
+  assert mikoshi_contracts.external_login_auth_flow_id(clamped_login) == flow_id
+  assert mikoshi_contracts.external_login_subject(clamped_login) == subject
+  assert mikoshi_contracts.external_login_amr(clamped_login) == ["pwd", "mfa"]
+  assert mikoshi_contracts.external_login_acr(clamped_login)
+    == Some("urn:mikoshi:acr:aal2")
+  assert mikoshi_contracts.external_login_claim_material(clamped_login)
+    == material
+
   let assert Ok(_) =
     mikoshi_contracts.new_external_login_result(
       auth_flow_id: flow_id,

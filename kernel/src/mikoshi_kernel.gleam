@@ -218,6 +218,47 @@ pub fn issuer_uri_to_resource_uri(issuer_uri: IssuerUri) -> ResourceUri {
   ResourceUri(value)
 }
 
+/// Strictly verifies that an HTTP `Origin` header matches the issuer's HTTPS
+/// scheme, lowercased host, and normalized port (defaulting `Some(443)` to `None`).
+pub fn issuer_origin_matches(issuer: IssuerUri, origin_header: String) -> Bool {
+  case
+    origin_header == ""
+    || string.trim(origin_header) != origin_header
+    || string.ends_with(origin_header, "/")
+    || bit_array.byte_size(<<origin_header:utf8>>) > 512
+  {
+    True -> False
+    False ->
+      case
+        parse_clean_uri(issuer_uri_to_string(issuer), InvalidIssuerUri),
+        parse_clean_uri(origin_header, InvalidIssuerUri)
+      {
+        Ok(iss), Ok(orig) ->
+          case
+            orig.scheme,
+            orig.path,
+            orig.query,
+            require_valid_host(orig.host, InvalidIssuerUri),
+            iss.host,
+            orig.host
+          {
+            Some("https"), "", None, Ok(_), Some(iss_host), Some(orig_host) -> {
+              let normalize_port = fn(p) {
+                case p {
+                  Some(443) -> None
+                  other -> other
+                }
+              }
+              string.lowercase(iss_host) == string.lowercase(orig_host)
+              && normalize_port(iss.port) == normalize_port(orig.port)
+            }
+            _, _, _, _, _, _ -> False
+          }
+        _, _ -> False
+      }
+  }
+}
+
 /// Validates an RFC 8707 §2 resource indicator URI:
 /// - must use `https://`
 /// - must have a valid non-empty host authority

@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -373,6 +374,38 @@ pub type UsecaseError {
   Claim(ClaimError)
   Flow(FlowError)
   Credential(CredentialError)
+  LogoutCsrfRejected
+}
+
+/// Proof constructed only after verifying that a logout request used HTTP `POST`
+/// and carried an `Origin` header strictly matching the issuer's HTTPS origin.
+pub opaque type LogoutOriginProof {
+  VerifiedSameOriginPost(issuer: IssuerUri)
+}
+
+pub fn verify_same_origin_logout_post(
+  deps: Deps,
+  http_method: String,
+  origin_header: Option(String),
+) -> Result(LogoutOriginProof, UsecaseError) {
+  case http_method == "POST", origin_header {
+    True, Some(origin) ->
+      case mikoshi_kernel.issuer_origin_matches(deps.config.issuer, origin) {
+        True -> Ok(VerifiedSameOriginPost(issuer: deps.config.issuer))
+        False -> Error(LogoutCsrfRejected)
+      }
+    _, _ -> Error(LogoutCsrfRejected)
+  }
+}
+
+pub fn ensure_logout_origin_proof(
+  deps: Deps,
+  proof: LogoutOriginProof,
+) -> Result(Nil, UsecaseError) {
+  case proof.issuer == deps.config.issuer {
+    True -> Ok(Nil)
+    False -> Error(LogoutCsrfRejected)
+  }
 }
 
 pub type ParResult {
@@ -564,11 +597,43 @@ pub fn dummy_compare_with(
   Nil
 }
 
-/// Performs a dummy SHA-256 + constant-time compare to avoid timing oracles
-/// when credential parsing fails before the secret is hashed.
+pub const max_raw_client_secret_bytes = 512
+
+const max_dummy_hash_input_bytes = 128
+
+/// Opaque pre-hashed client secret preventing unbounded hashing and distinguishing
+/// omitted secrets from oversized secrets that must fail constant-time auth.
+pub opaque type PrehashedClientSecret {
+  NoClientSecret
+  ClientSecretDigest(TokenHash)
+  OversizedClientSecret(TokenHash)
+}
+
+fn cap_bytes(bytes: BitArray, max_bytes: Int) -> BitArray {
+  case bit_array.byte_size(bytes) <= max_bytes {
+    True -> bytes
+    False -> {
+      let assert Ok(prefix) = bit_array.slice(bytes, 0, max_bytes)
+      prefix
+    }
+  }
+}
+
+/// Performs a bounded dummy SHA-256 + constant-time compare to avoid timing
+/// oracles when credential parsing fails before the secret is hashed.
 pub fn dummy_hash_check(deps: Deps, raw_input: String) -> Nil {
-  let presented = deps.crypto.sha256_hash(<<raw_input:utf8>>)
-  dummy_compare_hash(deps, presented)
+  dummy_hash_check_with(deps.crypto, raw_input, precompute_dummy_hash(deps))
+}
+
+/// Bounded dummy SHA-256 + constant-time compare reusing a precomputed dummy digest.
+pub fn dummy_hash_check_with(
+  crypto: Crypto,
+  raw_input: String,
+  dummy_hash: TokenHash,
+) -> Nil {
+  let capped = cap_bytes(<<raw_input:utf8>>, max_dummy_hash_input_bytes)
+  let presented = crypto.sha256_hash(capped)
+  dummy_compare_with(crypto, presented, dummy_hash)
 }
 
 /// Performs a constant-time compare against a fixed dummy digest when the
@@ -578,29 +643,75 @@ pub fn dummy_compare_hash(deps: Deps, presented_hash: TokenHash) -> Nil {
   dummy_compare_with(deps.crypto, presented_hash, dummy)
 }
 
-/// Hashes an optional raw client secret outside any DB transaction.
+pub fn dummy_compare_client_secret(
+  crypto: Crypto,
+  secret: PrehashedClientSecret,
+  dummy_hash: TokenHash,
+) -> Nil {
+  let digest = case secret {
+    NoClientSecret -> dummy_hash
+    ClientSecretDigest(h) | OversizedClientSecret(h) -> h
+  }
+  dummy_compare_with(crypto, digest, dummy_hash)
+}
+
+/// Hashes an optional raw client secret outside any DB transaction, capping
+/// oversized inputs before SHA-256 to prevent CPU/memory amplification DoS.
 pub fn prehash_client_secret(
   deps: Deps,
   raw_client_secret: Option(String),
-) -> Option(TokenHash) {
-  option.map(raw_client_secret, fn(raw) {
-    deps.crypto.sha256_hash(<<raw:utf8>>)
-  })
+) -> PrehashedClientSecret {
+  prehash_client_secret_with_crypto(deps.crypto, raw_client_secret)
+}
+
+fn prehash_client_secret_with_crypto(
+  crypto: Crypto,
+  raw_client_secret: Option(String),
+) -> PrehashedClientSecret {
+  case raw_client_secret {
+    None -> NoClientSecret
+    Some(raw) -> {
+      let bytes = <<raw:utf8>>
+      case bit_array.byte_size(bytes) <= max_raw_client_secret_bytes {
+        True -> ClientSecretDigest(crypto.sha256_hash(bytes))
+        False ->
+          OversizedClientSecret(
+            crypto.sha256_hash(cap_bytes(bytes, max_dummy_hash_input_bytes)),
+          )
+      }
+    }
+  }
 }
 
 /// Verifies client authentication using a pre-hashed secret (zero hashing in tx).
+/// Public clients MUST NOT authenticate with a `client_secret` (RFC 6749 §2.3.1).
 pub fn verify_client_authentication_with_hash(
   crypto: Crypto,
   client: Client,
-  presented_secret_hash: Option(TokenHash),
+  presented_secret: PrehashedClientSecret,
   now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
   case kukuri_client.client_profile(client) {
-    kukuri_client.PublicClient -> Ok(Nil)
+    kukuri_client.PublicClient ->
+      case presented_secret {
+        NoClientSecret -> Ok(Nil)
+        ClientSecretDigest(h) | OversizedClientSecret(h) -> {
+          dummy_compare_with(crypto, h, h)
+          Error(InvalidClientSecret(kukuri_client.client_id(client)))
+        }
+      }
     kukuri_client.ConfidentialClient(secrets:) ->
-      case presented_secret_hash {
-        None -> Error(ClientSecretRequired(kukuri_client.client_id(client)))
-        Some(presented_hash) -> {
+      case presented_secret {
+        NoClientSecret ->
+          Error(ClientSecretRequired(kukuri_client.client_id(client)))
+        OversizedClientSecret(h) -> {
+          kukuri_client.active_secret_hashes(secrets, now)
+          |> list.each(fn(expected: TokenHash) {
+            dummy_compare_with(crypto, h, expected)
+          })
+          Error(InvalidClientSecret(kukuri_client.client_id(client)))
+        }
+        ClientSecretDigest(presented_hash) -> {
           let matched =
             kukuri_client.active_secret_hashes(secrets, now)
             |> list.fold(False, fn(acc, expected: TokenHash) {
@@ -622,14 +733,9 @@ pub fn verify_client_authentication(
   raw_client_secret: Option(String),
   now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
-  let presented_secret_hash =
-    option.map(raw_client_secret, fn(raw) { crypto.sha256_hash(<<raw:utf8>>) })
-  verify_client_authentication_with_hash(
-    crypto,
-    client,
-    presented_secret_hash,
-    now,
-  )
+  let presented_secret =
+    prehash_client_secret_with_crypto(crypto, raw_client_secret)
+  verify_client_authentication_with_hash(crypto, client, presented_secret, now)
 }
 
 pub fn with_tx(
@@ -662,6 +768,13 @@ pub fn require_client(
   client_id: ClientId,
 ) -> Result(Client, UsecaseError) {
   require_present(repos.get_client(client_id), "client")
+}
+
+pub fn require_client_for_update(
+  repos: Repositories,
+  client_id: ClientId,
+) -> Result(Client, UsecaseError) {
+  require_present(repos.get_client_for_update(client_id), "client")
 }
 
 /// Revokes all active grants bound to `session_id` and all non-revoked refresh

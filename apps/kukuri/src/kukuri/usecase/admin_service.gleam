@@ -1,4 +1,3 @@
-import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -8,6 +7,7 @@ import kukuri/usecase/types.{
   type UsecaseError, ExpiredSessionSweepStats, SubjectWithdrawalStats,
 }
 import kukuri_client.{type Client}
+import kukuri_flow
 import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_grant/refresh
@@ -171,20 +171,106 @@ pub fn register_client(
   deps: Deps,
   client: Client,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     repos.insert_client(client) |> result.map_error(types.Storage)
   })
 }
 
-pub fn update_client(deps: Deps, client: Client) -> Result(Nil, UsecaseError) {
+pub fn register_public_client(
+  deps deps: Deps,
+  id id: ClientId,
+  redirect_uris redirect_uris: List(RedirectUri),
+  allowed_scopes allowed_scopes: List(Scope),
+  allowed_resources allowed_resources: List(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
+) -> Result(Client, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  use client <- result.try(
+    kukuri_client.new_client(
+      id: id,
+      redirect_uris: redirect_uris,
+      allowed_scopes: allowed_scopes,
+      allowed_resources: allowed_resources,
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: backchannel_logout_uri,
+    )
+    |> result.map_error(types.ClientPolicy),
+  )
   types.with_tx(deps, fn(repos) {
-    repos.update_client(client) |> result.map_error(types.Storage)
+    use _ <- result.try(
+      repos.insert_client(client) |> result.map_error(types.Storage),
+    )
+    Ok(client)
+  })
+}
+
+pub fn update_client(deps: Deps, client: Client) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_id = kukuri_client.client_id(client)
+  types.with_tx(deps, fn(repos) {
+    use existing_opt <- result.try(
+      repos.get_client_for_update(client_id) |> result.map_error(types.Storage),
+    )
+    use existing <- result.try(case existing_opt {
+      Some(c) -> Ok(c)
+      None -> Error(types.Storage(store.NotFound("client_not_found")))
+    })
+    let same_profile_kind = case
+      kukuri_client.client_profile(existing),
+      kukuri_client.client_profile(client)
+    {
+      kukuri_client.PublicClient, kukuri_client.PublicClient -> True
+      kukuri_client.ConfidentialClient(_), kukuri_client.ConfidentialClient(_)
+      -> True
+      _, _ -> False
+    }
+    case same_profile_kind {
+      False ->
+        Error(
+          types.ClientPolicy(kukuri_client.ClientProfileMismatch(client_id)),
+        )
+      True -> repos.update_client(client) |> result.map_error(types.Storage)
+    }
+  })
+}
+
+/// Updates non-secret client metadata under a `FOR NO KEY UPDATE` row lock,
+/// preserving the existing `ClientProfile` / `ClientSecrets` verbatim so
+/// concurrent secret rotations are never overwritten.
+pub fn update_client_metadata(
+  deps deps: Deps,
+  id id: ClientId,
+  redirect_uris redirect_uris: List(RedirectUri),
+  allowed_scopes allowed_scopes: List(Scope),
+  allowed_resources allowed_resources: List(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
+) -> Result(Client, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_tx(deps, fn(repos) {
+    use existing <- result.try(types.require_client_for_update(repos, id))
+    use updated <- result.try(
+      kukuri_client.new_client(
+        id: id,
+        redirect_uris: redirect_uris,
+        allowed_scopes: allowed_scopes,
+        allowed_resources: allowed_resources,
+        profile: kukuri_client.client_profile(existing),
+        backchannel_logout_uri: backchannel_logout_uri,
+      )
+      |> result.map_error(types.ClientPolicy),
+    )
+    use _ <- result.try(
+      repos.update_client(updated) |> result.map_error(types.Storage),
+    )
+    Ok(updated)
   })
 }
 
 /// Generates a confidential client secret server-side (outside any tx) with
-/// the `kcs1.` prefix and at least 32 bytes of token entropy, returning both
-/// the newly registered client and the one-time raw secret.
+/// the `kcs1.` prefix and at least 43 URL-safe base64url bytes (>= 256 bits
+/// entropy for unpadded base64url), returning both the newly registered client
+/// and the one-time raw secret.
 pub fn register_confidential_client(
   deps deps: Deps,
   id id: ClientId,
@@ -241,7 +327,7 @@ pub fn start_client_secret_rotation(
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use client <- result.try(types.require_client(repos, client_id))
+    use client <- result.try(types.require_client_for_update(repos, client_id))
     use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
@@ -278,7 +364,7 @@ pub fn replace_client_secret_immediately(
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use client <- result.try(types.require_client(repos, client_id))
+    use client <- result.try(types.require_client_for_update(repos, client_id))
     use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
@@ -302,7 +388,7 @@ fn generate_client_secret_material(
   deps: Deps,
 ) -> Result(#(String, TokenHash), UsecaseError) {
   let token = deps.crypto.random_token()
-  case bit_array.byte_size(<<token:utf8>>) >= 32 {
+  case kukuri_flow.is_valid_pkce_verifier(token) {
     False -> Error(types.CryptoFailure("insufficient_client_secret_entropy"))
     True -> {
       let raw_secret = "kcs1." <> token
@@ -320,7 +406,7 @@ pub fn cancel_client_secret_rotation(
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use client <- result.try(types.require_client(repos, client_id))
+    use client <- result.try(types.require_client_for_update(repos, client_id))
     use updated <- result.try(
       kukuri_client.cancel_client_secret_rotation(client, now)
       |> result.map_error(types.ClientPolicy),
@@ -333,8 +419,9 @@ pub fn complete_client_secret_rotation(
   deps: Deps,
   client_id: ClientId,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
-    use client <- result.try(types.require_client(repos, client_id))
+    use client <- result.try(types.require_client_for_update(repos, client_id))
     use updated <- result.try(
       kukuri_client.finish_client_secret_rotation(client)
       |> result.map_error(types.ClientPolicy),

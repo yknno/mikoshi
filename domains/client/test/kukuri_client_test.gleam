@@ -388,10 +388,20 @@ pub fn client_secret_opaque_accessors_and_validation_test() {
   assert kukuri_client.client_secret_id(secret) == "sec-1"
   assert kukuri_client.client_secret_hash(secret) == hash(9)
   assert kukuri_client.client_secret_created_at(secret) == ts(500)
+  assert kukuri_client.new_client_secret("   ", hash(9), ts(500))
+    == Error(kukuri_client.EmptySecretId)
   assert kukuri_client.new_client_secret("sec\n1", hash(9), ts(500))
-    == Error(kukuri_client.EmptySecretId)
+    == Error(kukuri_client.InvalidSecretId)
   assert kukuri_client.new_client_secret("sec\t1", hash(9), ts(500))
-    == Error(kukuri_client.EmptySecretId)
+    == Error(kukuri_client.InvalidSecretId)
   assert kukuri_client.new_client_secret("sec\u{7f}1", hash(9), ts(500))
-    == Error(kukuri_client.EmptySecretId)
+    == Error(kukuri_client.InvalidSecretId)
+  assert kukuri_client.new_client_secret("sec 1", hash(9), ts(500))
+    == Error(kukuri_client.InvalidSecretId)
+  let id_128 =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    <> "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let assert Ok(_) = kukuri_client.new_client_secret(id_128, hash(9), ts(500))
+  assert kukuri_client.new_client_secret(id_128 <> "c", hash(9), ts(500))
+    == Error(kukuri_client.InvalidSecretId)
 }

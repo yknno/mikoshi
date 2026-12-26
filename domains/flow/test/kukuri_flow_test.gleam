@@ -2847,3 +2847,76 @@ pub fn pkce_challenge_and_verifier_boundaries_test() {
       always_true_pkce,
     )
 }
+
+pub fn verify_login_return_clamps_future_auth_time_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("f-clamp-auth")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1001),
+      300,
+      eq_hash,
+    )
+  // +4s future skew accepted at complete_external_login (now=1002).
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1006)),
+      hash(3),
+      ts(1002),
+      60,
+    )
+  // verify_login_return at now=1003 clamps FreshExternalLogin.authenticated_at to 1003.
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-clamp"),
+      False,
+      ts(1003),
+      300,
+      eq_hash,
+    )
+  let assert kukuri_flow.AwaitingExternalConsent(
+    auth_context: kukuri_flow.FreshExternalLogin(clamped_login),
+    ..,
+  ) = kukuri_flow.flow_state(decision.flow)
+  assert mikoshi_contracts.external_login_authenticated_at(clamped_login)
+    == ts(1003)
+
+  // With ReuseExistingSession under backward clock skew (now=1001 < last_seen_at=1005), clamps to 1005.
+  let existing = make_session(sid("sess-clamp-2"), sub("user-1"), ts(1000))
+  let assert Ok(existing) = kukuri_session.touch(existing, ts(1005))
+  let assert Ok(decision_reuse) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      Some(existing),
+      sid("sess-clamp-new"),
+      False,
+      ts(1001),
+      300,
+      eq_hash,
+    )
+  let assert kukuri_flow.LoginReturnAccepted(decision_reuse_inner) =
+    decision_reuse
+  let assert kukuri_flow.AwaitingExternalConsent(
+    auth_context: kukuri_flow.FreshExternalLogin(clamped_reuse_login),
+    ..,
+  ) = kukuri_flow.flow_state(decision_reuse_inner.flow)
+  assert mikoshi_contracts.external_login_authenticated_at(clamped_reuse_login)
+    == ts(1005)
+}

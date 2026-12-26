@@ -2,6 +2,7 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type Deps, type TokenResponse, type UsecaseError, TokenResponse,
@@ -1197,7 +1198,7 @@ fn load_and_evaluate_refresh(
   deps: Deps,
   repos: Repositories,
   client_id: ClientId,
-  client_secret_hash: Option(TokenHash),
+  client_secret_hash: types.PrehashedClientSecret,
   dummy_hash: TokenHash,
   target_res: Result(#(GrantId, RefreshTokenId, TokenHash), UsecaseError),
   requested_scopes: Option(List(Scope)),
@@ -1299,7 +1300,7 @@ fn validate_grace_successor(
 fn commit_refresh_tx(
   deps: Deps,
   client_id: ClientId,
-  client_secret_hash: Option(TokenHash),
+  client_secret_hash: types.PrehashedClientSecret,
   dummy_hash: TokenHash,
   gid: GrantId,
   rt_id: RefreshTokenId,
@@ -1976,10 +1977,12 @@ fn sign_id_token(
   |> result.map_error(types.CryptoFailure)
 }
 
-/// RFC 7009 Token Revocation endpoint usecase.
-/// Authenticates the calling client first, pre-hashes credentials outside the
-/// transaction, and revokes the owning client's grant and refresh token family
-/// without leaking cross-client ownership or unknown/stateless token existence.
+/// RFC 7009 token revocation endpoint usecase.
+/// Authenticates the calling client first, pre-hashes credentials outside any
+/// transaction with fixed-size dummy inputs (preventing CPU amplification DoS),
+/// verifies ownership in a non-locking read snapshot (preventing cross-client
+/// grant lock contention and write TX overhead for stateless/unknown tokens),
+/// and enters a write transaction only when revoking an owned grant/RT family.
 pub fn revoke_token(
   deps deps: Deps,
   raw_token raw_token: String,
@@ -1990,65 +1993,156 @@ pub fn revoke_token(
   use _ <- result.try(types.ensure_valid_config(deps))
   let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
-  let parsed_rt = case credential.parse_refresh_token(raw_token) {
-    Ok(rt) -> {
-      let gid = credential.refresh_token_grant_id(rt)
-      let rt_id = credential.refresh_token_id(rt)
-      let rt_secret = credential.refresh_token_secret(rt)
-      let presented_hash = deps.crypto.refresh_token_hash(rt_secret)
-      Some(#(gid, rt_id, presented_hash))
-    }
-    Error(_) -> {
-      let _ = deps.crypto.refresh_token_hash(raw_token)
-      None
-    }
+  let is_blank_token = string.trim(raw_token) == ""
+  let dummy_rt_secret = "kukuri-dummy-rt-secret-0123456789abcdef0123"
+  let #(parsed_rt, fallback_rt_hash) = case is_blank_token {
+    True -> #(None, deps.crypto.refresh_token_hash(dummy_rt_secret))
+    False ->
+      case credential.parse_refresh_token(raw_token) {
+        Ok(rt) -> {
+          let gid = credential.refresh_token_grant_id(rt)
+          let rt_id = credential.refresh_token_id(rt)
+          let rt_secret = credential.refresh_token_secret(rt)
+          let presented_hash = deps.crypto.refresh_token_hash(rt_secret)
+          #(Some(#(gid, rt_id, presented_hash)), presented_hash)
+        }
+        Error(_) -> #(None, deps.crypto.refresh_token_hash(dummy_rt_secret))
+      }
   }
-  types.with_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use client_opt <- result.try(
-      repos.get_client(client_id) |> result.map_error(types.Storage),
-    )
-    use client <- result.try(case client_opt {
-      Some(c) -> Ok(c)
-      None -> {
-        types.dummy_compare_with(
-          deps.crypto,
-          option.unwrap(client_secret_hash, dummy_hash),
-          dummy_hash,
+  use pending_target <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      let snap_now = deps.clock.now()
+      use client_opt <- result.try(
+        repos.get_client(client_id) |> result.map_error(types.Storage),
+      )
+      use client <- result.try(case client_opt {
+        Some(c) -> Ok(c)
+        None -> {
+          types.dummy_compare_client_secret(
+            deps.crypto,
+            client_secret_hash,
+            dummy_hash,
+          )
+          Error(types.NotFound("client"))
+        }
+      })
+      use _ <- result.try(types.verify_client_authentication_with_hash(
+        deps.crypto,
+        client,
+        client_secret_hash,
+        snap_now,
+      ))
+      use _ <- result.try(case is_blank_token {
+        True ->
+          Error(types.Credential(credential.InvalidCredentialFormat("token")))
+        False -> Ok(Nil)
+      })
+      case parsed_rt {
+        None -> {
+          types.dummy_compare_with(deps.crypto, fallback_rt_hash, dummy_hash)
+          Ok(None)
+        }
+        Some(#(gid, rt_id, presented_hash)) -> {
+          use grant_opt <- result.try(
+            repos.get_grant(gid) |> result.map_error(types.Storage),
+          )
+          case grant_opt {
+            None -> {
+              types.dummy_compare_with(deps.crypto, presented_hash, dummy_hash)
+              Ok(None)
+            }
+            Some(g) ->
+              case grant.grant_client_id(g) != client_id {
+                True -> {
+                  types.dummy_compare_with(
+                    deps.crypto,
+                    presented_hash,
+                    dummy_hash,
+                  )
+                  Ok(None)
+                }
+                False -> {
+                  use grant_tokens <- result.try(
+                    repos.list_refresh_tokens_by_grant(gid)
+                    |> result.map_error(types.Storage),
+                  )
+                  case
+                    list.find(grant_tokens, fn(rt) {
+                      refresh.refresh_token_id(rt) == rt_id
+                    })
+                  {
+                    Error(Nil) -> {
+                      types.dummy_compare_with(
+                        deps.crypto,
+                        presented_hash,
+                        dummy_hash,
+                      )
+                      Ok(None)
+                    }
+                    Ok(rec) ->
+                      case
+                        deps.crypto.hash_equal(
+                          presented_hash,
+                          refresh.refresh_token_hash(rec),
+                        )
+                      {
+                        False -> Ok(None)
+                        True -> {
+                          let all_revoked =
+                            !grant.is_active(g)
+                            && list.all(grant_tokens, fn(rt) {
+                              case refresh.refresh_token_state(rt) {
+                                refresh.Revoked(..) -> True
+                                refresh.Unused | refresh.Rotated(..) -> False
+                              }
+                            })
+                          case all_revoked {
+                            True -> Ok(None)
+                            False -> Ok(Some(#(gid, rt_id, presented_hash)))
+                          }
+                        }
+                      }
+                  }
+                }
+              }
+          }
+        }
+      }
+    }),
+  )
+  case pending_target {
+    None -> Ok(Nil)
+    Some(#(gid, rt_id, presented_hash)) ->
+      types.with_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use client_opt <- result.try(
+          repos.get_client(client_id) |> result.map_error(types.Storage),
         )
-        Error(types.NotFound("client"))
-      }
-    })
-    use _ <- result.try(types.verify_client_authentication_with_hash(
-      deps.crypto,
-      client,
-      client_secret_hash,
-      now,
-    ))
-    case parsed_rt {
-      None -> {
-        types.dummy_compare_with(deps.crypto, dummy_hash, dummy_hash)
-        Ok(Nil)
-      }
-      Some(#(gid, rt_id, presented_hash)) -> {
+        use client <- result.try(case client_opt {
+          Some(c) -> Ok(c)
+          None -> {
+            types.dummy_compare_client_secret(
+              deps.crypto,
+              client_secret_hash,
+              dummy_hash,
+            )
+            Error(types.NotFound("client"))
+          }
+        })
+        use _ <- result.try(types.verify_client_authentication_with_hash(
+          deps.crypto,
+          client,
+          client_secret_hash,
+          now,
+        ))
         use grant_opt <- result.try(
           repos.get_grant(gid) |> result.map_error(types.Storage),
         )
         case grant_opt {
-          None -> {
-            types.dummy_compare_with(deps.crypto, presented_hash, dummy_hash)
-            Ok(Nil)
-          }
+          None -> Ok(Nil)
           Some(g) ->
             case grant.grant_client_id(g) != client_id {
-              True -> {
-                types.dummy_compare_with(
-                  deps.crypto,
-                  presented_hash,
-                  dummy_hash,
-                )
-                Ok(Nil)
-              }
+              True -> Ok(Nil)
               False -> {
                 use grant_tokens <- result.try(
                   repos.list_refresh_tokens_by_grant(gid)
@@ -2059,14 +2153,7 @@ pub fn revoke_token(
                     refresh.refresh_token_id(rt) == rt_id
                   })
                 {
-                  Error(Nil) -> {
-                    types.dummy_compare_with(
-                      deps.crypto,
-                      presented_hash,
-                      dummy_hash,
-                    )
-                    Ok(Nil)
-                  }
+                  Error(Nil) -> Ok(Nil)
                   Ok(rec) ->
                     case
                       deps.crypto.hash_equal(
@@ -2105,7 +2192,6 @@ pub fn revoke_token(
               }
             }
         }
-      }
-    }
-  })
+      })
+  }
 }

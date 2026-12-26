@@ -636,12 +636,36 @@ pub fn verify_login_return(
                       new_session_id,
                       now,
                     )
+                  let auth_upper = case session_action, existing_session {
+                    ReuseExistingSession(..), Some(s) ->
+                      mikoshi_kernel.timestamp_max(
+                        now,
+                        kukuri_session.session_last_seen_at(s),
+                      )
+                    _, _ -> now
+                  }
+                  let raw_auth_at =
+                    mikoshi_contracts.external_login_authenticated_at(
+                      login_result,
+                    )
+                  let clamped_auth_at = case
+                    mikoshi_kernel.timestamp_to_unix_seconds(auth_upper) == 0
+                  {
+                    True -> raw_auth_at
+                    False ->
+                      mikoshi_kernel.timestamp_min(raw_auth_at, auth_upper)
+                  }
+                  let clamped_login =
+                    mikoshi_contracts.with_external_login_authenticated_at(
+                      login_result,
+                      clamped_auth_at,
+                    )
                   let #(next_state, next_step) =
                     post_login_consent_state(
                       browser_cookie_hash,
                       consent_csrf_hash,
                       target_session_id,
-                      FreshExternalLogin(login_result),
+                      FreshExternalLogin(clamped_login),
                       consent_expires_at,
                       consent_already_covered,
                     )

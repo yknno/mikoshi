@@ -194,6 +194,19 @@ fn decode_jws_string_list_claim(
   json.parse_bits(payload_bytes, decoder)
 }
 
+fn decode_jws_int_claim(
+  jwt: String,
+  field: String,
+) -> Result(option.Option(Int), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(field, None, decode.optional(decode.int))
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
+}
+
 fn make_pg_deps(
   conn: pog.Connection,
   start_ts: Int,
@@ -2281,7 +2294,92 @@ pub fn stage6d_pre_http_completion_postgres_test() {
     )
   let assert Some(rt2) = tokens2.refresh_token
 
-  // RFC 7009 revoke_token revokes rt1's grant in PG18.
+  // 3b. Subsequent SSO flow (Flow 3) reads PG18-hydrated re-authenticated Session claims into ID Token.
+  let pkce3 = "pkce-pg-6d-3-0123456789abcdef0123456789ABCD"
+  let req3 = make_auth_request(cid("pg-conf-6d"), cb, scopes, [api], pkce3)
+  let assert Ok(par3) =
+    authorize_service.submit_par(deps, req3, Some(issued.raw_secret))
+  let assert Ok(start3) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("pg-conf-6d"),
+      credential.par_request_uri_to_string(par3.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.SkipConsentReadyToIssueCode,
+    ..,
+  ) = start3.step
+  let assert Ok(types.AuthorizationCodeResult(code: code3, ..)) =
+    authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start3.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(tokens3) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code3),
+      pkce_verifier: pkce3,
+      client_id: cid("pg-conf-6d"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(id_tok3) = tokens3.id_token
+  assert decode_jws_int_claim(id_tok3, "auth_time") == Ok(Some(1_700_000_175))
+  assert decode_jws_string_list_claim(id_tok3, "amr")
+    == Ok(Some(["pwd", "hwk"]))
+  assert decode_jws_string_claim(id_tok3, "acr") == Ok(Some("urn:mikoshi:aal2"))
+
+  // Register a second confidential client for cross-client revoke_token test.
+  let assert Ok(#(_client2, issued2)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("pg-conf-6d-2"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+
+  // Cross-client & forged-secret revoke_token return Ok(Nil) without revoking rt1 in PG18.
+  let gid1 = credential.refresh_token_grant_id(rt1)
+  let rtid1 = credential.refresh_token_id(rt1)
+  let assert Ok(forged_rt1) =
+    credential.new_refresh_token(gid1, rtid1, "wrong-pg-rt-secret-0123456789")
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: credential.refresh_token_to_string(rt1),
+      token_type_hint: Some("refresh_token"),
+      client_id: cid("pg-conf-6d-2"),
+      raw_client_secret: Some(issued2.raw_secret),
+    )
+    == Ok(Nil)
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: credential.refresh_token_to_string(forged_rt1),
+      token_type_hint: Some("refresh_token"),
+      client_id: cid("pg-conf-6d"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+    == Ok(Nil)
+
+  // Rotate rt1 -> rt1_succ (proves rt1 survived cross-client and forged revoke attempts!).
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("pg-conf-6d"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  let assert Some(_rt1_succ) = rot1.refresh_token
+
+  // RFC 7009 revoke_token presenting the OLDER Rotated rt1 revokes grant & entire RT family in PG18.
   let assert Ok(Nil) =
     token_service.revoke_token(
       deps: deps,
@@ -2299,12 +2397,49 @@ pub fn stage6d_pre_http_completion_postgres_test() {
       requested_resources: None,
       requested_aud: None,
     )
-    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt1)))
+    == Error(types.GrantRevoked(gid1))
+  let assert Ok(pg_family) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_refresh_tokens_by_grant(gid1)
+    })
+  assert list.length(pg_family) == 2
+  assert list.all(pg_family, fn(rt) {
+    case refresh.refresh_token_state(rt) {
+      refresh.Revoked(reason: refresh.RevokedByUser, ..) -> True
+      _ -> False
+    }
+  })
+  // Also confirm rotation_salt column is NULL in PG18 for every revoked token in the family.
+  let assert Ok(pog.Returned(rows: [non_null_salts], ..)) =
+    pog.query(
+      "SELECT COUNT(*)::int FROM refresh_tokens WHERE grant_id = $1 AND rotation_salt IS NOT NULL",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.grant_id_to_string(gid1)))
+    |> pog.returning({
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+    |> pog.execute(conn)
+  assert non_null_salts == 0
 
-  // Browser logout_session terminates session, revokes rt2's grant, and enqueues BCL job in PG18.
-  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+  // Browser logout_session with verified same-origin POST proof terminates session, revokes rt2, enqueues BCL.
+  let assert Ok(logout_proof) =
+    types.verify_same_origin_logout_post(
+      deps,
+      "POST",
+      Some("https://id.example.com"),
+    )
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(session_cookie_str),
+    )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
-  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(session_cookie_str),
+    )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
   assert token_service.exchange_refresh_token(
       deps: deps,
@@ -2321,4 +2456,50 @@ pub fn stage6d_pre_http_completion_postgres_test() {
       repos.list_due_bcl_jobs(ts(1_700_000_180), 10)
     })
   assert list.length(bcl_jobs) == 1
+
+  // Concurrent start_client_secret_rotation in PG18: FOR NO KEY UPDATE guarantees 1 win + 1 SecretRotationAlreadyInProgress.
+  let rot_ready = process.new_subject()
+  let rot_results = process.new_subject()
+  list.each(["s2-a", "s2-b"], fn(sec_id) {
+    let _ =
+      process.spawn(fn() {
+        let my_go = process.new_subject()
+        process.send(rot_ready, my_go)
+        let assert Ok(Nil) = process.receive(my_go, within: 5000)
+        let res =
+          admin_service.start_client_secret_rotation(
+            deps,
+            cid("pg-conf-6d"),
+            sec_id,
+          )
+        process.send(rot_results, res)
+      })
+  })
+  let assert Ok(go1) = process.receive(rot_ready, within: 5000)
+  let assert Ok(go2) = process.receive(rot_ready, within: 5000)
+  process.send(go1, Nil)
+  process.send(go2, Nil)
+  let assert Ok(r1) = process.receive(rot_results, within: 5000)
+  let assert Ok(r2) = process.receive(rot_results, within: 5000)
+  let winner_secret = case r1, r2 {
+    Ok(win),
+      Error(types.ClientPolicy(kukuri_client.SecretRotationAlreadyInProgress))
+    -> win.raw_secret
+    Error(types.ClientPolicy(kukuri_client.SecretRotationAlreadyInProgress)),
+      Ok(win)
+    -> win.raw_secret
+    _, _ ->
+      panic as "expected exactly one rotation winner and one SecretRotationAlreadyInProgress"
+  }
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, req3, Some(winner_secret))
+
+  // PG18 sessions DDL CHECK (authenticated_at <= last_seen_at) rejects invalid rows directly.
+  let bad_sess_res =
+    pog.query(
+      "INSERT INTO sessions (id, oidc_sid, subject, cookie_hash, authenticated_at, amr, acr, created_at, last_seen_at, idle_timeout_seconds, absolute_timeout_seconds, status) VALUES ('s-bad-auth-time', 'oidc-bad', 'u-bad', $1, 1001, ARRAY['pwd']::text[], NULL, 1000, 1000, 600, 3600, 'active')",
+    )
+    |> pog.parameter(pog.bytea(<<1:256>>))
+    |> pog.execute(conn)
+  let assert Error(pog.ConstraintViolated(..)) = bad_sess_res
 }

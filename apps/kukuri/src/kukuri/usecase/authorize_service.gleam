@@ -1666,10 +1666,15 @@ fn apply_session_action(
           }
         None -> Error(types.NotFound("session"))
       })
+      let effective_now =
+        mikoshi_kernel.timestamp_max(
+          now,
+          kukuri_session.session_last_seen_at(sess),
+        )
       let authenticated_at =
         mikoshi_kernel.timestamp_min(
           mikoshi_contracts.external_login_authenticated_at(login_result),
-          now,
+          effective_now,
         )
       use reauthenticated <- result.try(
         kukuri_session.record_reauthentication(
@@ -1788,21 +1793,29 @@ fn create_session(
 /// Pre-hashes the session cookie outside any transaction, verifies the cookie
 /// secret in constant time before mutating state, and always instructs the
 /// HTTP adapter to clear `__Host-kukuri_session`.
+/// Requires a `LogoutOriginProof` proving the HTTP layer verified `POST` with
+/// an `Origin` header strictly matching the issuer's HTTPS origin.
 pub fn logout_session(
   deps: Deps,
+  origin_proof: types.LogoutOriginProof,
   raw_session_cookie: Option(String),
 ) -> Result(types.LogoutResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
+  use _ <- result.try(types.ensure_logout_origin_proof(deps, origin_proof))
   let dummy_hash = types.precompute_dummy_hash(deps)
   let parsed = case raw_session_cookie {
     None -> {
-      types.dummy_hash_check(deps, "kukuri-dummy-logout")
+      types.dummy_hash_check_with(
+        deps.crypto,
+        "kukuri-dummy-logout",
+        dummy_hash,
+      )
       None
     }
     Some(raw) ->
       case credential.parse_session_cookie(raw) {
         Error(_) -> {
-          types.dummy_hash_check(deps, raw)
+          types.dummy_hash_check_with(deps.crypto, raw, dummy_hash)
           None
         }
         Ok(cookie) -> {
@@ -1840,12 +1853,13 @@ pub fn logout_session(
                   kukuri_session.Terminated(..) ->
                     Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
                   kukuri_session.Active -> {
-                    use #(terminated, jobs) <- result.try(
-                      kukuri_session.terminate(
-                        sess,
-                        now,
+                    let reason =
+                      option.unwrap(
+                        kukuri_session.expiration_reason_at(sess, now),
                         kukuri_session.UserLogout,
                       )
+                    use #(terminated, jobs) <- result.try(
+                      kukuri_session.terminate(sess, now, reason)
                       |> result.map_error(types.Session),
                     )
                     use _ <- result.try(

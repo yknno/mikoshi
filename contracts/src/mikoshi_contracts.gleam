@@ -116,6 +116,13 @@ pub fn external_login_authenticated_at(
   result.authenticated_at
 }
 
+pub fn with_external_login_authenticated_at(
+  result: ExternalLoginResult,
+  authenticated_at: Timestamp,
+) -> ExternalLoginResult {
+  ExternalLoginResult(..result, authenticated_at: authenticated_at)
+}
+
 pub fn external_login_amr(result: ExternalLoginResult) -> List(String) {
   result.amr
 }

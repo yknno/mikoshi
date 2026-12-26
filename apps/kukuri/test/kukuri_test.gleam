@@ -4237,6 +4237,7 @@ fn dummy_repositories() -> store.Repositories {
   let err = store.StorageFailure("unused")
   store.Repositories(
     get_client: fn(_) { Error(err) },
+    get_client_for_update: fn(_) { Error(err) },
     insert_client: fn(_) { Error(err) },
     update_client: fn(_) { Error(err) },
     get_keyring: fn() { Error(err) },
@@ -9710,8 +9711,46 @@ pub fn stage6d_pre_http_completion_test() {
     == Ok(Some(["pwd", "hwk"]))
   assert decode_jws_string_claim(id_tok2, "acr") == Ok(Some("urn:mikoshi:aal2"))
 
-  // 4. RFC 7009 revoke_token checks.
-  // Wrong secret -> InvalidClientSecret (mapped to 401 invalid_client on RevokeEndpoint).
+  // 3b. Subsequent SSO flow (Flow 3) reads updated Session authenticated_at/amr/acr directly.
+  let pkce3 = "pkce-6d-sso-3-0123456789abcdef0123456789ABC"
+  let req3 = make_auth_request(cid("conf-6d-1"), cb, scopes, [api], pkce3)
+  let assert Ok(par3) =
+    authorize_service.submit_par(deps, req3, Some(issued1.raw_secret))
+  let assert Ok(start3) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-6d-1"),
+      credential.par_request_uri_to_string(par3.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.SkipConsentReadyToIssueCode,
+    ..,
+  ) = start3.step
+  let assert Ok(types.AuthorizationCodeResult(code: code3, ..)) =
+    authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start3.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(tokens3) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code3),
+      pkce_verifier: pkce3,
+      client_id: cid("conf-6d-1"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued1.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(id_tok3) = tokens3.id_token
+  assert decode_jws_int_claim(id_tok3, "auth_time") == Ok(Some(1_700_000_115))
+  assert decode_jws_string_list_claim(id_tok3, "amr")
+    == Ok(Some(["pwd", "hwk"]))
+  assert decode_jws_string_claim(id_tok3, "acr") == Ok(Some("urn:mikoshi:aal2"))
+
+  // 4. RFC 7009 revoke_token checks & R-08 mutation killers.
+  // Wrong secret, missing secret, and unknown client -> 401 invalid_client on RevokeEndpoint.
   assert token_service.revoke_token(
       deps: deps,
       raw_token: rt1_str,
@@ -9720,48 +9759,142 @@ pub fn stage6d_pre_http_completion_test() {
       raw_client_secret: Some("wrong-secret"),
     )
     == Error(types.InvalidClientSecret(cid("conf-6d-1")))
-  let mapped_client_err =
-    error_mapping.map_usecase_error(
-      types.InvalidClientSecret(cid("conf-6d-1")),
-      error_mapping.RevokeEndpoint,
-    )
-  assert mapped_client_err.http_status == 401
-  assert mapped_client_err.oauth_code == error_mapping.InvalidClient
-  let mapped_conflict_err =
-    error_mapping.map_usecase_error(
-      types.Storage(store.Conflict("x")),
-      error_mapping.RevokeEndpoint,
-    )
-  assert mapped_conflict_err.http_status == 503
-  assert mapped_conflict_err.oauth_code == error_mapping.TemporarilyUnavailable
-
-  // Cross-client, unknown, and stateless access token return Ok(Nil) without revoking conf-6d-1's RT.
   assert token_service.revoke_token(
       deps: deps,
       raw_token: rt1_str,
       token_type_hint: Some("refresh_token"),
-      client_id: cid("conf-6d-2"),
-      raw_client_secret: Some(issued2.raw_secret),
+      client_id: cid("conf-6d-1"),
+      raw_client_secret: None,
     )
-    == Ok(Nil)
+    == Error(types.ClientSecretRequired(cid("conf-6d-1")))
   assert token_service.revoke_token(
       deps: deps,
-      raw_token: "unknown-token",
+      raw_token: rt1_str,
+      token_type_hint: Some("refresh_token"),
+      client_id: cid("no-such-client"),
+      raw_client_secret: Some("any"),
+    )
+    == Error(types.NotFound("client"))
+  // Wrong secret + blank token must still fail client auth first (401 invalid_client).
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: "   ",
+      token_type_hint: None,
+      client_id: cid("conf-6d-1"),
+      raw_client_secret: Some("wrong-secret"),
+    )
+    == Error(types.InvalidClientSecret(cid("conf-6d-1")))
+  // Authenticated blank/empty token -> 400 invalid_request.
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: "",
       token_type_hint: None,
       client_id: cid("conf-6d-1"),
       raw_client_secret: Some(issued1.raw_secret),
     )
-    == Ok(Nil)
+    == Error(types.Credential(credential.InvalidCredentialFormat("token")))
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: "   ",
+      token_type_hint: None,
+      client_id: cid("conf-6d-1"),
+      raw_client_secret: Some(issued1.raw_secret),
+    )
+    == Error(types.Credential(credential.InvalidCredentialFormat("token")))
+
+  // PublicClient rejects unexpected client_secret (no enumeration oracle), accepts None.
+  let assert Ok(_pub_6d) =
+    admin_service.register_public_client(
+      deps: deps,
+      id: cid("pub-6d"),
+      redirect_uris: [cb_other],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+    )
   assert token_service.revoke_token(
       deps: deps,
       raw_token: tokens1.access_token,
       token_type_hint: Some("access_token"),
-      client_id: cid("conf-6d-1"),
-      raw_client_secret: Some(issued1.raw_secret),
+      client_id: cid("pub-6d"),
+      raw_client_secret: Some("probe"),
+    )
+    == Error(types.InvalidClientSecret(cid("pub-6d")))
+  assert token_service.revoke_token(
+      deps: deps,
+      raw_token: tokens1.access_token,
+      token_type_hint: Some("access_token"),
+      client_id: cid("pub-6d"),
+      raw_client_secret: None,
     )
     == Ok(Nil)
 
-  // Owning client revokes rt1 -> grant & RT family revoked; repeat call is Ok(Nil).
+  // Cross-client, forged secret, unknown gid, unknown rt_id, unknown string, and stateless access token
+  // must ALL return Ok(Nil) WITHOUT revoking conf-6d-1's rt1!
+  let gid1 = credential.refresh_token_grant_id(rt1)
+  let rtid1 = credential.refresh_token_id(rt1)
+  let assert Ok(forged_rt) =
+    credential.new_refresh_token(
+      gid1,
+      rtid1,
+      "wrong-rt-secret-0123456789abcdef",
+    )
+  let assert Ok(unknown_rt_id) =
+    mikoshi_kernel.new_refresh_token_id("rt-does-not-exist")
+  let assert Ok(wrong_rtid_token) =
+    credential.new_refresh_token(gid1, unknown_rt_id, "any-secret-0123456789")
+  let assert Ok(unknown_gid) = mikoshi_kernel.new_grant_id("grant-unknown")
+  let assert Ok(wrong_gid_token) =
+    credential.new_refresh_token(unknown_gid, rtid1, "any-secret-0123456789")
+  list.each(
+    [
+      #(cid("conf-6d-2"), issued2.raw_secret, rt1_str),
+      #(
+        cid("conf-6d-1"),
+        issued1.raw_secret,
+        credential.refresh_token_to_string(forged_rt),
+      ),
+      #(
+        cid("conf-6d-1"),
+        issued1.raw_secret,
+        credential.refresh_token_to_string(wrong_rtid_token),
+      ),
+      #(
+        cid("conf-6d-1"),
+        issued1.raw_secret,
+        credential.refresh_token_to_string(wrong_gid_token),
+      ),
+      #(cid("conf-6d-1"), issued1.raw_secret, "unknown-token"),
+      #(cid("conf-6d-1"), issued1.raw_secret, tokens1.access_token),
+      #(cid("conf-6d-1"), issued1.raw_secret, string.repeat("x", 10_000)),
+    ],
+    fn(entry) {
+      let #(c, sec, tok) = entry
+      assert token_service.revoke_token(
+          deps: deps,
+          raw_token: tok,
+          token_type_hint: Some("refresh_token"),
+          client_id: c,
+          raw_client_secret: Some(sec),
+        )
+        == Ok(Nil)
+    },
+  )
+
+  // Prove rt1 survived all 7 non-revoking calls above by rotating rt1 -> rt1_succ!
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: rt1_str,
+      client_id: cid("conf-6d-1"),
+      raw_client_secret: Some(issued1.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  let assert Some(_rt1_succ) = rot1.refresh_token
+
+  // Owning client revokes via the OLDER Rotated rt1 -> grant & ENTIRE RT family revoked; repeat call is Ok(Nil).
   assert token_service.revoke_token(
       deps: deps,
       raw_token: rt1_str,
@@ -9787,22 +9920,65 @@ pub fn stage6d_pre_http_completion_test() {
       requested_resources: None,
       requested_aud: None,
     )
-    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt1)))
+    == Error(types.GrantRevoked(gid1))
+  let assert Ok(family_after_revoke) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.list_refresh_tokens_by_grant(gid1)
+    })
+  assert list.length(family_after_revoke) == 2
+  assert list.all(family_after_revoke, fn(rt) {
+    case refresh.refresh_token_state(rt) {
+      refresh.Revoked(reason: refresh.RevokedByUser, ..) -> True
+      _ -> False
+    }
+  })
 
-  // 5. Idempotent browser logout_session.
-  assert authorize_service.logout_session(deps, None)
+  // 5. Same-origin POST proof + idempotent browser logout_session.
+  assert types.verify_same_origin_logout_post(
+      deps,
+      "GET",
+      Some("https://id.example.com"),
+    )
+    == Error(types.LogoutCsrfRejected)
+  assert types.verify_same_origin_logout_post(deps, "POST", None)
+    == Error(types.LogoutCsrfRejected)
+  assert types.verify_same_origin_logout_post(
+      deps,
+      "POST",
+      Some("https://blog.example.com"),
+    )
+    == Error(types.LogoutCsrfRejected)
+  let assert Ok(logout_proof) =
+    types.verify_same_origin_logout_post(
+      deps,
+      "POST",
+      Some("https://id.example.com"),
+    )
+  assert authorize_service.logout_session(deps, logout_proof, None)
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
-  assert authorize_service.logout_session(deps, Some("not-a-valid-cookie"))
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some("not-a-valid-cookie"),
+    )
+    == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(string.repeat("y", 10_000)),
+    )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
   let assert Ok(wrong_sec_cookie) =
     credential.new_session_cookie(ret1.session_id, "wrong-secret")
   assert authorize_service.logout_session(
       deps,
+      logout_proof,
       Some(credential.session_cookie_to_string(wrong_sec_cookie)),
     )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
   assert authorize_service.logout_session(
       deps,
+      logout_proof,
       Some("ksc1.unknown-session-id.some-secret"),
     )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
@@ -9813,11 +9989,19 @@ pub fn stage6d_pre_http_completion_test() {
     })
   assert kukuri_session.session_status(active_sess) == kukuri_session.Active
 
-  // Correct cookie terminates session, revokes remaining grant (tokens2), enqueues BCL, clears cookie.
-  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+  // Correct cookie terminates session, revokes remaining grants (tokens2 & tokens3), enqueues BCL, clears cookie.
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(session_cookie_str),
+    )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
   // Second logout is idempotent.
-  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(session_cookie_str),
+    )
     == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
   let assert Ok(Some(term_sess)) =
     store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
@@ -9845,8 +10029,247 @@ pub fn stage6d_pre_http_completion_test() {
     })
   assert list.length(bcl_jobs) == 1
 
-  // 6. Zero crypto inside transactions across register_confidential_client, re-auth, revoke_token, logout_session.
+  // 6. Zero crypto inside transactions across register_confidential_client, re-auth, SSO, revoke_token, logout_session.
   let violations =
     actor.call(probe, waiting: 1000, sending: fn(reply) { GetViolations(reply) })
   assert violations == []
+}
+
+/// Stage 6D review fixes: PKCE adapter pre-hash guard, 42/43-byte secret entropy boundary,
+/// metadata update preserving active secret rotation, R-20 expired-session logout reason,
+/// exhaustive RevokeEndpoint/LogoutEndpoint error mapping, and RFC 7636 redirect errors.
+pub fn stage6d_review_fixes_test() {
+  let #(deps, clock, _client, _raw_secret) = setup_env()
+  let issuer = iss_uri("https://id.example.com")
+  let api = uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+
+  // 1. Direct adapter.pkce_s256_verify rejects <43-char verifier even with its own matching challenge.
+  let short_verifier = "short-verifier-only-25-ch"
+  let short_challenge_b64 =
+    adapter.base64url_encode(adapter.sha256_bytes(<<short_verifier:utf8>>))
+  let assert Ok(short_challenge) =
+    kukuri_flow.new_pkce_s256_challenge(short_challenge_b64)
+  assert !adapter.default_crypto().pkce_s256_verify(
+    short_verifier,
+    short_challenge,
+  )
+  let huge_verifier = string.repeat("a", 10_000)
+  let huge_challenge_b64 =
+    adapter.base64url_encode(adapter.sha256_bytes(<<huge_verifier:utf8>>))
+  let assert Ok(huge_challenge) =
+    kukuri_flow.new_pkce_s256_challenge(huge_challenge_b64)
+  assert !adapter.default_crypto().pkce_s256_verify(
+    huge_verifier,
+    huge_challenge,
+  )
+
+  // 2. 42-char (Error) vs 43-char (Ok) secret entropy boundary & metadata update preserving rotation.
+  let entropy_42_deps =
+    types.Deps(
+      ..deps,
+      crypto: crypto.Crypto(..deps.crypto, random_token: fn() {
+        "abcdefghijklmnopqrstuvwxyz0123456789._~-AB"
+      }),
+    )
+  let entropy_43_deps =
+    types.Deps(
+      ..deps,
+      crypto: crypto.Crypto(..deps.crypto, random_token: fn() {
+        "abcdefghijklmnopqrstuvwxyz0123456789._~-ABC"
+      }),
+    )
+  assert admin_service.register_confidential_client(
+      deps: entropy_42_deps,
+      id: cid("conf-42"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  let assert Ok(#(_c43, issued43)) =
+    admin_service.register_confidential_client(
+      deps: entropy_43_deps,
+      id: cid("conf-43"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  assert admin_service.start_client_secret_rotation(
+      entropy_42_deps,
+      cid("conf-43"),
+      "s2",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  let assert Ok(issued43_v2) =
+    admin_service.start_client_secret_rotation(deps, cid("conf-43"), "s2")
+  // update_client_metadata preserves both secrets during active rotation.
+  let assert Ok(_meta_updated) =
+    admin_service.update_client_metadata(
+      deps: deps,
+      id: cid("conf-43"),
+      redirect_uris: [cb, cb_uri("https://app.example.com/cb2")],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+    )
+  let pkce = "pkce-meta-rot-0123456789abcdef0123456789ABC"
+  let req = make_auth_request(cid("conf-43"), cb, scopes, [api], pkce)
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, req, Some(issued43.raw_secret))
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, req, Some(issued43_v2.raw_secret))
+
+  // 3. update_client refuses Confidential -> Public profile downgrade.
+  let assert Ok(downgraded) =
+    kukuri_client.new_client(
+      id: cid("conf-43"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  assert admin_service.update_client(deps, downgraded)
+    == Error(
+      types.ClientPolicy(kukuri_client.ClientProfileMismatch(cid("conf-43"))),
+    )
+
+  // 4. R-20: logout_session on an expired un-swept Active session records IdleExpired.
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, req, Some(issued43_v2.raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-43"),
+      credential.par_request_uri_to_string(par.request_uri),
+      None,
+    )
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      par.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-r20-logout"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.session_idle_ttl_seconds)
+  let assert Ok(logout_proof) =
+    types.verify_same_origin_logout_post(
+      deps,
+      "POST",
+      Some("https://id.example.com"),
+    )
+  assert authorize_service.logout_session(
+      deps,
+      logout_proof,
+      Some(credential.session_cookie_to_string(ret.session_cookie)),
+    )
+    == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
+  let assert Ok(Some(exp_sess)) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_session(ret.session_id)
+    })
+  let assert kukuri_session.Terminated(reason: kukuri_session.IdleExpired, ..) =
+    kukuri_session.session_status(exp_sess)
+
+  // 5. Exhaustive RevokeEndpoint & LogoutEndpoint invariants + RFC 7636 redirect errors.
+  let assert Ok(gid) = mikoshi_kernel.new_grant_id("g-map-6d")
+  let sample_errors = [
+    types.InvalidConfig(types.NonPositiveTtl("login_ttl_seconds", 0)),
+    types.Storage(store.StorageFailure("db")),
+    types.Storage(store.Retryable("40001")),
+    types.Storage(store.Conflict("dup")),
+    types.Storage(store.NotFound("missing")),
+    types.NotFound("client"),
+    types.NotFound("refresh_token"),
+    types.NotFound("session"),
+    types.NotFound("auth_flow"),
+    types.InvalidClientSecret(cid("c1")),
+    types.ClientSecretRequired(cid("c1")),
+    types.GrantClientMismatch(expected: cid("c1"), actual: cid("c2")),
+    types.ConsentNotCovered,
+    types.GrantRevoked(gid),
+    types.RefreshTokenRevoked,
+    types.RefreshTokenExpired,
+    types.GraceParameterMismatch,
+    types.GraceClockSkew,
+    types.ReplayDetected(grant_id: gid, reason: "reused"),
+    types.AuthorizationCodeReused(grant_id: gid),
+    types.CryptoFailure("boom"),
+    types.Kernel(mikoshi_kernel.EmptyIdentifier("client_id")),
+    types.Credential(credential.InvalidCredentialFormat("token")),
+    types.Grant(grant.GrantAlreadyRevoked(gid)),
+    types.Flow(kukuri_flow.InvalidAuthorizationCode),
+    types.Flow(kukuri_flow.AuthorizationCodeAlreadyIssued),
+    types.Flow(kukuri_flow.LoginCsrfMismatch),
+    types.Flow(kukuri_flow.InvalidTtlSeconds(0)),
+    types.Session(kukuri_session.SessionExpiredIdle),
+    types.LogoutCsrfRejected,
+  ]
+  list.each(sample_errors, fn(err) {
+    let rev = error_mapping.map_usecase_error(err, error_mapping.RevokeEndpoint)
+    assert case rev.http_status, rev.oauth_code {
+      401, error_mapping.InvalidClient -> True
+      400, error_mapping.InvalidRequest -> True
+      503, error_mapping.TemporarilyUnavailable -> True
+      500, error_mapping.ServerError -> True
+      _, _ -> False
+    }
+    let lo = error_mapping.map_usecase_error(err, error_mapping.LogoutEndpoint)
+    assert case lo.http_status, lo.oauth_code {
+      403, error_mapping.AccessDenied -> True
+      503, error_mapping.TemporarilyUnavailable -> True
+      500, error_mapping.ServerError -> True
+      _, _ -> False
+    }
+  })
+  assert error_mapping.map_usecase_error(
+      types.Storage(store.NotFound("missing")),
+      error_mapping.RevokeEndpoint,
+    ).http_status
+    == 500
+  let verified =
+    Some(error_mapping.AuthorizationRedirectTarget(
+      redirect_uri: cb,
+      state: Some("st-1"),
+      issuer: issuer,
+    ))
+  list.each(
+    [
+      types.Flow(kukuri_flow.EmptyPkceChallenge),
+      types.Flow(kukuri_flow.InvalidPkceChallenge),
+      types.Flow(kukuri_flow.EmptyNonce),
+    ],
+    fn(err) {
+      let assert error_mapping.RenderDirectError(mapped: m, ..) =
+        error_mapping.map_browser_error(err, None, False)
+      assert m.http_status == 400
+      let assert error_mapping.RedirectErrorToClient(
+        error: types.RedirectInvalidRequest,
+        state: Some("st-1"),
+        issuer: got_iss,
+        ..,
+      ) = error_mapping.map_browser_error(err, verified, False)
+      assert got_iss == issuer
+    },
+  )
 }
