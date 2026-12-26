@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri_grant/internal/scope_math
@@ -8,9 +9,14 @@ import mikoshi_kernel.{
   type Timestamp, type TokenHash,
 }
 
-/// Window in seconds during which an unused successor refresh token can be
+/// Default window in seconds during which an unused successor refresh token can be
 /// safely re-derived via deterministic HMAC derivation to handle lost network responses.
 pub const grace_period_seconds = 10
+
+pub const default_grace_period_seconds = 10
+
+/// Upper bound on configurable refresh-token grace window (R-24).
+pub const max_grace_period_seconds = 60
 
 /// Maximum negative clock skew (seconds) treated as 0s elapsed during grace replay
 /// so minor NTP drift between servers does not reject legitimate retries.
@@ -29,7 +35,7 @@ pub type RefreshTokenState {
   Rotated(
     rotated_at: Timestamp,
     successor_id: RefreshTokenId,
-    rotation_salt: BitArray,
+    rotation_salt: Option(BitArray),
     requested_scopes: List(Scope),
     requested_resources: List(ResourceUri),
     resolved_aud: ResourceUri,
@@ -204,15 +210,7 @@ pub fn from_stored(
   ))
 }
 
-/// Evaluates a presented refresh token against its current lifecycle state,
-/// clock `now`, its successor's observed persistence status, and the requested parameters
-/// including the lazy audience resolver.
-///
-/// Minor negative clock skew (within `max_negative_clock_skew_seconds`) is treated as
-/// 0s elapsed so NTP drift does not break legitimate grace retries. Larger negative skew
-/// returns `GraceClockSkew` without revoking the grant.
-/// Outside-grace replay (`elapsed > 10s`) triggers `CompromisedReplayDetected` even if
-/// the successor is `SuccessorRevoked` or `SuccessorMissing`.
+/// Evaluates a presented refresh token using the default 10-second grace window.
 pub fn evaluate_presentation(
   record record: RefreshTokenRecord,
   now now: Timestamp,
@@ -221,6 +219,38 @@ pub fn evaluate_presentation(
   requested_resources requested_resources: List(ResourceUri),
   resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
 ) -> Result(PresentationOutcome, e) {
+  evaluate_presentation_with_grace(
+    record: record,
+    now: now,
+    successor_status: successor_status,
+    requested_scopes: requested_scopes,
+    requested_resources: requested_resources,
+    grace_seconds: default_grace_period_seconds,
+    resolve_aud: resolve_aud,
+  )
+}
+
+/// Evaluates a presented refresh token against its current lifecycle state,
+/// clock `now`, its successor's observed persistence status, requested parameters,
+/// and a configurable grace window clamped to `[0, max_grace_period_seconds]` (R-24).
+///
+/// Minor negative clock skew (within `max_negative_clock_skew_seconds`) is treated as
+/// 0s elapsed so NTP drift does not break legitimate grace retries. Larger negative skew
+/// returns `GraceClockSkew` without revoking the grant.
+/// Outside-grace replay triggers `CompromisedReplayDetected` even if the successor is
+/// `SuccessorRevoked` or `SuccessorMissing`. If `rotation_salt` was already scrubbed
+/// (`None`), grace retries fail closed as `CompromisedReplayDetected`.
+pub fn evaluate_presentation_with_grace(
+  record record: RefreshTokenRecord,
+  now now: Timestamp,
+  successor_status successor_status: SuccessorStatus,
+  requested_scopes requested_scopes: List(Scope),
+  requested_resources requested_resources: List(ResourceUri),
+  grace_seconds grace_seconds: Int,
+  resolve_aud resolve_aud: fn() -> Result(ResourceUri, e),
+) -> Result(PresentationOutcome, e) {
+  let effective_grace =
+    int.clamp(grace_seconds, min: 0, max: max_grace_period_seconds)
   case record.state {
     Revoked(..) -> Ok(RejectedRevoked)
     Unused ->
@@ -245,16 +275,23 @@ pub fn evaluate_presentation(
             grant_id: record.grant_id,
             reason: "successor refresh token already used",
           ))
-        SuccessorUnused | SuccessorRevoked | SuccessorMissing -> {
-          let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
-          case elapsed < -max_negative_clock_skew_seconds {
-            True -> Ok(GraceClockSkew)
-            False ->
-              case elapsed <= grace_period_seconds {
+        SuccessorUnused | SuccessorRevoked | SuccessorMissing ->
+          case effective_grace == 0 {
+            True ->
+              Ok(CompromisedReplayDetected(
+                grant_id: record.grant_id,
+                reason: "refresh token replayed outside 0s grace period",
+              ))
+            False -> {
+              let elapsed =
+                mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
+              case elapsed <= effective_grace {
                 False ->
                   Ok(CompromisedReplayDetected(
                     grant_id: record.grant_id,
-                    reason: "refresh token replayed outside 10s grace period",
+                    reason: "refresh token replayed outside "
+                      <> int.to_string(effective_grace)
+                      <> "s grace period",
                   ))
                 True ->
                   case successor_status {
@@ -266,47 +303,65 @@ pub fn evaluate_presentation(
                         reason: "successor refresh token already used",
                       ))
                     SuccessorUnused ->
-                      case ttl.is_expired(record.absolute_expires_at, now) {
-                        True -> Ok(RejectedExpired)
-                        False -> {
-                          let clean_req_scopes =
-                            scope_math.normalize_scopes(requested_scopes)
-                          let clean_req_resources =
-                            scope_math.normalize_resources(requested_resources)
-                          case
-                            clean_req_scopes == Ok(expected_scopes)
-                            && clean_req_resources == expected_resources
-                          {
+                      case elapsed < -max_negative_clock_skew_seconds {
+                        True -> Ok(GraceClockSkew)
+                        False ->
+                          case ttl.is_expired(record.absolute_expires_at, now) {
+                            True -> Ok(RejectedExpired)
                             False ->
-                              Ok(GraceParameterMismatch(
-                                expected_scopes: expected_scopes,
-                                expected_resources: expected_resources,
-                                expected_aud: expected_aud,
-                              ))
-                            True -> {
-                              use resolved_aud <- result.try(resolve_aud())
-                              case resolved_aud == expected_aud {
-                                True ->
-                                  Ok(ReplayWithinGrace(
-                                    successor_id: successor_id,
-                                    rotation_salt: rotation_salt,
-                                    resolved_aud: resolved_aud,
+                              case rotation_salt {
+                                None ->
+                                  Ok(CompromisedReplayDetected(
+                                    grant_id: record.grant_id,
+                                    reason: "refresh token rotation salt already scrubbed",
                                   ))
-                                False ->
-                                  Ok(GraceParameterMismatch(
-                                    expected_scopes: expected_scopes,
-                                    expected_resources: expected_resources,
-                                    expected_aud: expected_aud,
-                                  ))
+                                Some(salt) -> {
+                                  let clean_req_scopes =
+                                    scope_math.normalize_scopes(
+                                      requested_scopes,
+                                    )
+                                  let clean_req_resources =
+                                    scope_math.normalize_resources(
+                                      requested_resources,
+                                    )
+                                  case
+                                    clean_req_scopes == Ok(expected_scopes)
+                                    && clean_req_resources == expected_resources
+                                  {
+                                    False ->
+                                      Ok(GraceParameterMismatch(
+                                        expected_scopes: expected_scopes,
+                                        expected_resources: expected_resources,
+                                        expected_aud: expected_aud,
+                                      ))
+                                    True -> {
+                                      use resolved_aud <- result.try(
+                                        resolve_aud(),
+                                      )
+                                      case resolved_aud == expected_aud {
+                                        True ->
+                                          Ok(ReplayWithinGrace(
+                                            successor_id: successor_id,
+                                            rotation_salt: salt,
+                                            resolved_aud: resolved_aud,
+                                          ))
+                                        False ->
+                                          Ok(GraceParameterMismatch(
+                                            expected_scopes: expected_scopes,
+                                            expected_resources: expected_resources,
+                                            expected_aud: expected_aud,
+                                          ))
+                                      }
+                                    }
+                                  }
+                                }
                               }
-                            }
                           }
-                        }
                       }
                   }
               }
+            }
           }
-        }
       }
   }
 }
@@ -331,7 +386,7 @@ pub fn mark_rotated(
         rotated_at,
         record.idle_expires_at,
         successor_id,
-        rotation_salt,
+        Some(rotation_salt),
       ))
       use clean_scopes <- result.try(
         scope_math.normalize_scopes(requested_scopes)
@@ -343,7 +398,7 @@ pub fn mark_rotated(
           state: Rotated(
             rotated_at: rotated_at,
             successor_id: successor_id,
-            rotation_salt: rotation_salt,
+            rotation_salt: Some(rotation_salt),
             requested_scopes: clean_scopes,
             requested_resources: scope_math.normalize_resources(
               requested_resources,
@@ -353,6 +408,16 @@ pub fn mark_rotated(
         ),
       )
     }
+  }
+}
+
+/// Scrubs `rotation_salt` on a `Rotated` record for forward secrecy once its
+/// successor has been used or its maximum grace window has elapsed.
+pub fn clear_rotation_salt(record: RefreshTokenRecord) -> RefreshTokenRecord {
+  case record.state {
+    Rotated(rotation_salt: Some(_), ..) as st ->
+      RefreshTokenRecord(..record, state: Rotated(..st, rotation_salt: None))
+    Unused | Rotated(rotation_salt: None, ..) | Revoked(..) -> record
   }
 }
 
@@ -437,7 +502,7 @@ fn validate_rotation_invariants(
   rotated_at: Timestamp,
   idle_expires_at: Timestamp,
   successor_id: RefreshTokenId,
-  rotation_salt: BitArray,
+  rotation_salt: Option(BitArray),
 ) -> Result(Nil, RefreshError) {
   use _ <- result.try(
     case
@@ -452,8 +517,12 @@ fn validate_rotation_invariants(
     True -> Ok(Nil)
     False -> Error(InvalidSuccessorId)
   })
-  case bit_array.bit_size(rotation_salt) == 256 {
-    True -> Ok(Nil)
-    False -> Error(InvalidRotationSalt)
+  case rotation_salt {
+    None -> Ok(Nil)
+    Some(salt) ->
+      case bit_array.bit_size(salt) == 256 {
+        True -> Ok(Nil)
+        False -> Error(InvalidRotationSalt)
+      }
   }
 }

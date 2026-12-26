@@ -971,6 +971,81 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       new_subject: sub("user-new"),
       termination_reason: kukuri_session.SwitchedAccount,
     )
+
+  // R-20: idle/absolute-expired Active session triggers termination with expiration reason.
+  let idle_sess = make_session(sid("sess-idle"), sub("user-new"), ts(100))
+  let assert Ok(kukuri_flow.LoginReturnAccepted(idle_decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      Some(idle_sess),
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert idle_decision.session_action
+    == kukuri_flow.SwitchAccountTerminateOld(
+      old_session_id: sid("sess-idle"),
+      new_subject: sub("user-new"),
+      termination_reason: kukuri_session.IdleExpired,
+    )
+
+  let assert Ok(abs_oidc_sid) = kukuri_session.new_oidc_sid("oidc-abs")
+  let assert Ok(abs_sess) =
+    kukuri_session.new(
+      id: sid("sess-abs"),
+      oidc_sid: abs_oidc_sid,
+      subject: sub("user-new"),
+      cookie_hash: hash(9),
+      authenticated_at: ts(100),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(100),
+      idle_timeout_seconds: 900,
+      absolute_timeout_seconds: 900,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(abs_decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      Some(abs_sess),
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert abs_decision.session_action
+    == kukuri_flow.SwitchAccountTerminateOld(
+      old_session_id: sid("sess-abs"),
+      new_subject: sub("user-new"),
+      termination_reason: kukuri_session.AbsoluteExpired,
+    )
+
+  // Already-terminated session does not trigger termination again.
+  let assert Ok(#(already_term, _)) =
+    kukuri_session.terminate(idle_sess, ts(700), kukuri_session.UserLogout)
+  let assert Ok(kukuri_flow.LoginReturnAccepted(term_decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      Some(already_term),
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert term_decision.session_action
+    == kukuri_flow.CreateNewSession(subject: sub("user-new"))
 }
 
 pub fn logout_rejects_unused_authorization_code_exchange_test() {

@@ -1488,7 +1488,7 @@ pub fn review_hardening_bit_size_and_auth_time_test() {
       state: refresh.Rotated(
         rotated_at: ts(1100),
         successor_id: rtid("rt-250"),
-        rotation_salt: <<0:249>>,
+        rotation_salt: Some(<<0:249>>),
         requested_scopes: [scope("openid")],
         requested_resources: [api_a],
         resolved_aud: api_a,
@@ -1754,4 +1754,309 @@ pub fn stage5_hydration_and_revocation_history_test() {
       ),
     )
     == Error(refresh.InvalidRotationTimestamp)
+}
+
+pub fn stage6b_refresh_grace_window_and_salt_scrub_test() {
+  let assert Ok(rt1) =
+    refresh.new(
+      id: rtid("rt-s6b-1"),
+      grant_id: gid("g-s6b"),
+      token_hash: hash(41),
+      issued_at: ts(1000),
+      idle_ttl_seconds: 600,
+      absolute_expires_at: ts(2000),
+    )
+  let salt = <<1:256>>
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("offline_access")]
+  let assert Ok(rotated) =
+    refresh.mark_rotated(
+      rt1,
+      ts(1010),
+      rtid("rt-s6b-2"),
+      salt,
+      scopes,
+      [api],
+      api,
+    )
+  // grace_seconds = 0 disables grace retries immediately.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1010),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 0,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+
+  // grace_seconds = 30 accepts +25s and flags replay at +31s.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1035),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.ReplayWithinGrace(
+      successor_id: rtid("rt-s6b-2"),
+      rotation_salt: salt,
+      resolved_aud: api,
+    ))
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1041),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 30s grace period",
+    ))
+
+  // grace_seconds > 60 is clamped to max_grace_period_seconds (60s).
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1070),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 999,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.ReplayWithinGrace(
+      successor_id: rtid("rt-s6b-2"),
+      rotation_salt: salt,
+      resolved_aud: api,
+    ))
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1071),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 999,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 60s grace period",
+    ))
+
+  // Negative grace_seconds is clamped to 0.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1010),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: -5,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+
+  // Scrubbing rotation_salt clears it to None, hydrates cleanly, and fails closed on replay.
+  let scrubbed = refresh.clear_rotation_salt(rotated)
+  assert refresh.refresh_token_state(scrubbed)
+    == refresh.Rotated(
+      rotated_at: ts(1010),
+      successor_id: rtid("rt-s6b-2"),
+      rotation_salt: None,
+      requested_scopes: [scope("offline_access"), scope("openid")],
+      requested_resources: [api],
+      resolved_aud: api,
+    )
+  let assert Ok(rehydrated) =
+    refresh.from_stored(
+      id: rtid("rt-s6b-1"),
+      grant_id: gid("g-s6b"),
+      token_hash: hash(41),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1600),
+      absolute_expires_at: ts(2000),
+      state: refresh.refresh_token_state(scrubbed),
+    )
+  assert refresh.evaluate_presentation_with_grace(
+      record: rehydrated,
+      now: ts(1012),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token rotation salt already scrubbed",
+    ))
+
+  // With grace_seconds = 0, negative clock skew (-3s and -10s) must still detect replay
+  // rather than returning GraceClockSkew.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1007),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 0,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 0,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+
+  // With grace_seconds = 30 and -10s skew, SuccessorRevoked / SuccessorMissing must not
+  // be masked as GraceClockSkew.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorRevoked,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.RejectedRevoked)
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorMissing,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.RejectedSuccessorMissing)
+}
+
+pub fn stage6b_logout_token_claims_test() {
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  assert claims.jwt_typ_header(claims.LogoutTokenJwt) == "logout+jwt"
+
+  let expected_events =
+    mikoshi_contracts.ObjectClaim(
+      dict.from_list([
+        #(
+          claims.backchannel_logout_event_uri,
+          mikoshi_contracts.ObjectClaim(dict.new()),
+        ),
+      ]),
+    )
+
+  // Both sub and sid present, no nonce.
+  let assert Ok(both) =
+    claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: Some(sub("user-bcl")),
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "jti-logout-1",
+      sid: Some("sid-public-1"),
+    ))
+  assert dict.get(both, "sub") == Ok(mikoshi_contracts.StringClaim("user-bcl"))
+  assert dict.get(both, "sid")
+    == Ok(mikoshi_contracts.StringClaim("sid-public-1"))
+  assert dict.get(both, "events") == Ok(expected_events)
+  assert dict.get(both, "nonce") == Error(Nil)
+
+  // sub-only and sid-only are both valid.
+  let assert Ok(sub_only) =
+    claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: Some(sub("user-bcl")),
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "jti-logout-2",
+      sid: None,
+    ))
+  assert dict.get(sub_only, "sid") == Error(Nil)
+  assert dict.get(sub_only, "sub")
+    == Ok(mikoshi_contracts.StringClaim("user-bcl"))
+
+  let assert Ok(sid_only) =
+    claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: None,
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "jti-logout-3",
+      sid: Some("sid-public-3"),
+    ))
+  assert dict.get(sid_only, "sub") == Error(Nil)
+  assert dict.get(sid_only, "sid")
+    == Ok(mikoshi_contracts.StringClaim("sid-public-3"))
+
+  // Missing both sub and sid is rejected.
+  assert claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: None,
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "jti-logout-4",
+      sid: None,
+    ))
+    == Error(claims.MissingLogoutSubjectAndSid)
+
+  // Empty/whitespace jti, invalid timestamps, and padded sid are rejected.
+  assert claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: Some(sub("user-bcl")),
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "  ",
+      sid: None,
+    ))
+    == Error(claims.EmptyJti)
+  assert claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: Some(sub("user-bcl")),
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1000),
+      jti: "jti-logout-5",
+      sid: None,
+    ))
+    == Error(claims.InvalidTokenTimestamps)
+  assert claims.build_logout_token_claims(claims.LogoutTokenClaims(
+      iss: issuer,
+      sub: None,
+      aud: cid("conf-app"),
+      iat: ts(1000),
+      exp: ts(1120),
+      jti: "jti-logout-6",
+      sid: Some(" sid-pad "),
+    ))
+    == Error(claims.InvalidIdTokenClaim("sid"))
 }

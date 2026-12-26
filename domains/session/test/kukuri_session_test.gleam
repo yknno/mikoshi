@@ -90,6 +90,27 @@ pub fn idle_and_absolute_expiration_and_touch_test() {
   // Touching with an older timestamp does not rewind last_seen_at.
   let assert Ok(not_rewound) = kukuri_session.touch(touched, ts(1200))
   assert kukuri_session.session_last_seen_at(not_rewound) == ts(1500)
+
+  // R-20: expiration_reason_at and expire_if_due distinguish idle vs absolute vs terminated.
+  assert kukuri_session.expiration_reason_at(session, ts(1599)) == None
+  assert kukuri_session.expire_if_due(session, ts(1599)) == None
+  assert kukuri_session.expiration_reason_at(session, ts(1600))
+    == Some(kukuri_session.IdleExpired)
+  let assert Some(#(idle_term, kukuri_session.IdleExpired, [])) =
+    kukuri_session.expire_if_due(session, ts(1600))
+  assert kukuri_session.expiration_reason_at(idle_term, ts(2500)) == None
+  assert kukuri_session.expire_if_due(idle_term, ts(2500)) == None
+
+  assert kukuri_session.expiration_reason_at(touched, ts(1999)) == None
+  assert kukuri_session.expiration_reason_at(touched, ts(2000))
+    == Some(kukuri_session.AbsoluteExpired)
+  let assert Some(#(abs_term, kukuri_session.AbsoluteExpired, [])) =
+    kukuri_session.expire_if_due(touched, ts(2000))
+  assert kukuri_session.session_status(abs_term)
+    == kukuri_session.Terminated(
+      terminated_at: ts(2000),
+      reason: kukuri_session.AbsoluteExpired,
+    )
 }
 
 pub fn oidc_sid_must_be_separate_from_cookie_hash_and_timeouts_validated_test() {

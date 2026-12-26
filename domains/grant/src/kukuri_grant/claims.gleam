@@ -10,16 +10,22 @@ import mikoshi_kernel.{
   type Timestamp,
 }
 
-/// JWT `typ` header distinguishing RFC 9068 Access Tokens from OIDC ID Tokens.
+/// JWT `typ` header distinguishing RFC 9068 Access Tokens, OIDC ID Tokens,
+/// and OIDC Back-Channel Logout Tokens.
 pub type JwtTyp {
   AccessTokenJwt
   IdTokenJwt
+  LogoutTokenJwt
 }
+
+pub const backchannel_logout_event_uri =
+  "http://schemas.openid.net/event/backchannel-logout"
 
 pub fn jwt_typ_header(typ: JwtTyp) -> String {
   case typ {
     AccessTokenJwt -> "at+jwt"
     IdTokenJwt -> "JWT"
+    LogoutTokenJwt -> "logout+jwt"
   }
 }
 
@@ -30,6 +36,7 @@ pub type ClaimError {
   InvalidAddressClaim(String)
   InvalidIdTokenClaim(String)
   MissingOpenidScope
+  MissingLogoutSubjectAndSid
   EmptyAccessTokenScope
   EmptyJti
   InvalidTokenTimestamps
@@ -63,6 +70,19 @@ pub type IdTokenClaims {
     acr: Option(String),
     sid: Option(String),
     nonce: Option(String),
+  )
+}
+
+/// Authoritative OIDC Back-Channel Logout 1.0 §2.4 Logout Token claims (`typ: "logout+jwt"`).
+pub type LogoutTokenClaims {
+  LogoutTokenClaims(
+    iss: IssuerUri,
+    sub: Option(Subject),
+    aud: ClientId,
+    iat: Timestamp,
+    exp: Timestamp,
+    jti: String,
+    sid: Option(String),
   )
 }
 
@@ -360,6 +380,66 @@ pub fn build_id_token_claims(
   let with_sid = insert_optional_string(with_acr, "sid", claims.sid)
   let authoritative = insert_optional_string(with_sid, "nonce", claims.nonce)
   Ok(dict.merge(custom_claims, authoritative))
+}
+
+/// Builds an OIDC Back-Channel Logout 1.0 §2.4 Logout Token claim map (`typ: "logout+jwt"`).
+/// Requires at least one of `sub` or `sid`, sets the mandatory `events` member, and
+/// never includes `nonce`.
+pub fn build_logout_token_claims(
+  claims: LogoutTokenClaims,
+) -> Result(Dict(String, ClaimValue), ClaimError) {
+  use _ <- result.try(validate_jti(claims.jti))
+  use _ <- result.try(validate_timestamps(claims.iat, claims.exp))
+  use _ <- result.try(validate_trimmed_optional("sid", claims.sid))
+  use _ <- result.try(case claims.sub, claims.sid {
+    None, None -> Error(MissingLogoutSubjectAndSid)
+    _, _ -> Ok(Nil)
+  })
+  let events_claim =
+    mikoshi_contracts.ObjectClaim(
+      dict.from_list([
+        #(
+          backchannel_logout_event_uri,
+          mikoshi_contracts.ObjectClaim(dict.new()),
+        ),
+      ]),
+    )
+  let base =
+    dict.from_list([
+      #(
+        "iss",
+        mikoshi_contracts.StringClaim(mikoshi_kernel.issuer_uri_to_string(
+          claims.iss,
+        )),
+      ),
+      #(
+        "aud",
+        mikoshi_contracts.StringClaim(mikoshi_kernel.client_id_to_string(
+          claims.aud,
+        )),
+      ),
+      #(
+        "iat",
+        mikoshi_contracts.IntClaim(mikoshi_kernel.timestamp_to_unix_seconds(
+          claims.iat,
+        )),
+      ),
+      #(
+        "exp",
+        mikoshi_contracts.IntClaim(mikoshi_kernel.timestamp_to_unix_seconds(
+          claims.exp,
+        )),
+      ),
+      #("jti", mikoshi_contracts.StringClaim(claims.jti)),
+      #("events", events_claim),
+    ])
+  let with_sub =
+    insert_optional_string(
+      base,
+      "sub",
+      option.map(claims.sub, mikoshi_kernel.subject_to_string),
+    )
+  Ok(insert_optional_string(with_sub, "sid", claims.sid))
 }
 
 fn validate_oidc_claim_value(

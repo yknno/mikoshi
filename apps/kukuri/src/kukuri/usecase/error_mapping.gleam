@@ -1,4 +1,7 @@
-import kukuri/port/store.{Conflict, StorageFailure}
+import kukuri/port/store.{
+  Conflict, NotFound as StoreNotFound, Retryable as StoreRetryable,
+  StorageFailure,
+}
 import kukuri/usecase/types.{
   type UsecaseError, Authn, AuthorizationCodeReused, Claim, ClientPolicy,
   ClientSecretRequired, Consent, ConsentNotCovered, Contract, Credential,
@@ -84,7 +87,7 @@ pub fn map_usecase_error(
         "server configuration error",
       )
 
-    Storage(StorageFailure(_)) ->
+    Storage(StorageFailure(_)) | Storage(StoreRetryable(_)) ->
       mapped(
         TemporarilyUnavailable,
         503,
@@ -92,6 +95,15 @@ pub fn map_usecase_error(
         True,
         "service temporarily unavailable",
       )
+
+    Storage(StoreNotFound(_)) ->
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AdminEndpoint ->
+          mapped(InvalidRequest, 404, ClientError, False, "resource not found")
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint ->
+          mapped(InvalidRequest, 400, ClientError, False, "invalid request")
+      }
 
     Storage(Conflict(_)) ->
       case endpoint {

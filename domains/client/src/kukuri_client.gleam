@@ -11,6 +11,8 @@ pub type ClientSecret {
   ClientSecret(id: String, hash: TokenHash, created_at: Timestamp)
 }
 
+pub const default_secret_rotation_ttl_seconds = 86_400
+
 /// Enforces either 1 active secret or exactly 2 during rotation (never 0, never 3).
 pub opaque type ClientSecrets {
   SingleSecret(current: ClientSecret)
@@ -18,6 +20,7 @@ pub opaque type ClientSecrets {
     current: ClientSecret,
     previous: ClientSecret,
     started_at: Timestamp,
+    previous_expires_at: Timestamp,
   )
 }
 
@@ -31,6 +34,9 @@ pub type ClientError {
   EmptyAllowedScopes
   EmptySecretId
   DuplicateSecretId(String)
+  DuplicateSecretHash
+  InvalidRotationWindow
+  PreviousSecretExpired
   SecretRotationAlreadyInProgress
   SecretRotationNotInProgress
   CannotRemoveLastSecret
@@ -67,47 +73,112 @@ pub fn new_single_secret(secret: ClientSecret) -> ClientSecrets {
   SingleSecret(current: secret)
 }
 
-/// Hydrates `ClientSecrets` from persisted secret rows (expects 1 or 2 with unique IDs).
+/// Hydrates `ClientSecrets` from persisted secret rows (expects 1 or 2 with unique IDs and hashes).
 pub fn client_secrets_from_stored(
   current: ClientSecret,
   previous: Option(ClientSecret),
   rotation_started_at: Option(Timestamp),
+  previous_expires_at: Option(Timestamp),
 ) -> Result(ClientSecrets, ClientError) {
-  case previous, rotation_started_at {
-    None, None -> Ok(SingleSecret(current: current))
-    Some(prev), Some(started_at) ->
+  case previous, rotation_started_at, previous_expires_at {
+    None, None, None -> Ok(SingleSecret(current: current))
+    Some(prev), Some(started_at), Some(expires_at) ->
       case prev.id == current.id {
         True -> Error(DuplicateSecretId(current.id))
         False ->
-          Ok(RotatingSecrets(
-            current: current,
-            previous: prev,
-            started_at: started_at,
-          ))
+          case prev.hash == current.hash {
+            True -> Error(DuplicateSecretHash)
+            False ->
+              case mikoshi_kernel.timestamp_is_after(expires_at, started_at) {
+                False -> Error(InvalidRotationWindow)
+                True ->
+                  Ok(RotatingSecrets(
+                    current: current,
+                    previous: prev,
+                    started_at: started_at,
+                    previous_expires_at: expires_at,
+                  ))
+              }
+          }
       }
-    Some(_), None -> Error(InvalidSecretCount(2))
-    None, Some(_) -> Error(SecretRotationNotInProgress)
+    None, Some(_), _ | None, _, Some(_) -> Error(SecretRotationNotInProgress)
+    Some(_), None, None -> Error(InvalidSecretCount(2))
+    Some(_), Some(_), None | Some(_), None, Some(_) ->
+      Error(InvalidRotationWindow)
   }
 }
 
 /// Begins a 2-generation secret rotation by promoting `new_secret` to current
-/// and keeping the old current secret as previous.
+/// and keeping the old current secret as previous until `started_at + previous_ttl_seconds`.
 pub fn begin_secret_rotation(
   secrets: ClientSecrets,
   new_secret: ClientSecret,
   started_at: Timestamp,
+  previous_ttl_seconds: Int,
 ) -> Result(ClientSecrets, ClientError) {
+  use _ <- result.try(case previous_ttl_seconds > 0 {
+    True -> Ok(Nil)
+    False -> Error(InvalidRotationWindow)
+  })
+  use expires_at <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(started_at, previous_ttl_seconds)
+    |> result.replace_error(InvalidRotationWindow),
+  )
   case secrets {
     RotatingSecrets(..) -> Error(SecretRotationAlreadyInProgress)
     SingleSecret(current:) ->
       case current.id == new_secret.id {
         True -> Error(DuplicateSecretId(new_secret.id))
         False ->
-          Ok(RotatingSecrets(
-            current: new_secret,
-            previous: current,
-            started_at: started_at,
-          ))
+          case current.hash == new_secret.hash {
+            True -> Error(DuplicateSecretHash)
+            False ->
+              Ok(RotatingSecrets(
+                current: new_secret,
+                previous: current,
+                started_at: started_at,
+                previous_expires_at: expires_at,
+              ))
+          }
+      }
+  }
+}
+
+/// Immediately replaces the active secret(s) with `new_secret`, dropping any
+/// previous secret so old credentials stop working at once.
+pub fn replace_secret_immediately(
+  secrets: ClientSecrets,
+  new_secret: ClientSecret,
+) -> Result(ClientSecrets, ClientError) {
+  let existing = case secrets {
+    SingleSecret(current:) -> [current]
+    RotatingSecrets(current:, previous:, ..) -> [current, previous]
+  }
+  use _ <- result.try(case list.any(existing, fn(s) { s.id == new_secret.id }) {
+    True -> Error(DuplicateSecretId(new_secret.id))
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(
+    case list.any(existing, fn(s) { s.hash == new_secret.hash }) {
+      True -> Error(DuplicateSecretHash)
+      False -> Ok(Nil)
+    },
+  )
+  Ok(SingleSecret(current: new_secret))
+}
+
+/// Cancels an in-progress rotation while the previous secret has not yet expired,
+/// restoring the previous secret as the sole active secret.
+pub fn cancel_secret_rotation(
+  secrets: ClientSecrets,
+  now: Timestamp,
+) -> Result(ClientSecrets, ClientError) {
+  case secrets {
+    SingleSecret(..) -> Error(SecretRotationNotInProgress)
+    RotatingSecrets(previous:, previous_expires_at:, ..) ->
+      case mikoshi_kernel.timestamp_is_before(now, previous_expires_at) {
+        True -> Ok(SingleSecret(current: previous))
+        False -> Error(PreviousSecretExpired)
       }
   }
 }
@@ -156,6 +227,27 @@ pub fn secret_rotation_started_at(secrets: ClientSecrets) -> Option(Timestamp) {
   case secrets {
     SingleSecret(..) -> None
     RotatingSecrets(started_at:, ..) -> Some(started_at)
+  }
+}
+
+pub fn secret_rotation_expires_at(secrets: ClientSecrets) -> Option(Timestamp) {
+  case secrets {
+    SingleSecret(..) -> None
+    RotatingSecrets(previous_expires_at:, ..) -> Some(previous_expires_at)
+  }
+}
+
+pub fn active_secret_hashes(
+  secrets: ClientSecrets,
+  now: Timestamp,
+) -> List(TokenHash) {
+  case secrets {
+    SingleSecret(current:) -> [current.hash]
+    RotatingSecrets(current:, previous:, previous_expires_at:, ..) ->
+      case mikoshi_kernel.timestamp_is_before(now, previous_expires_at) {
+        True -> [current.hash, previous.hash]
+        False -> [current.hash]
+      }
   }
 }
 
@@ -320,6 +412,7 @@ pub fn start_client_secret_rotation(
   client: Client,
   new_secret: ClientSecret,
   started_at: Timestamp,
+  previous_ttl_seconds: Int,
 ) -> Result(Client, ClientError) {
   case client.profile {
     PublicClient -> Error(ClientIsNotConfidential(client.id))
@@ -328,7 +421,34 @@ pub fn start_client_secret_rotation(
         secrets,
         new_secret,
         started_at,
+        previous_ttl_seconds,
       ))
+      Ok(Client(..client, profile: ConfidentialClient(secrets: updated)))
+    }
+  }
+}
+
+pub fn replace_client_secret_immediately(
+  client: Client,
+  new_secret: ClientSecret,
+) -> Result(Client, ClientError) {
+  case client.profile {
+    PublicClient -> Error(ClientIsNotConfidential(client.id))
+    ConfidentialClient(secrets:) -> {
+      use updated <- result.try(replace_secret_immediately(secrets, new_secret))
+      Ok(Client(..client, profile: ConfidentialClient(secrets: updated)))
+    }
+  }
+}
+
+pub fn cancel_client_secret_rotation(
+  client: Client,
+  now: Timestamp,
+) -> Result(Client, ClientError) {
+  case client.profile {
+    PublicClient -> Error(ClientIsNotConfidential(client.id))
+    ConfidentialClient(secrets:) -> {
+      use updated <- result.try(cancel_secret_rotation(secrets, now))
       Ok(Client(..client, profile: ConfidentialClient(secrets: updated)))
     }
   }

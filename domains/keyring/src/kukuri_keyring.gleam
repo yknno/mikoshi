@@ -62,6 +62,18 @@ pub type KeyringError {
   NoActiveSigningKey
   LastActiveSigningKeyCannotBeRemoved(KeyId)
   InvalidRetainUntil(retired_at: Timestamp, retain_until: Timestamp)
+  InvalidKeyPolicySeconds(Int)
+  KeyWarmupNotElapsed(
+    key_id: KeyId,
+    published_at: Timestamp,
+    earliest_activation_at: Timestamp,
+    attempted_at: Timestamp,
+  )
+  InsufficientRetainWindow(
+    retired_at: Timestamp,
+    retain_until: Timestamp,
+    min_retain_until: Timestamp,
+  )
   InvalidKeyTimestamps(KeyId)
   InvalidKeyTransition(key_id: KeyId, from: KeyStateKind, to: KeyStateKind)
   InvalidRsaPublicKey(String)
@@ -130,27 +142,44 @@ pub fn add_publish_only(
   }
 }
 
-/// Promotes a `PublishOnly` key to `ActiveSigning`.
+/// Promotes a `PublishOnly` key to `ActiveSigning` after enforcing at least
+/// `min_publish_seconds` of JWKS warm-up time.
 pub fn promote(
   keyring: Keyring,
   id: KeyId,
   activated_at: Timestamp,
+  min_publish_seconds: Int,
 ) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_positive_policy_seconds(min_publish_seconds))
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
     PublishOnly(published_at:) -> {
-      let effective_activated_at =
-        mikoshi_kernel.timestamp_max(activated_at, published_at)
-      Ok(replace_key(
-        keyring,
-        KeyRecord(
-          ..record,
-          status: ActiveSigning(
+      use earliest_activation_at <- result.try(
+        mikoshi_kernel.timestamp_add_seconds(published_at, min_publish_seconds)
+        |> result.replace_error(InvalidKeyPolicySeconds(min_publish_seconds)),
+      )
+      case
+        mikoshi_kernel.timestamp_is_before(activated_at, earliest_activation_at)
+      {
+        True ->
+          Error(KeyWarmupNotElapsed(
+            key_id: id,
             published_at: published_at,
-            activated_at: effective_activated_at,
-          ),
-        ),
-      ))
+            earliest_activation_at: earliest_activation_at,
+            attempted_at: activated_at,
+          ))
+        False ->
+          Ok(replace_key(
+            keyring,
+            KeyRecord(
+              ..record,
+              status: ActiveSigning(
+                published_at: published_at,
+                activated_at: activated_at,
+              ),
+            ),
+          ))
+      }
     }
     status ->
       Error(InvalidKeyTransition(
@@ -161,13 +190,16 @@ pub fn promote(
   }
 }
 
-/// Retires an `ActiveSigning` key after verifying another active signing key remains.
+/// Retires an `ActiveSigning` key after enforcing `min_retain_seconds` of JWKS
+/// verification retention and verifying another active signing key remains.
 pub fn retire(
   keyring: Keyring,
   id: KeyId,
   retired_at: Timestamp,
   retain_until: Timestamp,
+  min_retain_seconds: Int,
 ) -> Result(Keyring, KeyringError) {
+  use _ <- result.try(validate_positive_policy_seconds(min_retain_seconds))
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
     ActiveSigning(published_at:, activated_at:) -> {
@@ -175,17 +207,34 @@ pub fn retire(
         mikoshi_kernel.timestamp_max(retired_at, activated_at)
       use _ <- result.try(
         case
-          mikoshi_kernel.timestamp_is_at_or_after(
-            retain_until,
-            effective_retired_at,
-          )
+          mikoshi_kernel.timestamp_is_before(retain_until, effective_retired_at)
         {
-          True -> Ok(Nil)
-          False ->
+          True ->
             Error(InvalidRetainUntil(
               retired_at: effective_retired_at,
               retain_until: retain_until,
             ))
+          False -> Ok(Nil)
+        },
+      )
+      use min_retain_until <- result.try(
+        mikoshi_kernel.timestamp_add_seconds(
+          effective_retired_at,
+          min_retain_seconds,
+        )
+        |> result.replace_error(InvalidKeyPolicySeconds(min_retain_seconds)),
+      )
+      use _ <- result.try(
+        case
+          mikoshi_kernel.timestamp_is_before(retain_until, min_retain_until)
+        {
+          True ->
+            Error(InsufficientRetainWindow(
+              retired_at: effective_retired_at,
+              retain_until: retain_until,
+              min_retain_until: min_retain_until,
+            ))
+          False -> Ok(Nil)
         },
       )
       use _ <- result.try(ensure_not_last_active(keyring, id))
@@ -573,5 +622,12 @@ fn validate_reason(reason: String) -> Result(Nil, KeyringError) {
   case reason != "" && string.trim(reason) == reason {
     True -> Ok(Nil)
     False -> Error(EmptyRevocationReason)
+  }
+}
+
+fn validate_positive_policy_seconds(seconds: Int) -> Result(Nil, KeyringError) {
+  case seconds > 0 {
+    True -> Ok(Nil)
+    False -> Error(InvalidKeyPolicySeconds(seconds))
   }
 }
