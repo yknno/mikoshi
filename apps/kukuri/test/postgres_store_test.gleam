@@ -3308,4 +3308,78 @@ pub fn http_internal_and_public_postgres_e2e_test() {
     )
   assert after_withdraw.status == 400
   assert json_str_at(after_withdraw.body, ["error"]) == "invalid_grant"
+
+  // PG18 int4/int8 overflow checks MUST fail at HTTP boundary (400), never silently truncate
+  assert post_json_int(
+      "/internal/login/complete",
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(4_294_967_296)),
+            #("claims", json.object([])),
+          ]),
+        ),
+      ]),
+      login_tok,
+    ).status
+    == 400
+  assert post_json_int(
+      "/internal/login/complete",
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(2_147_483_648)),
+            #("claims", json.object([])),
+          ]),
+        ),
+      ]),
+      login_tok,
+    ).status
+    == 400
+  assert post_json_int(
+      "/internal/keyring/retire",
+      json.object([
+        #("key_id", json.string("pg-int-k1")),
+        #("retain_until", json.int(18_446_744_073_709_551_616)),
+      ]),
+      admin_tok,
+    ).status
+    == 400
+
+  // Concurrent keyring admin mutations MUST serialize cleanly via get_keyring_for_update
+  // (no FOR SHARE -> FOR UPDATE 40P01 deadlock storm, zero 503s).
+  let results_box = process.new_subject()
+  let kids = ["pg-conc-k1", "pg-conc-k2", "pg-conc-k3", "pg-conc-k4"]
+  list.each(kids, fn(k) {
+    process.spawn_unlinked(fn() {
+      let resp =
+        post_json_int(
+          "/internal/keyring/keys",
+          json.object([#("key_id", json.string(k))]),
+          admin_tok,
+        )
+      process.send(results_box, resp.status)
+    })
+  })
+  let statuses =
+    list.map(kids, fn(_) {
+      let assert Ok(code) = process.receive(results_box, within: 30_000)
+      code
+    })
+  assert statuses == [201, 201, 201, 201]
+  let kr_after = get_int("/internal/keyring", "", admin_tok)
+  assert kr_after.status == 200
+  list.each(kids, fn(k) {
+    assert string.contains(kr_after.body, "\"key_id\":\"" <> k <> "\"")
+  })
 }

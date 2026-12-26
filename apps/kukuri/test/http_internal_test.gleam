@@ -643,7 +643,7 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
     assert_internal_headers(resp)
     let hashes = count_subject_messages(hash_calls, 0)
     let eqs = count_subject_messages(eq_calls, 0)
-    assert hashes >= 3
+    assert hashes == 3
     assert eqs == 2
   }
 
@@ -653,6 +653,11 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
   check_401(
     req_get("/internal/keyring", None, None)
     |> request.set_header("authorization", "Basic abc"),
+  )
+  // Extra spaces between Bearer and token
+  check_401(
+    req_get("/internal/keyring", None, None)
+    |> request.set_header("authorization", "Bearer   " <> admin_token),
   )
   // Duplicate authorization header
   check_401(
@@ -667,6 +672,17 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
   ))
   // Oversized presented bearer token (> 512 bytes)
   check_401(req_get("/internal/keyring", None, Some(string.repeat("x", 513))))
+  // Oversized Authorization header (> 1024 bytes)
+  check_401(
+    req_get("/internal/keyring", None, None)
+    |> request.set_header(
+      "authorization",
+      "Bearer " <> string.repeat(" ", 1025) <> admin_token,
+    ),
+  )
+  // Unauthenticated wrong-method and unknown path MUST return 401 (with dummy work)
+  check_401(req_get("/internal/keyring/init", None, None))
+  check_401(req_get("/internal/does-not-exist", None, None))
 
   // Auth runs BEFORE 413 oversized body and 400 JSON parsing / RSA keygen
   let unauth_huge =
@@ -693,33 +709,84 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
     )
   assert keyring_after_unauth.status == 404
 
-  // Scope separation: LoginCompletionScope cannot access admin endpoints (403)
-  let cross_admin =
+  // Scope separation: LoginCompletionScope cannot access admin endpoints (403),
+  // wrong-method on admin routes (403, not 405), or unknown paths (403, not 404).
+  let cross_admin_method =
     http_internal.handle(
       deps,
       int_cfg,
-      req_get("/internal/keyring", None, Some(login_token)),
+      req_get("/internal/keyring/init", None, Some(login_token)),
     )
-  assert cross_admin.status == 403
-  assert json_string_field(cross_admin.body, "error") == "insufficient_scope"
-  assert response.get_header(cross_admin, "www-authenticate")
-    == Ok("Bearer realm=\"kukuri-internal\", error=\"insufficient_scope\"")
-  assert_internal_headers(cross_admin)
+  assert cross_admin_method.status == 403
+  assert json_string_field(cross_admin_method.body, "error")
+    == "insufficient_scope"
+  assert_internal_headers(cross_admin_method)
 
-  // Scope separation: AdminControlScope cannot access login/complete (403)
-  let cross_login =
+  let cross_unknown =
     http_internal.handle(
       deps,
       int_cfg,
-      req_post_json(
-        "/internal/login/complete",
-        json.object([#("flow_id", json.string("flow-1"))]),
-        Some(admin_token),
-      ),
+      req_get("/internal/does-not-exist", None, Some(login_token)),
     )
-  assert cross_login.status == 403
-  assert json_string_field(cross_login.body, "error") == "insufficient_scope"
-  assert_internal_headers(cross_login)
+  assert cross_unknown.status == 403
+  assert json_string_field(cross_unknown.body, "error") == "insufficient_scope"
+  assert_internal_headers(cross_unknown)
+
+  // Full 18-route 401 (unauthenticated) & 403 (wrong-scope) matrix
+  let all_routes: List(#(String, Method, String)) = [
+    #("/internal/login/complete", Post, admin_token),
+    #("/internal/keyring", Get, login_token),
+    #("/internal/keyring/init", Post, login_token),
+    #("/internal/keyring/keys", Post, login_token),
+    #("/internal/keyring/promote", Post, login_token),
+    #("/internal/keyring/retire", Post, login_token),
+    #("/internal/keyring/revoke", Post, login_token),
+    #("/internal/clients", Get, login_token),
+    #("/internal/clients/public", Post, login_token),
+    #("/internal/clients/confidential", Post, login_token),
+    #("/internal/clients/metadata", Post, login_token),
+    #("/internal/clients/secrets/rotate", Post, login_token),
+    #("/internal/clients/secrets/replace", Post, login_token),
+    #("/internal/clients/secrets/complete", Post, login_token),
+    #("/internal/clients/secrets/cancel", Post, login_token),
+    #("/internal/sessions/terminate", Post, login_token),
+    #("/internal/consents/revoke", Post, login_token),
+    #("/internal/subjects/withdraw", Post, login_token),
+  ]
+  assert list.length(all_routes) == 18
+  list.each(all_routes, fn(route) {
+    let #(path, method, wrong_scope_tok) = route
+    let mk_req = fn(tok: Option(String)) {
+      let r =
+        request.new()
+        |> request.set_method(method)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path(path)
+      case tok {
+        Some(t) -> request.set_header(r, "authorization", bearer(t))
+        None -> r
+      }
+    }
+    let resp_401 = http_internal.handle(deps, int_cfg, mk_req(None))
+    assert resp_401.status == 401
+    assert json_string_field(resp_401.body, "error") == "unauthorized"
+    assert response.get_header(resp_401, "www-authenticate")
+      == Ok("Bearer realm=\"kukuri-internal\"")
+    assert_internal_headers(resp_401)
+    let _ = count_subject_messages(hash_calls, 0)
+    let _ = count_subject_messages(eq_calls, 0)
+
+    let resp_403 =
+      http_internal.handle(deps, int_cfg, mk_req(Some(wrong_scope_tok)))
+    assert resp_403.status == 403
+    assert json_string_field(resp_403.body, "error") == "insufficient_scope"
+    assert response.get_header(resp_403, "www-authenticate")
+      == Ok("Bearer realm=\"kukuri-internal\", error=\"insufficient_scope\"")
+    assert_internal_headers(resp_403)
+    let _ = count_subject_messages(hash_calls, 0)
+    let _ = count_subject_messages(eq_calls, 0)
+  })
 
   // Custom authenticator adapter (e.g. mTLS identity)
   let assert Ok(custom_cfg) =
@@ -2168,4 +2235,807 @@ pub fn internal_custom_claim_value_variants_test() {
   let assert Ok(2) = decode.run(meta_dyn, decode.at(["tier"], decode.int))
   let assert Ok(None) =
     decode.run(meta_dyn, decode.at(["note"], decode.optional(decode.string)))
+}
+
+// ---------------------------------------------------------------------------
+// Review Hardening & R-08 Negative/Contract Matrix
+// ---------------------------------------------------------------------------
+
+pub fn internal_review_hardening_and_negative_matrix_test() {
+  let #(deps, clock, int_cfg, pub_cfg) =
+    make_env("https://id.example.com", http_internal.TrustedDirectOnly)
+  let signed_cfg =
+    default_internal_cfg(
+      iss_uri("https://id.example.com"),
+      http_internal.SignedAssertionOnly,
+    )
+
+  // Keyring init + negative keyring cases
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/init",
+        json.object([
+          #("key_id", json.string("rk1")),
+          #("extra", json.bool(True)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 400
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/init",
+        json.object([#("key_id", json.string("rk1"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 201
+
+  // Missing key -> 404 on promote/retire/revoke (proves KeyNotFound -> 404 branch)
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/promote",
+        json.object([#("key_id", json.string("no-such-key"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 404
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/retire",
+        json.object([
+          #("key_id", json.string("no-such-key")),
+          #("retain_until", json.int(1_700_010_000)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 404
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/revoke",
+        json.object([
+          #("key_id", json.string("no-such-key")),
+          #("reason", json.string("drill")),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 404
+
+  // Retire/revoke last active key -> 409
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/retire",
+        json.object([
+          #("key_id", json.string("rk1")),
+          #("retain_until", json.int(1_700_010_000)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 409
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/revoke",
+        json.object([
+          #("key_id", json.string("rk1")),
+          #("reason", json.string("drill")),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 409
+
+  // Revoke reason: padded, empty, C1 control -> 400
+  list.each([" padded", "padded ", "", "bad\u{0085}nel"], fn(bad_reason) {
+    assert http_internal.handle(
+        deps,
+        int_cfg,
+        req_post_json(
+          "/internal/keyring/revoke",
+          json.object([
+            #("key_id", json.string("rk1")),
+            #("reason", json.string(bad_reason)),
+          ]),
+          Some(admin_token),
+        ),
+      ).status
+      == 400
+  })
+
+  // Add rk2 (PublishOnly) & rk3 (to promote and retire rk1) so GET /internal/keyring encodes PublishOnly + Retired
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/keys",
+        json.object([#("key_id", json.string("rk2"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 201
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/keys",
+        json.object([#("key_id", json.string("rk3"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 201
+  let _ = fake_clock.advance_seconds(clock, 10)
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/promote",
+        json.object([#("key_id", json.string("rk3"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 200
+
+  // Invalid retain_until (< retired_at, < min_key_retain_seconds, > max timestamp 2^64) -> 400
+  list.each([1_699_999_999, 1_700_000_050, 18_446_744_073_709_551_616], fn(rt) {
+    assert http_internal.handle(
+        deps,
+        int_cfg,
+        req_post_json(
+          "/internal/keyring/retire",
+          json.object([
+            #("key_id", json.string("rk1")),
+            #("retain_until", json.int(rt)),
+          ]),
+          Some(admin_token),
+        ),
+      ).status
+      == 400
+  })
+
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/keyring/retire",
+        json.object([
+          #("key_id", json.string("rk1")),
+          #("retain_until", json.int(1_700_010_000)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 200
+
+  let kr_all =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_get("/internal/keyring", None, Some(admin_token)),
+    )
+  assert kr_all.status == 200
+  assert string.contains(kr_all.body, "\"status\":\"publish_only\"")
+  assert string.contains(kr_all.body, "\"status\":\"retired\"")
+  assert string.contains(kr_all.body, "\"status\":\"active_signing\"")
+
+  // Path-normalization smuggling with valid admin token -> 404
+  list.each(
+    [
+      "//internal/keyring",
+      "/internal/keyring/",
+      "/internal/../internal/keyring",
+    ],
+    fn(bad_path) {
+      assert http_internal.handle(
+          deps,
+          int_cfg,
+          req_get(bad_path, None, Some(admin_token)),
+        ).status
+        == 404
+    },
+  )
+
+  // Public client with allowed_resources: null -> 201 (treated as [])
+  let pub_null =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/public",
+        json.object([
+          #("client_id", json.string("pub-neg")),
+          #(
+            "redirect_uris",
+            json.array(["https://app.example.com/cb"], json.string),
+          ),
+          #("allowed_scopes", json.array(["openid"], json.string)),
+          #("allowed_resources", json.null()),
+        ]),
+        Some(admin_token),
+      ),
+    )
+  assert pub_null.status == 201
+
+  // Duplicate client_id query param -> 400 "duplicate client_id parameter"
+  let dup_q =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_get(
+        "/internal/clients",
+        Some("client_id=pub-neg&client_id=other"),
+        Some(admin_token),
+      ),
+    )
+  assert dup_q.status == 400
+  assert json_string_field(dup_q.body, "error_description")
+    == "duplicate client_id parameter"
+
+  // Unknown field on metadata update (typo Backchannel_logout_uri) -> 400
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/metadata",
+        json.object([
+          #("client_id", json.string("pub-neg")),
+          #(
+            "redirect_uris",
+            json.array(["https://app.example.com/cb"], json.string),
+          ),
+          #("allowed_scopes", json.array(["openid"], json.string)),
+          #(
+            "Backchannel_logout_uri",
+            json.string("https://app.example.com/bcl"),
+          ),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 400
+
+  // Missing client on metadata update -> 404
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/metadata",
+        json.object([
+          #("client_id", json.string("missing-client")),
+          #(
+            "redirect_uris",
+            json.array(["https://app.example.com/cb"], json.string),
+          ),
+          #("allowed_scopes", json.array(["openid"], json.string)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 404
+
+  // Public client with offline_access -> 400 invalid_request (not unauthorized_client)
+  let pub_offline =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/metadata",
+        json.object([
+          #("client_id", json.string("pub-neg")),
+          #(
+            "redirect_uris",
+            json.array(["https://app.example.com/cb"], json.string),
+          ),
+          #(
+            "allowed_scopes",
+            json.array(["openid", "offline_access"], json.string),
+          ),
+          #("allowed_resources", json.null()),
+        ]),
+        Some(admin_token),
+      ),
+    )
+  assert pub_offline.status == 400
+  assert json_string_field(pub_offline.body, "error") == "invalid_request"
+
+  // Secret endpoints on public client -> 409, on missing client -> 404
+  list.each(
+    [
+      #(
+        "/internal/clients/secrets/rotate",
+        json.object([
+          #("client_id", json.string("pub-neg")),
+          #("new_secret_id", json.string("s2")),
+        ]),
+        409,
+      ),
+      #(
+        "/internal/clients/secrets/replace",
+        json.object([
+          #("client_id", json.string("pub-neg")),
+          #("new_secret_id", json.string("s2")),
+        ]),
+        409,
+      ),
+      #(
+        "/internal/clients/secrets/complete",
+        json.object([#("client_id", json.string("pub-neg"))]),
+        409,
+      ),
+      #(
+        "/internal/clients/secrets/cancel",
+        json.object([#("client_id", json.string("pub-neg"))]),
+        409,
+      ),
+      #(
+        "/internal/clients/secrets/rotate",
+        json.object([
+          #("client_id", json.string("missing-client")),
+          #("new_secret_id", json.string("s2")),
+        ]),
+        404,
+      ),
+    ],
+    fn(tc) {
+      let #(path, body, expected_status) = tc
+      assert http_internal.handle(
+          deps,
+          int_cfg,
+          req_post_json(path, body, Some(admin_token)),
+        ).status
+        == expected_status
+    },
+  )
+
+  // Confidential client: invalid secret_id & duplicate secret_id & complete when not rotating
+  list.each(
+    ["", "has space", "bad\u{0000}id", string.repeat("s", 129)],
+    fn(bad) {
+      assert http_internal.handle(
+          deps,
+          int_cfg,
+          req_post_json(
+            "/internal/clients/confidential",
+            json.object([
+              #("client_id", json.string("conf-neg")),
+              #(
+                "redirect_uris",
+                json.array(["https://app.example.com/cb"], json.string),
+              ),
+              #(
+                "allowed_scopes",
+                json.array(["openid", "items:read"], json.string),
+              ),
+              #(
+                "allowed_resources",
+                json.array(["https://api-a.example.com"], json.string),
+              ),
+              #("initial_secret_id", json.string(bad)),
+            ]),
+            Some(admin_token),
+          ),
+        ).status
+        == 400
+    },
+  )
+
+  let reg_conf =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/confidential",
+        json.object([
+          #("client_id", json.string("conf-neg")),
+          #(
+            "redirect_uris",
+            json.array(["https://app.example.com/cb"], json.string),
+          ),
+          #("allowed_scopes", json.array(["openid", "items:read"], json.string)),
+          #(
+            "allowed_resources",
+            json.array(["https://api-a.example.com"], json.string),
+          ),
+          #("initial_secret_id", json.string("s1")),
+        ]),
+        Some(admin_token),
+      ),
+    )
+  assert reg_conf.status == 201
+  let conf_secret =
+    json_path_string(reg_conf.body, ["issued_secret", "client_secret"])
+
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/secrets/rotate",
+        json.object([
+          #("client_id", json.string("conf-neg")),
+          #("new_secret_id", json.string("s1")),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 409
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/clients/secrets/complete",
+        json.object([#("client_id", json.string("conf-neg"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 409
+
+  // Start flow for login & ClaimMaterial negative bounds
+  let #(flow_id, _fc) =
+    start_code_flow_with_public(
+      deps,
+      pub_cfg,
+      "conf-neg",
+      conf_secret,
+      "openid items:read",
+      "https://api-a.example.com",
+    )
+
+  // SignedAssertionOnly: sibling fields (acr, claim_material) and invalid assertions -> 400
+  list.each(
+    [
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string("valid.tok")),
+        #("acr", json.string("urn:spoof")),
+      ]),
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string("valid.tok")),
+        #("claim_material", json.null()),
+      ]),
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string("")),
+      ]),
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string("has space")),
+      ]),
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string("bad\u{0000}tok")),
+      ]),
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("assertion", json.string(string.repeat("a", 8193))),
+      ]),
+    ],
+    fn(body) {
+      assert http_internal.handle(
+          deps,
+          signed_cfg,
+          req_post_json("/internal/login/complete", body, Some(login_token)),
+        ).status
+        == 400
+    },
+  )
+
+  // TrustedDirectOnly: top-level unknown "claims", extra claim_material key, schema_version 0 / 2^32,
+  // authenticated_at bounds, amr/acr bounds, claim key/value control & length bounds, ListClaim depth > 8
+  let now_sec = 1_700_000_010
+  let deep_list =
+    list.fold(int_range(1, 9, []), json.int(1), fn(acc, _) {
+      json.preprocessed_array([acc])
+    })
+  let bad_login_bodies = [
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #("claims", json.object([])),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([])),
+          #("extra", json.int(1)),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(0)),
+          #("claims", json.object([])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(4_294_967_296)),
+          #("claims", json.object([])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(0)),
+      #("amr", json.array(["pwd"], json.string)),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec + 6)),
+      #("amr", json.array(["pwd"], json.string)),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array([""], json.string)),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array([" padded"], json.string)),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #(
+        "amr",
+        json.array(
+          list.map(int_range(1, 33, []), fn(i) { "m" <> int.to_string(i) }),
+          json.string,
+        ),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["bad\u{0085}amr"], json.string)),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #("acr", json.string(string.repeat("a", 257))),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([#("bad\u{0000}key", json.string("v"))])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #(
+            "claims",
+            json.object([#(string.repeat("k", 129), json.string("v"))]),
+          ),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #(
+            "claims",
+            json.object([#("name", json.string(string.repeat("x", 4097)))]),
+          ),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([#("name", json.string("bad\u{0007}bel"))])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([#("name", json.string("bad\u{007f}del"))])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([#("name", json.string("bad\u{0085}nel"))])),
+        ]),
+      ),
+    ]),
+    json.object([
+      #("flow_id", json.string(flow_id)),
+      #("subject", json.string("u1")),
+      #("authenticated_at", json.int(now_sec)),
+      #("amr", json.array(["pwd"], json.string)),
+      #(
+        "claim_material",
+        json.object([
+          #("schema_version", json.int(1)),
+          #("claims", json.object([#("deep", deep_list)])),
+        ]),
+      ),
+    ]),
+  ]
+  list.each(bad_login_bodies, fn(body) {
+    assert http_internal.handle(
+        deps,
+        int_cfg,
+        req_post_json("/internal/login/complete", body, Some(login_token)),
+      ).status
+      == 400
+  })
+
+  // Multiline claim string (\n) MUST still succeed
+  assert http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/login/complete",
+        json.object([
+          #("flow_id", json.string(flow_id)),
+          #("subject", json.string("u1")),
+          #("authenticated_at", json.int(now_sec)),
+          #("amr", json.array(["pwd"], json.string)),
+          #(
+            "claim_material",
+            json.object([
+              #("schema_version", json.int(1)),
+              #(
+                "claims",
+                json.object([
+                  #(
+                    "address",
+                    json.object([
+                      #("formatted", json.string("東京都\n千代田区")),
+                    ]),
+                  ),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+        Some(login_token),
+      ),
+    ).status
+    == 200
+
+  // Session/consent/subject: unknown fields & invalid reason -> 400
+  list.each(
+    [
+      #(
+        "/internal/sessions/terminate",
+        json.object([
+          #("session_id", json.string("s1")),
+          #("reasons", json.string("user_logout")),
+        ]),
+      ),
+      #(
+        "/internal/sessions/terminate",
+        json.object([
+          #("session_id", json.string("s1")),
+          #("reason", json.string("bogus")),
+        ]),
+      ),
+      #(
+        "/internal/consents/revoke",
+        json.object([
+          #("subject", json.string("u1")),
+          #("client_id", json.string("pub-neg")),
+          #("reason", json.string("bogus")),
+        ]),
+      ),
+      #(
+        "/internal/subjects/withdraw",
+        json.object([
+          #("subject", json.string("u1")),
+          #("reason", json.string("bogus")),
+        ]),
+      ),
+    ],
+    fn(tc) {
+      let #(path, body) = tc
+      assert http_internal.handle(
+          deps,
+          int_cfg,
+          req_post_json(path, body, Some(admin_token)),
+        ).status
+        == 400
+    },
+  )
+
+  // Idempotent withdraw on unknown subject -> 200 with zeros
+  let empty_withdraw =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/subjects/withdraw",
+        json.object([#("subject", json.string("never-existed"))]),
+        Some(admin_token),
+      ),
+    )
+  assert empty_withdraw.status == 200
+  assert json_int_field(empty_withdraw.body, "sessions_terminated") == 0
+  assert json_int_field(empty_withdraw.body, "grants_revoked") == 0
 }

@@ -484,7 +484,7 @@ fn map_oauth_usecase_error(
           )
       }
 
-    Kernel(_) | Credential(_) ->
+    Kernel(_) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
         AuthorizeEndpoint ->
@@ -500,6 +500,29 @@ fn map_oauth_usecase_error(
         | RevokeEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
+          mapped(InvalidRequest, 400, ClientError, False, "invalid request")
+      }
+
+    Credential(_) ->
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AuthorizeEndpoint ->
+          mapped(
+            InvalidRequestUri,
+            400,
+            ClientError,
+            False,
+            "invalid authorization request",
+          )
+        AdminEndpoint ->
+          mapped(
+            ServerError,
+            500,
+            InternalError,
+            False,
+            "internal server error",
+          )
+        ParEndpoint | ConsentEndpoint | RevokeEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -519,9 +542,8 @@ fn map_oauth_usecase_error(
                 "signing key not found",
               )
             kukuri_keyring.EmptyRevocationReason
-            | kukuri_keyring.EmptyKeyMaterial
-            | kukuri_keyring.InvalidRsaPublicKey(_)
-            | kukuri_keyring.InvalidKeyPolicySeconds(_) ->
+            | kukuri_keyring.InvalidRetainUntil(_, _)
+            | kukuri_keyring.InsufficientRetainWindow(_, _, _) ->
               mapped(
                 InvalidRequest,
                 400,
@@ -529,13 +551,28 @@ fn map_oauth_usecase_error(
                 False,
                 "invalid keyring request",
               )
-            _ ->
+            kukuri_keyring.DuplicateKeyId(_)
+            | kukuri_keyring.LastActiveSigningKeyCannotBeRemoved(_)
+            | kukuri_keyring.KeyWarmupNotElapsed(_, _, _, _)
+            | kukuri_keyring.InvalidKeyTransition(_, _, _) ->
               mapped(
                 InvalidRequest,
                 409,
                 ClientError,
                 False,
                 "keyring operation rejected",
+              )
+            kukuri_keyring.EmptyKeyMaterial
+            | kukuri_keyring.InvalidRsaPublicKey(_)
+            | kukuri_keyring.InvalidKeyPolicySeconds(_)
+            | kukuri_keyring.NoActiveSigningKey
+            | kukuri_keyring.InvalidKeyTimestamps(_) ->
+              mapped(
+                ServerError,
+                500,
+                InternalError,
+                False,
+                "internal server error",
               )
           }
         ParEndpoint
@@ -571,13 +608,28 @@ fn map_oauth_usecase_error(
                 False,
                 "client secret state conflict",
               )
-            _ ->
+            kukuri_client.EmptyRedirectUris
+            | kukuri_client.EmptyAllowedScopes
+            | kukuri_client.EmptySecretId
+            | kukuri_client.InvalidSecretId
+            | kukuri_client.OfflineAccessNotAllowedForPublicClient
+            | kukuri_client.ScopeNotAllowed(_)
+            | kukuri_client.ResourceNotAllowed(_) ->
               mapped(
                 InvalidRequest,
                 400,
                 ClientError,
                 False,
                 "client policy rejected the request",
+              )
+            kukuri_client.InvalidRotationWindow
+            | kukuri_client.InvalidSecretCount(_) ->
+              mapped(
+                ServerError,
+                500,
+                InternalError,
+                False,
+                "internal server error",
               )
           }
         _ ->

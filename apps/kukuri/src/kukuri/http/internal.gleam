@@ -39,6 +39,14 @@ const max_bearer_token_bytes = 256
 
 const max_presented_bearer_bytes = 512
 
+const max_auth_header_bytes = 1024
+
+const max_content_type_header_bytes = 256
+
+const max_pg_int4 = 2_147_483_647
+
+const max_timestamp_unix_seconds = 253_402_300_799
+
 const max_identifier_bytes = 256
 
 const max_secret_id_bytes = 128
@@ -221,69 +229,95 @@ fn authenticate_bearer(
   req: Request(String),
   credentials: List(BearerCredential),
 ) -> Result(List(InternalScope), InternalAuthError) {
-  let dummy_hash = deps.crypto.sha256_hash(<<dummy_bearer_payload:utf8>>)
-  let run_dummy = fn() {
-    list.each(credentials, fn(cred) {
-      let expected = deps.crypto.sha256_hash(<<cred.token:utf8>>)
-      types.dummy_compare_with(deps.crypto, dummy_hash, expected)
-    })
-  }
-  case wire.get_single_header(req, "authorization") {
-    Error(Nil) -> {
-      run_dummy()
-      Error(InvalidCredentials)
-    }
-    Ok(None) -> {
-      run_dummy()
-      Error(MissingCredentials)
-    }
+  let candidate_res = case wire.get_single_header(req, "authorization") {
+    Error(Nil) -> Error(InvalidCredentials)
+    Ok(None) -> Error(MissingCredentials)
     Ok(Some(header)) ->
-      case parse_bearer_header(header) {
-        Error(Nil) -> {
-          run_dummy()
-          Error(InvalidCredentials)
-        }
-        Ok(presented_token) -> {
-          let presented_hash = deps.crypto.sha256_hash(<<presented_token:utf8>>)
-          let match_opt =
-            list.fold(credentials, None, fn(acc, cred) {
-              let expected_hash = deps.crypto.sha256_hash(<<cred.token:utf8>>)
-              let eq = deps.crypto.hash_equal(presented_hash, expected_hash)
-              case eq, acc {
-                True, None -> Some(cred.scopes)
-                _, _ -> acc
-              }
-            })
-          case match_opt {
-            Some(scopes) -> Ok(scopes)
-            None -> Error(InvalidCredentials)
-          }
-        }
+      parse_bearer_header(header) |> result.replace_error(InvalidCredentials)
+  }
+  let subject_hash = case candidate_res {
+    Ok(presented_token) -> deps.crypto.sha256_hash(<<presented_token:utf8>>)
+    Error(_) -> deps.crypto.sha256_hash(<<dummy_bearer_payload:utf8>>)
+  }
+  let match_opt =
+    list.fold(credentials, None, fn(acc, cred) {
+      let expected_hash = deps.crypto.sha256_hash(<<cred.token:utf8>>)
+      let eq = deps.crypto.hash_equal(subject_hash, expected_hash)
+      case eq, acc {
+        True, None -> Some(cred.scopes)
+        _, _ -> acc
       }
+    })
+  case candidate_res, match_opt {
+    Ok(_), Some(scopes) -> Ok(scopes)
+    Ok(_), None -> Error(InvalidCredentials)
+    Error(err), _ -> Error(err)
   }
 }
 
 fn parse_bearer_header(header: String) -> Result(String, Nil) {
-  let trimmed = string.trim(header)
-  case string.split_once(trimmed, " ") {
-    Ok(#(scheme, rest)) ->
-      case string.lowercase(scheme) == "bearer" {
-        False -> Error(Nil)
-        True -> {
-          let token = string.trim(rest)
-          let bytes = <<token:utf8>>
-          let size = bit_array.byte_size(bytes)
-          case
-            size > 0
-            && size <= max_presented_bearer_bytes
-            && is_non_ws_vchar_bytes(bytes)
-          {
-            True -> Ok(token)
+  case bit_array.byte_size(<<header:utf8>>) <= max_auth_header_bytes {
+    False -> Error(Nil)
+    True -> {
+      let trimmed = trim_http_ows(header)
+      case string.split_once(trimmed, " ") {
+        Ok(#(scheme, rest)) ->
+          case string.lowercase(scheme) == "bearer" {
             False -> Error(Nil)
+            True -> {
+              let bytes = <<rest:utf8>>
+              let size = bit_array.byte_size(bytes)
+              case
+                size > 0
+                && size <= max_presented_bearer_bytes
+                && is_non_ws_vchar_bytes(bytes)
+              {
+                True -> Ok(rest)
+                False -> Error(Nil)
+              }
+            }
           }
-        }
+        Error(Nil) -> Error(Nil)
       }
-    Error(Nil) -> Error(Nil)
+    }
+  }
+}
+
+fn trim_http_ows(value: String) -> String {
+  value
+  |> trim_leading_http_ows
+  |> trim_trailing_http_ows
+}
+
+fn trim_leading_http_ows(value: String) -> String {
+  case value {
+    " " <> rest | "\t" <> rest -> trim_leading_http_ows(rest)
+    other -> other
+  }
+}
+
+fn trim_trailing_http_ows(value: String) -> String {
+  let bytes = <<value:utf8>>
+  let total = bit_array.byte_size(bytes)
+  let trimmed_len = find_trimmed_http_ows_len(bytes, total)
+  case trimmed_len == total {
+    True -> value
+    False ->
+      case bit_array.slice(bytes, 0, trimmed_len) {
+        Ok(prefix) -> bit_array.to_string(prefix) |> result.unwrap(value)
+        Error(_) -> value
+      }
+  }
+}
+
+fn find_trimmed_http_ows_len(bytes: BitArray, len: Int) -> Int {
+  case len > 0 {
+    False -> 0
+    True ->
+      case bit_array.slice(bytes, len - 1, 1) {
+        Ok(<<0x20>>) | Ok(<<0x09>>) -> find_trimmed_http_ows_len(bytes, len - 1)
+        _ -> len
+      }
   }
 }
 
@@ -296,16 +330,29 @@ pub fn handle(
   case http_config.issuer == deps.config.issuer {
     False -> error_json(500, "server_error", "server configuration error")
     True ->
-      case wire.strict_path_segments(req.path) {
-        Error(Nil) -> wire.not_found_json() |> wire.with_no_store
-        Ok(segments) -> {
-          let prefix = wire.issuer_path_segments(deps.config.issuer)
-          case wire.strip_prefix_segments(segments, prefix) {
-            Error(Nil) -> wire.not_found_json() |> wire.with_no_store
-            Ok(rel) -> dispatch(deps, http_config, req, rel)
+      case http_config.authenticate(deps, req) {
+        Error(MissingCredentials) | Error(InvalidCredentials) ->
+          unauthorized_response()
+        Error(InsufficientScope) -> insufficient_scope_response()
+        Ok(scopes) ->
+          case wire.strict_path_segments(req.path) {
+            Error(Nil) -> not_found_or_forbidden(scopes)
+            Ok(segments) -> {
+              let prefix = wire.issuer_path_segments(deps.config.issuer)
+              case wire.strip_prefix_segments(segments, prefix) {
+                Error(Nil) -> not_found_or_forbidden(scopes)
+                Ok(rel) -> dispatch(deps, http_config, req, scopes, rel)
+              }
+            }
           }
-        }
       }
+  }
+}
+
+fn not_found_or_forbidden(scopes: List(InternalScope)) -> Response(String) {
+  case list.contains(scopes, AdminControlScope) {
+    True -> wire.not_found_json() |> wire.with_no_store
+    False -> insufficient_scope_response()
   }
 }
 
@@ -313,94 +360,94 @@ fn dispatch(
   deps: Deps,
   http_config: InternalConfig,
   req: Request(String),
+  scopes: List(InternalScope),
   rel: List(String),
 ) -> Response(String) {
   case rel {
     ["internal", "login", "complete"] ->
-      route_post(deps, http_config, req, LoginCompletionScope, fn(obj) {
+      route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
         handle_complete_login(deps, http_config, obj)
       })
     ["internal", "keyring"] ->
-      route_get(deps, http_config, req, AdminControlScope, fn() {
+      route_get(req, scopes, AdminControlScope, fn() {
         handle_get_keyring(deps, req)
       })
     ["internal", "keyring", "init"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_keyring_init(deps, obj)
       })
     ["internal", "keyring", "keys"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_keyring_add_key(deps, obj)
       })
     ["internal", "keyring", "promote"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_keyring_promote(deps, obj)
       })
     ["internal", "keyring", "retire"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_keyring_retire(deps, obj)
       })
     ["internal", "keyring", "revoke"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_keyring_revoke(deps, obj)
       })
     ["internal", "clients"] ->
-      route_get(deps, http_config, req, AdminControlScope, fn() {
+      route_get(req, scopes, AdminControlScope, fn() {
         handle_get_client(deps, req)
       })
     ["internal", "clients", "public"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_register_public_client(deps, obj)
       })
     ["internal", "clients", "confidential"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_register_confidential_client(deps, obj)
       })
     ["internal", "clients", "metadata"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_update_client_metadata(deps, obj)
       })
     ["internal", "clients", "secrets", "rotate"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_rotate_client_secret(deps, obj)
       })
     ["internal", "clients", "secrets", "replace"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_replace_client_secret(deps, obj)
       })
     ["internal", "clients", "secrets", "complete"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_complete_client_secret_rotation(deps, obj)
       })
     ["internal", "clients", "secrets", "cancel"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_cancel_client_secret_rotation(deps, obj)
       })
     ["internal", "sessions", "terminate"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_terminate_session(deps, obj)
       })
     ["internal", "consents", "revoke"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_revoke_consent(deps, obj)
       })
     ["internal", "subjects", "withdraw"] ->
-      route_post(deps, http_config, req, AdminControlScope, fn(obj) {
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_withdraw_subject(deps, obj)
       })
-    _ -> wire.not_found_json() |> wire.with_no_store
+    _ -> not_found_or_forbidden(scopes)
   }
 }
 
 fn route_get(
-  deps: Deps,
-  http_config: InternalConfig,
   req: Request(String),
+  scopes: List(InternalScope),
   required_scope: InternalScope,
   run: fn() -> Response(String),
 ) -> Response(String) {
+  use _ <- require_scope(scopes, required_scope)
   use _ <- require_method(req, Get, "GET")
-  use _ <- require_scope(deps, http_config, req, required_scope)
   case req.body == "" {
     False ->
       error_json(400, "invalid_request", "GET request must not include a body")
@@ -409,14 +456,14 @@ fn route_get(
 }
 
 fn route_post(
-  deps: Deps,
   http_config: InternalConfig,
   req: Request(String),
+  scopes: List(InternalScope),
   required_scope: InternalScope,
   run: fn(Dict(String, Dynamic)) -> Response(String),
 ) -> Response(String) {
+  use _ <- require_scope(scopes, required_scope)
   use _ <- require_method(req, Post, "POST")
-  use _ <- require_scope(deps, http_config, req, required_scope)
   case req.query {
     Some(q) if q != "" ->
       error_json(
@@ -445,26 +492,19 @@ fn require_method(
 }
 
 fn require_scope(
-  deps: Deps,
-  http_config: InternalConfig,
-  req: Request(String),
+  scopes: List(InternalScope),
   required_scope: InternalScope,
   next: fn(Nil) -> Response(String),
 ) -> Response(String) {
-  case http_config.authenticate(deps, req) {
-    Error(MissingCredentials) | Error(InvalidCredentials) ->
-      error_json(401, "unauthorized", "internal authentication failed")
-      |> response.set_header(
-        "www-authenticate",
-        "Bearer realm=\"kukuri-internal\"",
-      )
-    Error(InsufficientScope) -> insufficient_scope_response()
-    Ok(scopes) ->
-      case list.contains(scopes, required_scope) {
-        True -> next(Nil)
-        False -> insufficient_scope_response()
-      }
+  case list.contains(scopes, required_scope) {
+    True -> next(Nil)
+    False -> insufficient_scope_response()
   }
+}
+
+fn unauthorized_response() -> Response(String) {
+  error_json(401, "unauthorized", "internal authentication failed")
+  |> response.set_header("www-authenticate", "Bearer realm=\"kukuri-internal\"")
 }
 
 fn insufficient_scope_response() -> Response(String) {
@@ -484,28 +524,39 @@ fn parse_json_object_body(
     False ->
       case wire.get_single_header(req, "content-type") {
         Ok(Some(ct)) ->
-          case wire.parse_media_type(ct) {
-            Ok("application/json") ->
-              case
-                json.parse(
-                  from: req.body,
-                  using: decode.dict(decode.string, decode.dynamic),
-                )
-              {
-                Ok(obj) -> Ok(obj)
-                Error(_) ->
-                  Error(error_json(
-                    400,
-                    "invalid_request",
-                    "request body must be a valid JSON object",
-                  ))
-              }
-            _ ->
+          case
+            bit_array.byte_size(<<ct:utf8>>) <= max_content_type_header_bytes
+          {
+            False ->
               Error(error_json(
                 400,
                 "invalid_request",
                 "content-type must be application/json",
               ))
+            True ->
+              case wire.parse_media_type(ct) {
+                Ok("application/json") ->
+                  case
+                    json.parse(
+                      from: req.body,
+                      using: decode.dict(decode.string, decode.dynamic),
+                    )
+                  {
+                    Ok(obj) -> Ok(obj)
+                    Error(_) ->
+                      Error(error_json(
+                        400,
+                        "invalid_request",
+                        "request body must be a valid JSON object",
+                      ))
+                  }
+                _ ->
+                  Error(error_json(
+                    400,
+                    "invalid_request",
+                    "content-type must be application/json",
+                  ))
+              }
           }
         _ ->
           Error(error_json(
@@ -553,54 +604,45 @@ fn handle_complete_login(
 fn parse_signed_assertion_submission(
   obj: Dict(String, Dynamic),
 ) -> Result(authn.ExternalLoginSubmission, Response(String)) {
-  case dict.has_key(obj, "subject") {
-    True ->
-      Error(error_json(
-        400,
-        "invalid_request",
-        "subject is not permitted in signed assertion mode",
-      ))
-    False -> {
-      use assertion <- result.try(require_string_field(obj, "assertion"))
-      case
-        wire.is_valid_vschar_bounded(assertion, max_assertion_bytes)
-        && !wire.invalid_utf8_or_whitespace(assertion)
-      {
-        True -> Ok(authn.SignedLoginAssertion(assertion: assertion))
-        False ->
-          Error(error_json(400, "invalid_request", "invalid login assertion"))
-      }
-    }
+  use _ <- result.try(reject_unknown_fields(obj, ["flow_id", "assertion"]))
+  use assertion <- result.try(require_string_field(obj, "assertion"))
+  case
+    wire.is_valid_vschar_bounded(assertion, max_assertion_bytes)
+    && !wire.invalid_utf8_or_whitespace(assertion)
+  {
+    True -> Ok(authn.SignedLoginAssertion(assertion: assertion))
+    False ->
+      Error(error_json(400, "invalid_request", "invalid login assertion"))
   }
 }
 
 fn parse_trusted_direct_submission(
   obj: Dict(String, Dynamic),
 ) -> Result(authn.ExternalLoginSubmission, Response(String)) {
-  case dict.has_key(obj, "assertion") {
-    True ->
-      Error(error_json(
-        400,
-        "invalid_request",
-        "assertion is not permitted in trusted direct mode",
-      ))
-    False -> {
-      use raw_subject <- result.try(require_string_field(obj, "subject"))
-      use subject <- result.try(parse_subject(raw_subject))
-      use auth_ts_int <- result.try(require_int_field(obj, "authenticated_at"))
-      use authenticated_at <- result.try(parse_timestamp(auth_ts_int))
-      use amr <- result.try(parse_amr_field(obj))
-      use acr <- result.try(parse_optional_acr_field(obj))
-      use claim_material <- result.try(parse_optional_claim_material(obj))
-      Ok(authn.TrustedDirectLogin(
-        subject: subject,
-        authenticated_at: authenticated_at,
-        amr: amr,
-        acr: acr,
-        claim_material: claim_material,
-      ))
-    }
-  }
+  use _ <- result.try(
+    reject_unknown_fields(obj, [
+      "flow_id",
+      "subject",
+      "authenticated_at",
+      "amr",
+      "acr",
+      "claim_material",
+    ]),
+  )
+  use raw_subject <- result.try(require_string_field(obj, "subject"))
+  use subject <- result.try(parse_subject(raw_subject))
+  use auth_ts_int <- result.try(require_int_field(obj, "authenticated_at"))
+  use authenticated_at <- result.try(parse_timestamp(auth_ts_int))
+  use amr <- result.try(parse_amr_field(obj))
+  use acr <- result.try(parse_optional_acr_field(obj))
+  use claim_material <- result.try(parse_optional_claim_material(obj))
+  Ok(authn.TrustedDirectLogin(
+    subject: subject,
+    authenticated_at: authenticated_at,
+    amr: amr,
+    acr: acr,
+    claim_material: claim_material,
+  ))
 }
 
 fn parse_amr_field(
@@ -669,10 +711,24 @@ fn parse_optional_claim_material(
             "internal server error",
           ))
         Ok(Some(mat_obj)) -> {
+          use _ <- result.try(
+            reject_unknown_fields(mat_obj, ["schema_version", "claims"]),
+          )
           use schema_version <- result.try(require_int_field(
             mat_obj,
             "schema_version",
           ))
+          use _ <- result.try(
+            case schema_version >= 1 && schema_version <= max_pg_int4 {
+              True -> Ok(Nil)
+              False ->
+                Error(error_json(
+                  400,
+                  "invalid_request",
+                  "invalid claim_material.schema_version",
+                ))
+            },
+          )
           use raw_claims <- result.try(case dict.get(mat_obj, "claims") {
             Ok(v) ->
               decode.run(v, decode.dict(decode.string, claim_value_decoder()))
@@ -759,9 +815,9 @@ fn validate_claim_value(
     False ->
       case value {
         mikoshi_contracts.StringClaim(s) ->
-          case has_nul_byte(<<s:utf8>>) {
-            True -> Error("claim string must not contain NUL byte")
-            False ->
+          case is_valid_claim_string_utf8(<<s:utf8>>) {
+            False -> Error("claim string contains invalid control characters")
+            True ->
               case bit_array.byte_size(<<s:utf8>>) <= max_claim_string_bytes {
                 True -> Ok(remaining_nodes)
                 False -> Error("claim string exceeds maximum length")
@@ -815,6 +871,7 @@ fn handle_keyring_init(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["key_id"]))
   use raw_kid <- try_resp(require_string_field(obj, "key_id"))
   use key_id <- try_resp(parse_key_id(raw_kid))
   case admin_service.init_signing_key(deps, key_id) {
@@ -834,6 +891,7 @@ fn handle_keyring_add_key(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["key_id"]))
   use raw_kid <- try_resp(require_string_field(obj, "key_id"))
   use key_id <- try_resp(parse_key_id(raw_kid))
   case admin_service.add_publish_only_key(deps, key_id) {
@@ -853,6 +911,7 @@ fn handle_keyring_promote(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["key_id"]))
   use raw_kid <- try_resp(require_string_field(obj, "key_id"))
   use key_id <- try_resp(parse_key_id(raw_kid))
   case admin_service.promote_key(deps, key_id) {
@@ -872,6 +931,7 @@ fn handle_keyring_retire(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["key_id", "retain_until"]))
   use raw_kid <- try_resp(require_string_field(obj, "key_id"))
   use key_id <- try_resp(parse_key_id(raw_kid))
   use retain_int <- try_resp(require_int_field(obj, "retain_until"))
@@ -894,14 +954,17 @@ fn handle_keyring_revoke(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["key_id", "reason"]))
   use raw_kid <- try_resp(require_string_field(obj, "key_id"))
   use key_id <- try_resp(parse_key_id(raw_kid))
   use reason <- try_resp(require_string_field(obj, "reason"))
-  let trimmed_reason = string.trim(reason)
-  case is_valid_non_control_utf8_bounded(trimmed_reason, max_reason_bytes) {
+  case
+    is_valid_non_control_utf8_bounded(reason, max_reason_bytes)
+    && string.trim(reason) == reason
+  {
     False -> error_json(400, "invalid_request", "invalid revocation reason")
     True ->
-      case admin_service.revoke_key_compromised(deps, key_id, trimmed_reason) {
+      case admin_service.revoke_key_compromised(deps, key_id, reason) {
         Error(err) -> admin_error_response(err)
         Ok(Nil) ->
           ok_json(
@@ -997,8 +1060,9 @@ fn handle_get_client(deps: Deps, req: Request(String)) -> Response(String) {
   case list.any(params, fn(pair) { pair.0 != "client_id" }) {
     True -> error_json(400, "invalid_request", "unexpected query parameters")
     False ->
-      case wire.get_unique_param(params, "client_id") {
-        Ok(Some(raw_cid)) -> {
+      case wire.get_multi_param(params, "client_id") {
+        [] -> error_json(400, "invalid_request", "client_id is required")
+        [raw_cid] -> {
           use client_id <- try_resp(parse_client_id(raw_cid))
           case admin_service.get_client(deps, client_id) {
             Error(err) -> admin_error_response(err)
@@ -1006,7 +1070,8 @@ fn handle_get_client(deps: Deps, req: Request(String)) -> Response(String) {
               ok_json(200, json.object([#("client", encode_client(client))]))
           }
         }
-        _ -> error_json(400, "invalid_request", "client_id is required")
+        [_, _, ..] ->
+          error_json(400, "invalid_request", "duplicate client_id parameter")
       }
   }
 }
@@ -1015,6 +1080,15 @@ fn handle_register_public_client(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(
+    reject_unknown_fields(obj, [
+      "client_id",
+      "redirect_uris",
+      "allowed_scopes",
+      "allowed_resources",
+      "backchannel_logout_uri",
+    ]),
+  )
   use meta <- try_resp(parse_client_metadata(obj))
   case
     admin_service.register_public_client(
@@ -1036,6 +1110,16 @@ fn handle_register_confidential_client(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(
+    reject_unknown_fields(obj, [
+      "client_id",
+      "redirect_uris",
+      "allowed_scopes",
+      "allowed_resources",
+      "backchannel_logout_uri",
+      "initial_secret_id",
+    ]),
+  )
   use meta <- try_resp(parse_client_metadata(obj))
   use secret_id <- try_resp(parse_secret_id_field(obj, "initial_secret_id"))
   case
@@ -1065,6 +1149,15 @@ fn handle_update_client_metadata(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(
+    reject_unknown_fields(obj, [
+      "client_id",
+      "redirect_uris",
+      "allowed_scopes",
+      "allowed_resources",
+      "backchannel_logout_uri",
+    ]),
+  )
   use meta <- try_resp(parse_client_metadata(obj))
   case
     admin_service.update_client_metadata(
@@ -1086,6 +1179,7 @@ fn handle_rotate_client_secret(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["client_id", "new_secret_id"]))
   use raw_cid <- try_resp(require_string_field(obj, "client_id"))
   use client_id <- try_resp(parse_client_id(raw_cid))
   use new_secret_id <- try_resp(parse_secret_id_field(obj, "new_secret_id"))
@@ -1108,6 +1202,7 @@ fn handle_replace_client_secret(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["client_id", "new_secret_id"]))
   use raw_cid <- try_resp(require_string_field(obj, "client_id"))
   use client_id <- try_resp(parse_client_id(raw_cid))
   use new_secret_id <- try_resp(parse_secret_id_field(obj, "new_secret_id"))
@@ -1134,6 +1229,7 @@ fn handle_complete_client_secret_rotation(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["client_id"]))
   use raw_cid <- try_resp(require_string_field(obj, "client_id"))
   use client_id <- try_resp(parse_client_id(raw_cid))
   case admin_service.complete_client_secret_rotation(deps, client_id) {
@@ -1153,6 +1249,7 @@ fn handle_cancel_client_secret_rotation(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["client_id"]))
   use raw_cid <- try_resp(require_string_field(obj, "client_id"))
   use client_id <- try_resp(parse_client_id(raw_cid))
   case admin_service.cancel_client_secret_rotation(deps, client_id) {
@@ -1317,6 +1414,7 @@ fn handle_terminate_session(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["session_id", "reason"]))
   use raw_sid <- try_resp(require_string_field(obj, "session_id"))
   use session_id <- try_resp(parse_session_id(raw_sid))
   use raw_reason <- try_resp(optional_string_field(obj, "reason"))
@@ -1343,6 +1441,9 @@ fn handle_revoke_consent(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(
+    reject_unknown_fields(obj, ["subject", "client_id", "reason"]),
+  )
   use raw_subject <- try_resp(require_string_field(obj, "subject"))
   use subject <- try_resp(parse_subject(raw_subject))
   use raw_cid <- try_resp(require_string_field(obj, "client_id"))
@@ -1372,6 +1473,7 @@ fn handle_withdraw_subject(
   deps: Deps,
   obj: Dict(String, Dynamic),
 ) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["subject", "reason"]))
   use raw_subject <- try_resp(require_string_field(obj, "subject"))
   use subject <- try_resp(parse_subject(raw_subject))
   use raw_reason <- try_resp(optional_string_field(obj, "reason"))
@@ -1482,13 +1584,44 @@ fn require_string_list_field(
   }
 }
 
+fn reject_unknown_fields(
+  obj: Dict(String, Dynamic),
+  allowed_keys: List(String),
+) -> Result(Nil, Response(String)) {
+  case list.any(dict.keys(obj), fn(key) { !list.contains(allowed_keys, key) }) {
+    True -> Error(error_json(400, "invalid_request", "unexpected JSON fields"))
+    False -> Ok(Nil)
+  }
+}
+
 fn optional_string_list_field(
   obj: Dict(String, Dynamic),
   key: String,
 ) -> Result(List(String), Response(String)) {
   case dict.get(obj, key) {
     Error(Nil) -> Ok([])
-    Ok(_) -> require_string_list_field(obj, key)
+    Ok(val) ->
+      decode.run(val, decode.optional(decode.list(decode.string)))
+      |> result.replace_error(error_json(
+        400,
+        "invalid_request",
+        key <> " must be a list of strings or null",
+      ))
+      |> result.try(fn(opt_items) {
+        case opt_items {
+          None -> Ok([])
+          Some(items) ->
+            case list.length(items) <= max_list_items {
+              True -> Ok(items)
+              False ->
+                Error(error_json(
+                  400,
+                  "invalid_request",
+                  key <> " has too many items",
+                ))
+            }
+        }
+      })
   }
 }
 
@@ -1580,12 +1713,16 @@ fn parse_secret_id_field(
 }
 
 fn parse_timestamp(seconds: Int) -> Result(Timestamp, Response(String)) {
-  mikoshi_kernel.timestamp_from_unix_seconds(seconds)
-  |> result.replace_error(error_json(
-    400,
-    "invalid_request",
-    "invalid timestamp",
-  ))
+  case seconds >= 0 && seconds <= max_timestamp_unix_seconds {
+    False -> Error(error_json(400, "invalid_request", "invalid timestamp"))
+    True ->
+      mikoshi_kernel.timestamp_from_unix_seconds(seconds)
+      |> result.replace_error(error_json(
+        400,
+        "invalid_request",
+        "invalid timestamp",
+      ))
+  }
 }
 
 fn parse_redirect_uris(
@@ -1686,18 +1823,22 @@ fn is_valid_non_control_utf8_bounded(value: String, max_bytes: Int) -> Bool {
 fn has_no_control_bytes(bytes: BitArray) -> Bool {
   case bytes {
     <<>> -> True
+    <<0xC2, b, _:bits>> if b >= 0x80 && b <= 0x9F -> False
     <<byte, rest:bits>> if byte >= 0x20 && byte != 0x7F ->
       has_no_control_bytes(rest)
     _ -> False
   }
 }
 
-fn has_nul_byte(bytes: BitArray) -> Bool {
+fn is_valid_claim_string_utf8(bytes: BitArray) -> Bool {
   case bytes {
-    <<>> -> False
-    <<0, _:bits>> -> True
-    <<_, rest:bits>> -> has_nul_byte(rest)
-    _ -> True
+    <<>> -> True
+    <<0xC2, b, _:bits>> if b >= 0x80 && b <= 0x9F -> False
+    <<0x09, rest:bits>> | <<0x0A, rest:bits>> | <<0x0D, rest:bits>> ->
+      is_valid_claim_string_utf8(rest)
+    <<byte, rest:bits>> if byte >= 0x20 && byte != 0x7F ->
+      is_valid_claim_string_utf8(rest)
+    _ -> False
   }
 }
 

@@ -35,7 +35,7 @@ pub fn init_signing_key(
   )
   types.with_tx(deps, fn(repos) {
     use existing <- result.try(
-      repos.get_keyring() |> result.map_error(types.Storage),
+      repos.get_keyring_for_update() |> result.map_error(types.Storage),
     )
     use _ <- result.try(case existing {
       Some(_) ->
@@ -71,7 +71,10 @@ pub fn add_publish_only_key(
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
@@ -88,7 +91,10 @@ pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.promote(
         ring,
@@ -110,7 +116,10 @@ pub fn retire_key(
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.retire(
         ring,
@@ -136,7 +145,10 @@ pub fn revoke_key_compromised(
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
       |> result.map_error(types.Keyring),
