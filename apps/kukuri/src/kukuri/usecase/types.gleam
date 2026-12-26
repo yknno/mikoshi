@@ -599,16 +599,43 @@ pub fn dummy_compare_with(
   Nil
 }
 
+pub const client_secret_entropy_bytes = 32
+
+pub const canonical_client_secret_bytes = 48
+
 pub const max_raw_client_secret_bytes = 512
 
 const max_dummy_hash_input_bytes = 128
 
-/// Opaque pre-hashed client secret preventing unbounded hashing and distinguishing
-/// omitted secrets from oversized secrets that must fail constant-time auth.
+const dummy_client_secret_payload =
+  "kcs1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+/// Verifies that `raw` matches the canonical 32-byte server-generated format:
+/// `"kcs1."` followed by 43 unpadded base64url characters decoding to exactly
+/// 256 bits with canonical trailing zero padding bits.
+pub fn is_canonical_client_secret(raw: String) -> Bool {
+  case bit_array.byte_size(<<raw:utf8>>) == canonical_client_secret_bytes {
+    False -> False
+    True ->
+      case raw {
+        "kcs1." <> body ->
+          case bit_array.base64_url_decode(body) {
+            Ok(decoded) ->
+              bit_array.bit_size(decoded) == 256
+              && bit_array.base64_url_encode(decoded, False) == body
+            Error(_) -> False
+          }
+        _ -> False
+      }
+  }
+}
+
+/// Opaque pre-hashed client secret preventing unbounded hashing, enforcing
+/// canonical 32-byte `kcs1.` formatting, and binding the digest to `ClientId`.
 pub opaque type PrehashedClientSecret {
   NoClientSecret
-  ClientSecretDigest(TokenHash)
-  OversizedClientSecret(TokenHash)
+  ClientSecretDigest(client_id: ClientId, hash: TokenHash)
+  MalformedClientSecret(hash: TokenHash)
 }
 
 fn cap_bytes(bytes: BitArray, max_bytes: Int) -> BitArray {
@@ -638,6 +665,17 @@ pub fn dummy_hash_check_with(
   dummy_compare_with(crypto, presented, dummy_hash)
 }
 
+/// Performs a constant-time dummy `HMAC-SHA256` client secret check + compare
+/// when HTTP Basic/POST credential parsing fails before reaching a usecase.
+pub fn dummy_client_secret_check(deps: Deps) -> Nil {
+  let assert Ok(dummy_cid) = mikoshi_kernel.new_client_id("kukuri-dummy-client")
+  let presented =
+    deps.crypto.client_secret_hash(dummy_cid, <<
+      dummy_client_secret_payload:utf8,
+    >>)
+  dummy_compare_with(deps.crypto, presented, precompute_dummy_hash(deps))
+}
+
 /// Performs a constant-time compare against a fixed dummy digest when the
 /// caller has already computed `presented_hash` (avoids double-hashing misses).
 pub fn dummy_compare_hash(deps: Deps, presented_hash: TokenHash) -> Nil {
@@ -652,36 +690,42 @@ pub fn dummy_compare_client_secret(
 ) -> Nil {
   let digest = case secret {
     NoClientSecret -> dummy_hash
-    ClientSecretDigest(h) | OversizedClientSecret(h) -> h
+    ClientSecretDigest(hash:, ..) | MalformedClientSecret(hash:) -> hash
   }
   dummy_compare_with(crypto, digest, dummy_hash)
 }
 
-/// Hashes an optional raw client secret outside any DB transaction, capping
-/// oversized inputs before SHA-256 to prevent CPU/memory amplification DoS.
+/// Hashes an optional raw client secret outside any DB transaction with
+/// `ClientId`-bound peppered `HMAC-SHA256`, capping malformed inputs to prevent
+/// CPU/memory amplification DoS while preserving constant-time auth work.
 pub fn prehash_client_secret(
   deps: Deps,
+  client_id: ClientId,
   raw_client_secret: Option(String),
 ) -> PrehashedClientSecret {
-  prehash_client_secret_with_crypto(deps.crypto, raw_client_secret)
+  prehash_client_secret_with_crypto(deps.crypto, client_id, raw_client_secret)
 }
 
 fn prehash_client_secret_with_crypto(
   crypto: Crypto,
+  client_id: ClientId,
   raw_client_secret: Option(String),
 ) -> PrehashedClientSecret {
   case raw_client_secret {
     None -> NoClientSecret
-    Some(raw) -> {
-      let bytes = <<raw:utf8>>
-      case bit_array.byte_size(bytes) <= max_raw_client_secret_bytes {
-        True -> ClientSecretDigest(crypto.sha256_hash(bytes))
-        False ->
-          OversizedClientSecret(
-            crypto.sha256_hash(cap_bytes(bytes, max_dummy_hash_input_bytes)),
+    Some(raw) ->
+      case is_canonical_client_secret(raw) {
+        True ->
+          ClientSecretDigest(
+            client_id: client_id,
+            hash: crypto.client_secret_hash(client_id, <<raw:utf8>>),
           )
+        False ->
+          MalformedClientSecret(hash: crypto.client_secret_hash(
+            client_id,
+            cap_bytes(<<raw:utf8>>, max_dummy_hash_input_bytes),
+          ))
       }
-    }
   }
 }
 
@@ -693,36 +737,36 @@ pub fn verify_client_authentication_with_hash(
   presented_secret: PrehashedClientSecret,
   now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
+  let expected_client_id = kukuri_client.client_id(client)
   case kukuri_client.client_profile(client) {
     kukuri_client.PublicClient ->
       case presented_secret {
         NoClientSecret -> Ok(Nil)
-        ClientSecretDigest(h) | OversizedClientSecret(h) -> {
+        ClientSecretDigest(hash: h, ..) | MalformedClientSecret(hash: h) -> {
           dummy_compare_with(crypto, h, h)
-          Error(InvalidClientSecret(kukuri_client.client_id(client)))
+          Error(InvalidClientSecret(expected_client_id))
         }
       }
     kukuri_client.ConfidentialClient(secrets:) ->
       case presented_secret {
-        NoClientSecret ->
-          Error(ClientSecretRequired(kukuri_client.client_id(client)))
-        OversizedClientSecret(h) -> {
+        NoClientSecret -> Error(ClientSecretRequired(expected_client_id))
+        MalformedClientSecret(hash: h) -> {
           kukuri_client.active_secret_hashes(secrets, now)
           |> list.each(fn(expected: TokenHash) {
             dummy_compare_with(crypto, h, expected)
           })
-          Error(InvalidClientSecret(kukuri_client.client_id(client)))
+          Error(InvalidClientSecret(expected_client_id))
         }
-        ClientSecretDigest(presented_hash) -> {
+        ClientSecretDigest(client_id: digest_cid, hash: presented_hash) -> {
           let matched =
             kukuri_client.active_secret_hashes(secrets, now)
             |> list.fold(False, fn(acc, expected: TokenHash) {
               let eq = crypto.hash_equal(presented_hash, expected)
               acc || eq
             })
-          case matched {
+          case matched && digest_cid == expected_client_id {
             True -> Ok(Nil)
-            False -> Error(InvalidClientSecret(kukuri_client.client_id(client)))
+            False -> Error(InvalidClientSecret(expected_client_id))
           }
         }
       }
@@ -736,7 +780,11 @@ pub fn verify_client_authentication(
   now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
   let presented_secret =
-    prehash_client_secret_with_crypto(crypto, raw_client_secret)
+    prehash_client_secret_with_crypto(
+      crypto,
+      kukuri_client.client_id(client),
+      raw_client_secret,
+    )
   verify_client_authentication_with_hash(crypto, client, presented_secret, now)
 }
 

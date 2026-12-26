@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -7,7 +8,6 @@ import kukuri/usecase/types.{
   type UsecaseError, ExpiredSessionSweepStats, SubjectWithdrawalStats,
 }
 import kukuri_client.{type Client}
-import kukuri_flow
 import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_grant/refresh
@@ -167,16 +167,6 @@ pub fn active_signing_key_id(deps: Deps) -> Result(KeyId, UsecaseError) {
   })
 }
 
-pub fn register_client(
-  deps: Deps,
-  client: Client,
-) -> Result(Nil, UsecaseError) {
-  use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_tx(deps, fn(repos) {
-    repos.insert_client(client) |> result.map_error(types.Storage)
-  })
-}
-
 pub fn register_public_client(
   deps deps: Deps,
   id id: ClientId,
@@ -202,36 +192,6 @@ pub fn register_public_client(
       repos.insert_client(client) |> result.map_error(types.Storage),
     )
     Ok(client)
-  })
-}
-
-pub fn update_client(deps: Deps, client: Client) -> Result(Nil, UsecaseError) {
-  use _ <- result.try(types.ensure_valid_config(deps))
-  let client_id = kukuri_client.client_id(client)
-  types.with_tx(deps, fn(repos) {
-    use existing_opt <- result.try(
-      repos.get_client_for_update(client_id) |> result.map_error(types.Storage),
-    )
-    use existing <- result.try(case existing_opt {
-      Some(c) -> Ok(c)
-      None -> Error(types.Storage(store.NotFound("client_not_found")))
-    })
-    let same_profile_kind = case
-      kukuri_client.client_profile(existing),
-      kukuri_client.client_profile(client)
-    {
-      kukuri_client.PublicClient, kukuri_client.PublicClient -> True
-      kukuri_client.ConfidentialClient(_), kukuri_client.ConfidentialClient(_)
-      -> True
-      _, _ -> False
-    }
-    case same_profile_kind {
-      False ->
-        Error(
-          types.ClientPolicy(kukuri_client.ClientProfileMismatch(client_id)),
-        )
-      True -> repos.update_client(client) |> result.map_error(types.Storage)
-    }
   })
 }
 
@@ -268,9 +228,10 @@ pub fn update_client_metadata(
 }
 
 /// Generates a confidential client secret server-side (outside any tx) with
-/// the `kcs1.` prefix and at least 43 URL-safe base64url bytes (>= 256 bits
-/// entropy for unpadded base64url), returning both the newly registered client
-/// and the one-time raw secret.
+/// the `kcs1.` prefix and exactly 32 random bytes (256 bits, 43 canonical
+/// unpadded base64url chars), hashed with `ClientId`-bound peppered
+/// `HMAC-SHA256`, returning both the newly registered client and the one-time
+/// raw secret.
 pub fn register_confidential_client(
   deps deps: Deps,
   id id: ClientId,
@@ -283,6 +244,7 @@ pub fn register_confidential_client(
   use _ <- result.try(types.ensure_valid_config(deps))
   use #(raw_secret, secret_hash) <- result.try(generate_client_secret_material(
     deps,
+    id,
   ))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
@@ -323,7 +285,7 @@ pub fn start_client_secret_rotation(
 ) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   use #(raw_new_secret, secret_hash) <- result.try(
-    generate_client_secret_material(deps),
+    generate_client_secret_material(deps, client_id),
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
@@ -360,7 +322,7 @@ pub fn replace_client_secret_immediately(
 ) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   use #(raw_new_secret, secret_hash) <- result.try(
-    generate_client_secret_material(deps),
+    generate_client_secret_material(deps, client_id),
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
@@ -386,13 +348,16 @@ pub fn replace_client_secret_immediately(
 
 fn generate_client_secret_material(
   deps: Deps,
+  client_id: ClientId,
 ) -> Result(#(String, TokenHash), UsecaseError) {
-  let token = deps.crypto.random_token()
-  case kukuri_flow.is_valid_pkce_verifier(token) {
+  let secret_bytes = deps.crypto.random_bytes(types.client_secret_entropy_bytes)
+  case bit_array.bit_size(secret_bytes) == 256 {
     False -> Error(types.CryptoFailure("insufficient_client_secret_entropy"))
     True -> {
-      let raw_secret = "kcs1." <> token
-      let secret_hash = deps.crypto.sha256_hash(<<raw_secret:utf8>>)
+      let raw_secret =
+        "kcs1." <> bit_array.base64_url_encode(secret_bytes, False)
+      let secret_hash =
+        deps.crypto.client_secret_hash(client_id, <<raw_secret:utf8>>)
       Ok(#(raw_secret, secret_hash))
     }
   }

@@ -2588,7 +2588,7 @@ fn client_auth_error_response(
   deps: Deps,
   err: client_auth.ClientAuthParseError,
 ) -> Response(String) {
-  types.dummy_hash_check(deps, "kukuri-invalid-client-auth")
+  types.dummy_client_secret_check(deps)
   case err {
     client_auth.InvalidBasicHeader ->
       wire.oauth_error_json(

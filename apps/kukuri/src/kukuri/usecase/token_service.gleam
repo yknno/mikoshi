@@ -205,7 +205,8 @@ fn exchange_authorization_code_once(
   // Phase 0: Precompute all hashes and random values outside any transaction.
   // Skip ID/JTI/RT generation when `raw_code` fails syntactic parsing, while still
   // running client auth in Phase 1 before returning `InvalidAuthorizationCode`.
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
   let pre_res = case credential.parse_authorization_code(raw_code) {
     Ok(c) -> {
@@ -915,7 +916,8 @@ fn exchange_refresh_token_once(
 ) -> Result(TokenResponse, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   // Phase 0: Precompute hashes, RNG, and RotateNew successor derivation outside any tx.
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
   let access_jti = "jti-" <> deps.crypto.random_token()
   let parsed_rt_res = case credential.parse_refresh_token(raw_refresh_token) {
@@ -1991,7 +1993,8 @@ pub fn revoke_token(
   raw_client_secret raw_client_secret: Option(String),
 ) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
   let is_blank_token = string.trim(raw_token) == ""
   let dummy_rt_secret = "kukuri-dummy-rt-secret-0123456789abcdef0123"
@@ -2206,7 +2209,8 @@ pub fn guard_refresh_before_param_error(
   raw_client_secret raw_client_secret: Option(String),
 ) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
   let parsed_rt = case credential.parse_refresh_token(raw_refresh_token) {
     Ok(rt) -> {

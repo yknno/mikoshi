@@ -519,7 +519,7 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
         }
       }
     })
-  let #(deps, clock, c) = make_pg_deps(conn, 1_700_000_000, di_claims)
+  let #(deps, clock, _c) = make_pg_deps(conn, 1_700_000_000, di_claims)
 
   // Keyring lifecycle: init -> publish k2 -> promote -> retire k1 -> revoke k1.
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-pg-1"))
@@ -552,13 +552,6 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
   let api = res_uri("https://api.example.com")
   let cb = cb_uri("https://app.example.com/cb")
   let cb_pub = cb_uri("https://spa.example.com/cb")
-  let raw_secret = "pg-secret-1"
-  let assert Ok(sec1) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      deps.clock.now(),
-    )
   let scopes = [
     scope("openid"),
     scope("profile"),
@@ -566,28 +559,26 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
     scope("items:read"),
     scope("offline_access"),
   ]
-  let assert Ok(conf_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_conf_client, issued_s1)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("pg-conf"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec1,
-      )),
       backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
     )
-  let assert Ok(pub_client) =
-    kukuri_client.new_client(
+  let raw_secret = issued_s1.raw_secret
+  let assert Ok(_pub_client) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("pg-spa"),
       redirect_uris: [cb_pub],
       allowed_scopes: [scope("openid"), scope("profile"), scope("email")],
       allowed_resources: [],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, conf_client)
-  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
   // 2-generation secret rotation round-trips through PostgreSQL (verify previous secret works mid-rotation).
   let assert Ok(issued_s2) =
     admin_service.start_client_secret_rotation(deps, cid("pg-conf"), "s2")
@@ -1346,26 +1337,18 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-conc"))
   let api = res_uri("https://api.example.com")
   let cb = cb_uri("https://app.example.com/cb")
-  let raw_secret = "conc-secret"
-  let assert Ok(sec) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      deps.clock.now(),
-    )
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
-  let assert Ok(client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("conc-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
+  let raw_secret = issued.raw_secret
 
   let pkce = "pkce-conc-0123456789abcdefghijkl-0123456789"
   let req = make_auth_request(cid("conc-app"), cb, scopes, [api], pkce)
@@ -2819,4 +2802,87 @@ pub fn http_public_postgres_e2e_test() {
         |> request.set_header("authorization", basic_val),
     )
   assert nul_par_nonce.status == 400
+}
+
+pub fn client_secret_hmac_pepper_and_client_id_binding_pg_test() {
+  let conn = start_pg_pool("cs_hmac", 2)
+  let issuer = iss_uri("https://id.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = res_uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let s = pg_store.new_store(conn)
+  let pepper_a = <<0x11:256>>
+  let pepper_b = <<0x22:256>>
+  let assert Ok(crypto_a1) = adapter.crypto_with_pepper(pepper_a)
+  let assert Ok(crypto_a2) = adapter.crypto_with_pepper(pepper_a)
+  let assert Ok(crypto_b) = adapter.crypto_with_pepper(pepper_b)
+  let assert Ok(kp) =
+    adapter.jwe_aes256_gcm_key_protector(crypto_a1.random_bytes(32))
+  let make_deps = fn(c) {
+    let assert Ok(d) =
+      types.new_deps(
+        config: types.default_config(issuer),
+        store: s,
+        clock: fake_clock.as_clock(clock),
+        crypto: c,
+        key_protector: kp,
+      )
+    d
+  }
+  let deps_a1 = make_deps(crypto_a1)
+  let deps_a2 = make_deps(crypto_a2)
+  let deps_b = make_deps(crypto_b)
+
+  let assert Ok(#(_client_a, issued_a)) =
+    admin_service.register_confidential_client(
+      deps: deps_a1,
+      id: cid("hmac-client-a"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let assert Ok(#(_client_b, _issued_b)) =
+    admin_service.register_confidential_client(
+      deps: deps_a1,
+      id: cid("hmac-client-b"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  assert types.is_canonical_client_secret(issued_a.raw_secret)
+
+  // Same 32-byte pepper on a second Deps instance authenticates cleanly against PG18.
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_a2,
+      cid("hmac-client-a"),
+      Some(issued_a.raw_secret),
+    )
+
+  // Different 32-byte pepper rejects the exact same raw secret.
+  assert authorize_service.authenticate_client_only(
+      deps_b,
+      cid("hmac-client-a"),
+      Some(issued_a.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("hmac-client-a")))
+
+  // Copying client-a's current_secret_hash onto client-b in PostgreSQL must still
+  // fail authentication because ClientId is bound inside the HMAC-SHA256 input.
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE clients SET current_secret_hash = (SELECT current_secret_hash FROM clients WHERE id = 'hmac-client-a') WHERE id = 'hmac-client-b'",
+    )
+    |> pog.execute(conn)
+  assert authorize_service.authenticate_client_only(
+      deps_a2,
+      cid("hmac-client-b"),
+      Some(issued_a.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("hmac-client-b")))
 }
