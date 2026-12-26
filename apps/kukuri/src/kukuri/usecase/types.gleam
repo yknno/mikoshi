@@ -495,7 +495,11 @@ pub type ConsentPromptStatus {
     expires_at: Timestamp,
     remaining_seconds: Int,
   )
-  ConsentCodeAlreadyIssued(redirect_uri: RedirectUri, state: Option(String))
+  ConsentCodeAlreadyIssued(
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    issuer: IssuerUri,
+  )
   ConsentPromptExpired(
     redirect_uri: RedirectUri,
     state: Option(String),
@@ -677,13 +681,21 @@ pub fn revoke_session_grants_and_tokens(
       }
     }),
   )
-  list.try_each(grants, fn(g) {
-    revoke_grant_refresh_tokens(
-      repos,
-      grant.grant_id(g),
-      now,
-      refresh.RevokedBySessionTermination,
-    )
+  let grant_ids = list.map(grants, grant.grant_id)
+  use tokens <- result.try(
+    repos.list_refresh_tokens_by_grants(grant_ids) |> result.map_error(Storage),
+  )
+  list.try_each(tokens, fn(rt) {
+    case refresh.refresh_token_state(rt) {
+      refresh.Revoked(..) -> Ok(Nil)
+      refresh.Unused | refresh.Rotated(..) ->
+        repos.update_refresh_token(refresh.mark_revoked(
+          rt,
+          now,
+          refresh.RevokedBySessionTermination,
+        ))
+        |> result.map_error(Storage)
+    }
   })
 }
 

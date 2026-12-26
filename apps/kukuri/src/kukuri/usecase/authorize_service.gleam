@@ -1141,6 +1141,7 @@ pub fn get_consent_prompt(
             Ok(ConsentCodeAlreadyIssued(
               redirect_uri: req.redirect_uri,
               state: req.state,
+              issuer: deps.config.issuer,
             ))
         }
       }

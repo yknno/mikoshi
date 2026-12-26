@@ -1699,6 +1699,52 @@ pub fn flow_from_stored_round_trip_all_states_test() {
         auth_context: kukuri_flow.ReusedActiveSession(
           subject: sub("user-rt"),
           authenticated_at: ts(1000),
+          amr: [],
+          acr: None,
+        ),
+        expires_at: ts(1300),
+      ),
+    )
+    |> fn(res) {
+      case res {
+        Ok(_) -> True
+        Error(_) -> False
+      }
+    }
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash: hash(2),
+        consent_csrf_hash: hash(5),
+        session_id: sid("sess-rt"),
+        auth_context: kukuri_flow.ReusedActiveSession(
+          subject: sub("user-rt"),
+          authenticated_at: ts(1000),
+          amr: [""],
+          acr: None,
+        ),
+        expires_at: ts(1300),
+      ),
+    )
+    == Error(
+      kukuri_flow.InvalidLoginClaims(kukuri_grant_claims.InvalidUserClaimValue(
+        key: "amr",
+        expected: "non_empty_trimmed_strings",
+      )),
+    )
+  assert kukuri_flow.from_stored(
+      id: flow_id,
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ConsentSatisfied(
+        browser_cookie_hash: hash(2),
+        consent_csrf_hash: hash(5),
+        session_id: sid("sess-rt"),
+        auth_context: kukuri_flow.ReusedActiveSession(
+          subject: sub("user-rt"),
+          authenticated_at: ts(1000),
           amr: [" "],
           acr: None,
         ),

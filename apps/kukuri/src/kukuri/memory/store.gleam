@@ -82,13 +82,17 @@ type LockTracker {
   LockTracker(
     max_rank: Int,
     locked_clients: set.Set(ClientId),
+    last_client_id: Option(String),
     locked_flows: set.Set(AuthFlowId),
+    last_flow_id: Option(String),
     locked_sessions: set.Set(SessionId),
+    last_session_id: Option(String),
     locked_consents: set.Set(#(UserSubject, ClientId)),
+    last_consent_key: Option(String),
     locked_grants: set.Set(GrantId),
     last_grant_id: Option(String),
     locked_rts: set.Set(RefreshTokenId),
-    last_point_rt_id: Option(String),
+    last_rt_id: Option(String),
   )
 }
 
@@ -96,13 +100,17 @@ fn empty_lock_tracker() -> LockTracker {
   LockTracker(
     max_rank: 0,
     locked_clients: set.new(),
+    last_client_id: None,
     locked_flows: set.new(),
+    last_flow_id: None,
     locked_sessions: set.new(),
+    last_session_id: None,
     locked_consents: set.new(),
+    last_consent_key: None,
     locked_grants: set.new(),
     last_grant_id: None,
     locked_rts: set.new(),
-    last_point_rt_id: None,
+    last_rt_id: None,
   )
 }
 
@@ -120,6 +128,48 @@ fn advance_rank(
       ))
     False -> Ok(LockTracker(..tracker, max_rank: rank))
   }
+}
+
+fn lock_ordered_keys(
+  table: String,
+  keys: List(k),
+  locked: set.Set(k),
+  last: Option(String),
+  to_key_str: fn(k) -> String,
+) -> Result(#(set.Set(k), Option(String)), StoreError) {
+  list.try_fold(keys, #(locked, last), fn(acc, key) {
+    let #(acc_locked, acc_last) = acc
+    case set.contains(acc_locked, key) {
+      True -> Ok(acc)
+      False -> {
+        let key_str = to_key_str(key)
+        use _ <- result.try(case acc_last {
+          Some(prev) ->
+            case string.compare(key_str, prev) {
+              order.Lt ->
+                Error(StorageFailure(
+                  "lock_dag_violation: "
+                  <> table
+                  <> " intra-table order "
+                  <> key_str
+                  <> " after "
+                  <> prev,
+                ))
+              order.Eq | order.Gt -> Ok(Nil)
+            }
+          None -> Ok(Nil)
+        })
+        Ok(#(set.insert(acc_locked, key), Some(key_str)))
+      }
+    }
+  })
+}
+
+fn consent_order_key(key: #(UserSubject, ClientId)) -> String {
+  let #(sub, cid) = key
+  mikoshi_kernel.subject_to_string(sub)
+  <> "\u{0000}"
+  <> mikoshi_kernel.client_id_to_string(cid)
 }
 
 type WorkingMessage {
@@ -589,7 +639,8 @@ pub fn new_store() -> Store {
               sending: WriteWorking(updater, _),
             )
           }
-          let repos = build_repos(read, lock, write, try_write)
+          let assert_writable = fn() { Ok(Nil) }
+          let repos = build_repos(read, lock, write, try_write, assert_writable)
           // If `callback` exits abnormally, the linked working actor exits and
           // `CommitSnapshot` is never sent, preserving committed state untouched.
           case callback(repos) {
@@ -661,7 +712,17 @@ pub fn new_store() -> Store {
           ) {
             Error(StorageFailure("write_not_allowed_in_read_transaction"))
           }
-          let repos = build_repos(read, no_lock, reject_write, reject_try_write)
+          let assert_writable = fn() {
+            Error(StorageFailure("write_not_allowed_in_read_transaction"))
+          }
+          let repos =
+            build_repos(
+              read,
+              no_lock,
+              reject_write,
+              reject_try_write,
+              assert_writable,
+            )
           let result = callback(repos)
           process.send(store_subject, ReleaseOwner(caller_pid))
           case result {
@@ -681,6 +742,7 @@ fn build_repos(
   write: fn(fn(MemoryDb) -> MemoryDb) -> Result(Nil, StoreError),
   try_write: fn(fn(MemoryDb) -> Result(MemoryDb, StoreError)) ->
     Result(Nil, StoreError),
+  assert_writable: fn() -> Result(Nil, StoreError),
 ) -> Repositories {
   let lock_rank = fn(rank: Int) { lock(fn(t) { advance_rank(t, rank) }) }
   let lock_client = fn(id: ClientId) {
@@ -689,9 +751,14 @@ fn build_repos(
         True -> Ok(t)
         False -> {
           use t2 <- result.try(advance_rank(t, rank_client))
-          Ok(
-            LockTracker(..t2, locked_clients: set.insert(t2.locked_clients, id)),
-          )
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "client",
+            [id],
+            t2.locked_clients,
+            t2.last_client_id,
+            mikoshi_kernel.client_id_to_string,
+          ))
+          Ok(LockTracker(..t2, locked_clients: locked, last_client_id: last))
         }
       }
     })
@@ -702,153 +769,94 @@ fn build_repos(
         True -> Ok(t)
         False -> {
           use t2 <- result.try(advance_rank(t, rank_flow))
-          Ok(LockTracker(..t2, locked_flows: set.insert(t2.locked_flows, id)))
-        }
-      }
-    })
-  }
-  let lock_session = fn(id: SessionId) {
-    lock(fn(t) {
-      case set.contains(t.locked_sessions, id) {
-        True -> Ok(t)
-        False -> {
-          use t2 <- result.try(advance_rank(t, rank_session))
-          Ok(
-            LockTracker(
-              ..t2,
-              locked_sessions: set.insert(t2.locked_sessions, id),
-            ),
-          )
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "flow",
+            [id],
+            t2.locked_flows,
+            t2.last_flow_id,
+            mikoshi_kernel.auth_flow_id_to_string,
+          ))
+          Ok(LockTracker(..t2, locked_flows: locked, last_flow_id: last))
         }
       }
     })
   }
   let lock_sessions = fn(ids: List(SessionId)) {
     lock(fn(t) {
-      use t2 <- result.try(advance_rank(t, rank_session))
-      let locked =
-        list.fold(ids, t2.locked_sessions, fn(acc, id) { set.insert(acc, id) })
-      Ok(LockTracker(..t2, locked_sessions: locked))
+      case ids != [] && list.all(ids, set.contains(t.locked_sessions, _)) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_session))
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "session",
+            ids,
+            t2.locked_sessions,
+            t2.last_session_id,
+            mikoshi_kernel.session_id_to_string,
+          ))
+          Ok(LockTracker(..t2, locked_sessions: locked, last_session_id: last))
+        }
+      }
     })
   }
-  let lock_consent = fn(key: #(UserSubject, ClientId)) {
+  let lock_session = fn(id: SessionId) { lock_sessions([id]) }
+  let lock_consents = fn(keys: List(#(UserSubject, ClientId))) {
     lock(fn(t) {
-      case set.contains(t.locked_consents, key) {
+      case keys != [] && list.all(keys, set.contains(t.locked_consents, _)) {
         True -> Ok(t)
         False -> {
           use t2 <- result.try(advance_rank(t, rank_consent))
-          Ok(
-            LockTracker(
-              ..t2,
-              locked_consents: set.insert(t2.locked_consents, key),
-            ),
-          )
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "consent",
+            keys,
+            t2.locked_consents,
+            t2.last_consent_key,
+            consent_order_key,
+          ))
+          Ok(LockTracker(..t2, locked_consents: locked, last_consent_key: last))
         }
       }
     })
   }
-  let lock_grant_point = fn(id: GrantId) {
-    lock(fn(t) {
-      case set.contains(t.locked_grants, id) {
-        True -> Ok(t)
-        False -> {
-          use t2 <- result.try(advance_rank(t, rank_grant))
-          let id_str = mikoshi_kernel.grant_id_to_string(id)
-          use _ <- result.try(case t2.last_grant_id {
-            Some(prev) ->
-              case string.compare(id_str, prev) {
-                order.Lt ->
-                  Error(StorageFailure(
-                    "lock_dag_violation: grant intra-table order "
-                    <> id_str
-                    <> " after "
-                    <> prev,
-                  ))
-                order.Eq | order.Gt -> Ok(Nil)
-              }
-            None -> Ok(Nil)
-          })
-          Ok(
-            LockTracker(
-              ..t2,
-              locked_grants: set.insert(t2.locked_grants, id),
-              last_grant_id: Some(id_str),
-            ),
-          )
-        }
-      }
-    })
-  }
-  let lock_grant_update = fn(id: GrantId) {
-    lock(fn(t) {
-      case set.contains(t.locked_grants, id) {
-        True -> Ok(t)
-        False -> {
-          use t2 <- result.try(advance_rank(t, rank_grant))
-          Ok(LockTracker(..t2, locked_grants: set.insert(t2.locked_grants, id)))
-        }
-      }
-    })
-  }
+  let lock_consent = fn(key: #(UserSubject, ClientId)) { lock_consents([key]) }
   let lock_grants = fn(ids: List(GrantId)) {
     lock(fn(t) {
-      use t2 <- result.try(advance_rank(t, rank_grant))
-      let locked =
-        list.fold(ids, t2.locked_grants, fn(acc, id) { set.insert(acc, id) })
-      Ok(LockTracker(..t2, locked_grants: locked))
-    })
-  }
-  let lock_rt_point = fn(id: RefreshTokenId) {
-    lock(fn(t) {
-      case set.contains(t.locked_rts, id) {
+      case ids != [] && list.all(ids, set.contains(t.locked_grants, _)) {
         True -> Ok(t)
         False -> {
-          use t2 <- result.try(advance_rank(t, rank_refresh_token))
-          let id_str = mikoshi_kernel.refresh_token_id_to_string(id)
-          use _ <- result.try(case t2.last_point_rt_id {
-            Some(prev) ->
-              case string.compare(id_str, prev) {
-                order.Lt ->
-                  Error(StorageFailure(
-                    "lock_dag_violation: refresh_token intra-table order "
-                    <> id_str
-                    <> " after "
-                    <> prev,
-                  ))
-                order.Eq | order.Gt -> Ok(Nil)
-              }
-            None -> Ok(Nil)
-          })
-          Ok(
-            LockTracker(
-              ..t2,
-              locked_rts: set.insert(t2.locked_rts, id),
-              last_point_rt_id: Some(id_str),
-            ),
-          )
+          use t2 <- result.try(advance_rank(t, rank_grant))
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "grant",
+            ids,
+            t2.locked_grants,
+            t2.last_grant_id,
+            mikoshi_kernel.grant_id_to_string,
+          ))
+          Ok(LockTracker(..t2, locked_grants: locked, last_grant_id: last))
         }
       }
     })
   }
-  let lock_rt_update = fn(id: RefreshTokenId) {
-    lock(fn(t) {
-      case set.contains(t.locked_rts, id) {
-        True -> Ok(t)
-        False -> {
-          use t2 <- result.try(advance_rank(t, rank_refresh_token))
-          Ok(LockTracker(..t2, locked_rts: set.insert(t2.locked_rts, id)))
-        }
-      }
-    })
-  }
+  let lock_grant = fn(id: GrantId) { lock_grants([id]) }
   let lock_rts = fn(ids: List(RefreshTokenId)) {
     lock(fn(t) {
-      use t2 <- result.try(advance_rank(t, rank_refresh_token))
-      let locked =
-        list.fold(ids, t2.locked_rts, fn(acc, id) { set.insert(acc, id) })
-      Ok(LockTracker(..t2, locked_rts: locked))
+      case ids != [] && list.all(ids, set.contains(t.locked_rts, _)) {
+        True -> Ok(t)
+        False -> {
+          use t2 <- result.try(advance_rank(t, rank_refresh_token))
+          use #(locked, last) <- result.try(lock_ordered_keys(
+            "refresh_token",
+            ids,
+            t2.locked_rts,
+            t2.last_rt_id,
+            mikoshi_kernel.refresh_token_id_to_string,
+          ))
+          Ok(LockTracker(..t2, locked_rts: locked, last_rt_id: last))
+        }
+      }
     })
   }
+  let lock_rt = fn(id: RefreshTokenId) { lock_rts([id]) }
   Repositories(
     get_client: fn(id) { lookup(read().clients, id) },
     insert_client: fn(client) {
@@ -972,7 +980,7 @@ fn build_repos(
       Ok(rows)
     },
     list_expired_active_sessions: fn(now, limit) {
-      use _ <- result.try(try_write(fn(db) { Ok(db) }))
+      use _ <- result.try(assert_writable())
       case limit <= 0 {
         True -> Ok([])
         False -> {
@@ -1045,25 +1053,37 @@ fn build_repos(
       })
     },
     delete_consents_by_subject: fn(subject) {
-      use _ <- result.try(lock_rank(rank_consent))
+      use _ <- result.try(assert_writable())
       let snapshot = read()
-      let #(kept, deleted) =
-        list.fold(dict.to_list(snapshot.consents), #([], 0), fn(acc, entry) {
-          let #(acc_kept, count) = acc
-          let #(#(entry_sub, _cid), _c) = entry
+      let #(kept, deleted_keys_rev) =
+        list.fold(dict.to_list(snapshot.consents), #([], []), fn(acc, entry) {
+          let #(acc_kept, acc_deleted) = acc
+          let #(key, _c) = entry
+          let #(entry_sub, _cid) = key
           case entry_sub == subject {
-            True -> #(acc_kept, count + 1)
-            False -> #([entry, ..acc_kept], count)
+            True -> #(acc_kept, [key, ..acc_deleted])
+            False -> #([entry, ..acc_kept], acc_deleted)
           }
         })
-      let next_consents = dict.from_list(kept)
-      case write(fn(db) { MemoryDb(..db, consents: next_consents) }) {
-        Ok(Nil) -> Ok(deleted)
-        Error(err) -> Error(err)
+      let deleted_keys =
+        list.sort(deleted_keys_rev, fn(a, b) {
+          string.compare(consent_order_key(a), consent_order_key(b))
+        })
+      use _ <- result.try(lock_consents(deleted_keys))
+      let deleted = list.length(deleted_keys)
+      case deleted == 0 {
+        True -> Ok(0)
+        False -> {
+          let next_consents = dict.from_list(kept)
+          case write(fn(db) { MemoryDb(..db, consents: next_consents) }) {
+            Ok(Nil) -> Ok(deleted)
+            Error(err) -> Error(err)
+          }
+        }
       }
     },
     get_grant: fn(id) {
-      use _ <- result.try(lock_grant_point(id))
+      use _ <- result.try(lock_grant(id))
       lookup(read().grants, id)
     },
     list_grants_by_session: fn(session_id) {
@@ -1124,7 +1144,7 @@ fn build_repos(
     },
     update_grant: fn(g) {
       let id = grant.grant_id(g)
-      use _ <- result.try(lock_grant_update(id))
+      use _ <- result.try(lock_grant(id))
       try_write(fn(db) {
         case dict.has_key(db.grants, id) {
           False -> Error(NotFound("grant_not_found"))
@@ -1133,7 +1153,7 @@ fn build_repos(
       })
     },
     get_refresh_token: fn(id) {
-      use _ <- result.try(lock_rt_point(id))
+      use _ <- result.try(lock_rt(id))
       lookup(read().refresh_tokens, id)
     },
     list_refresh_tokens_by_grant: fn(grant_id) {
@@ -1152,6 +1172,32 @@ fn build_repos(
         })
       use _ <- result.try(lock_rts(list.map(rows, refresh.refresh_token_id)))
       Ok(rows)
+    },
+    list_refresh_tokens_by_grants: fn(grant_ids) {
+      case grant_ids {
+        [] -> Ok([])
+        _ -> {
+          let rows =
+            dict.values(read().refresh_tokens)
+            |> list.filter(fn(rt) {
+              list.contains(grant_ids, refresh.refresh_token_grant_id(rt))
+            })
+            |> list.sort(fn(a, b) {
+              string.compare(
+                mikoshi_kernel.refresh_token_id_to_string(
+                  refresh.refresh_token_id(a),
+                ),
+                mikoshi_kernel.refresh_token_id_to_string(
+                  refresh.refresh_token_id(b),
+                ),
+              )
+            })
+          use _ <- result.try(
+            lock_rts(list.map(rows, refresh.refresh_token_id)),
+          )
+          Ok(rows)
+        }
+      }
     },
     insert_refresh_token: fn(rt) {
       let id = refresh.refresh_token_id(rt)
@@ -1175,7 +1221,7 @@ fn build_repos(
     },
     update_refresh_token: fn(rt) {
       let id = refresh.refresh_token_id(rt)
-      use _ <- result.try(lock_rt_update(id))
+      use _ <- result.try(lock_rt(id))
       try_write(fn(db) {
         case dict.has_key(db.refresh_tokens, id) {
           False -> Error(NotFound("refresh_token_not_found"))
@@ -1222,50 +1268,55 @@ fn build_repos(
       Ok(select_due_bcl_records(read(), now, limit))
     },
     claim_due_bcl_jobs: fn(now, lease_until, limit) {
-      use _ <- result.try(try_write(fn(db) { Ok(db) }))
-      use _ <- result.try(lock_rank(rank_bcl_outbox))
+      use _ <- result.try(assert_writable())
       case mikoshi_kernel.timestamp_is_after(lease_until, now) {
         False -> Error(StorageFailure("invalid_bcl_lease_until"))
         True ->
           case limit <= 0 {
             True -> Ok([])
             False -> {
-              let result_box = process.new_subject()
-              let res =
-                try_write(fn(db) {
-                  let due = select_due_bcl_records(db, now, limit)
-                  let #(next_outbox, claimed_rev) =
-                    list.fold(due, #(db.bcl_outbox, []), fn(acc, rec) {
-                      let #(outbox_acc, claimed_acc) = acc
-                      let key = #(rec.job.session_id, rec.job.client_id)
-                      let next_token = rec.lease_token + 1
-                      let next_attempts = case rec.state {
-                        BclLeased(..) -> rec.attempts + 1
-                        BclPending(..) | BclDelivered(..) -> rec.attempts
-                      }
-                      let leased =
-                        BclOutboxRecord(
-                          ..rec,
-                          attempts: next_attempts,
-                          lease_token: next_token,
-                          state: BclLeased(
-                            lease_until: lease_until,
-                            lease_token: next_token,
-                          ),
-                        )
-                      #(dict.insert(outbox_acc, key, leased), [
-                        leased,
-                        ..claimed_acc
-                      ])
+              use _ <- result.try(lock_rank(rank_bcl_outbox))
+              case select_due_bcl_records(read(), now, limit) {
+                [] -> Ok([])
+                _ -> {
+                  let result_box = process.new_subject()
+                  let res =
+                    try_write(fn(db) {
+                      let due = select_due_bcl_records(db, now, limit)
+                      let #(next_outbox, claimed_rev) =
+                        list.fold(due, #(db.bcl_outbox, []), fn(acc, rec) {
+                          let #(outbox_acc, claimed_acc) = acc
+                          let key = #(rec.job.session_id, rec.job.client_id)
+                          let next_token = rec.lease_token + 1
+                          let next_attempts = case rec.state {
+                            BclLeased(..) -> rec.attempts + 1
+                            BclPending(..) | BclDelivered(..) -> rec.attempts
+                          }
+                          let leased =
+                            BclOutboxRecord(
+                              ..rec,
+                              attempts: next_attempts,
+                              lease_token: next_token,
+                              state: BclLeased(
+                                lease_until: lease_until,
+                                lease_token: next_token,
+                              ),
+                            )
+                          #(dict.insert(outbox_acc, key, leased), [
+                            leased,
+                            ..claimed_acc
+                          ])
+                        })
+                      process.send(result_box, list.reverse(claimed_rev))
+                      Ok(MemoryDb(..db, bcl_outbox: next_outbox))
                     })
-                  process.send(result_box, list.reverse(claimed_rev))
-                  Ok(MemoryDb(..db, bcl_outbox: next_outbox))
-                })
-              case res, process.receive(result_box, within: 0) {
-                Ok(Nil), Ok(claimed) -> Ok(claimed)
-                Error(err), _ -> Error(err)
-                Ok(Nil), Error(Nil) ->
-                  Error(StorageFailure("missing_claimed_bcl_jobs"))
+                  case res, process.receive(result_box, within: 0) {
+                    Ok(Nil), Ok(claimed) -> Ok(claimed)
+                    Error(err), _ -> Error(err)
+                    Ok(Nil), Error(Nil) ->
+                      Error(StorageFailure("missing_claimed_bcl_jobs"))
+                  }
+                }
               }
             }
           }
@@ -1299,19 +1350,7 @@ fn build_repos(
                 )
               }
               BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-              BclLeased(..), None -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    state: BclDelivered(delivered_at: delivered_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
+              BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
               BclLeased(lease_token: current_tok, ..), Some(tok)
                 if tok == current_tok
               -> {

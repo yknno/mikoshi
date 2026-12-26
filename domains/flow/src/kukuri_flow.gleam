@@ -1371,8 +1371,7 @@ fn validate_reused_session_metadata(
 ) -> Result(Nil, FlowError) {
   use _ <- result.try(validate_auth_time(authenticated_at, reference_upper))
   let amr_valid =
-    amr != []
-    && list.all(amr, fn(entry) { entry != "" && string.trim(entry) == entry })
+    list.all(amr, fn(entry) { entry != "" && string.trim(entry) == entry })
   use _ <- result.try(case amr_valid {
     True -> Ok(Nil)
     False ->
