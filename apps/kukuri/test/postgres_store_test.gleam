@@ -1,0 +1,2149 @@
+import envoy
+import exception
+import gleam/dict
+import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/int
+import gleam/json
+import gleam/list
+import gleam/option.{None, Some}
+import gleam/result
+import gleam/string
+import kukuri/crypto/adapter
+import kukuri/internal/postgres/codec
+import kukuri/memory/fake_clock
+import kukuri/memory/store as memory_store
+import kukuri/port/authn
+import kukuri/port/crypto as port_crypto
+import kukuri/port/id_token_claims
+import kukuri/port/key_protector
+import kukuri/port/store
+import kukuri/postgres/schema as pg_schema
+import kukuri/postgres/store as pg_store
+import kukuri/usecase/admin_service
+import kukuri/usecase/authorize_service
+import kukuri/usecase/token_service
+import kukuri/usecase/types
+import kukuri_client
+import kukuri_flow
+import kukuri_grant/consent as kukuri_grant_consent
+import kukuri_grant/grant
+import kukuri_grant/refresh
+import kukuri_keyring
+import kukuri_session
+import mikoshi_contracts
+import mikoshi_kernel
+import mikoshi_kernel/credential
+import pog
+
+// ---------------------------------------------------------------------------
+// Pool & fixture helpers (zero-CRASH REPORT lifecycle)
+// ---------------------------------------------------------------------------
+
+fn test_database_url() -> String {
+  envoy.get("KUKURI_TEST_DATABASE_URL")
+  |> result.lazy_or(fn() { envoy.get("DATABASE_URL") })
+  |> result.unwrap(pg_store.default_database_url)
+}
+
+/// Starts an isolated `pog` pool inside an unlinked supervisor process that
+/// sleeps forever until the BEAM test runner exits. Avoids sending `EXIT` to
+/// `pgo_pool` (which traps exits without a `handle_info({'EXIT', ...}, _)`
+/// clause and would otherwise emit a `=CRASH REPORT====`).
+fn start_pg_pool(label: String, pool_size: Int) -> pog.Connection {
+  let pool_name = process.new_name("mikoshi_pg_test_" <> label)
+  let assert Ok(cfg) =
+    pg_store.config_from_url(pool_name, test_database_url(), pool_size)
+  let ready_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let started = pog.start(cfg)
+      process.send(ready_box, started)
+      process.sleep_forever()
+    })
+  let assert Ok(Ok(started)) = process.receive(ready_box, within: 5000)
+  let conn = started.data
+  let assert Ok(Nil) = pg_store.wait_until_ready(conn, 5000)
+  let assert Ok(Nil) = pg_schema.migrate(conn)
+  let assert Ok(Nil) = pg_schema.truncate_all(conn)
+  conn
+}
+
+fn ts(seconds: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(t) = mikoshi_kernel.timestamp_from_unix_seconds(seconds)
+  t
+}
+
+fn cid(raw: String) -> mikoshi_kernel.ClientId {
+  let assert Ok(c) = mikoshi_kernel.new_client_id(raw)
+  c
+}
+
+fn sub(raw: String) -> mikoshi_kernel.Subject {
+  let assert Ok(s) = mikoshi_kernel.new_subject(raw)
+  s
+}
+
+fn kid(raw: String) -> mikoshi_kernel.KeyId {
+  let assert Ok(k) = mikoshi_kernel.new_key_id(raw)
+  k
+}
+
+fn sid(raw: String) -> mikoshi_kernel.SessionId {
+  let assert Ok(s) = mikoshi_kernel.new_session_id(raw)
+  s
+}
+
+fn fid(raw: String) -> mikoshi_kernel.AuthFlowId {
+  let assert Ok(f) = mikoshi_kernel.new_auth_flow_id(raw)
+  f
+}
+
+fn gid(raw: String) -> mikoshi_kernel.GrantId {
+  let assert Ok(g) = mikoshi_kernel.new_grant_id(raw)
+  g
+}
+
+fn rtid(raw: String) -> mikoshi_kernel.RefreshTokenId {
+  let assert Ok(r) = mikoshi_kernel.new_refresh_token_id(raw)
+  r
+}
+
+fn scope(raw: String) -> mikoshi_kernel.Scope {
+  let assert Ok(s) = mikoshi_kernel.new_scope(raw)
+  s
+}
+
+fn res_uri(raw: String) -> mikoshi_kernel.ResourceUri {
+  let assert Ok(u) = mikoshi_kernel.new_resource_uri(raw)
+  u
+}
+
+fn iss_uri(raw: String) -> mikoshi_kernel.IssuerUri {
+  let assert Ok(u) = mikoshi_kernel.new_issuer_uri(raw)
+  u
+}
+
+fn cb_uri(raw: String) -> mikoshi_kernel.RedirectUri {
+  let assert Ok(u) = mikoshi_kernel.new_redirect_uri(raw)
+  u
+}
+
+fn bcl_uri(raw: String) -> mikoshi_kernel.BackChannelLogoutUri {
+  let assert Ok(u) = mikoshi_kernel.new_backchannel_logout_uri(raw)
+  u
+}
+
+fn make_auth_request(
+  client_id: mikoshi_kernel.ClientId,
+  cb: mikoshi_kernel.RedirectUri,
+  scopes: List(mikoshi_kernel.Scope),
+  resources: List(mikoshi_kernel.ResourceUri),
+  verifier: String,
+) -> kukuri_flow.AuthorizationRequest {
+  let challenge_str =
+    adapter.base64url_encode(adapter.sha256_bytes(<<verifier:utf8>>))
+  let assert Ok(challenge) = kukuri_flow.new_pkce_s256_challenge(challenge_str)
+  kukuri_flow.AuthorizationRequest(
+    client_id: client_id,
+    redirect_uri: cb,
+    scopes: scopes,
+    resources: resources,
+    state: Some("state-pg"),
+    nonce: Some("nonce-pg"),
+    pkce_challenge: challenge,
+  )
+}
+
+fn test_key_protector(c: port_crypto.Crypto) -> key_protector.KeyProtectorPort {
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  kp
+}
+
+fn decode_jws_string_claim(
+  jwt: String,
+  field: String,
+) -> Result(option.Option(String), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(
+      field,
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
+}
+
+fn decode_jws_string_list_claim(
+  jwt: String,
+  field: String,
+) -> Result(option.Option(List(String)), json.DecodeError) {
+  let assert [_, payload_b64, _] = string.split(jwt, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let decoder = {
+    use value <- decode.optional_field(
+      field,
+      None,
+      decode.optional(decode.list(decode.string)),
+    )
+    decode.success(value)
+  }
+  json.parse_bits(payload_bytes, decoder)
+}
+
+fn make_pg_deps(
+  conn: pog.Connection,
+  start_ts: Int,
+  claims_port: id_token_claims.IdTokenClaimsPort,
+) -> #(types.Deps, fake_clock.FakeClock, port_crypto.Crypto) {
+  let issuer = iss_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(start_ts))
+  let c = adapter.default_crypto()
+  let kp = test_key_protector(c)
+  let s = pg_store.new_store(conn)
+  let assert Ok(deps) =
+    types.new_deps_with_id_token_claims(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: claims_port,
+      key_protector: kp,
+    )
+  #(deps, clock, c)
+}
+
+fn insert_minimal_client_and_session(
+  s: store.Store,
+  c: port_crypto.Crypto,
+  client_id_raw: String,
+  session_id_raw: String,
+  subject_raw: String,
+  created_at: Int,
+  bcl_targets: List(kukuri_session.BackChannelLogoutTarget),
+) -> Nil {
+  let assert Ok(client) =
+    kukuri_client.new_client(
+      id: cid(client_id_raw),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [res_uri("https://api.example.com")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(oidc_sid) =
+    kukuri_session.new_oidc_sid("oidc-" <> session_id_raw)
+  let assert Ok(sess) =
+    kukuri_session.from_stored(
+      id: sid(session_id_raw),
+      oidc_sid: oidc_sid,
+      subject: sub(subject_raw),
+      cookie_hash: c.sha256_hash(<<"cookie-":utf8, session_id_raw:utf8>>),
+      authenticated_at: ts(created_at),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(created_at),
+      last_seen_at: ts(created_at),
+      idle_timeout_seconds: 3600,
+      absolute_timeout_seconds: 86_400,
+      status: kukuri_session.Active,
+      bcl_targets: bcl_targets,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let _ = repos.insert_client(client)
+      let assert Ok(Nil) = repos.insert_session(sess)
+      Ok(Nil)
+    })
+  Nil
+}
+
+fn make_grant(
+  grant_id_raw: String,
+  subject_raw: String,
+  client_id_raw: String,
+  session_id_raw: String,
+  created_at: Int,
+) -> grant.Grant {
+  let issuer_res = res_uri("https://id.example.com")
+  let api = res_uri("https://api.example.com")
+  let assert Ok(auth_ctx) =
+    grant.new_auth_context(
+      sid: "oidc-" <> session_id_raw,
+      auth_time: ts(created_at),
+      amr: ["pwd"],
+      acr: None,
+    )
+  let assert Ok(g) =
+    grant.new(
+      id: gid(grant_id_raw),
+      subject: sub(subject_raw),
+      client_id: cid(client_id_raw),
+      session_id: sid(session_id_raw),
+      issuer_resource: issuer_res,
+      scopes: [scope("openid"), scope("items:read"), scope("offline_access")],
+      resources: [api],
+      auth_context: auth_ctx,
+      created_at: ts(created_at),
+    )
+  g
+}
+
+// ---------------------------------------------------------------------------
+// Test 0: Pure unit tests for config_from_url, error sanitization & codec
+// ---------------------------------------------------------------------------
+
+pub fn pg_config_from_url_and_error_sanitization_unit_test() {
+  let pool_name = process.new_name("mikoshi_pg_unit")
+
+  // Loopback IPv4 & IPv6 default to SslDisabled; pool_size <= 0 clamped to 1.
+  let assert Ok(cfg_v4) =
+    pg_store.config_from_url(
+      pool_name,
+      "postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi",
+      0,
+    )
+  assert cfg_v4.host == "127.0.0.1"
+  assert cfg_v4.port == 5432
+  assert cfg_v4.ssl == pog.SslDisabled
+  assert cfg_v4.ip_version == pog.Ipv4
+  assert cfg_v4.pool_size == 1
+  assert cfg_v4.rows_as_map == False
+  assert list.contains(cfg_v4.connection_parameters, #("timezone", "UTC"))
+
+  let assert Ok(cfg_v6) =
+    pg_store.config_from_url(
+      pool_name,
+      "postgresql://mikoshi:mikoshi@[::1]:5433/mikoshi",
+      2,
+    )
+  assert cfg_v6.host == "::1"
+  assert cfg_v6.port == 5433
+  assert cfg_v6.ssl == pog.SslDisabled
+  assert cfg_v6.ip_version == pog.Ipv6
+  assert cfg_v6.pool_size == 2
+
+  // Remote hosts default to SslVerified; unencoded ':' in password, percent-decoding & application_name work.
+  let assert Ok(cfg_remote) =
+    pg_store.config_from_url(
+      pool_name,
+      "postgres://app%40user:pa:ss%3A%2Dword@db.example.com/mikoshi%2Dprod?application_name=kukuri",
+      4,
+    )
+  assert cfg_remote.host == "db.example.com"
+  assert cfg_remote.port == 5432
+  assert cfg_remote.ssl == pog.SslVerified
+  assert cfg_remote.ip_version == pog.Ipv4
+  assert cfg_remote.user == "app@user"
+  assert cfg_remote.password == Some("pa:ss:-word")
+  assert cfg_remote.database == "mikoshi-prod"
+  assert list.contains(cfg_remote.connection_parameters, #(
+    "application_name",
+    "kukuri",
+  ))
+
+  let assert Ok(cfg_remote_v6) =
+    pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@[2001:db8::1]/mikoshi",
+      2,
+    )
+  assert cfg_remote_v6.host == "2001:db8::1"
+  assert cfg_remote_v6.ssl == pog.SslVerified
+  assert cfg_remote_v6.ip_version == pog.Ipv6
+
+  // Rejections: unverified sslmode, remote disable, bad ports, unknown/duplicate params, fragments, bad scheme/empty parts.
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1/mikoshi?sslmode=require",
+      1,
+    )
+    == Error("unverified_sslmode_not_supported")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@db.example.com/mikoshi?sslmode=require",
+      1,
+    )
+    == Error("unverified_sslmode_not_supported")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@db.example.com/mikoshi?sslmode=disable",
+      1,
+    )
+    == Error("insecure_sslmode_for_remote_host")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1:0/mikoshi",
+      1,
+    )
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1:70000/mikoshi",
+      1,
+    )
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1/mikoshi?foo=bar",
+      1,
+    )
+    == Error("unsupported_database_url_parameter")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1/mikoshi?sslmode=verify-full&sslmode=verify-full",
+      1,
+    )
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://u:p@127.0.0.1/mikoshi#frag",
+      1,
+    )
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(
+      pool_name,
+      "postgres://:p@127.0.0.1/mikoshi",
+      1,
+    )
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(pool_name, "postgres://u:p@127.0.0.1/", 1)
+    == Error("invalid_database_url")
+  assert pg_store.config_from_url(pool_name, "http://u:p@127.0.0.1/mikoshi", 1)
+    == Error("invalid_database_url")
+
+  // Sanitized error formatting never embeds raw parameter values or PG message text.
+  let arg_err =
+    codec.format_query_error(pog.UnexpectedArgumentType(
+      expected: "bytea",
+      got: "SUPER_SECRET_KEY",
+    ))
+  assert arg_err == "unexpected_argument_type:bytea"
+  assert !string.contains(arg_err, "SUPER_SECRET_KEY")
+
+  let pg_err =
+    codec.format_query_error(pog.PostgresqlError(
+      code: "22P02",
+      name: "invalid_text_representation",
+      message: "SECRET_INPUT",
+    ))
+  assert pg_err == "pg_error:22P02:invalid_text_representation"
+  assert !string.contains(pg_err, "SECRET_INPUT")
+
+  // Constraint classification by suffix.
+  assert codec.classify_constraint_violation("clients_pkey")
+    == store.Conflict("unique_constraint_violated:clients_pkey")
+  assert codec.classify_constraint_violation("grants_client_id_fkey")
+    == store.Conflict("foreign_key_violated:grants_client_id_fkey")
+  assert codec.classify_constraint_violation("flows_state_chk")
+    == store.StorageFailure("check_constraint_violated:flows_state_chk")
+
+  // Codec corruption paths return StorageFailure.
+  let assert Error(store.StorageFailure(_)) =
+    codec.decode_claim_material(1, "{not-json")
+  let assert Error(store.StorageFailure(_)) =
+    codec.hydrate_session(codec.SessionRow(
+      id: "s-bad",
+      oidc_sid: "oidc-s-bad",
+      subject: "sub-bad",
+      cookie_hash: <<1:256>>,
+      authenticated_at: 1000,
+      amr: ["pwd"],
+      acr: None,
+      created_at: 1000,
+      last_seen_at: 1000,
+      idle_timeout_seconds: 3600,
+      absolute_timeout_seconds: 86_400,
+      status: "active",
+      terminated_at: Some(1010),
+      termination_reason: None,
+      bcl_targets_json: "[]",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Full end-to-end OAuth/OIDC/SSO/Refresh/Keyring/BCL on real PG 18
+// ---------------------------------------------------------------------------
+
+pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
+  let conn = start_pg_pool("e2e", 2)
+  let alice = sub("alice-pg")
+  let assert Ok(alice_claims) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("email", mikoshi_contracts.StringClaim("alice@example.com")),
+        #("name", mikoshi_contracts.StringClaim("Alice PG")),
+        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+        #("updated_at", mikoshi_contracts.IntClaim(1_700_000_000)),
+        #(
+          "address",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([
+              #("country", mikoshi_contracts.StringClaim("JP")),
+            ]),
+          ),
+        ),
+      ]),
+    )
+  let di_claims =
+    id_token_claims.oidc_id_token_claims_with_user_loader(fn(subject) {
+      case subject == alice {
+        True -> Ok(alice_claims)
+        False -> {
+          let assert Ok(empty) =
+            mikoshi_contracts.new_claim_material(1, dict.new())
+          Ok(empty)
+        }
+      }
+    })
+  let #(deps, clock, c) = make_pg_deps(conn, 1_700_000_000, di_claims)
+
+  // Keyring lifecycle: init -> publish k2 -> promote -> retire k1 -> revoke k1.
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-pg-1"))
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("k-pg-2"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("k-pg-2"))
+  let assert Ok(jwks2) = admin_service.public_jwks(deps)
+  assert list.length(jwks2) == 2
+  let assert Ok(Nil) =
+    admin_service.retire_key(
+      deps,
+      kid("k-pg-1"),
+      ts(
+        mikoshi_kernel.timestamp_to_unix_seconds(deps.clock.now())
+        + deps.config.min_key_retain_seconds,
+      ),
+    )
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(deps, kid("k-pg-1"), "drill")
+  let assert Ok(active_kid) = admin_service.active_signing_key_id(deps)
+  assert active_kid == kid("k-pg-2")
+  let assert Ok(jwks_after_revoke) = admin_service.public_jwks(deps)
+  assert list.length(jwks_after_revoke) == 1
+  let assert Ok(None) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("k-pg-1"))
+    })
+
+  // Register confidential client (with BCL) & public client (allowed_resources: []).
+  let api = res_uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let cb_pub = cb_uri("https://spa.example.com/cb")
+  let raw_secret = "pg-secret-1"
+  let assert Ok(sec1) =
+    kukuri_client.new_client_secret(
+      "s1",
+      c.sha256_hash(<<raw_secret:utf8>>),
+      deps.clock.now(),
+    )
+  let scopes = [
+    scope("openid"),
+    scope("profile"),
+    scope("email"),
+    scope("items:read"),
+    scope("offline_access"),
+  ]
+  let assert Ok(conf_client) =
+    kukuri_client.new_client(
+      id: cid("pg-conf"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        sec1,
+      )),
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+    )
+  let assert Ok(pub_client) =
+    kukuri_client.new_client(
+      id: cid("pg-spa"),
+      redirect_uris: [cb_pub],
+      allowed_scopes: [scope("openid"), scope("profile"), scope("email")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, conf_client)
+  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
+  // 2-generation secret rotation round-trips through PostgreSQL (verify previous secret works mid-rotation).
+  let assert Ok(Nil) =
+    admin_service.start_client_secret_rotation(
+      deps,
+      cid("pg-conf"),
+      "s2",
+      "pg-secret-2",
+    )
+  let mid_rot_req =
+    make_auth_request(
+      cid("pg-conf"),
+      cb,
+      scopes,
+      [api],
+      "pkce-mid-rot-0123456789abcdefghij",
+    )
+  let assert Ok(_) =
+    authorize_service.submit_par(deps, mid_rot_req, Some(raw_secret))
+  let assert Ok(Nil) =
+    admin_service.complete_client_secret_rotation(deps, cid("pg-conf"))
+  let active_secret = "pg-secret-2"
+
+  // Full PAR -> login (with complex nested ClaimMaterial & Int vs Float) -> consent prompt/extend/approve -> code exchange.
+  let pkce = "pkce-pg-e2e-0123456789abcdefghij"
+  let req = make_auth_request(cid("pg-conf"), cb, scopes, [api], pkce)
+  let assert Ok(par1) =
+    authorize_service.submit_par(deps, req, Some(active_secret))
+  let assert Ok(start1) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("pg-conf"),
+      credential.par_request_uri_to_string(par1.request_uri),
+      None,
+    )
+  let assert Ok(login1) =
+    authorize_service.complete_external_login(
+      deps,
+      start1.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: alice,
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: alice_claims,
+      ),
+    )
+  // Verify standard OIDC claims round-trip cleanly from PostgreSQL JSONB.
+  let assert Ok(Some(loaded_flow)) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_flow(start1.auth_flow_id)
+    })
+  let assert kukuri_flow.LoginCompletedPendingReturn(login_result:, ..) =
+    kukuri_flow.flow_state(loaded_flow)
+  let loaded_claims =
+    mikoshi_contracts.claim_material_claims(
+      mikoshi_contracts.external_login_claim_material(login_result),
+    )
+  assert dict.get(loaded_claims, "email_verified")
+    == Ok(mikoshi_contracts.BoolClaim(True))
+  assert dict.get(loaded_claims, "updated_at")
+    == Ok(mikoshi_contracts.IntClaim(1_700_000_000))
+  assert dict.get(loaded_claims, "address")
+    == Ok(
+      mikoshi_contracts.ObjectClaim(
+        dict.from_list([
+          #("country", mikoshi_contracts.StringClaim("JP")),
+        ]),
+      ),
+    )
+
+  let assert Ok(ret1) =
+    authorize_service.verify_login_return(
+      deps,
+      start1.browser_cookie,
+      login1.verifier,
+      None,
+    )
+  let assert Ok(types.ConsentPromptRequired(_)) =
+    authorize_service.get_consent_prompt(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(_) =
+    authorize_service.extend_consent_ttl(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(code1) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+      case ret1.consent_csrf_token {
+        Some(t) -> t
+        None -> panic as "expected csrf token"
+      },
+    )
+  let assert Ok(tok1) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code1.code),
+      pkce_verifier: pkce,
+      client_id: cid("pg-conf"),
+      redirect_uri: cb,
+      raw_client_secret: Some(active_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(id1) = tok1.id_token
+  assert decode_jws_string_claim(id1, "email") == Ok(Some("alice@example.com"))
+  assert decode_jws_string_claim(id1, "name") == Ok(Some("Alice PG"))
+  let assert Some(rt1) = tok1.refresh_token
+
+  // Refresh rotation -> grace replay -> forward-secrecy salt scrub -> post-grace replay revocation.
+  let assert Ok(rot1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("pg-conf"),
+      raw_client_secret: Some(active_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  let assert Some(rt2) = rot1.refresh_token
+  let _ = fake_clock.advance_seconds(clock, 3)
+  let assert Ok(grace1) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("pg-conf"),
+      raw_client_secret: Some(active_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  assert grace1.refresh_token == Some(rt2)
+  let assert Ok(_rot2) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
+      client_id: cid("pg-conf"),
+      raw_client_secret: Some(active_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+  // Using rt2 scrubbed rt1.rotation_salt.
+  let assert Ok(Some(rt1_rec)) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_refresh_token(credential.refresh_token_id(rt1))
+    })
+  let assert refresh.Rotated(rotation_salt: None, ..) =
+    refresh.refresh_token_state(rt1_rec)
+  let _ = fake_clock.advance_seconds(clock, 20)
+  let assert Error(types.ReplayDetected(..)) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("pg-conf"),
+      raw_client_secret: Some(active_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+
+  // Public SSO (allowed_resources: [], DI user claims) & AuthorizationCodeReused (R-29).
+  let pkce_spa = "pkce-pg-spa-0123456789abcdefghij"
+  let req_spa =
+    make_auth_request(
+      cid("pg-spa"),
+      cb_pub,
+      [scope("openid"), scope("profile"), scope("email")],
+      [],
+      pkce_spa,
+    )
+  let assert Ok(start_spa) =
+    authorize_service.start_public_authorization(
+      deps,
+      req_spa,
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.RequireConsent,
+    consent_csrf_token: Some(csrf_spa),
+    ..,
+  ) = start_spa.step
+  let assert Ok(code_spa) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_spa.browser_cookie,
+      ret1.session_cookie,
+      csrf_spa,
+    )
+  let assert Ok(tok_spa) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_spa.code),
+      pkce_verifier: pkce_spa,
+      client_id: cid("pg-spa"),
+      redirect_uri: cb_pub,
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+  let assert Some(id_spa) = tok_spa.id_token
+  assert decode_jws_string_claim(id_spa, "email")
+    == Ok(Some("alice@example.com"))
+  assert decode_jws_string_claim(id_spa, "name") == Ok(Some("Alice PG"))
+  let assert Error(types.AuthorizationCodeReused(..)) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_spa.code),
+      pkce_verifier: pkce_spa,
+      client_id: cid("pg-spa"),
+      redirect_uri: cb_pub,
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+
+  // amr: [] fresh login persists and hydrates cleanly through PostgreSQL.
+  let pkce_amr = "pkce-pg-amr-0123456789abcdefghij"
+  let req_amr =
+    make_auth_request(cid("pg-spa"), cb_pub, [scope("openid")], [], pkce_amr)
+  let assert Ok(start_amr) =
+    authorize_service.start_public_authorization(deps, req_amr, None)
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login_amr) =
+    authorize_service.complete_external_login(
+      deps,
+      start_amr.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("bob-pg"),
+        authenticated_at: deps.clock.now(),
+        amr: [],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret_amr) =
+    authorize_service.verify_login_return(
+      deps,
+      start_amr.browser_cookie,
+      login_amr.verifier,
+      Some(ret1.session_cookie),
+    )
+  let assert kukuri_flow.RequireConsent = ret_amr.next_step
+  let assert Some(csrf_amr) = ret_amr.consent_csrf_token
+  let assert Ok(code_amr) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_amr.browser_cookie,
+      ret_amr.session_cookie,
+      csrf_amr,
+    )
+  let assert Ok(tok_amr) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_amr.code),
+      pkce_verifier: pkce_amr,
+      client_id: cid("pg-spa"),
+      redirect_uri: cb_pub,
+      raw_client_secret: None,
+      requested_resource: None,
+    )
+  let assert Some(id_amr) = tok_amr.id_token
+  assert decode_jws_string_list_claim(id_amr, "amr") == Ok(None)
+
+  // SwitchedAccount generated a BCL job for alice's session. Test list_due, leasing, fencing, retry, reclaim, logout JWT, complete.
+  let assert Ok([due_preview]) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.list_due_bcl_jobs(deps.clock.now(), 10)
+    })
+  assert due_preview.attempts == 0
+  assert due_preview.lease_token == 0
+  let assert Ok([leased1]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
+  assert leased1.lease_token == 1
+  assert admin_service.complete_bcl_job(
+      deps,
+      leased1.job.session_id,
+      leased1.job.client_id,
+    )
+    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
+  let assert Ok(Nil) =
+    admin_service.retry_leased_bcl_job(
+      deps,
+      leased1.job.session_id,
+      leased1.job.client_id,
+      1,
+      5,
+      "502",
+    )
+  let assert Ok([after_retry]) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.list_bcl_jobs()
+    })
+  assert after_retry.attempts == 1
+  assert after_retry.last_error == Some("502")
+  let assert store.BclPending(..) = after_retry.state
+  let _ = fake_clock.advance_seconds(clock, 5)
+  let assert Ok([leased2]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
+  assert leased2.lease_token == 2
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok([leased3]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
+  assert leased3.lease_token == 3
+  assert leased3.attempts == 2
+  let assert Ok(logout_jwt) =
+    admin_service.mint_backchannel_logout_token(deps, leased3.job)
+  assert decode_jws_string_claim(logout_jwt, "sub") == Ok(Some("alice-pg"))
+  let assert Ok(Nil) =
+    admin_service.complete_leased_bcl_job(
+      deps,
+      leased3.job.session_id,
+      leased3.job.client_id,
+      3,
+    )
+  let assert Ok([after_done]) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.list_bcl_jobs()
+    })
+  let assert store.BclDelivered(..) = after_done.state
+
+  // revoke_consent, withdraw_subject, and sweep_expired_sessions.
+  let assert Ok(_) =
+    admin_service.revoke_consent(deps, alice, cid("pg-spa"), grant.UserRevoked)
+  let assert Ok(_) =
+    admin_service.withdraw_subject(
+      deps,
+      sub("bob-pg"),
+      kukuri_session.UserLogout,
+      grant.UserRevoked,
+    )
+  let _ = fake_clock.advance_seconds(clock, 100_000)
+  let assert Ok(_) = admin_service.sweep_expired_sessions(deps, 10)
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Read-only tx, reentrancy, duplicates, rollback & FK constraints
+// ---------------------------------------------------------------------------
+
+pub fn pg_read_only_tx_reentrancy_duplicates_rollback_and_fk_test() {
+  let conn = start_pg_pool("contracts", 1)
+  let s = pg_store.new_store(conn)
+  let c = adapter.default_crypto()
+  let assert Ok(client) =
+    kukuri_client.new_client(
+      id: cid("c-contract"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [res_uri("https://api.example.com")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+
+  // 1. Read-only transaction blocks writes and SKIP LOCKED ops.
+  assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_client(client)
+    })
+    == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+  assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_expired_active_sessions(ts(1_700_000_000), 10)
+      |> result.replace(Nil)
+    })
+    == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+  assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_060), 10)
+      |> result.replace(Nil)
+    })
+    == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+
+  // 2. Reentrancy rejected even with pool_size: 1 (no deadlock).
+  assert store.with_transaction(s, fn(e) { e }, fn(_repos) {
+      store.with_transaction(s, fn(e) { e }, fn(_) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+  assert store.with_transaction(s, fn(e) { e }, fn(_repos) {
+      store.with_read_transaction(s, fn(e) { e }, fn(_) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+  assert store.with_read_transaction(s, fn(e) { e }, fn(_repos) {
+      store.with_transaction(s, fn(e) { e }, fn(_) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+
+  // 3. Duplicate inserts return Conflict without poisoning the PostgreSQL transaction (no 25P02).
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_client(client)
+      assert repos.insert_client(client)
+        == Error(store.Conflict("duplicate_client_id"))
+      let assert Ok(Some(found)) = repos.get_client(cid("c-contract"))
+      assert kukuri_client.client_id(found) == cid("c-contract")
+      Ok(Nil)
+    })
+
+  // 4. NotFound on missing updates.
+  let assert Ok(missing_client) =
+    kukuri_client.new_client(
+      id: cid("c-missing"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  assert store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.update_client(missing_client)
+    })
+    == Error(store.NotFound("client_not_found"))
+
+  // 5. Atomic enqueue_bcl_jobs rolls back entire batch via SAVEPOINT when 2nd item duplicates.
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-bcl-1",
+    "s-bcl-1",
+    "sub-bcl",
+    1_700_000_000,
+    [],
+  )
+  let assert Ok(client_bcl2) =
+    kukuri_client.new_client(
+      id: cid("c-bcl-2"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [res_uri("https://api.example.com")],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_client(client_bcl2)
+    })
+  let assert Ok(oidc_sid) = kukuri_session.new_oidc_sid("oidc-s-bcl-1")
+  let job1 =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-bcl-1"),
+      oidc_sid: oidc_sid,
+      subject: sub("sub-bcl"),
+      client_id: cid("c-bcl-1"),
+      logout_uri: bcl_uri("https://app1.example.com/bcl"),
+      triggered_at: ts(1_700_000_000),
+      reason: kukuri_session.AdminRevoked,
+    )
+  let job2 =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-bcl-1"),
+      oidc_sid: oidc_sid,
+      subject: sub("sub-bcl"),
+      client_id: cid("c-bcl-2"),
+      logout_uri: bcl_uri("https://app2.example.com/bcl"),
+      triggered_at: ts(1_700_000_000),
+      reason: kukuri_session.AdminRevoked,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job1])
+      assert repos.enqueue_bcl_jobs([job2, job1])
+        == Error(store.Conflict("duplicate_bcl_job"))
+      let assert Ok(jobs) = repos.list_bcl_jobs()
+      assert list.length(jobs) == 1
+      Ok(Nil)
+    })
+
+  // 6. Error rollback and panic rollback preserve committed state and release OwnerGuard.
+  let assert Ok(rb_client) =
+    kukuri_client.new_client(
+      id: cid("c-rb"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  assert store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_client(rb_client)
+      Error(store.StorageFailure("abort_me"))
+    })
+    == Error(store.StorageFailure("abort_me"))
+  let _ =
+    exception.rescue(fn() {
+      store.with_transaction(s, fn(e) { e }, fn(repos) {
+        let assert Ok(Nil) = repos.insert_client(rb_client)
+        panic as "boom"
+      })
+    })
+  assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_client(cid("c-rb"))
+    })
+    == Ok(None)
+
+  // 7. FK ON DELETE RESTRICT rejects orphan grant insertion; prior_successor_id has NO FK.
+  let orphan_grant =
+    make_grant("g-orphan", "sub-o", "c-nonexistent", "s-bcl-1", 1_700_000_000)
+  let assert Error(store.Conflict(msg)) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_grant(orphan_grant)
+    })
+  assert string.contains(msg, "grants_client_id_fkey")
+
+  let real_grant =
+    make_grant("g-rev-audit", "sub-bcl", "c-bcl-1", "s-bcl-1", 1_700_000_000)
+  let assert Ok(rev_rt) =
+    refresh.from_stored(
+      id: rtid("rt-audit-1"),
+      grant_id: gid("g-rev-audit"),
+      token_hash: c.refresh_token_hash("audit-secret"),
+      issued_at: ts(1_700_000_000),
+      idle_expires_at: ts(1_700_003_600),
+      absolute_expires_at: ts(1_700_086_400),
+      state: refresh.Revoked(
+        revoked_at: ts(1_700_000_010),
+        reason: refresh.RevokedByAdmin,
+        prior_rotated_at: Some(ts(1_700_000_005)),
+        prior_successor_id: Some(rtid("rt-deleted-long-ago")),
+      ),
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_grant(real_grant)
+      repos.insert_refresh_token(rev_rt)
+    })
+
+  // 8. All 7 ClaimValue variants round-trip exactly through PostgreSQL JSONB (Int vs Float & Null).
+  let assert Ok(all_variants_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("str_v", mikoshi_contracts.StringClaim("hello")),
+        #("bool_v", mikoshi_contracts.BoolClaim(True)),
+        #("int_v", mikoshi_contracts.IntClaim(42)),
+        #("float_v", mikoshi_contracts.FloatClaim(42.0)),
+        #("null_v", mikoshi_contracts.NullClaim),
+        #(
+          "list_v",
+          mikoshi_contracts.ListClaim([
+            mikoshi_contracts.StringClaim("member"),
+            mikoshi_contracts.IntClaim(7),
+          ]),
+        ),
+        #(
+          "obj_v",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([#("ratio", mikoshi_contracts.FloatClaim(3.14))]),
+          ),
+        ),
+      ]),
+    )
+  let claim_flow_id = fid("f-claim-variants")
+  let assert Ok(login_res) =
+    mikoshi_contracts.new_external_login_result(
+      auth_flow_id: claim_flow_id,
+      subject: sub("sub-bcl"),
+      authenticated_at: ts(1_700_000_000),
+      amr: ["pwd"],
+      acr: None,
+      claim_material: all_variants_mat,
+    )
+  let claim_req =
+    make_auth_request(
+      cid("c-bcl-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid")],
+      [],
+      "pkce-variants-0123456789abcdefghij",
+    )
+  let assert Ok(claim_flow) =
+    kukuri_flow.from_stored(
+      id: claim_flow_id,
+      request: claim_req,
+      created_at: ts(1_700_000_000),
+      state: kukuri_flow.LoginCompletedPendingReturn(
+        browser_cookie_hash: c.sha256_hash(<<"bc-variants":utf8>>),
+        verifier_hash: c.sha256_hash(<<"ver-variants":utf8>>),
+        verifier_expires_at: ts(1_700_000_300),
+        login_result: login_res,
+      ),
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_flow(claim_flow)
+    })
+  let assert Ok(Some(loaded_claim_flow)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_flow(claim_flow_id)
+    })
+  let assert kukuri_flow.LoginCompletedPendingReturn(
+    login_result: loaded_login,
+    ..,
+  ) = kukuri_flow.flow_state(loaded_claim_flow)
+  let loaded_claims =
+    mikoshi_contracts.claim_material_claims(
+      mikoshi_contracts.external_login_claim_material(loaded_login),
+    )
+  assert dict.get(loaded_claims, "str_v")
+    == Ok(mikoshi_contracts.StringClaim("hello"))
+  assert dict.get(loaded_claims, "bool_v")
+    == Ok(mikoshi_contracts.BoolClaim(True))
+  assert dict.get(loaded_claims, "int_v") == Ok(mikoshi_contracts.IntClaim(42))
+  assert dict.get(loaded_claims, "float_v")
+    == Ok(mikoshi_contracts.FloatClaim(42.0))
+  assert dict.get(loaded_claims, "null_v") == Ok(mikoshi_contracts.NullClaim)
+  assert dict.get(loaded_claims, "list_v")
+    == Ok(
+      mikoshi_contracts.ListClaim([
+        mikoshi_contracts.StringClaim("member"),
+        mikoshi_contracts.IntClaim(7),
+      ]),
+    )
+  assert dict.get(loaded_claims, "obj_v")
+    == Ok(
+      mikoshi_contracts.ObjectClaim(
+        dict.from_list([#("ratio", mikoshi_contracts.FloatClaim(3.14))]),
+      ),
+    )
+
+  // 9. Repository contract edges, parity checks & COLLATE "C" ordering.
+  // 9a. Schema migrate is idempotent.
+  let assert Ok(Nil) = pg_schema.migrate(conn)
+
+  // 9b. Previously committed client survived rollbacks & rev_rt round-trips prior_successor_id.
+  let assert Ok(Nil) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Some(c_kept)) = repos.get_client(cid("c-contract"))
+      assert kukuri_client.client_id(c_kept) == cid("c-contract")
+      let assert Ok(Some(rt_loaded)) =
+        repos.get_refresh_token(rtid("rt-audit-1"))
+      let assert refresh.Revoked(prior_successor_id: Some(ps), ..) =
+        refresh.refresh_token_state(rt_loaded)
+      assert ps == rtid("rt-deleted-long-ago")
+      Ok(Nil)
+    })
+
+  // 9c. save_consent upsert overwrites existing (subject, client_id) row.
+  let assert Ok(consent1) =
+    kukuri_grant_consent.new(
+      subject: sub("sub-bcl"),
+      client_id: cid("c-bcl-1"),
+      issuer_resource: res_uri("https://id.example.com"),
+      scopes: [scope("openid")],
+      resources: [],
+      granted_at: ts(1_700_000_000),
+      expires_at: None,
+    )
+  let assert Ok(consent2) =
+    kukuri_grant_consent.new(
+      subject: sub("sub-bcl"),
+      client_id: cid("c-bcl-1"),
+      issuer_resource: res_uri("https://id.example.com"),
+      scopes: [scope("openid"), scope("items:read")],
+      resources: [res_uri("https://api.example.com")],
+      granted_at: ts(1_700_000_000),
+      expires_at: None,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.save_consent(consent1)
+      let assert Ok(Nil) = repos.save_consent(consent2)
+      let assert Ok(Some(loaded_consent)) =
+        repos.get_consent(sub("sub-bcl"), cid("c-bcl-1"))
+      assert list.length(kukuri_grant_consent.consent_permissions(
+          loaded_consent,
+        ))
+        == 2
+      Ok(Nil)
+    })
+
+  // 9d. init_keyring duplicate rejected & update_keyring deletes stale keys.
+  let assert Ok(kp1) = c.generate_rsa_keypair()
+  let assert Ok(kp2) = c.generate_rsa_keypair()
+  let pub1 =
+    kukuri_keyring.RsaPublicKey(n: kp1.public_key_n, e: kp1.public_key_e)
+  let pub2 =
+    kukuri_keyring.RsaPublicKey(n: kp2.public_key_n, e: kp2.public_key_e)
+  let assert Ok(ring1) =
+    kukuri_keyring.new(kid("kr-a"), pub1, ts(1_700_000_000))
+  let assert Ok(ring2) =
+    kukuri_keyring.new(kid("kr-b"), pub2, ts(1_700_000_010))
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.init_keyring(ring1)
+      assert repos.init_keyring(ring1)
+        == Error(store.Conflict("keyring_already_initialized"))
+      let assert Ok(Nil) = repos.update_keyring(ring2)
+      let assert Ok(Some(loaded_ring)) = repos.get_keyring()
+      assert list.map(kukuri_keyring.to_records(loaded_ring), fn(r) { r.id })
+        == [kid("kr-b")]
+      Ok(Nil)
+    })
+
+  // 9e. Empty wrapped private key rejected identically in Postgres & memory stores; missing delete is Ok(Nil).
+  let mem_s = memory_store.new_store()
+  assert store.with_transaction(mem_s, fn(e) { e }, fn(repos) {
+      repos.insert_private_key(kid("k-empty"), <<>>)
+    })
+    == Error(store.StorageFailure("empty_wrapped_private_key"))
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      assert repos.insert_private_key(kid("k-empty"), <<>>)
+        == Error(store.StorageFailure("empty_wrapped_private_key"))
+      repos.delete_private_key(kid("k-never-existed"))
+    })
+
+  // 9f. Empty list, invalid lease_until, and in-batch duplicate guards.
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([])
+      assert repos.enqueue_bcl_jobs([job2, job2])
+        == Error(store.Conflict("duplicate_bcl_job"))
+      assert repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_060), 0)
+        == Ok([])
+      assert repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_000), 1)
+        == Error(store.StorageFailure("invalid_bcl_lease_until"))
+      assert repos.list_refresh_tokens_by_grants([]) == Ok([])
+      assert repos.list_expired_active_sessions(ts(1_700_000_000), 0) == Ok([])
+      Ok(Nil)
+    })
+
+  // 9g. Deterministic COLLATE "C" ordering ("s-B" precedes "s-a").
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-bcl-1",
+    "s-a",
+    "sub-order",
+    1_700_000_000,
+    [],
+  )
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-bcl-1",
+    "s-B",
+    "sub-order",
+    1_700_000_000,
+    [],
+  )
+  let assert Ok(ordered_sessions) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_sessions_by_subject(sub("sub-order"))
+    })
+  assert list.map(ordered_sessions, fn(sess) {
+      mikoshi_kernel.session_id_to_string(kukuri_session.session_id(sess))
+    })
+    == ["s-B", "s-a"]
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Concurrent refresh rotation + FOR UPDATE SKIP LOCKED workers
+// ---------------------------------------------------------------------------
+
+pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
+  let conn = start_pg_pool("concurrency", 6)
+  let #(deps, _clock, c) =
+    make_pg_deps(
+      conn,
+      1_700_000_000,
+      id_token_claims.default_oidc_id_token_claims(),
+    )
+
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-conc"))
+  let api = res_uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let raw_secret = "conc-secret"
+  let assert Ok(sec) =
+    kukuri_client.new_client_secret(
+      "s1",
+      c.sha256_hash(<<raw_secret:utf8>>),
+      deps.clock.now(),
+    )
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let assert Ok(client) =
+    kukuri_client.new_client(
+      id: cid("conc-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        sec,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps, client)
+
+  let pkce = "pkce-conc-0123456789abcdefghijkl"
+  let req = make_auth_request(cid("conc-app"), cb, scopes, [api], pkce)
+  let assert Ok(par) = authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conc-app"),
+      credential.par_request_uri_to_string(par.request_uri),
+      None,
+    )
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      start.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-conc"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret) =
+    authorize_service.verify_login_return(
+      deps,
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Ok(code) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start.browser_cookie,
+      ret.session_cookie,
+      case ret.consent_csrf_token {
+        Some(t) -> t
+        None -> panic as "expected csrf"
+      },
+    )
+  let assert Ok(tok) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code.code),
+      pkce_verifier: pkce,
+      client_id: cid("conc-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt1) = tok.refresh_token
+  let raw_rt1 = credential.refresh_token_to_string(rt1)
+
+  // 1. Six concurrent refresh calls on rt1: all succeed and return the exact same successor rt2.
+  let refresh_ready = process.new_subject()
+  let results_box = process.new_subject()
+  list.each([1, 2, 3, 4, 5, 6], fn(_) {
+    let _ =
+      process.spawn(fn() {
+        let my_go = process.new_subject()
+        process.send(refresh_ready, my_go)
+        let assert Ok(Nil) = process.receive(my_go, within: 5000)
+        let res =
+          token_service.exchange_refresh_token(
+            deps: deps,
+            raw_refresh_token: raw_rt1,
+            client_id: cid("conc-app"),
+            raw_client_secret: Some(raw_secret),
+            requested_scopes: None,
+            requested_resources: None,
+            requested_aud: None,
+          )
+          |> result.map(fn(r) {
+            option.map(r.refresh_token, credential.refresh_token_to_string)
+          })
+        process.send(results_box, res)
+      })
+  })
+  let refresh_gates =
+    list.map([1, 2, 3, 4, 5, 6], fn(_) {
+      let assert Ok(go) = process.receive(refresh_ready, within: 5000)
+      go
+    })
+  list.each(refresh_gates, fn(go) { process.send(go, Nil) })
+  let rt_results =
+    list.map([1, 2, 3, 4, 5, 6], fn(_) {
+      let assert Ok(res) = process.receive(results_box, within: 10_000)
+      let assert Ok(Some(rt_str)) = res
+      rt_str
+    })
+  assert list.length(list.unique(rt_results)) == 1
+
+  // 2. Concurrent claim_due_bcl_jobs with SKIP LOCKED yields disjoint, duplicate-free claims.
+  let bcl_jobs =
+    list.map([1, 2, 3, 4, 5, 6], fn(i) {
+      let s_id = "s-skip-" <> int.to_string(i)
+      insert_minimal_client_and_session(
+        deps.store,
+        c,
+        "conc-app",
+        s_id,
+        "user-skip-" <> int.to_string(i),
+        1_700_000_000,
+        [],
+      )
+      let assert Ok(oidc_sid) = kukuri_session.new_oidc_sid("oidc-" <> s_id)
+      kukuri_session.BackChannelLogoutJob(
+        session_id: sid(s_id),
+        oidc_sid: oidc_sid,
+        subject: sub("user-skip-" <> int.to_string(i)),
+        client_id: cid("conc-app"),
+        logout_uri: bcl_uri("https://app.example.com/bcl"),
+        triggered_at: ts(1_700_000_000),
+        reason: kukuri_session.AdminRevoked,
+      )
+    })
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs(bcl_jobs)
+    })
+  let claim_ready = process.new_subject()
+  let claim_box = process.new_subject()
+  list.each([1, 2, 3], fn(_) {
+    let _ =
+      process.spawn(fn() {
+        let my_go = process.new_subject()
+        process.send(claim_ready, my_go)
+        let assert Ok(Nil) = process.receive(my_go, within: 5000)
+        let assert Ok(claimed) = admin_service.claim_due_bcl_jobs(deps, 60, 2)
+        process.send(
+          claim_box,
+          list.map(claimed, fn(rec) {
+            mikoshi_kernel.session_id_to_string(rec.job.session_id)
+          }),
+        )
+      })
+  })
+  let claim_gates =
+    list.map([1, 2, 3], fn(_) {
+      let assert Ok(go) = process.receive(claim_ready, within: 5000)
+      go
+    })
+  list.each(claim_gates, fn(go) { process.send(go, Nil) })
+  let all_claimed =
+    list.flat_map([1, 2, 3], fn(_) {
+      let assert Ok(ids) = process.receive(claim_box, within: 10_000)
+      ids
+    })
+  assert list.length(all_claimed) == 6
+  assert list.length(list.unique(all_claimed)) == 6
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Real PostgreSQL 40P01 deadlock & 40001 serialization retry
+// ---------------------------------------------------------------------------
+
+pub fn pg_deadlock_40p01_and_serialization_40001_retry_test() {
+  let conn = start_pg_pool("retry", 3)
+  let c = adapter.default_crypto()
+  let retrying_store = pg_store.new_store(conn)
+  let no_retry_store = pg_store.new_store_with_retry_limit(conn, 0)
+
+  insert_minimal_client_and_session(
+    retrying_store,
+    c,
+    "c-dl",
+    "s-dl-a",
+    "u-dl",
+    1_700_000_000,
+    [],
+  )
+  insert_minimal_client_and_session(
+    retrying_store,
+    c,
+    "c-dl",
+    "s-dl-b",
+    "u-dl",
+    1_700_000_000,
+    [],
+  )
+
+  // 1a. Force a real 40P01 deadlock via opposite-order FOR UPDATE locks; retry store succeeds.
+  let ready_dl = process.new_subject()
+  let done_dl = process.new_subject()
+  let spawn_retrying_worker = fn(first_sid: String, second_sid: String) {
+    let _ =
+      process.spawn(fn() {
+        let attempt_box = process.new_subject()
+        let my_go = process.new_subject()
+        let res =
+          store.with_transaction(retrying_store, fn(e) { e }, fn(repos) {
+            let attempt = case process.receive(attempt_box, within: 0) {
+              Ok(n) -> n + 1
+              Error(Nil) -> 1
+            }
+            process.send(attempt_box, attempt)
+            use first <- result.try(repos.get_session(sid(first_sid)))
+            assert option.is_some(first)
+            case attempt == 1 {
+              True -> {
+                process.send(ready_dl, my_go)
+                let assert Ok(Nil) = process.receive(my_go, within: 5000)
+                Nil
+              }
+              False -> Nil
+            }
+            use second <- result.try(repos.get_session(sid(second_sid)))
+            assert option.is_some(second)
+            Ok(Nil)
+          })
+        let final_attempts = case process.receive(attempt_box, within: 0) {
+          Ok(n) -> n
+          Error(Nil) -> 0
+        }
+        process.send(done_dl, #(final_attempts, res))
+      })
+    Nil
+  }
+  spawn_retrying_worker("s-dl-a", "s-dl-b")
+  spawn_retrying_worker("s-dl-b", "s-dl-a")
+  let assert Ok(go_dl_1) = process.receive(ready_dl, within: 5000)
+  let assert Ok(go_dl_2) = process.receive(ready_dl, within: 5000)
+  process.send(go_dl_1, Nil)
+  process.send(go_dl_2, Nil)
+  let assert Ok(#(att1, Ok(Nil))) = process.receive(done_dl, within: 10_000)
+  let assert Ok(#(att2, Ok(Nil))) = process.receive(done_dl, within: 10_000)
+  assert att1 + att2 >= 3
+
+  // 1b. With retry_limit = 0, a real 40P01 deadlock surfaces as Retryable("deadlock_detected").
+  let nr_ready = process.new_subject()
+  let nr_done = process.new_subject()
+  let spawn_no_retry_worker = fn(first_sid: String, second_sid: String) {
+    let _ =
+      process.spawn(fn() {
+        let my_go = process.new_subject()
+        let res =
+          store.with_transaction(no_retry_store, fn(e) { e }, fn(repos) {
+            use first <- result.try(repos.get_session(sid(first_sid)))
+            assert option.is_some(first)
+            process.send(nr_ready, my_go)
+            let assert Ok(Nil) = process.receive(my_go, within: 5000)
+            use second <- result.try(repos.get_session(sid(second_sid)))
+            assert option.is_some(second)
+            Ok(Nil)
+          })
+        process.send(nr_done, res)
+      })
+    Nil
+  }
+  spawn_no_retry_worker("s-dl-a", "s-dl-b")
+  spawn_no_retry_worker("s-dl-b", "s-dl-a")
+  let assert Ok(go_nr_1) = process.receive(nr_ready, within: 5000)
+  let assert Ok(go_nr_2) = process.receive(nr_ready, within: 5000)
+  process.send(go_nr_1, Nil)
+  process.send(go_nr_2, Nil)
+  let assert Ok(nr1) = process.receive(nr_done, within: 10_000)
+  let assert Ok(nr2) = process.receive(nr_done, within: 10_000)
+  assert {
+      nr1 == Ok(Nil) && nr2 == Error(store.Retryable("deadlock_detected"))
+    }
+    || { nr2 == Ok(Nil) && nr1 == Error(store.Retryable("deadlock_detected")) }
+
+  // 2. Real 40001 serialization_failure exercised directly through pg_store using a REPEATABLE READ pool.
+  let rr_pool_name = process.new_name("mikoshi_pg_test_rr_40001")
+  let assert Ok(rr_base_cfg) =
+    pg_store.config_from_url(rr_pool_name, test_database_url(), 2)
+  let rr_cfg =
+    pog.connection_parameter(
+      rr_base_cfg,
+      name: "default_transaction_isolation",
+      value: "repeatable read",
+    )
+  let rr_ready_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let started = pog.start(rr_cfg)
+      process.send(rr_ready_box, started)
+      process.sleep_forever()
+    })
+  let assert Ok(Ok(rr_started)) = process.receive(rr_ready_box, within: 5000)
+  let rr_conn = rr_started.data
+  let assert Ok(Nil) = pg_store.wait_until_ready(rr_conn, 5000)
+  let rr_retrying_store = pg_store.new_store(rr_conn)
+  let rr_no_retry_store = pg_store.new_store_with_retry_limit(rr_conn, 0)
+
+  let make_40001_client = fn(extra_scope: option.Option(String)) {
+    let scopes = case extra_scope {
+      Some(s_name) -> [scope("openid"), scope(s_name)]
+      None -> [scope("openid")]
+    }
+    let assert Ok(cl) =
+      kukuri_client.new_client(
+        id: cid("c-40001"),
+        redirect_uris: [cb_uri("https://app.example.com/cb")],
+        allowed_scopes: scopes,
+        allowed_resources: [res_uri("https://api.example.com")],
+        profile: kukuri_client.PublicClient,
+        backchannel_logout_uri: None,
+      )
+    cl
+  }
+  let assert Ok(Nil) =
+    store.with_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.insert_client(make_40001_client(None))
+    })
+
+  // 2a. With retry_limit = 0, real 40001 surfaces as Retryable("serialization_failure").
+  let ready_rr1 = process.new_subject()
+  let done_rr1 = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let my_go = process.new_subject()
+      let res =
+        store.with_transaction(rr_no_retry_store, fn(e) { e }, fn(repos) {
+          use c0 <- result.try(repos.get_client(cid("c-40001")))
+          assert option.is_some(c0)
+          process.send(ready_rr1, my_go)
+          let assert Ok(Nil) = process.receive(my_go, within: 5000)
+          repos.update_client(make_40001_client(Some("profile")))
+        })
+      process.send(done_rr1, res)
+    })
+  let assert Ok(go1) = process.receive(ready_rr1, within: 5000)
+  let assert Ok(Nil) =
+    store.with_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.update_client(make_40001_client(Some("email")))
+    })
+  process.send(go1, Nil)
+  assert process.receive(done_rr1, within: 10_000)
+    == Ok(Error(store.Retryable("serialization_failure")))
+
+  // 2b. With retrying store, real 40001 automatically retries and persists attempt 2.
+  let ready_rr2 = process.new_subject()
+  let done_rr2 = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let attempt_box = process.new_subject()
+      let my_go = process.new_subject()
+      let res =
+        store.with_transaction(rr_retrying_store, fn(e) { e }, fn(repos) {
+          let attempt = case process.receive(attempt_box, within: 0) {
+            Ok(n) -> n + 1
+            Error(Nil) -> 1
+          }
+          process.send(attempt_box, attempt)
+          use c0 <- result.try(repos.get_client(cid("c-40001")))
+          assert option.is_some(c0)
+          case attempt == 1 {
+            True -> {
+              process.send(ready_rr2, my_go)
+              let assert Ok(Nil) = process.receive(my_go, within: 5000)
+              Nil
+            }
+            False -> Nil
+          }
+          repos.update_client(make_40001_client(Some("phone")))
+        })
+      let final_attempts = case process.receive(attempt_box, within: 0) {
+        Ok(n) -> n
+        Error(Nil) -> 0
+      }
+      process.send(done_rr2, #(final_attempts, res))
+    })
+  let assert Ok(go2) = process.receive(ready_rr2, within: 5000)
+  let assert Ok(Nil) =
+    store.with_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.update_client(make_40001_client(Some("address")))
+    })
+  process.send(go2, Nil)
+  assert process.receive(done_rr2, within: 10_000) == Ok(#(2, Ok(Nil)))
+  let assert Ok(Some(after_2b)) =
+    store.with_read_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.get_client(cid("c-40001"))
+    })
+  assert list.contains(
+    kukuri_client.client_allowed_scopes(after_2b),
+    scope("phone"),
+  )
+
+  // 2c. Swallowing a 40001 error and returning Ok(Nil) still triggers retry instead of silent rollback.
+  let ready_rr3 = process.new_subject()
+  let done_rr3 = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let attempt_box = process.new_subject()
+      let my_go = process.new_subject()
+      let res =
+        store.with_transaction(rr_retrying_store, fn(e) { e }, fn(repos) {
+          let attempt = case process.receive(attempt_box, within: 0) {
+            Ok(n) -> n + 1
+            Error(Nil) -> 1
+          }
+          process.send(attempt_box, attempt)
+          use c0 <- result.try(repos.get_client(cid("c-40001")))
+          assert option.is_some(c0)
+          case attempt == 1 {
+            True -> {
+              process.send(ready_rr3, my_go)
+              let assert Ok(Nil) = process.receive(my_go, within: 5000)
+              Nil
+            }
+            False -> Nil
+          }
+          let _ = repos.update_client(make_40001_client(Some("items:write")))
+          Ok(Nil)
+        })
+      let final_attempts = case process.receive(attempt_box, within: 0) {
+        Ok(n) -> n
+        Error(Nil) -> 0
+      }
+      process.send(done_rr3, #(final_attempts, res))
+    })
+  let assert Ok(go3) = process.receive(ready_rr3, within: 5000)
+  let assert Ok(Nil) =
+    store.with_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.update_client(make_40001_client(Some("items:read")))
+    })
+  process.send(go3, Nil)
+  assert process.receive(done_rr3, within: 10_000) == Ok(#(2, Ok(Nil)))
+  let assert Ok(Some(after_2c)) =
+    store.with_read_transaction(retrying_store, fn(e) { e }, fn(repos) {
+      repos.get_client(cid("c-40001"))
+    })
+  assert list.contains(
+    kukuri_client.client_allowed_scopes(after_2c),
+    scope("items:write"),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: 6-step purge_expired FK safety, successor closure & salt scrubbing
+// ---------------------------------------------------------------------------
+
+pub fn pg_purge_expired_fk_safety_closure_and_salt_scrub_test() {
+  let conn = start_pg_pool("purge", 2)
+  let s = pg_store.new_store(conn)
+  let c = adapter.default_crypto()
+  let api = res_uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let assert Ok(pkce) =
+    kukuri_flow.new_pkce_s256_challenge(
+      adapter.base64url_encode(adapter.sha256_bytes(<<"pkce-purge":utf8>>)),
+    )
+
+  // Setup client and sessions.
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-purge",
+    "s-active-grant",
+    "u-p",
+    1000,
+    [],
+  )
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-purge",
+    "s-expired-targetless",
+    "u-p",
+    1000,
+    [],
+  )
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-purge",
+    "s-expired-with-bcl",
+    "u-p",
+    1000,
+    [
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("c-purge"),
+        logout_uri: bcl_uri("https://app.example.com/bcl"),
+      ),
+    ],
+  )
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "c-purge",
+    "s-old-chain",
+    "u-p",
+    1000,
+    [],
+  )
+
+  // Terminated sessions: <= cutoff deleted, > cutoff kept.
+  let assert Ok(oidc_term_del) = kukuri_session.new_oidc_sid("oidc-s-term-del")
+  let assert Ok(s_term_del) =
+    kukuri_session.from_stored(
+      id: sid("s-term-del"),
+      oidc_sid: oidc_term_del,
+      subject: sub("u-p"),
+      cookie_hash: c.sha256_hash(<<"cookie-term-del":utf8>>),
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      last_seen_at: ts(1000),
+      idle_timeout_seconds: 3600,
+      absolute_timeout_seconds: 86_400,
+      status: kukuri_session.Terminated(
+        terminated_at: ts(2000),
+        reason: kukuri_session.UserLogout,
+      ),
+      bcl_targets: [],
+    )
+  let assert Ok(oidc_term_keep) =
+    kukuri_session.new_oidc_sid("oidc-s-term-keep")
+  let assert Ok(s_term_keep) =
+    kukuri_session.from_stored(
+      id: sid("s-term-keep"),
+      oidc_sid: oidc_term_keep,
+      subject: sub("u-p"),
+      cookie_hash: c.sha256_hash(<<"cookie-term-keep":utf8>>),
+      authenticated_at: ts(1000),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      last_seen_at: ts(1000),
+      idle_timeout_seconds: 3600,
+      absolute_timeout_seconds: 86_400,
+      status: kukuri_session.Terminated(
+        terminated_at: ts(6000),
+        reason: kukuri_session.UserLogout,
+      ),
+      bcl_targets: [],
+    )
+
+  // Active grant with old CodeConsumed tombstone (must survive per R-29).
+  let active_grant =
+    make_grant("g-active-keep", "u-p", "c-purge", "s-active-grant", 1000)
+  let req =
+    kukuri_flow.AuthorizationRequest(
+      client_id: cid("c-purge"),
+      redirect_uri: cb,
+      scopes: [scope("openid"), scope("items:read")],
+      resources: [api],
+      state: None,
+      nonce: None,
+      pkce_challenge: pkce,
+    )
+  let assert Ok(tombstone) =
+    kukuri_flow.from_stored(
+      id: fid("f-tombstone-keep"),
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.FlowTerminated(
+        terminated_at: ts(1010),
+        reason: kukuri_flow.CodeConsumed(
+          code_hash: c.sha256_hash(<<"code-keep":utf8>>),
+          grant_id: gid("g-active-keep"),
+        ),
+      ),
+    )
+  // CodeConsumed tombstone on revoked grant g-old-del (both must be deleted).
+  let assert Ok(tombstone_revoked) =
+    kukuri_flow.from_stored(
+      id: fid("f-tombstone-revoked-del"),
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.FlowTerminated(
+        terminated_at: ts(1060),
+        reason: kukuri_flow.CodeConsumed(
+          code_hash: c.sha256_hash(<<"code-rev-del":utf8>>),
+          grant_id: gid("g-old-del"),
+        ),
+      ),
+    )
+  let assert Ok(expired_flow) =
+    kukuri_flow.from_stored(
+      id: fid("f-expired-del"),
+      request: req,
+      created_at: ts(1000),
+      state: kukuri_flow.ParStaged(
+        request_uri_hash: c.sha256_hash(<<"par-del":utf8>>),
+        expires_at: ts(1050),
+      ),
+    )
+
+  // Active grant refresh chain: rt_root (kept, rotated at 1_100) -> rt_leaf_old (abs_exp 1_200, MUST stay via recursive closure!).
+  let assert Ok(rt_leaf_keep) =
+    refresh.from_stored(
+      id: rtid("rt-leaf-keep"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("leaf-keep"),
+      issued_at: ts(1100),
+      idle_expires_at: ts(1150),
+      absolute_expires_at: ts(1200),
+      state: refresh.Unused,
+    )
+  let assert Ok(rt_root_keep) =
+    refresh.from_stored(
+      id: rtid("rt-root-keep"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("root-keep"),
+      issued_at: ts(1000),
+      idle_expires_at: ts(2000),
+      absolute_expires_at: ts(10_000),
+      state: refresh.Rotated(
+        rotated_at: ts(1100),
+        successor_id: rtid("rt-leaf-keep"),
+        rotation_salt: Some(<<1:256>>),
+        requested_scopes: [scope("openid"), scope("items:read")],
+        requested_resources: [api],
+        resolved_aud: api,
+      ),
+    )
+
+  // 60s vs 61s rotation_salt scrubbing boundary at cutoff = 5_000.
+  let assert Ok(rt_b60_leaf) =
+    refresh.from_stored(
+      id: rtid("rt-b60-leaf"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("b60-leaf"),
+      issued_at: ts(4940),
+      idle_expires_at: ts(9000),
+      absolute_expires_at: ts(10_000),
+      state: refresh.Unused,
+    )
+  let assert Ok(rt_b60_keep) =
+    refresh.from_stored(
+      id: rtid("rt-b60-keep"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("b60-keep"),
+      issued_at: ts(1000),
+      idle_expires_at: ts(9000),
+      absolute_expires_at: ts(10_000),
+      state: refresh.Rotated(
+        rotated_at: ts(4940),
+        successor_id: rtid("rt-b60-leaf"),
+        rotation_salt: Some(<<2:256>>),
+        requested_scopes: [scope("openid"), scope("items:read")],
+        requested_resources: [api],
+        resolved_aud: api,
+      ),
+    )
+  let assert Ok(rt_b61_leaf) =
+    refresh.from_stored(
+      id: rtid("rt-b61-leaf"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("b61-leaf"),
+      issued_at: ts(4939),
+      idle_expires_at: ts(9000),
+      absolute_expires_at: ts(10_000),
+      state: refresh.Unused,
+    )
+  let assert Ok(rt_b61_scrub) =
+    refresh.from_stored(
+      id: rtid("rt-b61-scrub"),
+      grant_id: gid("g-active-keep"),
+      token_hash: c.refresh_token_hash("b61-scrub"),
+      issued_at: ts(1000),
+      idle_expires_at: ts(9000),
+      absolute_expires_at: ts(10_000),
+      state: refresh.Rotated(
+        rotated_at: ts(4939),
+        successor_id: rtid("rt-b61-leaf"),
+        rotation_salt: Some(<<3:256>>),
+        requested_scopes: [scope("openid"), scope("items:read")],
+        requested_resources: [api],
+        resolved_aud: api,
+      ),
+    )
+
+  // Revoked grant with 2-hop expired rotated chain (deleted predecessor/referencer-first).
+  let old_grant_raw =
+    make_grant("g-old-del", "u-p", "c-purge", "s-old-chain", 1000)
+  let assert Ok(old_grant) =
+    grant.revoke(old_grant_raw, ts(1050), grant.AdminRevoked)
+  let assert Ok(old_rt2) =
+    refresh.from_stored(
+      id: rtid("rt-old-2"),
+      grant_id: gid("g-old-del"),
+      token_hash: c.refresh_token_hash("old-2"),
+      issued_at: ts(1020),
+      idle_expires_at: ts(1100),
+      absolute_expires_at: ts(1200),
+      state: refresh.Unused,
+    )
+  let assert Ok(old_rt1) =
+    refresh.from_stored(
+      id: rtid("rt-old-1"),
+      grant_id: gid("g-old-del"),
+      token_hash: c.refresh_token_hash("old-1"),
+      issued_at: ts(1000),
+      idle_expires_at: ts(1100),
+      absolute_expires_at: ts(1200),
+      state: refresh.Rotated(
+        rotated_at: ts(1020),
+        successor_id: rtid("rt-old-2"),
+        rotation_salt: None,
+        requested_scopes: [scope("openid"), scope("items:read")],
+        requested_resources: [api],
+        resolved_aud: api,
+      ),
+    )
+
+  // Delivered BCL job ready to purge.
+  let assert Ok(oidc_bcl) = kukuri_session.new_oidc_sid("oidc-s-old-chain")
+  let bcl_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-old-chain"),
+      oidc_sid: oidc_bcl,
+      subject: sub("u-p"),
+      client_id: cid("c-purge"),
+      logout_uri: bcl_uri("https://app.example.com/bcl"),
+      triggered_at: ts(1000),
+      reason: kukuri_session.AdminRevoked,
+    )
+
+  // Expired consent ready to purge.
+  let assert Ok(exp_consent) =
+    kukuri_grant_consent.new(
+      subject: sub("u-p"),
+      client_id: cid("c-purge"),
+      issuer_resource: res_uri("https://id.example.com"),
+      scopes: [scope("openid")],
+      resources: [],
+      granted_at: ts(1000),
+      expires_at: Some(ts(1200)),
+    )
+
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_session(s_term_del)
+      let assert Ok(Nil) = repos.insert_session(s_term_keep)
+      let assert Ok(Nil) = repos.insert_grant(active_grant)
+      let assert Ok(Nil) = repos.insert_grant(old_grant)
+      let assert Ok(Nil) = repos.insert_flow(tombstone)
+      let assert Ok(Nil) = repos.insert_flow(tombstone_revoked)
+      let assert Ok(Nil) = repos.insert_flow(expired_flow)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_leaf_keep)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_root_keep)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_b60_leaf)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_b60_keep)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_b61_leaf)
+      let assert Ok(Nil) = repos.insert_refresh_token(rt_b61_scrub)
+      let assert Ok(Nil) = repos.insert_refresh_token(old_rt2)
+      let assert Ok(Nil) = repos.insert_refresh_token(old_rt1)
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([bcl_job])
+      let assert Ok(Nil) =
+        repos.complete_bcl_job(
+          sid("s-old-chain"),
+          cid("c-purge"),
+          None,
+          ts(1050),
+        )
+      repos.save_consent(exp_consent)
+    })
+
+  // Purge at cutoff = 5_000 (past 1_100 + 60s max grace, past 1_000 + 3_600s idle timeout).
+  let assert Ok(stats) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.purge_expired(ts(5000))
+    })
+  assert stats.bcl_jobs_deleted == 1
+  assert stats.refresh_tokens_deleted == 2
+  assert stats.flows_deleted == 2
+  assert stats.grants_deleted == 1
+  // s-expired-targetless, s-old-chain, and s-term-del deleted; s-active-grant, s-expired-with-bcl, and s-term-keep kept.
+  assert stats.sessions_deleted == 3
+  assert stats.consents_deleted == 1
+
+  // Verify surviving rows, deleted rows, and 60s/61s rotation_salt scrubbing boundary.
+  let assert Ok(Nil) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Some(_)) = repos.get_flow(fid("f-tombstone-keep"))
+      let assert Ok(None) = repos.get_flow(fid("f-tombstone-revoked-del"))
+      let assert Ok(None) = repos.get_flow(fid("f-expired-del"))
+      let assert Ok(Some(_)) = repos.get_grant(gid("g-active-keep"))
+      let assert Ok(None) = repos.get_grant(gid("g-old-del"))
+      let assert Ok(Some(_)) = repos.get_refresh_token(rtid("rt-leaf-keep"))
+      let assert Ok(Some(root)) = repos.get_refresh_token(rtid("rt-root-keep"))
+      let assert refresh.Rotated(rotation_salt: None, ..) =
+        refresh.refresh_token_state(root)
+      let assert Ok(Some(b60)) = repos.get_refresh_token(rtid("rt-b60-keep"))
+      let assert refresh.Rotated(rotation_salt: Some(s60), ..) =
+        refresh.refresh_token_state(b60)
+      assert s60 == <<2:256>>
+      let assert Ok(Some(b61)) = repos.get_refresh_token(rtid("rt-b61-scrub"))
+      let assert refresh.Rotated(rotation_salt: None, ..) =
+        refresh.refresh_token_state(b61)
+      let assert Ok(None) = repos.get_refresh_token(rtid("rt-old-1"))
+      let assert Ok(None) = repos.get_refresh_token(rtid("rt-old-2"))
+      let assert Ok(Some(_)) = repos.get_session(sid("s-expired-with-bcl"))
+      let assert Ok(None) = repos.get_session(sid("s-expired-targetless"))
+      let assert Ok(None) = repos.get_session(sid("s-term-del"))
+      let assert Ok(Some(_)) = repos.get_session(sid("s-term-keep"))
+      let assert Ok(None) = repos.get_consent(sub("u-p"), cid("c-purge"))
+      Ok(Nil)
+    })
+}
