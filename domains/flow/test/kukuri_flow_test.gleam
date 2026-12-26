@@ -19,7 +19,7 @@ fn eq_hash(a: mikoshi_kernel.TokenHash, b: mikoshi_kernel.TokenHash) -> Bool {
 }
 
 fn pkce_match(verifier: String, _challenge: kukuri_flow.PkceChallenge) -> Bool {
-  verifier == "valid-verifier"
+  verifier == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 }
 
 fn fid(raw: String) -> mikoshi_kernel.AuthFlowId {
@@ -309,7 +309,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(wrong_sub_sess),
       client_id: cid("conf-1"),
       redirect_uri: cb,
@@ -327,7 +327,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(99),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: cb,
@@ -343,7 +343,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: other_cb,
@@ -358,7 +358,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(99),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("pub-1"),
       redirect_uri: other_cb,
@@ -373,7 +373,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: None,
       client_id: cid("conf-1"),
       redirect_uri: cb,
@@ -389,7 +389,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
     kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("conf-1"),
       redirect_uri: cb,
@@ -443,7 +443,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: consumed.flow,
       presented_code_hash: hash(99),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: None,
       client_id: cid("conf-1"),
       redirect_uri: cb,
@@ -456,7 +456,7 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: consumed.flow,
       presented_code_hash: hash(99),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: None,
       client_id: cid("pub-1"),
       redirect_uri: cb,
@@ -1105,7 +1105,7 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
   assert kukuri_flow.consume_authorization_code(
       issued,
       hash(4),
-      "valid-verifier",
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       Some(logged_out),
       cid("conf-1"),
       cb,
@@ -1119,7 +1119,7 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
   assert kukuri_flow.consume_authorization_code(
       issued,
       hash(4),
-      "valid-verifier",
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       Some(session),
       cid("conf-1"),
       cb,
@@ -1264,7 +1264,7 @@ pub fn loopback_dynamic_port_exact_exchange_match_test() {
   assert kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("native-1"),
       redirect_uri: wrong_port_cb,
@@ -1279,7 +1279,7 @@ pub fn loopback_dynamic_port_exact_exchange_match_test() {
     kukuri_flow.consume_authorization_code(
       flow: issued,
       presented_code_hash: hash(4),
-      pkce_verifier: "valid-verifier",
+      pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
       session: Some(session),
       client_id: cid("native-1"),
       redirect_uri: dyn_cb,
@@ -2670,4 +2670,253 @@ pub fn deny_consent_cancel_and_extend_deadline_r57_r58_test() {
       expected: kukuri_flow.AwaitingExternalConsentState,
       actual: kukuri_flow.FlowTerminatedState,
     ))
+}
+
+pub fn pkce_challenge_and_verifier_boundaries_test() {
+  // Challenge validation: empty/blank -> EmptyPkceChallenge; malformed/non-canonical -> InvalidPkceChallenge.
+  assert kukuri_flow.new_pkce_s256_challenge("")
+    == Error(kukuri_flow.EmptyPkceChallenge)
+  assert kukuri_flow.new_pkce_s256_challenge("   ")
+    == Error(kukuri_flow.EmptyPkceChallenge)
+  assert kukuri_flow.new_pkce_s256_challenge("x")
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // 42 chars
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // 44 chars
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cMA",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // Padding '='
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c=",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // Non-base64url chars '+' and '/'
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw+cM",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw/cM",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // Non-canonical trailing bits (43 chars decoding to 32 bytes but re-encoding differs)
+  assert kukuri_flow.new_pkce_s256_challenge(
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+    )
+    == Error(kukuri_flow.InvalidPkceChallenge)
+  // RFC 7636 Appendix B canonical challenge passes.
+  let assert Ok(rfc_challenge) =
+    kukuri_flow.new_pkce_s256_challenge(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    )
+  assert kukuri_flow.pkce_challenge_to_string(rfc_challenge)
+    == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+  // Verifier validation (RFC 7636 §4.1): 43..128 bytes of [A-Za-z0-9._~-].
+  let v42 = "abcdefghijklmnopqrstuvwxyz0123456789._~-AB"
+  let v43 = "abcdefghijklmnopqrstuvwxyz0123456789._~-ABC"
+  let v128 =
+    "abcdefghijklmnopqrstuvwxyz0123456789._~-ABCDEFGHIJKLMNOPQRSTUVWX"
+    <> "abcdefghijklmnopqrstuvwxyz0123456789._~-ABCDEFGHIJKLMNOPQRSTUVWX"
+  let v129 = v128 <> "Z"
+  assert !kukuri_flow.is_valid_pkce_verifier(v42)
+  assert kukuri_flow.is_valid_pkce_verifier(v43)
+  assert kukuri_flow.is_valid_pkce_verifier(v128)
+  assert !kukuri_flow.is_valid_pkce_verifier(v129)
+  assert !kukuri_flow.is_valid_pkce_verifier(
+    "abcdefghijklmnopqrstuvwxyz0123456789._~+ABC",
+  )
+  assert !kukuri_flow.is_valid_pkce_verifier(
+    "abcdefghijklmnopqrstuvwxyz0123456789._~ ABC",
+  )
+
+  // consume_authorization_code enforces verifier format even if pkce_verify callback returns True.
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("f-pkce-fmt")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1001),
+      300,
+      eq_hash,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1002)),
+      hash(3),
+      ts(1002),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-pkce"),
+      False,
+      ts(1003),
+      300,
+      eq_hash,
+    )
+  let assert Ok(consented) =
+    kukuri_flow.record_consent_approval(
+      flow: decision.flow,
+      presented_cookie_hash: hash(2),
+      presented_csrf_hash: hash(5),
+      session_id: sid("sess-pkce"),
+      now: ts(1003),
+      hash_equal: eq_hash,
+    )
+  let assert Ok(issued) =
+    kukuri_flow.issue_authorization_code(
+      consented,
+      hash(2),
+      sid("sess-pkce"),
+      hash(4),
+      ts(1004),
+      60,
+      eq_hash,
+    )
+  let session = make_session(sid("sess-pkce"), sub("user-1"), ts(1002))
+  let always_true_pkce = fn(_v, _c) { True }
+  assert kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      v42,
+      Some(session),
+      cid("conf-1"),
+      cb,
+      gid("g-pkce"),
+      ts(1005),
+      eq_hash,
+      always_true_pkce,
+    )
+    == Error(kukuri_flow.InvalidPkceVerifier)
+  assert kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      v129,
+      Some(session),
+      cid("conf-1"),
+      cb,
+      gid("g-pkce"),
+      ts(1005),
+      eq_hash,
+      always_true_pkce,
+    )
+    == Error(kukuri_flow.InvalidPkceVerifier)
+  let assert Ok(kukuri_flow.CodeConsumedAccepted(_)) =
+    kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      v43,
+      Some(session),
+      cid("conf-1"),
+      cb,
+      gid("g-pkce"),
+      ts(1005),
+      eq_hash,
+      always_true_pkce,
+    )
+  let assert Ok(kukuri_flow.CodeConsumedAccepted(_)) =
+    kukuri_flow.consume_authorization_code(
+      issued,
+      hash(4),
+      v128,
+      Some(session),
+      cid("conf-1"),
+      cb,
+      gid("g-pkce"),
+      ts(1005),
+      eq_hash,
+      always_true_pkce,
+    )
+}
+
+pub fn verify_login_return_clamps_future_auth_time_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("f-clamp-auth")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1001),
+      300,
+      eq_hash,
+    )
+  // +4s future skew accepted at complete_external_login (now=1002).
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1006)),
+      hash(3),
+      ts(1002),
+      60,
+    )
+  // verify_login_return at now=1003 clamps FreshExternalLogin.authenticated_at to 1003.
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-clamp"),
+      False,
+      ts(1003),
+      300,
+      eq_hash,
+    )
+  let assert kukuri_flow.AwaitingExternalConsent(
+    auth_context: kukuri_flow.FreshExternalLogin(clamped_login),
+    ..,
+  ) = kukuri_flow.flow_state(decision.flow)
+  assert mikoshi_contracts.external_login_authenticated_at(clamped_login)
+    == ts(1003)
+
+  // With ReuseExistingSession under backward clock skew (now=1001 < last_seen_at=1005), clamps to 1005.
+  let existing = make_session(sid("sess-clamp-2"), sub("user-1"), ts(1000))
+  let assert Ok(existing) = kukuri_session.touch(existing, ts(1005))
+  let assert Ok(decision_reuse) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(3),
+      hash(5),
+      Some(existing),
+      sid("sess-clamp-new"),
+      False,
+      ts(1001),
+      300,
+      eq_hash,
+    )
+  let assert kukuri_flow.LoginReturnAccepted(decision_reuse_inner) =
+    decision_reuse
+  let assert kukuri_flow.AwaitingExternalConsent(
+    auth_context: kukuri_flow.FreshExternalLogin(clamped_reuse_login),
+    ..,
+  ) = kukuri_flow.flow_state(decision_reuse_inner.flow)
+  assert mikoshi_contracts.external_login_authenticated_at(clamped_reuse_login)
+    == ts(1005)
 }

@@ -663,26 +663,34 @@ fn build_repos(
     True -> ""
     False -> " FOR SHARE"
   }
+  let for_no_key_update = case is_read_only {
+    True -> ""
+    False -> " FOR NO KEY UPDATE"
+  }
+  let read_client = fn(id, lock_suffix) {
+    let sql =
+      "SELECT id, redirect_uris, allowed_scopes, allowed_resources, backchannel_logout_uri, client_kind, current_secret_id, current_secret_hash, current_secret_created_at, previous_secret_id, previous_secret_hash, previous_secret_created_at, rotation_started_at, previous_secret_expires_at FROM clients WHERE id = $1"
+      <> lock_suffix
+    case
+      pog.query(sql)
+      |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(id)))
+      |> pog.returning(codec.client_row_decoder())
+      |> pog.execute(conn)
+    {
+      Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+      Ok(pog.Returned(rows: [row, ..], ..)) ->
+        codec.hydrate_client(row) |> result.map(Some)
+      Error(err) -> Error(exec_err(err))
+    }
+  }
 
   Repositories(
     // -----------------------------------------------------------------------
-    // Clients (rank 1) — get_client uses plain SELECT; update_client locks.
+    // Clients (rank 1) — get_client uses plain SELECT; get_client_for_update
+    // uses FOR NO KEY UPDATE in single-table admin mutations.
     // -----------------------------------------------------------------------
-    get_client: fn(id) {
-      let sql =
-        "SELECT id, redirect_uris, allowed_scopes, allowed_resources, backchannel_logout_uri, client_kind, current_secret_id, current_secret_hash, current_secret_created_at, previous_secret_id, previous_secret_hash, previous_secret_created_at, rotation_started_at, previous_secret_expires_at FROM clients WHERE id = $1"
-      case
-        pog.query(sql)
-        |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(id)))
-        |> pog.returning(codec.client_row_decoder())
-        |> pog.execute(conn)
-      {
-        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
-        Ok(pog.Returned(rows: [row, ..], ..)) ->
-          codec.hydrate_client(row) |> result.map(Some)
-        Error(err) -> Error(exec_err(err))
-      }
-    },
+    get_client: fn(id) { read_client(id, "") },
+    get_client_for_update: fn(id) { read_client(id, for_no_key_update) },
     insert_client: fn(client) {
       use _ <- result.try(ensure_writable(is_read_only))
       insert_client_row(conn, client, transient_box)
@@ -1283,12 +1291,16 @@ fn client_params(query: pog.Query(a), client: Client) -> pog.Query(a) {
       let prev = kukuri_client.previous_secret(secrets)
       #(
         "confidential",
-        Some(cur.id),
-        Some(codec.hash_to_bytes(cur.hash)),
-        Some(codec.ts_to_int(cur.created_at)),
-        option.map(prev, fn(s) { s.id }),
-        option.map(prev, fn(s) { codec.hash_to_bytes(s.hash) }),
-        option.map(prev, fn(s) { codec.ts_to_int(s.created_at) }),
+        Some(kukuri_client.client_secret_id(cur)),
+        Some(codec.hash_to_bytes(kukuri_client.client_secret_hash(cur))),
+        Some(codec.ts_to_int(kukuri_client.client_secret_created_at(cur))),
+        option.map(prev, kukuri_client.client_secret_id),
+        option.map(prev, fn(s) {
+          codec.hash_to_bytes(kukuri_client.client_secret_hash(s))
+        }),
+        option.map(prev, fn(s) {
+          codec.ts_to_int(kukuri_client.client_secret_created_at(s))
+        }),
         option.map(
           kukuri_client.secret_rotation_started_at(secrets),
           codec.ts_to_int,

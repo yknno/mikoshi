@@ -859,6 +859,10 @@ fn build_repos(
   let lock_rt = fn(id: RefreshTokenId) { lock_rts([id]) }
   Repositories(
     get_client: fn(id) { lookup(read().clients, id) },
+    get_client_for_update: fn(id) {
+      use _ <- result.try(lock_client(id))
+      lookup(read().clients, id)
+    },
     insert_client: fn(client) {
       let id = kukuri_client.client_id(client)
       use _ <- result.try(

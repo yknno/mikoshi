@@ -65,8 +65,9 @@ pub type PurgeStats {
 /// - Live write transactions lock existing rows strictly along the 9-node DAG:
 ///   `Client (1) -> Flow (2) -> Session (3) -> Consent (4) -> Grant (5) -> RefreshToken (6) -> BclOutbox (7) -> Keyring (8) -> PrivateKey (9)`
 /// - `get_client` uses a plain `SELECT` (no `FOR UPDATE`) in OAuth/OIDC request
-///   flows to avoid serializing all traffic per client; `update_client` locks
-///   `Client` (rank 1) in admin mutations.
+///   flows to avoid serializing all traffic per client; `get_client_for_update`
+///   locks `Client` (rank 1) with `FOR NO KEY UPDATE` in single-table admin
+///   mutations (never blocking concurrent child FK `FOR KEY SHARE` inserts).
 /// - `get_flow` (2), `get_session` (3), `get_consent` (4), `get_grant` (5), and
 ///   `get_refresh_token` (6) acquire row locks (`SELECT ... FOR UPDATE`) inside
 ///   write transactions (plain `SELECT` in `run_read_transaction`).
@@ -126,6 +127,7 @@ pub type PurgeStats {
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
+    get_client_for_update: fn(ClientId) -> Result(Option(Client), StoreError),
     insert_client: fn(Client) -> Result(Nil, StoreError),
     update_client: fn(Client) -> Result(Nil, StoreError),
     get_keyring: fn() -> Result(Option(Keyring), StoreError),

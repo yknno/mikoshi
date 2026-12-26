@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -7,7 +8,9 @@ import mikoshi_kernel.{
   type Scope, type Timestamp, type TokenHash,
 }
 
-pub type ClientSecret {
+pub const max_secret_id_bytes = 128
+
+pub opaque type ClientSecret {
   ClientSecret(id: String, hash: TokenHash, created_at: Timestamp)
 }
 
@@ -33,6 +36,7 @@ pub type ClientError {
   EmptyRedirectUris
   EmptyAllowedScopes
   EmptySecretId
+  InvalidSecretId
   DuplicateSecretId(String)
   DuplicateSecretHash
   InvalidRotationWindow
@@ -45,6 +49,7 @@ pub type ClientError {
   ScopeNotAllowed(Scope)
   ResourceNotAllowed(ResourceUri)
   ClientIsNotConfidential(ClientId)
+  ClientProfileMismatch(ClientId)
 }
 
 pub opaque type Client {
@@ -63,10 +68,41 @@ pub fn new_client_secret(
   hash: TokenHash,
   created_at: Timestamp,
 ) -> Result(ClientSecret, ClientError) {
-  case id != "" && string.trim(id) == id {
-    True -> Ok(ClientSecret(id: id, hash: hash, created_at: created_at))
-    False -> Error(EmptySecretId)
+  case string.trim(id) == "" {
+    True -> Error(EmptySecretId)
+    False -> {
+      let bytes = <<id:utf8>>
+      case
+        string.trim(id) == id
+        && bit_array.byte_size(bytes) <= max_secret_id_bytes
+        && is_vchar_ascii_bytes(bytes)
+      {
+        True -> Ok(ClientSecret(id: id, hash: hash, created_at: created_at))
+        False -> Error(InvalidSecretId)
+      }
+    }
   }
+}
+
+fn is_vchar_ascii_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>> if byte >= 0x21 && byte <= 0x7E ->
+      is_vchar_ascii_bytes(rest)
+    _ -> False
+  }
+}
+
+pub fn client_secret_id(secret: ClientSecret) -> String {
+  secret.id
+}
+
+pub fn client_secret_hash(secret: ClientSecret) -> TokenHash {
+  secret.hash
+}
+
+pub fn client_secret_created_at(secret: ClientSecret) -> Timestamp {
+  secret.created_at
 }
 
 pub fn new_single_secret(secret: ClientSecret) -> ClientSecrets {

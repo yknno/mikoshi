@@ -670,3 +670,46 @@ pub fn composite_credentials_round_trip_and_isolation_test() {
     )
     == Error(credential.InvalidCredentialFormat("flow_browser_cookie"))
 }
+
+pub fn issuer_origin_matches_test() {
+  let assert Ok(iss) =
+    mikoshi_kernel.new_issuer_uri("https://auth.example.com/tenant1")
+  let assert Ok(iss_443) =
+    mikoshi_kernel.new_issuer_uri("https://auth.example.com:443/tenant1")
+  let assert Ok(iss_8443) =
+    mikoshi_kernel.new_issuer_uri("https://auth.example.com:8443")
+
+  assert mikoshi_kernel.issuer_origin_matches(iss, "https://auth.example.com")
+  assert mikoshi_kernel.issuer_origin_matches(iss, "HTTPS://AUTH.EXAMPLE.COM")
+  assert mikoshi_kernel.issuer_origin_matches(
+    iss,
+    "https://auth.example.com:443",
+  )
+  assert mikoshi_kernel.issuer_origin_matches(
+    iss_443,
+    "https://auth.example.com",
+  )
+  assert mikoshi_kernel.issuer_origin_matches(
+    iss_8443,
+    "https://auth.example.com:8443",
+  )
+
+  assert !mikoshi_kernel.issuer_origin_matches(
+    iss_8443,
+    "https://auth.example.com",
+  )
+  assert !mikoshi_kernel.issuer_origin_matches(
+    iss,
+    "https://auth.example.com:8443",
+  )
+  assert !mikoshi_kernel.issuer_origin_matches(iss, "https://blog.example.com")
+  assert !mikoshi_kernel.issuer_origin_matches(iss, "http://auth.example.com")
+  assert !mikoshi_kernel.issuer_origin_matches(iss, "https://auth.example.com/")
+  assert !mikoshi_kernel.issuer_origin_matches(
+    iss,
+    "https://auth.example.com/tenant1",
+  )
+  assert !mikoshi_kernel.issuer_origin_matches(iss, "null")
+  assert !mikoshi_kernel.issuer_origin_matches(iss, "")
+  assert !mikoshi_kernel.issuer_origin_matches(iss, " https://auth.example.com")
+}

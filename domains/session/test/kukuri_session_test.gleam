@@ -425,3 +425,180 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
     )
     == Error(kukuri_session.SessionAlreadyTerminated(sid("sess-42")))
 }
+
+pub fn record_reauthentication_test() {
+  let assert Ok(session) =
+    kukuri_session.new(
+      id: sid("sess-reauth"),
+      oidc_sid: oidc_sid("oidc-sid-reauth"),
+      subject: sub("user-reauth"),
+      cookie_hash: hash(77),
+      authenticated_at: ts(950),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+    )
+
+  // Re-authentication updates authenticated_at (> created_at), amr, acr, and last_seen_at.
+  let assert Ok(reauth) =
+    kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(1200),
+      amr: ["pwd", "hwk"],
+      acr: Some("urn:mikoshi:aal2"),
+      now: ts(1250),
+    )
+  assert kukuri_session.session_authenticated_at(reauth) == ts(1200)
+  assert kukuri_session.session_amr(reauth) == ["pwd", "hwk"]
+  assert kukuri_session.session_acr(reauth) == Some("urn:mikoshi:aal2")
+  assert kukuri_session.session_last_seen_at(reauth) == ts(1250)
+
+  // from_stored accepts authenticated_at > created_at when <= last_seen_at.
+  let assert Ok(hydrated) =
+    kukuri_session.from_stored(
+      id: kukuri_session.session_id(reauth),
+      oidc_sid: kukuri_session.session_oidc_sid(reauth),
+      subject: kukuri_session.session_subject(reauth),
+      cookie_hash: kukuri_session.session_cookie_hash(reauth),
+      authenticated_at: kukuri_session.session_authenticated_at(reauth),
+      amr: kukuri_session.session_amr(reauth),
+      acr: kukuri_session.session_acr(reauth),
+      created_at: kukuri_session.session_created_at(reauth),
+      last_seen_at: kukuri_session.session_last_seen_at(reauth),
+      idle_timeout_seconds: kukuri_session.session_idle_timeout_seconds(reauth),
+      absolute_timeout_seconds: kukuri_session.session_absolute_timeout_seconds(
+        reauth,
+      ),
+      status: kukuri_session.session_status(reauth),
+      bcl_targets: kukuri_session.session_bcl_targets(reauth),
+    )
+  assert hydrated == reauth
+
+  // Rejects authenticated_at > last_seen_at in from_stored.
+  assert kukuri_session.from_stored(
+      id: sid("sess-reauth"),
+      oidc_sid: oidc_sid("oidc-sid-reauth"),
+      subject: sub("user-reauth"),
+      cookie_hash: hash(77),
+      authenticated_at: ts(1251),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      last_seen_at: ts(1250),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+      status: kukuri_session.Active,
+      bcl_targets: [],
+    )
+    == Error(kukuri_session.InvalidAuthenticationTime)
+
+  // Rejects authenticated_at == 0, authenticated_at > next_last_seen, empty amr, blank acr.
+  assert kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(0),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(1200),
+    )
+    == Error(kukuri_session.InvalidAuthenticationTime)
+  assert kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(1201),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(1200),
+    )
+    == Error(kukuri_session.InvalidAuthenticationTime)
+  assert kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(1200),
+      amr: [""],
+      acr: None,
+      now: ts(1200),
+    )
+    == Error(kukuri_session.EmptyAmrValue)
+  assert kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(1200),
+      amr: ["pwd"],
+      acr: Some("   "),
+      now: ts(1200),
+    )
+    == Error(kukuri_session.EmptyAcrValue)
+
+  // Rejects expired (idle and absolute) and terminated sessions.
+  assert kukuri_session.record_reauthentication(
+      session,
+      authenticated_at: ts(1600),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(1600),
+    )
+    == Error(kukuri_session.SessionExpiredIdle)
+  let assert Ok(kept_alive) =
+    kukuri_session.from_stored(
+      id: sid("sess-reauth"),
+      oidc_sid: oidc_sid("oidc-sid-reauth"),
+      subject: sub("user-reauth"),
+      cookie_hash: hash(77),
+      authenticated_at: ts(950),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+      created_at: ts(1000),
+      last_seen_at: ts(4500),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+      status: kukuri_session.Active,
+      bcl_targets: [],
+    )
+  assert kukuri_session.record_reauthentication(
+      kept_alive,
+      authenticated_at: ts(4600),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(4600),
+    )
+    == Error(kukuri_session.SessionExpiredAbsolute)
+
+  // Out-of-order older re-authentication advances last_seen_at without downgrading authenticated_at/amr/acr.
+  let assert Ok(out_of_order) =
+    kukuri_session.record_reauthentication(
+      reauth,
+      authenticated_at: ts(1190),
+      amr: ["pwd"],
+      acr: Some("urn:mikoshi:aal1"),
+      now: ts(1300),
+    )
+  assert kukuri_session.session_authenticated_at(out_of_order) == ts(1200)
+  assert kukuri_session.session_amr(out_of_order) == ["pwd", "hwk"]
+  assert kukuri_session.session_acr(out_of_order) == Some("urn:mikoshi:aal2")
+  assert kukuri_session.session_last_seen_at(out_of_order) == ts(1300)
+
+  // Same-second step-up (authenticated_at == session.authenticated_at) updates amr/acr.
+  let assert Ok(same_sec) =
+    kukuri_session.record_reauthentication(
+      out_of_order,
+      authenticated_at: ts(1200),
+      amr: ["pwd", "hwk", "user"],
+      acr: Some("urn:mikoshi:aal3"),
+      now: ts(1280),
+    )
+  assert kukuri_session.session_authenticated_at(same_sec) == ts(1200)
+  assert kukuri_session.session_amr(same_sec) == ["pwd", "hwk", "user"]
+  assert kukuri_session.session_acr(same_sec) == Some("urn:mikoshi:aal3")
+  // Backward clock skew (now=1280 < last_seen_at=1300) preserves last_seen_at.
+  assert kukuri_session.session_last_seen_at(same_sec) == ts(1300)
+
+  let assert Ok(#(terminated, _)) =
+    kukuri_session.terminate(session, ts(1100), kukuri_session.UserLogout)
+  assert kukuri_session.record_reauthentication(
+      terminated,
+      authenticated_at: ts(1150),
+      amr: ["pwd"],
+      acr: None,
+      now: ts(1150),
+    )
+    == Error(kukuri_session.SessionAlreadyTerminated(sid("sess-reauth")))
+}

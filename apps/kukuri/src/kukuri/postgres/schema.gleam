@@ -71,7 +71,7 @@ pub fn ddl_statements() -> List(String) {
       amr TEXT[] NOT NULL,
       acr TEXT,
       created_at BIGINT NOT NULL CHECK (created_at >= 0),
-      last_seen_at BIGINT NOT NULL CHECK (last_seen_at >= created_at),
+      last_seen_at BIGINT NOT NULL,
       idle_timeout_seconds INTEGER NOT NULL CHECK (idle_timeout_seconds > 0),
       absolute_timeout_seconds INTEGER NOT NULL CHECK (absolute_timeout_seconds >= idle_timeout_seconds),
       effective_expires_at BIGINT GENERATED ALWAYS AS (
@@ -84,11 +84,13 @@ pub fn ddl_statements() -> List(String) {
         OR termination_reason IN ('user_logout', 'switched_account', 'admin_revoked', 'idle_expired', 'absolute_expired')
       ),
       bcl_targets_json JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(bcl_targets_json) = 'array'),
+      CONSTRAINT sessions_timestamps_chk CHECK (last_seen_at >= created_at AND authenticated_at <= last_seen_at),
       CONSTRAINT sessions_status_chk CHECK (
         (status = 'active' AND terminated_at IS NULL AND termination_reason IS NULL)
         OR (status = 'terminated' AND terminated_at IS NOT NULL AND termination_reason IS NOT NULL)
       )
     )",
+    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'sessions_timestamps_chk' AND conrelid = 'sessions'::regclass) THEN ALTER TABLE sessions ADD CONSTRAINT sessions_timestamps_chk CHECK (last_seen_at >= created_at AND authenticated_at <= last_seen_at); END IF; END $$",
     "CREATE INDEX IF NOT EXISTS sessions_subject_idx ON sessions (subject, id)",
     "CREATE INDEX IF NOT EXISTS sessions_active_expiry_idx ON sessions (effective_expires_at, id) WHERE status = 'active'",
     "CREATE INDEX IF NOT EXISTS sessions_terminated_at_idx ON sessions (terminated_at) WHERE status = 'terminated'",
