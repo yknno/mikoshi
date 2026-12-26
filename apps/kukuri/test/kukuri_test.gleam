@@ -6372,6 +6372,14 @@ pub fn stage6a_consent_expiry_revocation_and_withdrawal_test() {
       grant.UserRevoked,
     )
   assert revoked_count == 2
+  // Idempotent second call returns Ok(0).
+  assert admin_service.revoke_consent(
+      deps,
+      sub("user-w"),
+      cid("conf-app"),
+      grant.UserRevoked,
+    )
+    == Ok(0)
   assert token_service.exchange_refresh_token(
       deps: deps,
       raw_refresh_token: credential.refresh_token_to_string(rt1),
@@ -6393,8 +6401,21 @@ pub fn stage6a_consent_expiry_revocation_and_withdrawal_test() {
     )
     == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt3)))
 
+  // Isolation: other-app grant for the same subject still refreshes after conf-app revocation.
+  let assert Ok(tok2_after_conf_revoke) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
+      client_id: cid("other-app"),
+      raw_client_secret: Some(secret2),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  let assert Some(rt2_next) = tok2_after_conf_revoke.refresh_token
+
   // Re-approve other-app consent then withdraw_subject wipes all remaining user-w state.
-  let #(_s4, _c4, _code4) =
+  let #(_s4, _c4, code4) =
     complete_par_to_code_with_cookie(
       deps,
       "w-other-re",
@@ -6415,18 +6436,43 @@ pub fn stage6a_consent_expiry_revocation_and_withdrawal_test() {
     )
   assert w_stats.consents_deleted == 1
   assert w_stats.grants_revoked == 1
-  assert w_stats.sessions_terminated >= 1
-  assert w_stats.bcl_jobs_enqueued >= 1
+  assert w_stats.sessions_terminated == 4
+  // 3 of the 4 sessions exchanged codes (w-conf, w-other, w-conf-re); w-other-re has not exchanged code4 yet.
+  assert w_stats.bcl_jobs_enqueued == 3
+  // Calling withdraw_subject a second time is idempotent.
+  assert admin_service.withdraw_subject(
+      deps,
+      sub("user-w"),
+      kukuri_session.AdminRevoked,
+      grant.UserRevoked,
+    )
+    == Ok(types.SubjectWithdrawalStats(
+      consents_deleted: 0,
+      grants_revoked: 0,
+      sessions_terminated: 0,
+      bcl_jobs_enqueued: 0,
+    ))
   assert token_service.exchange_refresh_token(
       deps: deps,
-      raw_refresh_token: credential.refresh_token_to_string(rt2),
+      raw_refresh_token: credential.refresh_token_to_string(rt2_next),
       client_id: cid("other-app"),
       raw_client_secret: Some(secret2),
       requested_scopes: None,
       requested_resources: None,
       requested_aud: Some(api),
     )
-    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt2)))
+    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt2_next)))
+  // In-flight authorization code issued before withdraw_subject cannot be exchanged.
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code4,
+      pkce_verifier: pkce,
+      client_id: cid("other-app"),
+      redirect_uri: cb2,
+      raw_client_secret: Some(secret2),
+      requested_resource: Some(api),
+    )
+    == Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
 
   // Unrelated user-keep still refreshes normally.
   let assert Ok(_) =
@@ -6445,6 +6491,10 @@ pub fn stage6a_consent_expiry_revocation_and_withdrawal_test() {
 /// and retryability categorization.
 pub fn stage6a_oauth_error_mapping_test() {
   let assert Ok(gid) = mikoshi_kernel.new_grant_id("g-map")
+  let assert Ok(fid) = mikoshi_kernel.new_auth_flow_id("f-map")
+  let assert Ok(fid2) = mikoshi_kernel.new_auth_flow_id("f-map-2")
+  let assert Ok(sid1) = mikoshi_kernel.new_session_id("s-map-1")
+  let assert Ok(sid2) = mikoshi_kernel.new_session_id("s-map-2")
   let c1 = cid("c-1")
   let c2 = cid("c-2")
 
@@ -6467,11 +6517,19 @@ pub fn stage6a_oauth_error_mapping_test() {
       types.RefreshTokenExpired,
       types.ReplayDetected(grant_id: gid, reason: "reused"),
       types.AuthorizationCodeReused(grant_id: gid),
+      types.ConsentNotCovered,
       types.Flow(kukuri_flow.InvalidAuthorizationCode),
       types.Flow(kukuri_flow.AuthorizationCodeExpired),
       types.Flow(kukuri_flow.InvalidPkceVerifier),
       types.Flow(kukuri_flow.SessionNotActiveForCodeExchange),
       types.Flow(kukuri_flow.ClientMismatch(expected: c1, actual: c2)),
+      types.Flow(kukuri_flow.ConsentCookieMismatch),
+      types.Flow(kukuri_flow.SessionIdMismatch(expected: sid1, actual: sid2)),
+      types.Flow(kukuri_flow.SubjectMismatch(
+        expected: sub("u-1"),
+        actual: sub("u-2"),
+      )),
+      types.Flow(kukuri_flow.AuthFlowIdMismatch(expected: fid, actual: fid2)),
     ],
     fn(err) {
       assert error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
@@ -6497,6 +6555,40 @@ pub fn stage6a_oauth_error_mapping_test() {
       error_mapping.TokenEndpoint,
     )
     == client_baseline
+
+  // Internal missing state maps to 500 server_error on TokenEndpoint (and AdminEndpoint for key/successor).
+  list.each(
+    [
+      types.NotFound("keyring"),
+      types.NotFound("private_key"),
+      types.NotFound("refresh_token_successor"),
+    ],
+    fn(err) {
+      let mapped_err =
+        error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
+      assert mapped_err.oauth_code == error_mapping.ServerError
+      assert mapped_err.http_status == 500
+      assert mapped_err.category == error_mapping.InternalError
+      assert mapped_err.retryable == False
+    },
+  )
+  let admin_keyring_missing =
+    error_mapping.map_usecase_error(
+      types.NotFound("keyring"),
+      error_mapping.AdminEndpoint,
+    )
+  assert admin_keyring_missing.http_status == 404
+  assert admin_keyring_missing.oauth_code == error_mapping.InvalidRequest
+
+  // Inactive session on ConsentEndpoint maps to 401 login_required.
+  let inactive_consent =
+    error_mapping.map_usecase_error(
+      types.Flow(kukuri_flow.SessionNotActiveForCodeExchange),
+      error_mapping.ConsentEndpoint,
+    )
+  assert inactive_consent.http_status == 401
+  assert inactive_consent.oauth_code == error_mapping.LoginRequired
+  assert inactive_consent.retryable == False
 
   // Retryable, configuration, internal, and endpoint-specific mappings.
   let storage_err =
@@ -6531,9 +6623,21 @@ pub fn stage6a_oauth_error_mapping_test() {
       types.Flow(kukuri_flow.AuthorizationCodeAlreadyIssued),
       error_mapping.ConsentEndpoint,
     )
-  assert dup_err.category == error_mapping.Retryable
-  assert dup_err.retryable == True
+  assert dup_err.category == error_mapping.ClientError
+  assert dup_err.retryable == False
   assert dup_err.http_status == 409
+
+  let state_err =
+    error_mapping.map_usecase_error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.ConsentSatisfiedState,
+        actual: kukuri_flow.AwaitingExternalConsentState,
+      )),
+      error_mapping.ConsentEndpoint,
+    )
+  assert state_err.category == error_mapping.ClientError
+  assert state_err.retryable == False
+  assert state_err.http_status == 409
 
   let par_err =
     error_mapping.map_usecase_error(
@@ -6542,4 +6646,289 @@ pub fn stage6a_oauth_error_mapping_test() {
     )
   assert par_err.oauth_code == error_mapping.InvalidRequestUri
   assert par_err.oauth_code_string == "invalid_request_uri"
+}
+
+/// Stage 6A review regression tests: revoke_consent before code exchange,
+/// skipped-consent duplicate/expiry/session guards, and get_consent_prompt state symmetries.
+pub fn stage6a_review_fixes_regression_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read")]
+  let pkce = "pkce-stage6a-reg-0123456789abcdef012345"
+  let req = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // Establish session for user-a and approve initial consent.
+  let assert Ok(par1) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start1) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par1.request_uri),
+      None,
+    )
+  let assert Ok(login1) =
+    authorize_service.complete_external_login(
+      deps,
+      start1.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-a"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret1) =
+    authorize_service.verify_login_return(
+      deps,
+      start1.browser_cookie,
+      login1.verifier,
+      None,
+    )
+  let csrf1 = require_csrf(ret1.consent_csrf_token)
+  let assert Ok(code_res1) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+      csrf1,
+    )
+
+  // High #1: revoking consent after code issuance rejects code exchange with ConsentNotCovered.
+  let assert Ok(0) =
+    admin_service.revoke_consent(
+      deps,
+      sub("user-a"),
+      cid("conf-app"),
+      grant.UserRevoked,
+    )
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_res1.code),
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.ConsentNotCovered)
+
+  // Establish a second user session (user-b) and terminate it to test SessionIdMismatch-before-touch.
+  let assert Ok(par_b) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_b) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_b.request_uri),
+      None,
+    )
+  let assert Ok(login_b) =
+    authorize_service.complete_external_login(
+      deps,
+      start_b.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("user-b"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret_b) =
+    authorize_service.verify_login_return(
+      deps,
+      start_b.browser_cookie,
+      login_b.verifier,
+      None,
+    )
+  let assert Ok(_) =
+    admin_service.force_terminate_session(
+      deps,
+      ret_b.session_id,
+      kukuri_session.AdminRevoked,
+    )
+
+  // AwaitingExternalConsent checks on issue_code_with_skipped_consent & get_consent_prompt.
+  let assert Ok(par_await) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_await) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_await.request_uri),
+      Some(ret1.session_cookie),
+    )
+  // Wrong (and terminated) session gets SessionIdMismatch before touch/InvalidFlowState.
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_await.browser_cookie,
+      ret_b.session_cookie,
+    )
+    == Error(
+      types.Flow(kukuri_flow.SessionIdMismatch(
+        expected: ret1.session_id,
+        actual: ret_b.session_id,
+      )),
+    )
+  // Correct active session on AwaitingExternalConsent gets InvalidFlowState.
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_await.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(
+      types.Flow(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.ConsentSatisfiedState,
+        actual: kukuri_flow.AwaitingExternalConsentState,
+      )),
+    )
+  // get_consent_prompt checks wrong cookie and wrong (terminated) session before active state.
+  let assert Ok(wrong_cookie) =
+    credential.new_flow_browser_cookie(
+      start_await.auth_flow_id,
+      "wrong-cookie-val",
+    )
+  assert authorize_service.get_consent_prompt(
+      deps,
+      wrong_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+  assert authorize_service.get_consent_prompt(
+      deps,
+      start_await.browser_cookie,
+      ret_b.session_cookie,
+    )
+    == Error(
+      types.Flow(kukuri_flow.SessionIdMismatch(
+        expected: ret1.session_id,
+        actual: ret_b.session_id,
+      )),
+    )
+  // Approve so user-a has active consent again.
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.RequireConsent,
+    consent_csrf_token: Some(csrf_await),
+    ..,
+  ) = start_await.step
+  let assert Ok(_) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_await.browser_cookie,
+      ret1.session_cookie,
+      csrf_await,
+    )
+
+  // ConsentSatisfied prompt returns ConsentAlreadySatisfied; revoking consent makes it ConsentNotCovered.
+  let assert Ok(par_skip_revoke) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_skip_revoke) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_skip_revoke.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert Ok(types.ConsentAlreadySatisfied(..)) =
+    authorize_service.get_consent_prompt(
+      deps,
+      start_skip_revoke.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(0) =
+    admin_service.revoke_consent(
+      deps,
+      sub("user-a"),
+      cid("conf-app"),
+      grant.UserRevoked,
+    )
+  assert authorize_service.get_consent_prompt(
+      deps,
+      start_skip_revoke.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.ConsentNotCovered)
+
+  // Re-approve consent, then test skipped-consent issuance, duplicate rejection, and code expiry.
+  let assert Ok(par_re) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_re) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_re.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedWithActiveSession(
+    next_step: kukuri_flow.RequireConsent,
+    consent_csrf_token: Some(csrf_re),
+    ..,
+  ) = start_re.step
+  let assert Ok(_) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start_re.browser_cookie,
+      ret1.session_cookie,
+      csrf_re,
+    )
+
+  let assert Ok(par_skip) =
+    authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(start_skip) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par_skip.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert Ok(_) =
+    authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.AuthorizationCodeAlreadyIssued))
+  // After code_ttl_seconds (60s), both duplicate submission and get_consent_prompt report expired.
+  let _ = fake_clock.advance_seconds(clock, 61)
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.FlowIsExpired))
+  assert authorize_service.get_consent_prompt(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Ok(types.ConsentPromptExpired(redirect_uri: cb, state: Some("state-1")))
+
+  // Terminating user-a's session causes SessionNotActiveForCodeExchange on duplicate and prompt.
+  let assert Ok(_) =
+    admin_service.force_terminate_session(
+      deps,
+      ret1.session_id,
+      kukuri_session.AdminRevoked,
+    )
+  assert authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
+  assert authorize_service.get_consent_prompt(
+      deps,
+      start_skip.browser_cookie,
+      ret1.session_cookie,
+    )
+    == Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
 }

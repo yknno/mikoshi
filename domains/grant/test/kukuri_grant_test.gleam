@@ -248,6 +248,36 @@ pub fn consent_expiry_and_missing_permissions_r22_test() {
       expires_at: Some(ts(999)),
     )
     == Error(consent.InvalidConsentTimestamp)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), issuer)],
+      granted_at: ts(1000),
+      updated_at: ts(1200),
+      expires_at: Some(ts(1100)),
+    )
+    == Error(consent.InvalidConsentTimestamp)
+  assert consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), issuer)],
+      granted_at: ts(1000),
+      updated_at: ts(1200),
+      expires_at: Some(ts(1200)),
+    )
+    == Error(consent.InvalidConsentTimestamp)
+  let assert Ok(_) =
+    consent.from_stored(
+      subject: sub("u1"),
+      client_id: cid("c1"),
+      issuer_resource: issuer,
+      permissions: [ScopeGrant(scope("openid"), issuer)],
+      granted_at: ts(1000),
+      updated_at: ts(1200),
+      expires_at: Some(ts(1201)),
+    )
 
   let assert Ok(c) =
     consent.new(
@@ -266,6 +296,26 @@ pub fn consent_expiry_and_missing_permissions_r22_test() {
     == Ok(True)
   assert consent.should_skip_consent(c, [scope("openid")], [], ts(1600))
     == Ok(False)
+
+  // Missing permissions: invalid requests propagate ConsentError.
+  assert consent.missing_permissions(None, issuer, [], [], ts(1200))
+    == Error(consent.EmptyScope)
+  assert consent.missing_permissions(
+      None,
+      issuer,
+      [scope("offline_access")],
+      [],
+      ts(1200),
+    )
+    == Error(consent.OfflineAccessRequiresPrimaryScope)
+  assert consent.missing_permissions(
+      None,
+      issuer,
+      [scope("openid")],
+      [api_a],
+      ts(1200),
+    )
+    == Error(consent.ResourceRequiresApiScope)
 
   // Missing permissions: absent, partial, complete, and expired consents.
   assert consent.missing_permissions(
@@ -339,6 +389,14 @@ pub fn consent_expiry_and_missing_permissions_r22_test() {
       ts(1800),
     )
     == Ok(False)
+
+  // Re-approving an expired consent with expires_at: None clears expiry while preserving granted_at.
+  let assert Ok(renewed_forever) =
+    consent.record_approval(c, [scope("openid")], [], ts(1700), None)
+  assert consent.consent_expires_at(renewed_forever) == None
+  assert consent.consent_granted_at(renewed_forever) == ts(1000)
+  assert consent.consent_updated_at(renewed_forever) == ts(1700)
+  assert consent.is_active_at(renewed_forever, ts(999_999)) == True
 }
 
 fn default_auth_ctx() -> grant.GrantAuthContext {

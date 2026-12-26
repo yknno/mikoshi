@@ -556,18 +556,20 @@ pub fn approve_consent_and_issue_code(
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
     )
-    use #(flow, login_result) <- result.try(case flow_opt {
+    use #(flow, login_result, expected_sid) <- result.try(case flow_opt {
       Some(f) ->
         case kukuri_flow.flow_state(f) {
           kukuri_flow.AwaitingExternalConsent(
             browser_cookie_hash:,
             consent_csrf_hash:,
+            session_id: expected_sid,
             login_result:,
             ..,
           )
           | kukuri_flow.ConsentSatisfied(
               browser_cookie_hash:,
               consent_csrf_hash:,
+              session_id: expected_sid,
               login_result:,
               ..,
             ) -> {
@@ -583,11 +585,12 @@ pub fn approve_consent_and_issue_code(
                 False -> Error(types.Flow(kukuri_flow.ConsentCsrfMismatch))
               },
             )
-            Ok(#(f, login_result))
+            Ok(#(f, login_result, expected_sid))
           }
           kukuri_flow.AuthorizationCodeIssued(
             browser_cookie_hash:,
             session_id: expected_sid,
+            code_expires_at:,
             ..,
           ) ->
             duplicate_code_rejection(
@@ -597,6 +600,8 @@ pub fn approve_consent_and_issue_code(
               browser_cookie_hash,
               session_cookie,
               expected_sid,
+              now,
+              code_expires_at,
             )
           _ -> {
             types.dummy_compare_hash(deps, cookie_hash)
@@ -617,6 +622,10 @@ pub fn approve_consent_and_issue_code(
       Some(s) -> Ok(s)
       None -> Error(types.NotFound("session"))
     })
+    use _ <- result.try(ensure_session_id_matches(
+      expected_sid,
+      kukuri_session.session_id(session),
+    ))
     use touched <- result.try(
       kukuri_session.touch(session, now) |> result.map_error(types.Session),
     )
@@ -712,48 +721,58 @@ pub fn issue_code_with_skipped_consent(
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
     )
-    use #(flow, login_result) <- result.try(case flow_opt {
-      Some(f) ->
-        case kukuri_flow.flow_state(f) {
-          kukuri_flow.ConsentSatisfied(browser_cookie_hash:, login_result:, ..) ->
-            case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-              True -> Ok(#(f, login_result))
-              False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+    use #(flow, expected_sid, expires_at, login_result_opt) <- result.try(
+      case flow_opt {
+        Some(f) ->
+          case kukuri_flow.flow_state(f) {
+            kukuri_flow.ConsentSatisfied(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              login_result:,
+              expires_at:,
+              ..,
+            ) ->
+              case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+                True -> Ok(#(f, expected_sid, expires_at, Some(login_result)))
+                False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+              }
+            kukuri_flow.AwaitingExternalConsent(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              expires_at:,
+              ..,
+            ) ->
+              case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+                True -> Ok(#(f, expected_sid, expires_at, None))
+                False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
+              }
+            kukuri_flow.AuthorizationCodeIssued(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              code_expires_at:,
+              ..,
+            ) ->
+              duplicate_code_rejection(
+                deps,
+                repos,
+                cookie_hash,
+                browser_cookie_hash,
+                session_cookie,
+                expected_sid,
+                now,
+                code_expires_at,
+              )
+            _ -> {
+              types.dummy_compare_hash(deps, cookie_hash)
+              Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
             }
-          kukuri_flow.AwaitingExternalConsent(browser_cookie_hash:, ..) ->
-            case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-              True ->
-                Error(
-                  types.Flow(kukuri_flow.InvalidFlowState(
-                    expected: kukuri_flow.ConsentSatisfiedState,
-                    actual: kukuri_flow.AwaitingExternalConsentState,
-                  )),
-                )
-              False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
-            }
-          kukuri_flow.AuthorizationCodeIssued(
-            browser_cookie_hash:,
-            session_id: expected_sid,
-            ..,
-          ) ->
-            duplicate_code_rejection(
-              deps,
-              repos,
-              cookie_hash,
-              browser_cookie_hash,
-              session_cookie,
-              expected_sid,
-            )
-          _ -> {
-            types.dummy_compare_hash(deps, cookie_hash)
-            Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
           }
+        None -> {
+          types.dummy_compare_hash(deps, cookie_hash)
+          Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
         }
-      None -> {
-        types.dummy_compare_hash(deps, cookie_hash)
-        Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
-      }
-    })
+      },
+    )
     use session_opt <- result.try(resolve_session_by_cookie(
       deps,
       repos,
@@ -763,9 +782,27 @@ pub fn issue_code_with_skipped_consent(
       Some(s) -> Ok(s)
       None -> Error(types.NotFound("session"))
     })
+    use _ <- result.try(ensure_session_id_matches(
+      expected_sid,
+      kukuri_session.session_id(session),
+    ))
     use touched <- result.try(
       kukuri_session.touch(session, now) |> result.map_error(types.Session),
     )
+    use login_result <- result.try(case login_result_opt {
+      Some(lr) -> Ok(lr)
+      None ->
+        case mikoshi_kernel.timestamp_is_at_or_after(now, expires_at) {
+          True -> Error(types.Flow(kukuri_flow.FlowIsExpired))
+          False ->
+            Error(
+              types.Flow(kukuri_flow.InvalidFlowState(
+                expected: kukuri_flow.ConsentSatisfiedState,
+                actual: kukuri_flow.AwaitingExternalConsentState,
+              )),
+            )
+        }
+    })
     use issued <- result.try(
       kukuri_flow.issue_authorization_code(
         flow: flow,
@@ -816,14 +853,26 @@ pub fn get_consent_prompt(
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
     )
-    use flow <- result.try(case flow_opt {
+    use #(flow, expected_sid) <- result.try(case flow_opt {
       Some(f) ->
         case kukuri_flow.flow_state(f) {
-          kukuri_flow.AwaitingExternalConsent(browser_cookie_hash:, ..)
-          | kukuri_flow.ConsentSatisfied(browser_cookie_hash:, ..)
-          | kukuri_flow.AuthorizationCodeIssued(browser_cookie_hash:, ..) ->
+          kukuri_flow.AwaitingExternalConsent(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            ..,
+          )
+          | kukuri_flow.ConsentSatisfied(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              ..,
+            )
+          | kukuri_flow.AuthorizationCodeIssued(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              ..,
+            ) ->
             case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-              True -> Ok(f)
+              True -> Ok(#(f, expected_sid))
               False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
             }
           _ -> {
@@ -846,19 +895,14 @@ pub fn get_consent_prompt(
       Some(s) -> Ok(s)
       None -> Error(types.NotFound("session"))
     })
+    let actual_sid = kukuri_session.session_id(session)
+    use _ <- result.try(ensure_session_id_matches(expected_sid, actual_sid))
     use _ <- result.try(case kukuri_session.is_active_at(session, now) {
       True -> Ok(Nil)
       False -> Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
     })
-    let actual_sid = kukuri_session.session_id(session)
     case kukuri_flow.flow_state(flow) {
-      kukuri_flow.AwaitingExternalConsent(
-        session_id: expected_sid,
-        login_result:,
-        expires_at:,
-        ..,
-      ) -> {
-        use _ <- result.try(ensure_session_id_matches(expected_sid, actual_sid))
+      kukuri_flow.AwaitingExternalConsent(login_result:, expires_at:, ..) -> {
         case mikoshi_kernel.timestamp_is_at_or_after(now, expires_at) {
           True ->
             Ok(ConsentPromptExpired(
@@ -909,30 +953,48 @@ pub fn get_consent_prompt(
           }
         }
       }
-      kukuri_flow.ConsentSatisfied(session_id: expected_sid, expires_at:, ..) -> {
-        use _ <- result.try(ensure_session_id_matches(expected_sid, actual_sid))
+      kukuri_flow.ConsentSatisfied(login_result:, expires_at:, ..) -> {
         case mikoshi_kernel.timestamp_is_at_or_after(now, expires_at) {
           True ->
             Ok(ConsentPromptExpired(
               redirect_uri: req.redirect_uri,
               state: req.state,
             ))
-          False ->
-            Ok(ConsentAlreadySatisfied(
-              auth_flow_id: auth_flow_id,
-              redirect_uri: req.redirect_uri,
-              state: req.state,
-              expires_at: expires_at,
-              remaining_seconds: remaining_seconds(expires_at, now),
+          False -> {
+            let subject = mikoshi_contracts.external_login_subject(login_result)
+            use covered <- result.try(is_consent_covered(
+              repos,
+              subject,
+              req,
+              now,
             ))
+            case covered {
+              True ->
+                Ok(ConsentAlreadySatisfied(
+                  auth_flow_id: auth_flow_id,
+                  redirect_uri: req.redirect_uri,
+                  state: req.state,
+                  expires_at: expires_at,
+                  remaining_seconds: remaining_seconds(expires_at, now),
+                ))
+              False -> Error(types.ConsentNotCovered)
+            }
+          }
         }
       }
-      kukuri_flow.AuthorizationCodeIssued(session_id: expected_sid, ..) -> {
-        use _ <- result.try(ensure_session_id_matches(expected_sid, actual_sid))
-        Ok(ConsentCodeAlreadyIssued(
-          redirect_uri: req.redirect_uri,
-          state: req.state,
-        ))
+      kukuri_flow.AuthorizationCodeIssued(code_expires_at:, ..) -> {
+        case mikoshi_kernel.timestamp_is_at_or_after(now, code_expires_at) {
+          True ->
+            Ok(ConsentPromptExpired(
+              redirect_uri: req.redirect_uri,
+              state: req.state,
+            ))
+          False ->
+            Ok(ConsentCodeAlreadyIssued(
+              redirect_uri: req.redirect_uri,
+              state: req.state,
+            ))
+        }
       }
       _ -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
     }
@@ -969,12 +1031,13 @@ pub fn deny_consent(
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
     )
-    use flow <- result.try(case flow_opt {
+    use #(flow, expected_sid) <- result.try(case flow_opt {
       Some(f) ->
         case kukuri_flow.flow_state(f) {
           kukuri_flow.AwaitingExternalConsent(
             browser_cookie_hash:,
             consent_csrf_hash:,
+            session_id: expected_sid,
             ..,
           ) -> {
             use _ <- result.try(
@@ -989,7 +1052,7 @@ pub fn deny_consent(
                 False -> Error(types.Flow(kukuri_flow.ConsentCsrfMismatch))
               },
             )
-            Ok(f)
+            Ok(#(f, expected_sid))
           }
           _ -> {
             types.dummy_compare_hash(deps, cookie_hash)
@@ -1010,6 +1073,10 @@ pub fn deny_consent(
       Some(s) -> Ok(s)
       None -> Error(types.NotFound("session"))
     })
+    use _ <- result.try(ensure_session_id_matches(
+      expected_sid,
+      kukuri_session.session_id(session),
+    ))
     use touched <- result.try(
       kukuri_session.touch(session, now) |> result.map_error(types.Session),
     )
@@ -1164,13 +1231,21 @@ pub fn extend_consent_ttl(
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
     )
-    use flow <- result.try(case flow_opt {
+    use #(flow, expected_sid) <- result.try(case flow_opt {
       Some(f) ->
         case kukuri_flow.flow_state(f) {
-          kukuri_flow.AwaitingExternalConsent(browser_cookie_hash:, ..)
-          | kukuri_flow.ConsentSatisfied(browser_cookie_hash:, ..) ->
+          kukuri_flow.AwaitingExternalConsent(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            ..,
+          )
+          | kukuri_flow.ConsentSatisfied(
+              browser_cookie_hash:,
+              session_id: expected_sid,
+              ..,
+            ) ->
             case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-              True -> Ok(f)
+              True -> Ok(#(f, expected_sid))
               False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
             }
           _ -> {
@@ -1192,6 +1267,10 @@ pub fn extend_consent_ttl(
       Some(s) -> Ok(s)
       None -> Error(types.NotFound("session"))
     })
+    use _ <- result.try(ensure_session_id_matches(
+      expected_sid,
+      kukuri_session.session_id(session),
+    ))
     use touched <- result.try(
       kukuri_session.touch(session, now) |> result.map_error(types.Session),
     )
@@ -1227,6 +1306,8 @@ fn duplicate_code_rejection(
   expected_cookie_hash: TokenHash,
   session_cookie: SessionCookie,
   expected_sid: SessionId,
+  now: Timestamp,
+  code_expires_at: Timestamp,
 ) -> Result(a, UsecaseError) {
   use _ <- result.try(
     case deps.crypto.hash_equal(cookie_hash, expected_cookie_hash) {
@@ -1247,7 +1328,14 @@ fn duplicate_code_rejection(
     expected_sid,
     kukuri_session.session_id(session),
   ))
-  Error(types.Flow(kukuri_flow.AuthorizationCodeAlreadyIssued))
+  use _ <- result.try(case kukuri_session.is_active_at(session, now) {
+    True -> Ok(Nil)
+    False -> Error(types.Flow(kukuri_flow.SessionNotActiveForCodeExchange))
+  })
+  case mikoshi_kernel.timestamp_is_at_or_after(now, code_expires_at) {
+    True -> Error(types.Flow(kukuri_flow.FlowIsExpired))
+    False -> Error(types.Flow(kukuri_flow.AuthorizationCodeAlreadyIssued))
+  }
 }
 
 fn ensure_session_id_matches(

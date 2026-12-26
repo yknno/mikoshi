@@ -167,6 +167,23 @@ pub fn map_usecase_error(
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
+    NotFound("keyring") ->
+      case endpoint {
+        AdminEndpoint ->
+          mapped(InvalidRequest, 404, ClientError, False, "resource not found")
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | TokenEndpoint ->
+          mapped(
+            ServerError,
+            500,
+            InternalError,
+            False,
+            "internal server error",
+          )
+      }
+
+    NotFound("private_key") | NotFound("refresh_token_successor") ->
+      mapped(ServerError, 500, InternalError, False, "internal server error")
+
     NotFound(_) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
@@ -202,13 +219,25 @@ pub fn map_usecase_error(
       )
 
     ConsentNotCovered ->
-      mapped(
-        AccessDenied,
-        403,
-        ClientError,
-        False,
-        "consent does not cover the requested permissions",
-      )
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AuthorizeEndpoint | ConsentEndpoint ->
+          mapped(
+            AccessDenied,
+            403,
+            ClientError,
+            False,
+            "consent does not cover the requested permissions",
+          )
+        ParEndpoint | AdminEndpoint ->
+          mapped(
+            InvalidRequest,
+            400,
+            ClientError,
+            False,
+            "invalid consent request",
+          )
+      }
 
     Kernel(_) | Credential(_) ->
       case endpoint {
@@ -353,8 +382,22 @@ fn map_flow_error(
 
     kukuri_flow.InvalidAuthorizationCode
     | kukuri_flow.AuthorizationCodeExpired
-    | kukuri_flow.InvalidPkceVerifier
-    | kukuri_flow.SessionNotActiveForCodeExchange -> uniform_invalid_grant()
+    | kukuri_flow.InvalidPkceVerifier -> uniform_invalid_grant()
+
+    kukuri_flow.SessionNotActiveForCodeExchange ->
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AuthorizeEndpoint | ConsentEndpoint ->
+          mapped(
+            LoginRequired,
+            401,
+            ClientError,
+            False,
+            "session is no longer active",
+          )
+        ParEndpoint | AdminEndpoint ->
+          mapped(InvalidRequest, 400, ClientError, False, "invalid session")
+      }
 
     kukuri_flow.ClientMismatch(_, _) ->
       case endpoint {
@@ -377,8 +420,8 @@ fn map_flow_error(
           mapped(
             InvalidRequest,
             409,
-            Retryable,
-            True,
+            ClientError,
+            False,
             "authorization code already issued for this request",
           )
         ParEndpoint | AuthorizeEndpoint | TokenEndpoint | AdminEndpoint ->
@@ -388,7 +431,17 @@ fn map_flow_error(
     kukuri_flow.LoginCsrfMismatch
     | kukuri_flow.ConsentCookieMismatch
     | kukuri_flow.ConsentCsrfMismatch ->
-      mapped(AccessDenied, 403, ClientError, False, "invalid request binding")
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+          mapped(
+            AccessDenied,
+            403,
+            ClientError,
+            False,
+            "invalid request binding",
+          )
+      }
 
     kukuri_flow.VerifierExpired
     | kukuri_flow.InvalidVerifier
@@ -415,8 +468,8 @@ fn map_flow_error(
           mapped(
             InvalidRequest,
             409,
-            Retryable,
-            True,
+            ClientError,
+            False,
             "authorization flow state changed; reload to continue",
           )
         ParEndpoint | AuthorizeEndpoint | AdminEndpoint ->
@@ -441,7 +494,17 @@ fn map_flow_error(
     kukuri_flow.AuthFlowIdMismatch(_, _)
     | kukuri_flow.SessionIdMismatch(_, _)
     | kukuri_flow.SubjectMismatch(_, _) ->
-      mapped(AccessDenied, 403, ClientError, False, "invalid request binding")
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+          mapped(
+            AccessDenied,
+            403,
+            ClientError,
+            False,
+            "invalid request binding",
+          )
+      }
 
     kukuri_flow.InvalidLoginClaims(_) ->
       mapped(ServerError, 500, InternalError, False, "internal server error")

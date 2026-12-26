@@ -83,7 +83,7 @@ pub fn from_stored(
       False -> Ok(Nil)
     },
   )
-  use _ <- result.try(ensure_expiry_after(expires_at, granted_at))
+  use _ <- result.try(ensure_expiry_after(expires_at, updated_at))
   Ok(Consent(
     subject: subject,
     client_id: client_id,

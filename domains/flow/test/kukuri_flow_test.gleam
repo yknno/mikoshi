@@ -2327,4 +2327,138 @@ pub fn deny_consent_cancel_and_extend_deadline_r57_r58_test() {
     )
   assert kukuri_flow.flow_state(cancelled_consent)
     == kukuri_flow.FlowTerminated(ts(1040), kukuri_flow.Cancelled)
+
+  // extend_deadline rejects non-positive extension_seconds.
+  assert kukuri_flow.extend_deadline(
+      consent_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1040),
+      0,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+
+  // ConsentSatisfied: extend_deadline and cancel_flow succeed; deny_consent rejects with InvalidFlowState.
+  let assert Ok(satisfied_flow) =
+    kukuri_flow.record_consent_approval(
+      consent_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1045),
+      eq_hash,
+    )
+  let assert Ok(#(_ext_sat, ext_sat_exp)) =
+    kukuri_flow.extend_deadline(
+      satisfied_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1250),
+      300,
+      600,
+      eq_hash,
+    )
+  assert ext_sat_exp == ts(1550)
+  let assert Ok(cancelled_sat) =
+    kukuri_flow.cancel_flow(
+      satisfied_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1046),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(cancelled_sat)
+    == kukuri_flow.FlowTerminated(ts(1046), kukuri_flow.Cancelled)
+  assert kukuri_flow.deny_consent(
+      satisfied_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1046),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ConsentSatisfiedState,
+    ))
+
+  // Invalid states: ParStaged, AuthorizationCodeIssued, and FlowTerminated.
+  let assert Ok(code_issued) =
+    kukuri_flow.issue_authorization_code(
+      satisfied_flow,
+      hash(2),
+      sid("sess-ux"),
+      hash(4),
+      ts(1050),
+      60,
+      eq_hash,
+    )
+  assert kukuri_flow.extend_deadline(
+      staged,
+      hash(2),
+      None,
+      ts(1010),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ParStagedState,
+    ))
+  assert kukuri_flow.extend_deadline(
+      code_issued,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1055),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
+  assert kukuri_flow.extend_deadline(
+      denied,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1041),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.FlowTerminatedState,
+    ))
+  assert kukuri_flow.cancel_flow(staged, hash(2), None, ts(1010), eq_hash)
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ParStagedState,
+    ))
+  assert kukuri_flow.cancel_flow(
+      code_issued,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1055),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
+  assert kukuri_flow.cancel_flow(
+      denied,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1041),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.FlowTerminatedState,
+    ))
 }
