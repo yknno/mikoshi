@@ -35,7 +35,7 @@ pub fn init_signing_key(
   )
   types.with_tx(deps, fn(repos) {
     use existing <- result.try(
-      repos.get_keyring() |> result.map_error(types.Storage),
+      repos.get_keyring_for_update() |> result.map_error(types.Storage),
     )
     use _ <- result.try(case existing {
       Some(_) ->
@@ -71,7 +71,10 @@ pub fn add_publish_only_key(
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.add_publish_only(ring, key_id, pub_jwk, now)
       |> result.map_error(types.Keyring),
@@ -88,7 +91,10 @@ pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.promote(
         ring,
@@ -110,7 +116,10 @@ pub fn retire_key(
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.retire(
         ring,
@@ -136,7 +145,10 @@ pub fn revoke_key_compromised(
   use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use ring <- result.try(types.require_present(
+      repos.get_keyring_for_update(),
+      "keyring",
+    ))
     use next <- result.try(
       kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
       |> result.map_error(types.Keyring),
@@ -165,6 +177,28 @@ pub fn active_signing_key_id(deps: Deps) -> Result(KeyId, UsecaseError) {
     )
     Ok(active.id)
   })
+}
+
+/// Returns the active signing key ID together with all key records in the keyring.
+pub fn keyring_status(
+  deps: Deps,
+) -> Result(#(KeyId, List(kukuri_keyring.KeyRecord)), UsecaseError) {
+  types.with_read_tx(deps, fn(repos) {
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use active <- result.try(
+      kukuri_keyring.signing_key(ring)
+      |> result.map_error(types.Keyring),
+    )
+    Ok(#(active.id, kukuri_keyring.to_records(ring)))
+  })
+}
+
+/// Reads client metadata by `ClientId` in a read transaction.
+pub fn get_client(
+  deps: Deps,
+  client_id: ClientId,
+) -> Result(Client, UsecaseError) {
+  types.with_read_tx(deps, fn(repos) { types.require_client(repos, client_id) })
 }
 
 pub fn register_public_client(

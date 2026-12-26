@@ -4206,6 +4206,7 @@ fn dummy_repositories() -> store.Repositories {
     insert_client: fn(_) { Error(err) },
     update_client: fn(_) { Error(err) },
     get_keyring: fn() { Error(err) },
+    get_keyring_for_update: fn() { Error(err) },
     init_keyring: fn(_) { Error(err) },
     update_keyring: fn(_) { Error(err) },
     get_private_key: fn(_) { Error(err) },

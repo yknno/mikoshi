@@ -15,6 +15,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import kukuri/crypto/adapter
+import kukuri/http/internal as http_internal
 import kukuri/http/public as http_public
 import kukuri/internal/postgres/codec
 import kukuri/memory/fake_clock
@@ -2923,4 +2924,462 @@ pub fn client_secret_hmac_pepper_and_client_id_binding_pg_test() {
       cid("hmac-client-a"),
       Some(issued_a_v2.raw_secret),
     )
+}
+
+pub fn http_internal_and_public_postgres_e2e_test() {
+  let conn = start_pg_pool("http_internal_e2e", 2)
+  let issuer = iss_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let s = pg_store.new_store(conn)
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+    )
+  let admin_tok = "pg-admin-bearer-token-0123456789abcdef-aaaa"
+  let login_tok = "pg-login-bearer-token-0123456789abcdef-bbbb"
+  let assert Ok(int_cfg) =
+    http_internal.new_bearer_config(
+      issuer: issuer,
+      login_submission_mode: http_internal.TrustedDirectOnly,
+      credentials: [
+        http_internal.BearerCredential(token: admin_tok, scopes: [
+          http_internal.AdminControlScope,
+        ]),
+        http_internal.BearerCredential(token: login_tok, scopes: [
+          http_internal.LoginCompletionScope,
+        ]),
+      ],
+    )
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: "https://id.example.com/consent",
+    )
+
+  let post_json_int = fn(path: String, body: json.Json, tok: String) {
+    http_internal.handle(
+      deps,
+      int_cfg,
+      request.new()
+        |> request.set_method(http.Post)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path(path)
+        |> request.set_header("content-type", "application/json")
+        |> request.set_header("authorization", "Bearer " <> tok)
+        |> request.set_body(json.to_string(body)),
+    )
+  }
+  let get_int = fn(path: String, query: String, tok: String) {
+    http_internal.handle(
+      deps,
+      int_cfg,
+      request.new()
+        |> request.set_method(http.Get)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path(path)
+        |> request.set_header("authorization", "Bearer " <> tok)
+        |> fn(r) {
+          case query == "" {
+            True -> r
+            False -> request.Request(..r, query: Some(query))
+          }
+        },
+    )
+  }
+  let post_form_pub = fn(path: String, pairs: List(#(String, String))) {
+    request.new()
+    |> request.set_method(http.Post)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path(path)
+    |> request.set_header("content-type", "application/x-www-form-urlencoded")
+    |> request.set_body(uri.query_to_string(pairs))
+  }
+  let get_pub = fn(path: String, query: String) {
+    request.new()
+    |> request.set_method(http.Get)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path(path)
+    |> fn(r) { request.Request(..r, query: Some(query)) }
+  }
+  let json_str_at = fn(raw: String, path: List(String)) {
+    let assert Ok(v) = json.parse(raw, decode.at(path, decode.string))
+    v
+  }
+  let json_int_at = fn(raw: String, path: List(String)) {
+    let assert Ok(v) = json.parse(raw, decode.at(path, decode.int))
+    v
+  }
+  let json_bool_at = fn(raw: String, path: List(String)) {
+    let assert Ok(v) = json.parse(raw, decode.at(path, decode.bool))
+    v
+  }
+  let cookie_pair = fn(resp: response.Response(String), name: String) {
+    let assert Ok(line) =
+      resp.headers
+      |> list.filter_map(fn(h) {
+        case string.lowercase(h.0) == "set-cookie" {
+          True -> Ok(h.1)
+          False -> Error(Nil)
+        }
+      })
+      |> list.find(fn(l) { string.starts_with(l, name <> "=") })
+    let assert Ok(#(pair, _)) = string.split_once(line, ";")
+    pair
+  }
+  let basic_header = fn(client_id: String, secret: String) {
+    let raw = client_id <> ":" <> secret
+    "Basic " <> bit_array.base64_encode(<<raw:utf8>>, True)
+  }
+
+  // 1. Keyring init + client registration via http/internal
+  assert post_json_int(
+      "/internal/keyring/init",
+      json.object([#("key_id", json.string("pg-int-k1"))]),
+      admin_tok,
+    ).status
+    == 201
+  let reg_resp =
+    post_json_int(
+      "/internal/clients/confidential",
+      json.object([
+        #("client_id", json.string("pg-int-client")),
+        #(
+          "redirect_uris",
+          json.array(["https://app.example.com/cb"], json.string),
+        ),
+        #(
+          "allowed_scopes",
+          json.array(
+            ["openid", "profile", "items:read", "offline_access"],
+            json.string,
+          ),
+        ),
+        #(
+          "allowed_resources",
+          json.array(["https://api.example.com"], json.string),
+        ),
+        #("backchannel_logout_uri", json.string("https://app.example.com/bcl")),
+        #("initial_secret_id", json.string("s1")),
+      ]),
+      admin_tok,
+    )
+  assert reg_resp.status == 201
+  let secret = json_str_at(reg_resp.body, ["issued_secret", "client_secret"])
+  assert string.starts_with(secret, "kcs1.")
+
+  let get_client_resp =
+    get_int("/internal/clients", "client_id=pg-int-client", admin_tok)
+  assert get_client_resp.status == 200
+  assert json_bool_at(get_client_resp.body, ["client", "has_rotation_warning"])
+    == False
+  assert !string.contains(get_client_resp.body, "kcs1.")
+  assert !string.contains(get_client_resp.body, "secret_hash")
+
+  // 2. Full PAR -> Authorize -> internal login/complete -> callback -> consent -> token
+  let pkce_ver = "pkce-pg-internal-0123456789abcdef0123456789ABCD"
+  let challenge =
+    adapter.base64url_encode(adapter.sha256_bytes(<<pkce_ver:utf8>>))
+  let basic_val = basic_header("pg-int-client", secret)
+  let par_resp =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      post_form_pub("/oauth/par", [
+        #("response_type", "code"),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("scope", "openid profile items:read offline_access"),
+        #("resource", "https://api.example.com"),
+        #("code_challenge", challenge),
+        #("code_challenge_method", "S256"),
+        #("state", "pg-int-st"),
+        #("nonce", "pg-int-nn"),
+      ])
+        |> request.set_header("authorization", basic_val),
+    )
+  assert par_resp.status == 201
+  let req_uri = json_str_at(par_resp.body, ["request_uri"])
+
+  let auth_resp =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      get_pub(
+        "/oauth/authorize",
+        uri.query_to_string([
+          #("client_id", "pg-int-client"),
+          #("request_uri", req_uri),
+        ]),
+      ),
+    )
+  assert auth_resp.status == 303
+  let assert Ok(login_loc) = response.get_header(auth_resp, "location")
+  let assert Ok(login_u) = uri.parse(login_loc)
+  let assert Some(login_q) = login_u.query
+  let assert Ok(login_params) = uri.parse_query(login_q)
+  let assert Ok(flow_id_str) = list.key_find(login_params, "flow_id")
+  let assert Ok(fc_name) = credential.flow_browser_cookie_name(fid(flow_id_str))
+  let fc_pair = cookie_pair(auth_resp, fc_name)
+
+  // JSON NUL-byte (\u0000) rejection MUST return 400 (never PG18 503)
+  let nul_cases = [
+    #(
+      "/internal/login/complete",
+      login_tok,
+      json.object([
+        #("flow_id", json.string("bad\u{0000}flow")),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+      ]),
+    ),
+    #(
+      "/internal/login/complete",
+      login_tok,
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(1)),
+            #("claims", json.object([#("note", json.string("x\u{0000}y"))])),
+          ]),
+        ),
+      ]),
+    ),
+    #(
+      "/internal/keyring/revoke",
+      admin_tok,
+      json.object([
+        #("key_id", json.string("pg-int-k1")),
+        #("reason", json.string("bad\u{0000}reason")),
+      ]),
+    ),
+    #(
+      "/internal/clients/public",
+      admin_tok,
+      json.object([
+        #("client_id", json.string("bad\u{0000}client")),
+        #(
+          "redirect_uris",
+          json.array(["https://app.example.com/cb"], json.string),
+        ),
+        #("allowed_scopes", json.array(["openid"], json.string)),
+      ]),
+    ),
+  ]
+  list.each(nul_cases, fn(tc) {
+    let #(path, tok, body) = tc
+    assert post_json_int(path, body, tok).status == 400
+  })
+
+  // Valid login completion via http/internal
+  let login_resp =
+    post_json_int(
+      "/internal/login/complete",
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #("acr", json.string("urn:mikoshi:aal1")),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(1)),
+            #(
+              "claims",
+              json.object([
+                #("name", json.string("日本語ユーザー")),
+                #("updated_at", json.int(1_700_000_000)),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+      login_tok,
+    )
+  assert login_resp.status == 200
+  let verifier = json_str_at(login_resp.body, ["verifier"])
+
+  let cb_resp =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      get_pub(
+        "/oauth/login/callback",
+        uri.query_to_string([#("verifier", verifier)]),
+      )
+        |> request.set_header("cookie", fc_pair),
+    )
+  assert cb_resp.status == 303
+  let assert Ok(consent_loc) = response.get_header(cb_resp, "location")
+  let assert Ok(consent_u) = uri.parse(consent_loc)
+  let assert Some(frag) = consent_u.fragment
+  let assert Ok(frag_params) = uri.parse_query(frag)
+  let assert Ok(csrf_str) = list.key_find(frag_params, "csrf_token")
+  let sess_pair = cookie_pair(cb_resp, credential.session_cookie_name)
+
+  let approve_resp =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      request.new()
+        |> request.set_method(http.Post)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/consent/approve")
+        |> request.set_header("content-type", "application/json")
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc_pair <> "; " <> sess_pair)
+        |> request.set_body(
+          json.to_string(
+            json.object([
+              #("flow_id", json.string(flow_id_str)),
+              #("csrf_token", json.string(csrf_str)),
+            ]),
+          ),
+        ),
+    )
+  assert approve_resp.status == 200
+  let assert Ok(cb_out_u) =
+    uri.parse(json_str_at(approve_resp.body, ["redirect_to"]))
+  let assert Some(cb_out_q) = cb_out_u.query
+  let assert Ok(cb_out_params) = uri.parse_query(cb_out_q)
+  let assert Ok(code_str) = list.key_find(cb_out_params, "code")
+
+  let tok_resp =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      post_form_pub("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("code", code_str),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("code_verifier", pkce_ver),
+        #("resource", "https://api.example.com"),
+      ])
+        |> request.set_header("authorization", basic_val),
+    )
+  assert tok_resp.status == 200
+  let rt = json_str_at(tok_resp.body, ["refresh_token"])
+
+  // Subject withdrawal via http/internal revokes session, consent, grant & enqueues BCL
+  let withdraw_resp =
+    post_json_int(
+      "/internal/subjects/withdraw",
+      json.object([
+        #("subject", json.string("pg-int-user")),
+        #("reason", json.string("user_revoked")),
+      ]),
+      admin_tok,
+    )
+  assert withdraw_resp.status == 200
+  assert json_int_at(withdraw_resp.body, ["sessions_terminated"]) == 1
+  assert json_int_at(withdraw_resp.body, ["consents_deleted"]) == 1
+  assert json_int_at(withdraw_resp.body, ["grants_revoked"]) == 1
+  assert json_int_at(withdraw_resp.body, ["bcl_jobs_enqueued"]) == 1
+
+  let after_withdraw =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      post_form_pub("/oauth/token", [
+        #("grant_type", "refresh_token"),
+        #("refresh_token", rt),
+        #("resource", "https://api.example.com"),
+      ])
+        |> request.set_header("authorization", basic_val),
+    )
+  assert after_withdraw.status == 400
+  assert json_str_at(after_withdraw.body, ["error"]) == "invalid_grant"
+
+  // PG18 int4/int8 overflow checks MUST fail at HTTP boundary (400), never silently truncate
+  assert post_json_int(
+      "/internal/login/complete",
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(4_294_967_296)),
+            #("claims", json.object([])),
+          ]),
+        ),
+      ]),
+      login_tok,
+    ).status
+    == 400
+  assert post_json_int(
+      "/internal/login/complete",
+      json.object([
+        #("flow_id", json.string(flow_id_str)),
+        #("subject", json.string("pg-int-user")),
+        #("authenticated_at", json.int(1_700_000_000)),
+        #("amr", json.array(["pwd"], json.string)),
+        #(
+          "claim_material",
+          json.object([
+            #("schema_version", json.int(2_147_483_648)),
+            #("claims", json.object([])),
+          ]),
+        ),
+      ]),
+      login_tok,
+    ).status
+    == 400
+  assert post_json_int(
+      "/internal/keyring/retire",
+      json.object([
+        #("key_id", json.string("pg-int-k1")),
+        #("retain_until", json.int(18_446_744_073_709_551_616)),
+      ]),
+      admin_tok,
+    ).status
+    == 400
+
+  // Concurrent keyring admin mutations MUST serialize cleanly via get_keyring_for_update
+  // (no FOR SHARE -> FOR UPDATE 40P01 deadlock storm, zero 503s).
+  let results_box = process.new_subject()
+  let kids = ["pg-conc-k1", "pg-conc-k2", "pg-conc-k3", "pg-conc-k4"]
+  list.each(kids, fn(k) {
+    process.spawn_unlinked(fn() {
+      let resp =
+        post_json_int(
+          "/internal/keyring/keys",
+          json.object([#("key_id", json.string(k))]),
+          admin_tok,
+        )
+      process.send(results_box, resp.status)
+    })
+  })
+  let statuses =
+    list.map(kids, fn(_) {
+      let assert Ok(code) = process.receive(results_box, within: 30_000)
+      code
+    })
+  assert statuses == [201, 201, 201, 201]
+  let kr_after = get_int("/internal/keyring", "", admin_tok)
+  assert kr_after.status == 200
+  list.each(kids, fn(k) {
+    assert string.contains(kr_after.body, "\"key_id\":\"" <> k <> "\"")
+  })
 }

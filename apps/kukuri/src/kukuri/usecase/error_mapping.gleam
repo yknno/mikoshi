@@ -16,9 +16,11 @@ import kukuri/usecase/types.{
   Refresh, RefreshTokenExpired, RefreshTokenRevoked, ReplayDetected, Session,
   Storage, redirect_error_code_to_string,
 }
+import kukuri_client
 import kukuri_flow
 import kukuri_grant/consent
 import kukuri_grant/grant
+import kukuri_keyring
 import kukuri_session
 import mikoshi_kernel.{type IssuerUri, type RedirectUri}
 
@@ -329,11 +331,15 @@ fn map_oauth_usecase_error(
       case endpoint {
         AuthorizeEndpoint | ConsentEndpoint ->
           mapped(AccessDenied, 401, ClientError, False, "authentication failed")
-        ParEndpoint
-        | TokenEndpoint
-        | RevokeEndpoint
-        | LogoutEndpoint
-        | AdminEndpoint ->
+        AdminEndpoint ->
+          mapped(
+            InvalidRequest,
+            400,
+            ClientError,
+            False,
+            "invalid external login submission",
+          )
+        ParEndpoint | TokenEndpoint | RevokeEndpoint | LogoutEndpoint ->
           mapped(
             InvalidClient,
             401,
@@ -343,7 +349,14 @@ fn map_oauth_usecase_error(
           )
       }
 
-    NotFound("client") | InvalidClientSecret(_) | ClientSecretRequired(_) ->
+    NotFound("client") ->
+      case endpoint {
+        AdminEndpoint ->
+          mapped(InvalidRequest, 404, ClientError, False, "resource not found")
+        _ -> uniform_invalid_client(endpoint)
+      }
+
+    InvalidClientSecret(_) | ClientSecretRequired(_) ->
       uniform_invalid_client(endpoint)
 
     NotFound("refresh_token") ->
@@ -471,7 +484,7 @@ fn map_oauth_usecase_error(
           )
       }
 
-    Kernel(_) | Credential(_) ->
+    Kernel(_) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
         AuthorizeEndpoint ->
@@ -490,19 +503,78 @@ fn map_oauth_usecase_error(
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
+    Credential(_) ->
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AuthorizeEndpoint ->
+          mapped(
+            InvalidRequestUri,
+            400,
+            ClientError,
+            False,
+            "invalid authorization request",
+          )
+        AdminEndpoint ->
+          mapped(
+            ServerError,
+            500,
+            InternalError,
+            False,
+            "internal server error",
+          )
+        ParEndpoint | ConsentEndpoint | RevokeEndpoint | LogoutEndpoint ->
+          mapped(InvalidRequest, 400, ClientError, False, "invalid request")
+      }
+
     Contract(_) ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
 
-    Keyring(_) ->
+    Keyring(err) ->
       case endpoint {
         AdminEndpoint ->
-          mapped(
-            InvalidRequest,
-            409,
-            ClientError,
-            False,
-            "keyring operation rejected",
-          )
+          case err {
+            kukuri_keyring.KeyNotFound(_) ->
+              mapped(
+                InvalidRequest,
+                404,
+                ClientError,
+                False,
+                "signing key not found",
+              )
+            kukuri_keyring.EmptyRevocationReason
+            | kukuri_keyring.InvalidRetainUntil(_, _)
+            | kukuri_keyring.InsufficientRetainWindow(_, _, _) ->
+              mapped(
+                InvalidRequest,
+                400,
+                ClientError,
+                False,
+                "invalid keyring request",
+              )
+            kukuri_keyring.DuplicateKeyId(_)
+            | kukuri_keyring.LastActiveSigningKeyCannotBeRemoved(_)
+            | kukuri_keyring.KeyWarmupNotElapsed(_, _, _, _)
+            | kukuri_keyring.InvalidKeyTransition(_, _, _) ->
+              mapped(
+                InvalidRequest,
+                409,
+                ClientError,
+                False,
+                "keyring operation rejected",
+              )
+            kukuri_keyring.EmptyKeyMaterial
+            | kukuri_keyring.InvalidRsaPublicKey(_)
+            | kukuri_keyring.InvalidKeyPolicySeconds(_)
+            | kukuri_keyring.NoActiveSigningKey
+            | kukuri_keyring.InvalidKeyTimestamps(_) ->
+              mapped(
+                ServerError,
+                500,
+                InternalError,
+                False,
+                "internal server error",
+              )
+          }
         ParEndpoint
         | AuthorizeEndpoint
         | ConsentEndpoint
@@ -518,16 +590,59 @@ fn map_oauth_usecase_error(
           )
       }
 
-    ClientPolicy(_) ->
-      mapped(
-        UnauthorizedClient,
-        400,
-        ClientError,
-        False,
-        "client policy rejected the request",
-      )
+    ClientPolicy(err) ->
+      case endpoint {
+        AdminEndpoint ->
+          case err {
+            kukuri_client.SecretRotationAlreadyInProgress
+            | kukuri_client.SecretRotationNotInProgress
+            | kukuri_client.PreviousSecretExpired
+            | kukuri_client.CannotRemoveLastSecret
+            | kukuri_client.DuplicateSecretId(_)
+            | kukuri_client.DuplicateSecretHash
+            | kukuri_client.ClientIsNotConfidential(_) ->
+              mapped(
+                InvalidRequest,
+                409,
+                ClientError,
+                False,
+                "client secret state conflict",
+              )
+            kukuri_client.EmptyRedirectUris
+            | kukuri_client.EmptyAllowedScopes
+            | kukuri_client.EmptySecretId
+            | kukuri_client.InvalidSecretId
+            | kukuri_client.OfflineAccessNotAllowedForPublicClient
+            | kukuri_client.ScopeNotAllowed(_)
+            | kukuri_client.ResourceNotAllowed(_) ->
+              mapped(
+                InvalidRequest,
+                400,
+                ClientError,
+                False,
+                "client policy rejected the request",
+              )
+            kukuri_client.InvalidRotationWindow
+            | kukuri_client.InvalidSecretCount(_) ->
+              mapped(
+                ServerError,
+                500,
+                InternalError,
+                False,
+                "internal server error",
+              )
+          }
+        _ ->
+          mapped(
+            UnauthorizedClient,
+            400,
+            ClientError,
+            False,
+            "client policy rejected the request",
+          )
+      }
 
-    Session(_) ->
+    Session(err) ->
       case endpoint {
         AuthorizeEndpoint | ConsentEndpoint ->
           mapped(
@@ -538,7 +653,20 @@ fn map_oauth_usecase_error(
             "session is no longer active",
           )
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        AdminEndpoint ->
+          case err {
+            kukuri_session.SessionAlreadyTerminated(_) ->
+              mapped(
+                InvalidRequest,
+                409,
+                ClientError,
+                False,
+                "session already terminated",
+              )
+            _ ->
+              mapped(InvalidRequest, 400, ClientError, False, "invalid session")
+          }
+        ParEndpoint | RevokeEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid session")
       }
 
@@ -729,11 +857,15 @@ fn map_flow_error(
             False,
             "authorization flow state changed; reload to continue",
           )
-        ParEndpoint
-        | AuthorizeEndpoint
-        | RevokeEndpoint
-        | LogoutEndpoint
-        | AdminEndpoint ->
+        AdminEndpoint ->
+          mapped(
+            InvalidRequest,
+            409,
+            ClientError,
+            False,
+            "authorization flow state conflict",
+          )
+        ParEndpoint | AuthorizeEndpoint | RevokeEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -774,7 +906,24 @@ fn map_flow_error(
       }
 
     kukuri_flow.InvalidLoginClaims(_) ->
-      mapped(ServerError, 500, InternalError, False, "internal server error")
+      case endpoint {
+        AdminEndpoint ->
+          mapped(
+            InvalidRequest,
+            400,
+            ClientError,
+            False,
+            "invalid login claims",
+          )
+        _ ->
+          mapped(
+            ServerError,
+            500,
+            InternalError,
+            False,
+            "internal server error",
+          )
+      }
   }
 }
 

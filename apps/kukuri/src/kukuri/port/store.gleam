@@ -83,12 +83,13 @@ pub type PurgeStats {
 /// - Updating an already-locked row (locked earlier in the same write
 ///   transaction at its DAG rank, or inserted in the same transaction) does not
 ///   acquire a new lock out of order.
-/// - `get_keyring` uses a plain `SELECT` in `run_read_transaction`,
-///   `SELECT ... FROM keyring_meta WHERE id = TRUE FOR SHARE` (or `FOR KEY SHARE`)
-///   inside write transactions that verify the active signing key (preventing
-///   `READ COMMITTED` skew against concurrent `revoke_key_compromised`), and
-///   `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE` inside keyring
-///   admin mutations (rank 8), before `PrivateKey` (rank 9).
+/// - `get_keyring` uses a plain `SELECT` in `run_read_transaction` and
+///   `SELECT ... FROM keyring_meta WHERE id = TRUE FOR SHARE` inside write
+///   transactions that verify the active signing key (preventing
+///   `READ COMMITTED` skew against concurrent `revoke_key_compromised`).
+///   `get_keyring_for_update` uses `FOR UPDATE` inside keyring admin mutations
+///   (rank 8, before `PrivateKey` rank 9) to avoid `FOR SHARE -> FOR UPDATE`
+///   deadlocks.
 /// - `list_grants_by_session`, `list_grants_by_subject_and_client`,
 ///   `list_grants_by_subject`, `list_sessions_by_subject`,
 ///   `list_refresh_tokens_by_grant`, and `list_refresh_tokens_by_grants` lock
@@ -131,6 +132,7 @@ pub type Repositories {
     insert_client: fn(Client) -> Result(Nil, StoreError),
     update_client: fn(Client) -> Result(Nil, StoreError),
     get_keyring: fn() -> Result(Option(Keyring), StoreError),
+    get_keyring_for_update: fn() -> Result(Option(Keyring), StoreError),
     init_keyring: fn(Keyring) -> Result(Nil, StoreError),
     update_keyring: fn(Keyring) -> Result(Nil, StoreError),
     get_private_key: fn(KeyId) -> Result(Option(BitArray), StoreError),

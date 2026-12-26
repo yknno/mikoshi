@@ -893,6 +893,10 @@ fn build_repos(
       use _ <- result.try(lock_rank(rank_keyring))
       Ok(read().keyring)
     },
+    get_keyring_for_update: fn() {
+      use _ <- result.try(lock_rank(rank_keyring))
+      Ok(read().keyring)
+    },
     init_keyring: fn(ring) {
       use _ <- result.try(lock_rank(rank_keyring))
       try_write(fn(db) {

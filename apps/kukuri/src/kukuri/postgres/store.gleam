@@ -703,6 +703,9 @@ fn build_repos(
     // Keyring (rank 8) — FOR SHARE in write tx, FOR UPDATE in keyring admin.
     // -----------------------------------------------------------------------
     get_keyring: fn() { read_keyring(conn, for_share, transient_box) },
+    get_keyring_for_update: fn() {
+      read_keyring(conn, for_update, transient_box)
+    },
     init_keyring: fn(ring) {
       use _ <- result.try(ensure_writable(is_read_only))
       use sub_box <- with_savepoint(conn, SavepointKeyringInit, transient_box)
