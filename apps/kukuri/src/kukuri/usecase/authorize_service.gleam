@@ -34,11 +34,6 @@ import mikoshi_kernel/credential.{
   type SessionCookie,
 }
 
-type LoginReturnTxOutcome {
-  AcceptedReturn(LoginReturnResult)
-  CommittedFlowRejection(kukuri_flow.FlowError)
-}
-
 pub fn submit_par(
   deps: Deps,
   request: AuthorizationRequest,
@@ -521,131 +516,120 @@ pub fn verify_login_return(
   )
   let consent_csrf_hash = deps.crypto.sha256_hash(<<consent_csrf_secret:utf8>>)
   let prehashed_session = prehash_session_cookie(deps, existing_session_cookie)
-  let tx_result =
-    types.with_tx(deps, fn(repos) {
-      let now = deps.clock.now()
-      use flow_opt <- result.try(
-        repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
-      )
-      use #(flow, login_result, verifier_valid_and_fresh) <- result.try(
-        case flow_opt {
-          Some(f) ->
-            case kukuri_flow.flow_state(f) {
-              kukuri_flow.LoginCompletedPendingReturn(
-                browser_cookie_hash:,
-                login_result:,
-                verifier_hash: expected_vh,
-                verifier_expires_at:,
-              ) ->
-                case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-                  True -> {
-                    let valid_and_fresh =
-                      deps.crypto.hash_equal(verifier_hash, expected_vh)
-                      && !mikoshi_kernel.timestamp_is_at_or_after(
-                        now,
-                        verifier_expires_at,
-                      )
-                    Ok(#(f, login_result, valid_and_fresh))
-                  }
-                  False -> Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+  types.with_verdict_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use flow_opt <- result.try(
+      repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
+    )
+    use #(flow, login_result, verifier_valid_and_fresh) <- result.try(
+      case flow_opt {
+        Some(f) ->
+          case kukuri_flow.flow_state(f) {
+            kukuri_flow.LoginCompletedPendingReturn(
+              browser_cookie_hash:,
+              login_result:,
+              verifier_hash: expected_vh,
+              verifier_expires_at:,
+            ) ->
+              case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+                True -> {
+                  let valid_and_fresh =
+                    deps.crypto.hash_equal(verifier_hash, expected_vh)
+                    && !mikoshi_kernel.timestamp_is_at_or_after(
+                      now,
+                      verifier_expires_at,
+                    )
+                  Ok(#(f, login_result, valid_and_fresh))
                 }
-              _ -> {
-                types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
-                Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+                False -> Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
               }
+            _ -> {
+              types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
+              Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
             }
-          None -> {
-            types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
-            Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
           }
-        },
+        None -> {
+          types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
+          Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+        }
+      },
+    )
+    let req = kukuri_flow.flow_request(flow)
+    use #(existing_session, covered) <- result.try(
+      case verifier_valid_and_fresh {
+        True -> {
+          use sess <- result.try(resolve_session_by_cookie_hash(
+            deps.crypto,
+            dummy_hash,
+            repos,
+            prehashed_session,
+          ))
+          let subject = mikoshi_contracts.external_login_subject(login_result)
+          use is_covered <- result.try(is_consent_covered(
+            repos,
+            subject,
+            req,
+            now,
+          ))
+          Ok(#(sess, is_covered))
+        }
+        False -> Ok(#(None, False))
+      },
+    )
+    use outcome <- result.try(
+      kukuri_flow.verify_login_return(
+        flow: flow,
+        presented_cookie_hash: cookie_hash,
+        presented_verifier_hash: verifier_hash,
+        consent_csrf_hash: consent_csrf_hash,
+        existing_session: existing_session,
+        new_session_id: new_sid,
+        consent_already_covered: covered,
+        now: now,
+        consent_ttl_seconds: deps.config.consent_ttl_seconds,
+        hash_equal: deps.crypto.hash_equal,
       )
-      let req = kukuri_flow.flow_request(flow)
-      use #(existing_session, covered) <- result.try(
-        case verifier_valid_and_fresh {
-          True -> {
-            use sess <- result.try(resolve_session_by_cookie_hash(
-              deps.crypto,
-              dummy_hash,
-              repos,
-              prehashed_session,
-            ))
-            let subject = mikoshi_contracts.external_login_subject(login_result)
-            use is_covered <- result.try(is_consent_covered(
-              repos,
-              subject,
-              req,
-              now,
-            ))
-            Ok(#(sess, is_covered))
-          }
-          False -> Ok(#(None, False))
-        },
-      )
-      use outcome <- result.try(
-        kukuri_flow.verify_login_return(
-          flow: flow,
-          presented_cookie_hash: cookie_hash,
-          presented_verifier_hash: verifier_hash,
-          consent_csrf_hash: consent_csrf_hash,
-          existing_session: existing_session,
-          new_session_id: new_sid,
-          consent_already_covered: covered,
-          now: now,
-          consent_ttl_seconds: deps.config.consent_ttl_seconds,
-          hash_equal: deps.crypto.hash_equal,
+      |> result.map_error(types.Flow),
+    )
+
+    case outcome {
+      kukuri_flow.LoginReturnRejectedAndTerminated(pending) ->
+        types.commit_flow_termination_penalty(repos, pending)
+      kukuri_flow.LoginReturnAccepted(decision) -> {
+        use #(session_id, session_cookie, session_directive) <- result.try(
+          apply_session_action(
+            deps,
+            repos,
+            decision.flow,
+            decision.session_action,
+            existing_session,
+            new_sid,
+            new_oidc_sid,
+            new_session_cookie,
+            new_cookie_hash,
+            existing_session_cookie,
+            login_result,
+            now,
+          ),
         )
-        |> result.map_error(types.Flow),
-      )
-
-      case outcome {
-        kukuri_flow.LoginReturnRejectedAndTerminated(flow: terminated, error:) -> {
-          use _ <- result.try(
-            repos.update_flow(terminated) |> result.map_error(types.Storage),
-          )
-          Ok(CommittedFlowRejection(error))
-        }
-        kukuri_flow.LoginReturnAccepted(decision) -> {
-          use #(session_id, session_cookie, session_directive) <- result.try(
-            apply_session_action(
-              deps,
-              repos,
-              decision.flow,
-              decision.session_action,
-              existing_session,
-              new_sid,
-              new_oidc_sid,
-              new_session_cookie,
-              new_cookie_hash,
-              existing_session_cookie,
-              login_result,
-              now,
+        Ok(
+          types.CommitOk(LoginReturnResult(
+            session_id: session_id,
+            session_cookie: session_cookie,
+            next_step: decision.next_step,
+            consent_csrf_token: consent_csrf_for_step(
+              decision.next_step,
+              consent_csrf_token,
             ),
-          )
-          Ok(
-            AcceptedReturn(LoginReturnResult(
-              session_id: session_id,
-              session_cookie: session_cookie,
-              next_step: decision.next_step,
-              consent_csrf_token: consent_csrf_for_step(
-                decision.next_step,
-                consent_csrf_token,
-              ),
-              cookies: CookieDirectives(
-                flow_cookie: KeepFlowBrowserCookie,
-                session_cookie: session_directive,
-              ),
-            )),
-          )
-        }
+            cookies: CookieDirectives(
+              flow_cookie: KeepFlowBrowserCookie,
+              session_cookie: session_directive,
+            ),
+          )),
+        )
       }
-    })
-
-  case tx_result {
-    Ok(AcceptedReturn(res)) -> Ok(res)
-    Ok(CommittedFlowRejection(err)) -> Error(types.Flow(err))
-    Error(err) -> Error(err)
-  }
+    }
+  })
 }
 
 pub fn approve_consent_and_issue_code(
@@ -1655,16 +1639,16 @@ fn expire_session_if_due(
 ) -> Result(Nil, UsecaseError) {
   case kukuri_session.expire_if_due(session, now) {
     None -> Ok(Nil)
-    Some(#(terminated, _reason, jobs)) -> {
-      use _ <- result.try(
-        repos.update_session(terminated) |> result.map_error(types.Storage),
-      )
-      use _ <- result.try(types.revoke_session_grants_and_tokens(
-        repos,
-        kukuri_session.session_id(session),
-        now,
-      ))
-      repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage)
+    Some(pending) -> {
+      use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
+        use <- types.with_terminated_session(repos, pending)
+        types.revoke_session_grants_and_tokens(
+          repos,
+          kukuri_session.pending_termination_session_id(pending),
+          now,
+        )
+      })
+      Ok(Nil)
     }
   }
 }
@@ -1778,7 +1762,7 @@ fn apply_session_action(
           }
         None -> Error(types.NotFound("session"))
       })
-      use #(terminated, jobs) <- result.try(
+      use pending <- result.try(
         kukuri_session.terminate(old_sess, now, termination_reason)
         |> result.map_error(types.Session),
       )
@@ -1797,17 +1781,10 @@ fn apply_session_action(
       use _ <- result.try(
         repos.update_flow(updated_flow) |> result.map_error(types.Storage),
       )
-      use _ <- result.try(
-        repos.update_session(terminated) |> result.map_error(types.Storage),
-      )
-      use _ <- result.try(types.revoke_session_grants_and_tokens(
-        repos,
-        old_session_id,
-        now,
-      ))
-      use _ <- result.try(
-        repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
-      )
+      use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
+        use <- types.with_terminated_session(repos, pending)
+        types.revoke_session_grants_and_tokens(repos, old_session_id, now)
+      })
       Ok(#(new_sid, new_session_cookie, SetSessionCookie(new_session_cookie)))
     }
   }
@@ -1911,23 +1888,14 @@ pub fn logout_session(
                         kukuri_session.expiration_reason_at(sess, now),
                         kukuri_session.UserLogout,
                       )
-                    use #(terminated, jobs) <- result.try(
+                    use pending <- result.try(
                       kukuri_session.terminate(sess, now, reason)
                       |> result.map_error(types.Session),
                     )
-                    use _ <- result.try(
-                      repos.update_session(terminated)
-                      |> result.map_error(types.Storage),
-                    )
-                    use _ <- result.try(types.revoke_session_grants_and_tokens(
-                      repos,
-                      sid,
-                      now,
-                    ))
-                    use _ <- result.try(
-                      repos.enqueue_bcl_jobs(jobs)
-                      |> result.map_error(types.Storage),
-                    )
+                    use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
+                      use <- types.with_terminated_session(repos, pending)
+                      types.revoke_session_grants_and_tokens(repos, sid, now)
+                    })
                     Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
                   }
                 }

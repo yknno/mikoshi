@@ -166,11 +166,35 @@ pub type LoginReturnDecision {
   )
 }
 
-/// Result of `verify_login_return`. Security rejections return the terminated flow
-/// so callers commit `FlowTerminated` instead of leaving the flow retryable.
+/// Sealed post-state when `verify_login_return` terminates a flow due to an
+/// invalid or expired one-time verifier: callers cannot extract the rejection
+/// `FlowError` without persisting the `FlowTerminated` state via
+/// `fulfill_flow_termination`.
+pub opaque type PendingFlowTermination {
+  PendingFlowTermination(flow: AuthFlow, error: FlowError)
+}
+
+pub fn pending_flow_termination_id(
+  pending: PendingFlowTermination,
+) -> AuthFlowId {
+  pending.flow.id
+}
+
+pub fn fulfill_flow_termination(
+  pending: PendingFlowTermination,
+  persist_flow persist_flow: fn(AuthFlow) -> Result(Nil, e),
+) -> Result(#(AuthFlow, FlowError), e) {
+  let PendingFlowTermination(flow:, error:) = pending
+  use _ <- result.try(persist_flow(flow))
+  Ok(#(flow, error))
+}
+
+/// Result of `verify_login_return`. Security rejections return a sealed
+/// `PendingFlowTermination` so callers must commit `FlowTerminated` before
+/// returning the error instead of leaving the flow retryable.
 pub type LoginReturnOutcome {
   LoginReturnAccepted(LoginReturnDecision)
-  LoginReturnRejectedAndTerminated(flow: AuthFlow, error: FlowError)
+  LoginReturnRejectedAndTerminated(PendingFlowTermination)
 }
 
 pub type CodeConsumptionResult {
@@ -600,10 +624,12 @@ pub fn verify_login_return(
         True ->
           case hash_equal(presented_verifier_hash, verifier_hash) {
             False ->
-              Ok(LoginReturnRejectedAndTerminated(
-                flow: terminate_unchecked(flow, now, InvalidVerifierReason),
-                error: InvalidVerifier,
-              ))
+              Ok(
+                LoginReturnRejectedAndTerminated(PendingFlowTermination(
+                  flow: terminate_unchecked(flow, now, InvalidVerifierReason),
+                  error: InvalidVerifier,
+                )),
+              )
             True ->
               case
                 mikoshi_kernel.timestamp_is_at_or_after(
@@ -612,10 +638,16 @@ pub fn verify_login_return(
                 )
               {
                 True ->
-                  Ok(LoginReturnRejectedAndTerminated(
-                    flow: terminate_unchecked(flow, now, VerifierExpiredReason),
-                    error: VerifierExpired,
-                  ))
+                  Ok(
+                    LoginReturnRejectedAndTerminated(PendingFlowTermination(
+                      flow: terminate_unchecked(
+                        flow,
+                        now,
+                        VerifierExpiredReason,
+                      ),
+                      error: VerifierExpired,
+                    )),
+                  )
                 False -> {
                   let effective_now =
                     mikoshi_kernel.timestamp_max(now, flow.created_at)

@@ -9,6 +9,23 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
+fn unseal_deactivation(
+  pending: kukuri_keyring.PendingKeyDeactivation,
+  expected_kid: mikoshi_kernel.KeyId,
+) -> kukuri_keyring.Keyring {
+  assert kukuri_keyring.pending_deactivation_key_id(pending) == expected_kid
+  let assert Ok(updated) =
+    kukuri_keyring.fulfill_deactivation(
+      pending,
+      persist_keyring: fn(_) { Ok(Nil) },
+      scrub_private_key: fn(scrubbed_id) {
+        assert scrubbed_id == expected_kid
+        Ok(Nil)
+      },
+    )
+  updated
+}
+
 fn kid(raw: String) -> mikoshi_kernel.KeyId {
   let assert Ok(id) = mikoshi_kernel.new_key_id(raw)
   id
@@ -79,7 +96,9 @@ pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
     ))
   assert kukuri_keyring.retire(ring, k1, t3, retain_until, 0)
     == Error(kukuri_keyring.InvalidKeyPolicySeconds(0))
-  let assert Ok(ring) = kukuri_keyring.retire(ring, k1, t3, retain_until, 300)
+  let assert Ok(retire_k1_pending) =
+    kukuri_keyring.retire(ring, k1, t3, retain_until, 300)
+  let ring = unseal_deactivation(retire_k1_pending, k1)
   assert list.map(kukuri_keyring.public_jwks(ring, ts(2299)), fn(e) { e.kid })
     == [k1, k2]
   assert list.map(kukuri_keyring.public_jwks(ring, retain_until), fn(e) {
@@ -116,8 +135,9 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
   // Promote replacement first, then emergency revocation succeeds and drops k1 from JWKS immediately.
   let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t0)
   let assert Ok(ring) = kukuri_keyring.promote(ring, k2, ts(1050), 10)
-  let assert Ok(ring) =
+  let assert Ok(revoke_k1_pending) =
     kukuri_keyring.revoke_compromised(ring, k1, ts(1100), "leaked")
+  let ring = unseal_deactivation(revoke_k1_pending, k1)
 
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1100)), fn(e) { e.kid })
     == [k2]
@@ -147,8 +167,9 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
   let k4 = kid("key-4")
   let assert Ok(ring) =
     kukuri_keyring.add_publish_only(ring, k3, jwk("3"), ts(1100))
-  let assert Ok(ring) =
+  let assert Ok(revoke_k3_pending) =
     kukuri_keyring.revoke_compromised(ring, k3, ts(1105), "compromised-pre")
+  let ring = unseal_deactivation(revoke_k3_pending, k3)
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1105)), fn(e) { e.kid })
     == [k2]
   let assert Ok(k3_revoked) = kukuri_keyring.get_key(ring, k3)
@@ -165,9 +186,12 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
   let assert Ok(ring) =
     kukuri_keyring.add_publish_only(ring, k4, jwk("4"), ts(1110))
   let assert Ok(ring) = kukuri_keyring.promote(ring, k4, ts(1120), 10)
-  let assert Ok(ring) = kukuri_keyring.retire(ring, k2, ts(1130), ts(2000), 300)
-  let assert Ok(ring) =
+  let assert Ok(retire_k2_pending) =
+    kukuri_keyring.retire(ring, k2, ts(1130), ts(2000), 300)
+  let ring = unseal_deactivation(retire_k2_pending, k2)
+  let assert Ok(revoke_k2_pending) =
     kukuri_keyring.revoke_compromised(ring, k2, ts(1140), "compromised-retired")
+  let ring = unseal_deactivation(revoke_k2_pending, k2)
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1140)), fn(e) { e.kid })
     == [k4]
   let assert Ok(k2_revoked) = kukuri_keyring.get_key(ring, k2)
@@ -329,4 +353,33 @@ pub fn invalid_transitions_and_hydration_checks_test() {
       valid_n,
       small_e3,
     ))
+}
+
+pub fn fulfill_deactivation_short_circuits_scrub_when_persist_fails_test() {
+  let k1 = kid("key-1")
+  let k2 = kid("key-2")
+  let t0 = ts(1000)
+
+  let assert Ok(ring) = kukuri_keyring.new(k1, jwk("1"), t0)
+  let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t0)
+  let assert Ok(ring) = kukuri_keyring.promote(ring, k2, ts(1020), 10)
+  let assert Ok(pending) =
+    kukuri_keyring.revoke_compromised(ring, k1, ts(1030), "leaked")
+
+  assert kukuri_keyring.pending_deactivation_key_id(pending) == k1
+  assert kukuri_keyring.fulfill_deactivation(
+      pending,
+      persist_keyring: fn(_) { Error("persist_failed") },
+      scrub_private_key: fn(_) { Error("scrub_should_not_run") },
+    )
+    == Error("persist_failed")
+  assert kukuri_keyring.fulfill_deactivation(
+      pending,
+      persist_keyring: fn(_) { Ok(Nil) },
+      scrub_private_key: fn(scrubbed) {
+        assert scrubbed == k1
+        Error("scrub_failed")
+      },
+    )
+    == Error("scrub_failed")
 }

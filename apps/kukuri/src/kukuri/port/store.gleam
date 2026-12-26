@@ -1,5 +1,7 @@
 import gleam/erlang/process
+import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent.{type Consent}
@@ -269,4 +271,175 @@ fn drain_last_outcome(
     Ok(next) -> drain_last_outcome(subject, Some(next))
     Error(Nil) -> last
   }
+}
+
+/// Unforgeable proof that Rank-3 session termination(s), intermediate Rank 4..6
+/// cascades, and Rank-7 `enqueue_bcl_jobs` have all completed in DAG order.
+pub opaque type SessionTerminationReceipt {
+  SessionTerminationReceipt
+}
+
+/// Unforgeable proof that Rank-8 `update_keyring` and Rank-9 `delete_private_key`
+/// have both completed in DAG order.
+pub opaque type KeyDeactivationReceipt {
+  KeyDeactivationReceipt
+}
+
+/// Unforgeable proof that Rank-5 `Grant` revocation(s) and Rank-6 `RefreshToken`
+/// cascade revocations have completed in monotonic 2-pass DAG order.
+pub opaque type GrantRevocationReceipt {
+  GrantRevocationReceipt
+}
+
+/// Discharges a single `PendingSessionTermination` in strict DAG order:
+/// Rank 3 `update_session` -> `between_ranks` (Ranks 4..6) -> Rank 7 `enqueue_bcl_jobs`.
+pub fn with_terminated_session(
+  repos: Repositories,
+  pending: kukuri_session.PendingSessionTermination,
+  map_store_error: fn(StoreError) -> e,
+  between_ranks: fn() -> Result(a, e),
+) -> Result(#(SessionTerminationReceipt, List(BackChannelLogoutJob), a), e) {
+  use #(_session, jobs, middle) <- result.try(
+    kukuri_session.fulfill_termination(
+      pending,
+      persist_session: fn(sess) {
+        repos.update_session(sess) |> result.map_error(map_store_error)
+      },
+      between_ranks: between_ranks,
+      enqueue_bcl: fn(bcl_jobs) {
+        repos.enqueue_bcl_jobs(bcl_jobs) |> result.map_error(map_store_error)
+      },
+    ),
+  )
+  Ok(#(SessionTerminationReceipt, jobs, middle))
+}
+
+/// Batch form of `with_terminated_session` (e.g. `withdraw_subject`):
+/// persists all terminated sessions at Rank 3, runs `between_ranks` at Ranks 4..6,
+/// then enqueues all collected BCL jobs in one batch at Rank 7.
+pub fn with_terminated_sessions(
+  repos: Repositories,
+  pendings: List(kukuri_session.PendingSessionTermination),
+  map_store_error: fn(StoreError) -> e,
+  between_ranks: fn() -> Result(a, e),
+) -> Result(#(SessionTerminationReceipt, List(BackChannelLogoutJob), a), e) {
+  use #(_sessions, all_jobs, middle) <- result.try(
+    kukuri_session.fulfill_terminations(
+      pendings,
+      persist_session: fn(sess) {
+        repos.update_session(sess) |> result.map_error(map_store_error)
+      },
+      between_ranks: between_ranks,
+      enqueue_bcl: fn(bcl_jobs) {
+        repos.enqueue_bcl_jobs(bcl_jobs) |> result.map_error(map_store_error)
+      },
+    ),
+  )
+  Ok(#(SessionTerminationReceipt, all_jobs, middle))
+}
+
+/// Discharges a `PendingKeyDeactivation` in strict DAG order:
+/// Rank 8 `update_keyring` -> Rank 9 `delete_private_key`.
+pub fn persist_deactivated_keyring(
+  repos: Repositories,
+  pending: kukuri_keyring.PendingKeyDeactivation,
+) -> Result(KeyDeactivationReceipt, StoreError) {
+  use _keyring <- result.try(kukuri_keyring.fulfill_deactivation(
+    pending,
+    persist_keyring: repos.update_keyring,
+    scrub_private_key: repos.delete_private_key,
+  ))
+  Ok(KeyDeactivationReceipt)
+}
+
+/// Discharges a batch of `PendingGrantRevocation`s in two monotonic DAG passes:
+/// Pass 1 persists all revoked `Grant` rows (Rank 5);
+/// Pass 2 locks and revokes all non-revoked `RefreshToken` rows across
+/// `all_grant_ids ∪ revoked_ids` (Rank 6).
+pub fn persist_revoked_grants_and_cascade(
+  repos: Repositories,
+  all_grant_ids: List(GrantId),
+  pendings: List(grant.PendingGrantRevocation),
+  now: Timestamp,
+  rt_reason: refresh.RefreshRevocationReason,
+) -> Result(GrantRevocationReceipt, StoreError) {
+  use #(_grants, _) <- result.try(
+    grant.fulfill_revocations(
+      pendings,
+      persist_grant: repos.update_grant,
+      revoke_refresh_tokens: fn(revoked_ids) {
+        let target_ids = list.unique(list.append(all_grant_ids, revoked_ids))
+        use tokens <- result.try(repos.list_refresh_tokens_by_grants(target_ids))
+        revoke_refresh_token_list(repos, tokens, now, rt_reason)
+      },
+    ),
+  )
+  Ok(GrantRevocationReceipt)
+}
+
+/// Discharges a single grant revocation (or idempotent refresh-token sweep when
+/// the grant is already revoked) using pre-loaded refresh tokens for `target_grant_id`.
+pub fn persist_revoked_grant_with_loaded_tokens(
+  repos: Repositories,
+  target_grant_id: GrantId,
+  pending_opt: Option(grant.PendingGrantRevocation),
+  loaded_grant_tokens: List(RefreshTokenRecord),
+  now: Timestamp,
+  rt_reason: refresh.RefreshRevocationReason,
+) -> Result(GrantRevocationReceipt, StoreError) {
+  let tokens_match =
+    list.all(loaded_grant_tokens, fn(rt) {
+      refresh.refresh_token_grant_id(rt) == target_grant_id
+    })
+  use _ <- result.try(case tokens_match {
+    True -> Ok(Nil)
+    False -> Error(StorageFailure("loaded_refresh_tokens_grant_mismatch"))
+  })
+  case pending_opt {
+    Some(pending) ->
+      case grant.pending_revocation_grant_id(pending) == target_grant_id {
+        False -> Error(StorageFailure("pending_grant_revocation_id_mismatch"))
+        True -> {
+          use #(_grant, _) <- result.try(
+            grant.fulfill_revocation(
+              pending,
+              persist_grant: repos.update_grant,
+              revoke_refresh_tokens: fn(_gid, _reason) {
+                revoke_refresh_token_list(
+                  repos,
+                  loaded_grant_tokens,
+                  now,
+                  rt_reason,
+                )
+              },
+            ),
+          )
+          Ok(GrantRevocationReceipt)
+        }
+      }
+    None -> {
+      use _ <- result.try(revoke_refresh_token_list(
+        repos,
+        loaded_grant_tokens,
+        now,
+        rt_reason,
+      ))
+      Ok(GrantRevocationReceipt)
+    }
+  }
+}
+
+fn revoke_refresh_token_list(
+  repos: Repositories,
+  tokens: List(RefreshTokenRecord),
+  now: Timestamp,
+  rt_reason: refresh.RefreshRevocationReason,
+) -> Result(Nil, StoreError) {
+  list.try_each(tokens, fn(rt) {
+    case refresh.refresh_token_state(rt) {
+      refresh.Revoked(..) -> Ok(Nil)
+      refresh.Unused | refresh.Rotated(..) ->
+        repos.update_refresh_token(refresh.mark_revoked(rt, now, rt_reason))
+    }
+  })
 }

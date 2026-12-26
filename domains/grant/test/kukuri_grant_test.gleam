@@ -14,6 +14,22 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
+fn unseal_revocation(
+  pending: grant.PendingGrantRevocation,
+) -> #(grant.Grant, grant.GrantRevocationReason) {
+  let assert Ok(#(revoked, reason)) =
+    grant.fulfill_revocation(
+      pending,
+      persist_grant: fn(_) { Ok(Nil) },
+      revoke_refresh_tokens: fn(gid, r) {
+        assert gid == grant.pending_revocation_grant_id(pending)
+        assert r == grant.pending_revocation_reason(pending)
+        Ok(r)
+      },
+    )
+  #(revoked, reason)
+}
+
 fn sub(raw: String) -> mikoshi_kernel.Subject {
   let assert Ok(v) = mikoshi_kernel.new_subject(raw)
   v
@@ -648,13 +664,15 @@ pub fn grant_single_audience_resolution_test() {
   assert grant.resolve_audience(multi_api, Some(api_b)) == Ok(api_b)
 
   // Revoked grant clamps clock-skewed revoked_at to created_at and preserves normal timestamps.
-  let assert Ok(revoked_skew) =
+  let assert Ok(revoked_skew_pending) =
     grant.revoke(single_api, ts(999), grant.ReplayDetected)
+  let #(revoked_skew, _) = unseal_revocation(revoked_skew_pending)
   assert grant.grant_status(revoked_skew)
     == grant.GrantRevoked(revoked_at: ts(1000), reason: grant.ReplayDetected)
 
-  let assert Ok(revoked) =
+  let assert Ok(revoked_pending) =
     grant.revoke(single_api, ts(1050), grant.ReplayDetected)
+  let #(revoked, _) = unseal_revocation(revoked_pending)
   assert grant.grant_status(revoked)
     == grant.GrantRevoked(revoked_at: ts(1050), reason: grant.ReplayDetected)
   assert !grant.is_active(revoked)
@@ -1622,7 +1640,9 @@ pub fn stage5_hydration_and_revocation_history_test() {
     )
   assert g_hydrated == g
 
-  let assert Ok(g_revoked) = grant.revoke(g, ts(1050), grant.SessionTerminated)
+  let assert Ok(g_revoked_pending) =
+    grant.revoke(g, ts(1050), grant.SessionTerminated)
+  let #(g_revoked, _) = unseal_revocation(g_revoked_pending)
   let assert Ok(g_revoked_hydrated) =
     grant.from_stored(
       id: grant.grant_id(g_revoked),
@@ -2059,4 +2079,65 @@ pub fn stage6b_logout_token_claims_test() {
       sid: Some(" sid-pad "),
     ))
     == Error(claims.InvalidIdTokenClaim("sid"))
+}
+
+pub fn fulfill_revocations_enforces_two_pass_grant_then_refresh_order_test() {
+  let issuer = uri("https://id.example.com")
+  let assert Ok(auth_ctx) =
+    grant.new_auth_context(
+      sid: "sid-ord",
+      auth_time: ts(990),
+      amr: ["pwd"],
+      acr: None,
+    )
+  let assert Ok(g1) =
+    grant.new(
+      id: gid("g-ord-1"),
+      subject: sub("u-ord"),
+      client_id: cid("c-ord"),
+      session_id: sid("s-ord"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+    )
+  let assert Ok(g2) =
+    grant.new(
+      id: gid("g-ord-2"),
+      subject: sub("u-ord"),
+      client_id: cid("c-ord"),
+      session_id: sid("s-ord"),
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      auth_context: auth_ctx,
+      created_at: ts(1000),
+    )
+  let assert Ok(p1) = grant.revoke(g1, ts(1050), grant.AdminRevoked)
+  let assert Ok(p2) = grant.revoke(g2, ts(1050), grant.AdminRevoked)
+
+  // Pass 1 failure on the second grant short-circuits Pass 2 completely.
+  assert grant.fulfill_revocations(
+      [p1, p2],
+      persist_grant: fn(g) {
+        case grant.grant_id(g) == gid("g-ord-2") {
+          True -> Error("persist_g2_failed")
+          False -> Ok(Nil)
+        }
+      },
+      revoke_refresh_tokens: fn(_) { Error("cascade_should_not_run") },
+    )
+    == Error("persist_g2_failed")
+
+  // When Pass 1 succeeds for both grants, Pass 2 receives both IDs in order.
+  let assert Ok(#(revoked_grants, cascaded_ids)) =
+    grant.fulfill_revocations(
+      [p1, p2],
+      persist_grant: fn(_) { Ok(Nil) },
+      revoke_refresh_tokens: fn(ids) { Ok(ids) },
+    )
+  assert list.map(revoked_grants, grant.grant_id)
+    == [gid("g-ord-1"), gid("g-ord-2")]
+  assert cascaded_ids == [gid("g-ord-1"), gid("g-ord-2")]
 }

@@ -205,24 +205,76 @@ pub fn from_stored(
   ))
 }
 
+/// Sealed post-state of `revoke`: callers cannot persist or inspect the revoked
+/// `Grant` without cascading revocation to its refresh tokens via
+/// `fulfill_revocation` / `fulfill_revocations`.
+pub opaque type PendingGrantRevocation {
+  PendingGrantRevocation(grant: Grant, reason: GrantRevocationReason)
+}
+
+pub fn pending_revocation_grant_id(pending: PendingGrantRevocation) -> GrantId {
+  pending.grant.id
+}
+
+pub fn pending_revocation_reason(
+  pending: PendingGrantRevocation,
+) -> GrantRevocationReason {
+  pending.reason
+}
+
 pub fn revoke(
   grant: Grant,
   revoked_at: Timestamp,
   reason: GrantRevocationReason,
-) -> Result(Grant, GrantError) {
+) -> Result(PendingGrantRevocation, GrantError) {
   case grant.status {
     GrantRevoked(..) -> Error(GrantAlreadyRevoked(grant.id))
     GrantActive -> {
       let effective_revoked_at =
         mikoshi_kernel.timestamp_max(revoked_at, grant.created_at)
-      Ok(
+      let revoked =
         Grant(
           ..grant,
           status: GrantRevoked(revoked_at: effective_revoked_at, reason: reason),
-        ),
-      )
+        )
+      Ok(PendingGrantRevocation(grant: revoked, reason: reason))
     }
   }
+}
+
+pub fn fulfill_revocation(
+  pending: PendingGrantRevocation,
+  persist_grant persist_grant: fn(Grant) -> Result(Nil, e),
+  revoke_refresh_tokens revoke_refresh_tokens: fn(
+    GrantId,
+    GrantRevocationReason,
+  ) -> Result(r, e),
+) -> Result(#(Grant, r), e) {
+  let PendingGrantRevocation(grant:, reason:) = pending
+  use _ <- result.try(persist_grant(grant))
+  use out <- result.try(revoke_refresh_tokens(grant.id, reason))
+  Ok(#(grant, out))
+}
+
+/// Discharges a batch of `PendingGrantRevocation`s in two monotonic DAG passes:
+/// Pass 1 persists all revoked `Grant` rows (Rank 5); Pass 2 runs
+/// `revoke_refresh_tokens` across all revoked grant IDs (Rank 6).
+pub fn fulfill_revocations(
+  pendings: List(PendingGrantRevocation),
+  persist_grant persist_grant: fn(Grant) -> Result(Nil, e),
+  revoke_refresh_tokens revoke_refresh_tokens: fn(List(GrantId)) -> Result(r, e),
+) -> Result(#(List(Grant), r), e) {
+  use grants_rev <- result.try(
+    list.try_fold(pendings, [], fn(acc, pending) {
+      let PendingGrantRevocation(grant:, reason: _) = pending
+      use _ <- result.try(persist_grant(grant))
+      Ok([grant, ..acc])
+    }),
+  )
+  let grants = list.reverse(grants_rev)
+  let grant_ids = list.map(grants, grant_id)
+  use out <- result.try(revoke_refresh_tokens(grant_ids))
+  Ok(#(grants, out))
 }
 
 pub fn is_active(grant: Grant) -> Bool {

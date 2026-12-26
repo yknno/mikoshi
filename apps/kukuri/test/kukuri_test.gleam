@@ -10638,3 +10638,364 @@ fn drain_subject(subj: process.Subject(a), acc: List(a)) -> List(a) {
     Error(Nil) -> list.reverse(acc)
   }
 }
+
+fn wrap_spy_store(
+  base: store.Store,
+  log: process.Subject(String),
+  fail_delete_private_key: Bool,
+) -> store.Store {
+  let wrap_runner = fn(
+    runner: fn(fn(store.Repositories) -> Result(Nil, store.TxAbort)) ->
+      Result(Nil, store.TxError),
+  ) {
+    fn(body: fn(store.Repositories) -> Result(Nil, store.TxAbort)) {
+      runner(fn(repos: store.Repositories) {
+        let spied =
+          store.Repositories(
+            ..repos,
+            update_flow: fn(f) {
+              process.send(log, "update_flow")
+              repos.update_flow(f)
+            },
+            update_session: fn(s) {
+              process.send(log, "update_session")
+              repos.update_session(s)
+            },
+            delete_consents_by_subject: fn(subj) {
+              process.send(log, "delete_consents_by_subject")
+              repos.delete_consents_by_subject(subj)
+            },
+            update_grant: fn(g) {
+              process.send(log, "update_grant")
+              repos.update_grant(g)
+            },
+            update_refresh_token: fn(rt) {
+              process.send(log, "update_refresh_token")
+              repos.update_refresh_token(rt)
+            },
+            enqueue_bcl_jobs: fn(jobs) {
+              process.send(log, "enqueue_bcl_jobs")
+              repos.enqueue_bcl_jobs(jobs)
+            },
+            update_keyring: fn(kr) {
+              process.send(log, "update_keyring")
+              repos.update_keyring(kr)
+            },
+            delete_private_key: fn(k) {
+              process.send(log, "delete_private_key")
+              case fail_delete_private_key {
+                True -> Error(store.StorageFailure("boom"))
+                False -> repos.delete_private_key(k)
+              }
+            },
+          )
+        body(spied)
+      })
+    }
+  }
+  store.Store(
+    run_transaction: wrap_runner(base.run_transaction),
+    run_read_transaction: wrap_runner(base.run_read_transaction),
+  )
+}
+
+pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let pkce = "pkce-dag-spy-0123456789abcdef0123456789ABCDEF"
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let kp = test_key_protector(c)
+  let base_store = memory_store.new_store()
+  let log = process.new_subject()
+  let spied_store = wrap_spy_store(base_store, log, False)
+  let assert Ok(deps) =
+    types.new_deps(
+      config: types.default_config(issuer),
+      store: spied_store,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+    )
+
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-1"))
+  let assert Ok(#(_client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("conf-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [
+        scope("openid"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api],
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
+    )
+
+  // Issue 2 separate sessions & grants (each with a refresh token and BCL target).
+  let #(_s1, _sc1, code1) =
+    complete_par_to_code_with_cookie(
+      deps,
+      "f1",
+      cid("conf-app"),
+      cb,
+      issued.raw_secret,
+      sub("u-dag"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      pkce,
+    )
+  let assert Ok(tok1) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let #(_s2, _sc2, code2) =
+    complete_par_to_code_with_cookie(
+      deps,
+      "f2",
+      cid("conf-app"),
+      cb,
+      issued.raw_secret,
+      sub("u-dag"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      pkce,
+    )
+  let assert Ok(_tok2) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code2,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+
+  // 1. Contract A + C: withdraw_subject MUST execute in strict monotonic DAG order:
+  //    Rank 3 (update_session x2) -> Rank 4 (delete_consents_by_subject)
+  //    -> Rank 5 (update_grant x2) -> Rank 6 (update_refresh_token x2)
+  //    -> Rank 7 (enqueue_bcl_jobs).
+  let _ = drain_subject(log, [])
+  let assert Ok(stats) =
+    admin_service.withdraw_subject(
+      deps,
+      sub("u-dag"),
+      kukuri_session.AdminRevoked,
+      grant.AdminRevoked,
+    )
+  assert stats.sessions_terminated == 2
+  assert stats.grants_revoked == 2
+  assert stats.consents_deleted == 1
+  assert stats.bcl_jobs_enqueued == 2
+  assert drain_subject(log, [])
+    == [
+      "update_session",
+      "update_session",
+      "delete_consents_by_subject",
+      "update_grant",
+      "update_grant",
+      "update_refresh_token",
+      "update_refresh_token",
+      "enqueue_bcl_jobs",
+    ]
+
+  // 2. Contract B: retire_key and revoke_key_compromised execute Rank 8 -> Rank 9.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-2"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("key-2"))
+  let _ = drain_subject(log, [])
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("key-1"), ts(1_700_000_010 + 600))
+  assert drain_subject(log, []) == ["update_keyring", "delete_private_key"]
+
+  // If delete_private_key fails, the keyring mutation rolls back atomically.
+  let fail_log = process.new_subject()
+  let failing_store = wrap_spy_store(base_store, fail_log, True)
+  let assert Ok(failing_deps) =
+    types.new_deps(
+      config: types.default_config(issuer),
+      store: failing_store,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+    )
+  assert admin_service.revoke_key_compromised(
+      failing_deps,
+      kid("key-1"),
+      "test-rollback",
+    )
+    == Error(types.Storage(store.StorageFailure("boom")))
+  assert drain_subject(fail_log, []) == ["update_keyring", "delete_private_key"]
+  // key-1 remains Retired (not RevokedCompromised) and visible in JWKS.
+  let assert Ok(jwks_after_rb) = admin_service.public_jwks(deps)
+  assert list.map(jwks_after_rb, fn(entry) { entry.kid })
+    == [kid("key-1"), kid("key-2")]
+
+  // Succeeding emergency revocation executes Rank 8 -> Rank 9 and hides key-1.
+  let _ = drain_subject(log, [])
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(deps, kid("key-1"), "compromised")
+  assert drain_subject(log, []) == ["update_keyring", "delete_private_key"]
+  let assert Ok(jwks_after_rev) = admin_service.public_jwks(deps)
+  assert list.map(jwks_after_rev, fn(entry) { entry.kid }) == [kid("key-2")]
+
+  // 3. Contract D: verify_login_return with invalid verifier commits FlowTerminated via CommitPenalty.
+  let req = make_auth_request(cid("conf-app"), cb, [scope("openid")], [], pkce)
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, req, Some(issued.raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par.request_uri),
+      None,
+    )
+  let assert Ok(_login) =
+    authorize_service.complete_external_login(
+      deps,
+      par.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("u-ver"),
+        authenticated_at: deps.clock.now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+      ),
+    )
+  let assert Ok(wrong_verifier) =
+    credential.new_login_verifier(par.auth_flow_id, "wrong-secret-0123456789")
+  let _ = drain_subject(log, [])
+  assert authorize_service.verify_login_return(
+      deps,
+      start.browser_cookie,
+      wrong_verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.InvalidVerifier))
+  assert drain_subject(log, []) == ["update_flow"]
+  // Flow is persisted as FlowTerminated, so subsequent access cannot proceed.
+  let assert Ok(Some(persisted_flow)) =
+    store.with_read_transaction(base_store, fn(e) { e }, fn(repos) {
+      repos.get_flow(par.auth_flow_id)
+    })
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(persisted_flow))
+    == kukuri_flow.FlowTerminatedState
+
+  // 4. Contract D: 2nd & 3rd code reuse both return AuthorizationCodeReused;
+  //    with_verdict_tx rolls back on RollbackErr/Error.
+  let assert Error(types.AuthorizationCodeReused(grant_id: reused_gid1)) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Error(types.AuthorizationCodeReused(grant_id: reused_gid2)) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code1,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  assert reused_gid1 == reused_gid2
+
+  // 5. Contract D: guard_refresh_before_param_error commits replay revocation past grace.
+  let #(_s3, _sc3, code3) =
+    complete_par_to_code_with_cookie(
+      deps,
+      "f3",
+      cid("conf-app"),
+      cb,
+      issued.raw_secret,
+      sub("u-replay-guard"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      pkce,
+    )
+  let assert Ok(tok3) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code3,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+
+  // 6. Contract D: RollbackErr genuinely discards a real delete_consent mutation.
+  let assert Ok(Some(_)) =
+    store.with_read_transaction(base_store, fn(e) { e }, fn(repos) {
+      repos.get_consent(sub("u-replay-guard"), cid("conf-app"))
+    })
+  assert types.with_verdict_tx(deps, fn(repos) {
+      let assert Ok(Nil) =
+        repos.delete_consent(sub("u-replay-guard"), cid("conf-app"))
+      Ok(types.RollbackErr(types.NotFound("rolled_back")))
+    })
+    == Error(types.NotFound("rolled_back"))
+  let assert Ok(Some(_)) =
+    store.with_read_transaction(base_store, fn(e) { e }, fn(repos) {
+      repos.get_consent(sub("u-replay-guard"), cid("conf-app"))
+    })
+
+  let assert Some(rt3) = tok3.refresh_token
+  let raw_rt3 = credential.refresh_token_to_string(rt3)
+  let assert Ok(_rotated3) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: raw_rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  // Within grace: guard returns Ok(Nil) without revoking.
+  assert token_service.guard_refresh_before_param_error(
+      deps: deps,
+      raw_refresh_token: raw_rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+    == Ok(Nil)
+  // Past grace: guard commits replay revocation and returns ReplayDetected.
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let assert Error(types.ReplayDetected(grant_id: replay_gid, ..)) =
+    token_service.guard_refresh_before_param_error(
+      deps: deps,
+      raw_refresh_token: raw_rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+  assert replay_gid == credential.refresh_token_grant_id(rt3)
+  // Also confirm tok1's refresh token was already revoked by withdraw_subject.
+  let assert Some(rt1) = tok1.refresh_token
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt1)))
+}

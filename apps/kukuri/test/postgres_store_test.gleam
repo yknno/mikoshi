@@ -2020,8 +2020,14 @@ pub fn pg_purge_expired_fk_safety_closure_and_salt_scrub_test() {
   // Revoked grant with 2-hop expired rotated chain (deleted predecessor/referencer-first).
   let old_grant_raw =
     make_grant("g-old-del", "u-p", "c-purge", "s-old-chain", 1000)
-  let assert Ok(old_grant) =
+  let assert Ok(old_grant_pending) =
     grant.revoke(old_grant_raw, ts(1050), grant.AdminRevoked)
+  let assert Ok(#(old_grant, _)) =
+    grant.fulfill_revocation(
+      old_grant_pending,
+      persist_grant: fn(_) { Ok(Nil) },
+      revoke_refresh_tokens: fn(_, _) { Ok(Nil) },
+    )
   let assert Ok(old_rt2) =
     refresh.from_stored(
       id: rtid("rt-old-2"),
@@ -3382,4 +3388,254 @@ pub fn http_internal_and_public_postgres_e2e_test() {
   list.each(kids, fn(k) {
     assert string.contains(kr_after.body, "\"key_id\":\"" <> k <> "\"")
   })
+}
+
+pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
+  let conn = start_pg_pool("contract_brackets_pg", 2)
+  let issuer = iss_uri("https://id.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = res_uri("https://api.example.com")
+  let pkce = "pkce-pg-contract-0123456789abcdef0123456789AB"
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let s = pg_store.new_store(conn)
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+    )
+
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-cb-k1"))
+  let assert Ok(#(_client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("pg-cb-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [
+        scope("openid"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api],
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
+    )
+
+  let challenge_b64 =
+    adapter.base64url_encode(adapter.sha256_bytes(<<pkce:utf8>>))
+  let assert Ok(challenge) = kukuri_flow.new_pkce_s256_challenge(challenge_b64)
+  let auth_req =
+    kukuri_flow.AuthorizationRequest(
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      scopes: [scope("openid"), scope("items:read"), scope("offline_access")],
+      resources: [api],
+      state: Some("st-pg"),
+      nonce: Some("nc-pg"),
+      pkce_challenge: challenge,
+    )
+  let issue_code = fn(subject: mikoshi_kernel.Subject) {
+    let assert Ok(material) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(par) =
+      authorize_service.submit_par(deps, auth_req, Some(issued.raw_secret))
+    let assert Ok(start) =
+      authorize_service.start_authorization_from_par(
+        deps,
+        cid("pg-cb-app"),
+        credential.par_request_uri_to_string(par.request_uri),
+        None,
+      )
+    let assert Ok(login) =
+      authorize_service.complete_external_login(
+        deps,
+        par.auth_flow_id,
+        authn.TrustedDirectLogin(
+          subject: subject,
+          authenticated_at: deps.clock.now(),
+          amr: ["pwd"],
+          acr: None,
+          claim_material: material,
+        ),
+      )
+    let assert Ok(ret) =
+      authorize_service.verify_login_return(
+        deps,
+        start.browser_cookie,
+        login.verifier,
+        None,
+      )
+    let assert Ok(types.AuthorizationCodeResult(code:, ..)) = case
+      ret.next_step,
+      ret.consent_csrf_token
+    {
+      kukuri_flow.RequireConsent, Some(csrf) ->
+        authorize_service.approve_consent_and_issue_code(
+          deps,
+          start.browser_cookie,
+          ret.session_cookie,
+          csrf,
+        )
+      kukuri_flow.SkipConsentReadyToIssueCode, None ->
+        authorize_service.issue_code_with_skipped_consent(
+          deps,
+          start.browser_cookie,
+          ret.session_cookie,
+        )
+      _, _ -> panic as "unexpected consent step"
+    }
+    credential.authorization_code_to_string(code)
+  }
+
+  // 1. 2nd & 3rd code reuse both return AuthorizationCodeReused and keep grant/RT revoked in PG18.
+  let code_reuse = issue_code(sub("pg-cb-reuse"))
+  let assert Ok(reuse_tok) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_reuse,
+      pkce_verifier: pkce,
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(reuse_rt) = reuse_tok.refresh_token
+  let reuse_gid = credential.refresh_token_grant_id(reuse_rt)
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_reuse,
+      pkce_verifier: pkce,
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.AuthorizationCodeReused(grant_id: reuse_gid))
+  assert token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_reuse,
+      pkce_verifier: pkce,
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+    == Error(types.AuthorizationCodeReused(grant_id: reuse_gid))
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(reuse_rt),
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(reuse_gid))
+
+  // 2. withdraw_subject atomically terminates sessions, deletes consents,
+  //    revokes grants/RTs, and enqueues BCL jobs on PG18.
+  let code_wd = issue_code(sub("pg-cb-withdraw"))
+  let assert Ok(wd_tok) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_wd,
+      pkce_verifier: pkce,
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(wd_rt) = wd_tok.refresh_token
+  let assert Ok(wd_stats) =
+    admin_service.withdraw_subject(
+      deps,
+      sub("pg-cb-withdraw"),
+      kukuri_session.AdminRevoked,
+      grant.AdminRevoked,
+    )
+  assert wd_stats.sessions_terminated == 1
+  assert wd_stats.consents_deleted == 1
+  assert wd_stats.grants_revoked == 1
+  assert wd_stats.bcl_jobs_enqueued == 1
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(wd_rt),
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(credential.refresh_token_grant_id(wd_rt)))
+  let assert Ok(bcl_jobs) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_bcl_jobs()
+    })
+  assert list.any(bcl_jobs, fn(rec) { rec.job.subject == sub("pg-cb-withdraw") })
+
+  // 3. guard_refresh_before_param_error: Ok(Nil) within grace, ReplayDetected + revoke past grace.
+  let code_guard = issue_code(sub("pg-cb-guard"))
+  let assert Ok(guard_tok) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_guard,
+      pkce_verifier: pkce,
+      client_id: cid("pg-cb-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(guard_rt) = guard_tok.refresh_token
+  let raw_guard_rt = credential.refresh_token_to_string(guard_rt)
+  let assert Ok(_rotated_guard) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: raw_guard_rt,
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  assert token_service.guard_refresh_before_param_error(
+      deps: deps,
+      raw_refresh_token: raw_guard_rt,
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+    == Ok(Nil)
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let assert Error(types.ReplayDetected(grant_id: guard_gid, ..)) =
+    token_service.guard_refresh_before_param_error(
+      deps: deps,
+      raw_refresh_token: raw_guard_rt,
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+  assert guard_gid == credential.refresh_token_grant_id(guard_rt)
+
+  // 4. retire_key and revoke_key_compromised atomically update keyring & delete private_keys on PG18.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-cb-k2"))
+  let _ = fake_clock.advance_seconds(clock, 10)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-cb-k2"))
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("pg-cb-k1"), ts(1_700_000_021 + 600))
+  let assert Ok(None) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("pg-cb-k1"))
+    })
+  let assert Ok(Some(_)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("pg-cb-k2"))
+    })
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(deps, kid("pg-cb-k1"), "pg-revoked")
+  let assert Ok(jwks) = admin_service.public_jwks(deps)
+  assert list.map(jwks, fn(entry) { entry.kid }) == [kid("pg-cb-k2")]
 }
