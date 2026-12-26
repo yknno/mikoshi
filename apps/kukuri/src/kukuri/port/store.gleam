@@ -62,21 +62,46 @@ pub type PurgeStats {
 /// and outbox inspection).
 ///
 /// PostgreSQL locking & FK contract:
-/// - Live transactions lock existing rows strictly along the DAG:
-///   `Client -> Flow -> Session -> Consent -> Grant -> RefreshToken -> Keyring -> PrivateKey`
-///   (inserts of brand-new rows such as `insert_session` / `insert_grant` run
-///   before FK-referencing updates and lock no pre-existing rows).
-/// - `get_flow`, `get_session`, `get_consent`, `get_grant`, and `get_refresh_token`
-///   acquire row locks (`SELECT ... FOR UPDATE`) inside write transactions.
-/// - `get_keyring` uses a plain `SELECT` in read transactions and token-signing
-///   reads, and `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE` inside
-///   keyring admin mutations.
+/// - Live write transactions lock existing rows strictly along the 9-node DAG:
+///   `Client (1) -> Flow (2) -> Session (3) -> Consent (4) -> Grant (5) -> RefreshToken (6) -> BclOutbox (7) -> Keyring (8) -> PrivateKey (9)`
+/// - `get_client` uses a plain `SELECT` (no `FOR UPDATE`) in OAuth/OIDC request
+///   flows to avoid serializing all traffic per client; `update_client` locks
+///   `Client` (rank 1) in admin mutations.
+/// - `get_flow` (2), `get_session` (3), `get_consent` (4), `get_grant` (5), and
+///   `get_refresh_token` (6) acquire row locks (`SELECT ... FOR UPDATE`) inside
+///   write transactions (plain `SELECT` in `run_read_transaction`).
+/// - Brand-new row inserts (`insert_client`, `insert_flow`, `insert_session`,
+///   `insert_grant`, `insert_refresh_token`) lock no pre-existing row of the
+///   target table and may run before FK-referencing updates on already-locked
+///   rows (for example, `insert_grant` immediately before `update_flow(CodeConsumed)`).
+///   Note: in PostgreSQL, foreign key checks on `insert_grant`, `save_consent`,
+///   `enqueue_bcl_jobs`, `insert_refresh_token`, and `update_flow(CodeConsumed)`
+///   acquire implicit `FOR KEY SHARE` locks on referenced parent rows (`clients`,
+///   `sessions`, `grants`). Therefore, any transaction that locks `Client (1)`
+///   `FOR UPDATE` must stay single-table and never acquire locks on ranks 2-7.
+/// - Updating an already-locked row (locked earlier in the same write
+///   transaction at its DAG rank, or inserted in the same transaction) does not
+///   acquire a new lock out of order.
+/// - `get_keyring` uses a plain `SELECT` in `run_read_transaction`,
+///   `SELECT ... FROM keyring_meta WHERE id = TRUE FOR SHARE` (or `FOR KEY SHARE`)
+///   inside write transactions that verify the active signing key (preventing
+///   `READ COMMITTED` skew against concurrent `revoke_key_compromised`), and
+///   `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE` inside keyring
+///   admin mutations (rank 8), before `PrivateKey` (rank 9).
 /// - `list_grants_by_session`, `list_grants_by_subject_and_client`,
-///   `list_grants_by_subject`, `list_sessions_by_subject`, and
-///   `list_refresh_tokens_by_grant` lock rows in deterministic
-///   `ORDER BY id COLLATE "C"` order; `delete_consents_by_subject` locks
-///   matching consent rows in deterministic `ORDER BY client_id COLLATE "C"`
-///   order before deleting.
+///   `list_grants_by_subject`, `list_sessions_by_subject`,
+///   `list_refresh_tokens_by_grant`, and `list_refresh_tokens_by_grants` lock
+///   rows in deterministic `ORDER BY id COLLATE "C"` order;
+///   `delete_consents_by_subject` locks matching consent rows in deterministic
+///   `ORDER BY client_id COLLATE "C"` order before deleting.
+/// - `list_refresh_tokens_by_grants(grant_ids)` returns `Ok([])` when
+///   `grant_ids == []`; otherwise it locks all matching refresh tokens across
+///   all given grants in a single global `ORDER BY id COLLATE "C" FOR UPDATE`
+///   query (used by multi-grant cascade revocations).
+/// - Intra-table `Grant` (rank 5) and `RefreshToken` (rank 6) point locks must
+///   be acquired in deterministic `ORDER BY id COLLATE "C"` order (token refresh
+///   uses a single `list_refresh_tokens_by_grant` call rather than separate
+///   point `get_refresh_token` calls for the presented token and its successor).
 /// - `list_expired_active_sessions(now, limit)` returns `Ok([])` when `limit <= 0`
 ///   (never passes a negative `LIMIT` to SQL); otherwise it selects active sessions
 ///   with `effective_expires_at <= now` in deterministic `ORDER BY id COLLATE "C"`
@@ -93,7 +118,7 @@ pub type PurgeStats {
 /// - `complete_bcl_job(session_id, client_id, expected_lease_token, delivered_at)` and
 ///   `retry_bcl_job(session_id, client_id, expected_lease_token, retry_at, error_message)`
 ///   enforce `expected_lease_token` fencing (returning `Conflict("bcl_lease_mismatch")` on
-///   stale or mismatched lease tokens).
+///   stale, mismatched, or missing lease tokens against an active `BclLeased` row).
 /// - `purge_expired` deletes child-to-parent (using `FOR UPDATE SKIP LOCKED` or
 ///   `40P01` deadlock retry in PostgreSQL) and scrubs `Rotated.rotation_salt`
 ///   to `None` on surviving rotated refresh tokens once `rotated_at + 60s < cutoff`
@@ -132,6 +157,8 @@ pub type Repositories {
     get_refresh_token: fn(RefreshTokenId) ->
       Result(Option(RefreshTokenRecord), StoreError),
     list_refresh_tokens_by_grant: fn(GrantId) ->
+      Result(List(RefreshTokenRecord), StoreError),
+    list_refresh_tokens_by_grants: fn(List(GrantId)) ->
       Result(List(RefreshTokenRecord), StoreError),
     insert_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
     update_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),

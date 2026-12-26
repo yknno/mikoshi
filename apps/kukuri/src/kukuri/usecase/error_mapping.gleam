@@ -1,17 +1,26 @@
+import gleam/option.{type Option, None, Some}
 import kukuri/port/store.{
   Conflict, NotFound as StoreNotFound, Retryable as StoreRetryable,
   StorageFailure,
 }
 import kukuri/usecase/types.{
-  type UsecaseError, Authn, AuthorizationCodeReused, Claim, ClientPolicy,
-  ClientSecretRequired, Consent, ConsentNotCovered, Contract, Credential,
-  CryptoFailure, Flow, GraceClockSkew, GraceParameterMismatch, Grant,
-  GrantClientMismatch, GrantRevoked, InvalidClientSecret, InvalidConfig, Kernel,
-  Keyring, NotFound, Refresh, RefreshTokenExpired, RefreshTokenRevoked,
-  ReplayDetected, Session, Storage,
+  type AuthorizationRedirectErrorCode, type CookieDirectives, type UsecaseError,
+  Authn, AuthorizationCodeReused, Claim, ClearFlowBrowserCookie,
+  ClearSessionCookie, ClientPolicy, ClientSecretRequired, Consent,
+  ConsentNotCovered, Contract, CookieDirectives, Credential, CryptoFailure, Flow,
+  GraceClockSkew, GraceParameterMismatch, Grant, GrantClientMismatch,
+  GrantRevoked, InvalidClientSecret, InvalidConfig, KeepFlowBrowserCookie,
+  KeepSessionCookie, Kernel, Keyring, NotFound, RedirectAccessDenied,
+  RedirectInvalidRequest, RedirectInvalidScope, RedirectLoginRequired,
+  RedirectServerError, RedirectTemporarilyUnavailable, Refresh,
+  RefreshTokenExpired, RefreshTokenRevoked, ReplayDetected, Session, Storage,
+  redirect_error_code_to_string,
 }
 import kukuri_flow
+import kukuri_grant/consent
 import kukuri_grant/grant
+import kukuri_session
+import mikoshi_kernel.{type IssuerUri, type RedirectUri}
 
 pub type ErrorCategory {
   Retryable
@@ -557,4 +566,251 @@ fn mapped(
     retryable: retryable,
     safe_description: safe_description,
   )
+}
+
+/// Verified client redirect metadata (only constructed after `client_id` and
+/// `redirect_uri` have been validated against the registered client).
+pub type AuthorizationRedirectTarget {
+  AuthorizationRedirectTarget(
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    issuer: IssuerUri,
+  )
+}
+
+/// Browser-facing error response separating redirect-safe OAuth errors (with
+/// RFC 9207 `iss`) from errors that MUST render directly without redirecting
+/// (RFC 6749 §4.1.2.1).
+pub type BrowserErrorResponse {
+  RedirectErrorToClient(
+    redirect_uri: RedirectUri,
+    error: AuthorizationRedirectErrorCode,
+    error_string: String,
+    state: Option(String),
+    issuer: IssuerUri,
+    safe_description: String,
+    cookies: CookieDirectives,
+  )
+  RenderDirectError(mapped: MappedError, cookies: CookieDirectives)
+}
+
+/// Maps a browser-endpoint `UsecaseError` into either a safe client redirect
+/// (only when `verified_target` is `Some(_)` AND the error is safe to disclose
+/// to the client) or a direct local error response, along with exact cookie
+/// clearing directives.
+pub fn map_browser_error(
+  error: UsecaseError,
+  verified_target: Option(AuthorizationRedirectTarget),
+  had_session_cookie: Bool,
+) -> BrowserErrorResponse {
+  map_browser_error_for_endpoint(
+    error,
+    AuthorizeEndpoint,
+    verified_target,
+    had_session_cookie,
+  )
+}
+
+/// Endpoint-aware variant of `map_browser_error` so direct error responses on
+/// consent endpoints use `ConsentEndpoint` HTTP statuses and error codes.
+pub fn map_browser_error_for_endpoint(
+  error: UsecaseError,
+  endpoint: EndpointContext,
+  verified_target: Option(AuthorizationRedirectTarget),
+  had_session_cookie: Bool,
+) -> BrowserErrorResponse {
+  let session_cookie = case
+    had_session_cookie && is_invalid_session_error(error)
+  {
+    True -> ClearSessionCookie
+    False -> KeepSessionCookie
+  }
+  let direct_flow_cookie = case is_terminal_browser_flow_error(error) {
+    True -> ClearFlowBrowserCookie
+    False -> KeepFlowBrowserCookie
+  }
+  let direct_response = fn() {
+    RenderDirectError(
+      mapped: map_usecase_error(error, endpoint),
+      cookies: CookieDirectives(
+        flow_cookie: direct_flow_cookie,
+        session_cookie: session_cookie,
+      ),
+    )
+  }
+  case verified_target {
+    None -> direct_response()
+    Some(target) ->
+      case browser_redirect_error_for(error) {
+        None -> direct_response()
+        Some(#(code, safe_description)) ->
+          RedirectErrorToClient(
+            redirect_uri: target.redirect_uri,
+            error: code,
+            error_string: redirect_error_code_to_string(code),
+            state: target.state,
+            issuer: target.issuer,
+            safe_description: safe_description,
+            cookies: CookieDirectives(
+              flow_cookie: ClearFlowBrowserCookie,
+              session_cookie: session_cookie,
+            ),
+          )
+      }
+  }
+}
+
+fn is_invalid_session_error(error: UsecaseError) -> Bool {
+  case error {
+    NotFound("session")
+    | Flow(kukuri_flow.SessionNotActiveForCodeExchange)
+    | Session(kukuri_session.SessionAlreadyTerminated(_))
+    | Session(kukuri_session.SessionExpiredIdle)
+    | Session(kukuri_session.SessionExpiredAbsolute) -> True
+    Session(kukuri_session.EmptyOidcSid)
+    | Session(kukuri_session.OidcSidMatchesCookieHash)
+    | Session(kukuri_session.EmptyAmrValue)
+    | Session(kukuri_session.EmptyAcrValue)
+    | Session(kukuri_session.InvalidAuthenticationTime)
+    | Session(kukuri_session.InvalidTimeoutConfig(_, _))
+    | Session(kukuri_session.LastSeenBeforeCreated)
+    | Session(kukuri_session.TerminatedBeforeCreated) -> False
+    _ -> False
+  }
+}
+
+fn is_terminal_browser_flow_error(error: UsecaseError) -> Bool {
+  case error {
+    ConsentNotCovered
+    | Flow(kukuri_flow.FlowIsExpired)
+    | Flow(kukuri_flow.FlowAlreadyTerminated)
+    | Flow(kukuri_flow.InvalidVerifier)
+    | Flow(kukuri_flow.VerifierExpired)
+    | Flow(kukuri_flow.SessionNotActiveForCodeExchange) -> True
+    _ -> False
+  }
+}
+
+/// Returns `Some(#(code, description))` only for errors safe to return to a
+/// verified `redirect_uri`; returns `None` for caller-binding, client-auth,
+/// CSRF, redirect-URI, and state-mismatch errors that must render locally.
+fn browser_redirect_error_for(
+  error: UsecaseError,
+) -> Option(#(AuthorizationRedirectErrorCode, String)) {
+  case error {
+    ConsentNotCovered ->
+      Some(#(
+        RedirectAccessDenied,
+        "consent does not cover the requested permissions",
+      ))
+    Flow(kukuri_flow.SessionNotActiveForCodeExchange) | NotFound("session") ->
+      Some(#(RedirectLoginRequired, "authentication required"))
+    Session(kukuri_session.SessionAlreadyTerminated(_))
+    | Session(kukuri_session.SessionExpiredIdle)
+    | Session(kukuri_session.SessionExpiredAbsolute) ->
+      Some(#(RedirectLoginRequired, "session is no longer active"))
+    Session(kukuri_session.EmptyOidcSid)
+    | Session(kukuri_session.OidcSidMatchesCookieHash)
+    | Session(kukuri_session.EmptyAmrValue)
+    | Session(kukuri_session.EmptyAcrValue)
+    | Session(kukuri_session.InvalidAuthenticationTime)
+    | Session(kukuri_session.InvalidTimeoutConfig(_, _))
+    | Session(kukuri_session.LastSeenBeforeCreated)
+    | Session(kukuri_session.TerminatedBeforeCreated)
+    | NotFound("session_cookie") ->
+      Some(#(RedirectServerError, "internal server error"))
+    Flow(kukuri_flow.ScopePolicyRejected(_))
+    | Flow(kukuri_flow.EmptyScope)
+    | Flow(kukuri_flow.OfflineAccessRequiresPrimaryScope)
+    | Grant(grant.EmptyScope)
+    | Grant(grant.OfflineAccessRequiresPrimaryScope)
+    | Grant(grant.InvalidScopeResourceBinding)
+    | Consent(consent.EmptyScope)
+    | Consent(consent.OfflineAccessRequiresPrimaryScope)
+    | Consent(consent.InvalidScopeResourceBinding)
+    | Kernel(mikoshi_kernel.InvalidScope(_)) ->
+      Some(#(RedirectInvalidScope, "invalid scope"))
+    Flow(kukuri_flow.FlowIsExpired) | Flow(kukuri_flow.FlowAlreadyTerminated) ->
+      Some(#(RedirectInvalidRequest, "authorization flow is expired or closed"))
+    Flow(kukuri_flow.ResourcePolicyRejected(_))
+    | Flow(kukuri_flow.ResourceRequiresApiScope)
+    | Grant(grant.ResourceRequiresApiScope)
+    | Grant(grant.ResourceNotGranted(_))
+    | Grant(grant.AmbiguousAudience(_))
+    | Consent(consent.ResourceRequiresApiScope)
+    | Kernel(mikoshi_kernel.InvalidResourceUri(_)) ->
+      Some(#(RedirectInvalidRequest, "invalid request"))
+    Storage(StoreRetryable(_)) | Storage(StorageFailure(_)) ->
+      Some(#(RedirectTemporarilyUnavailable, "service temporarily unavailable"))
+    Storage(Conflict(_)) ->
+      Some(#(RedirectTemporarilyUnavailable, "request conflicted; please retry"))
+    GraceClockSkew ->
+      Some(#(
+        RedirectTemporarilyUnavailable,
+        "temporary clock skew; please retry",
+      ))
+    InvalidConfig(_)
+    | CryptoFailure(_)
+    | Claim(_)
+    | Contract(_)
+    | Keyring(_)
+    | Storage(StoreNotFound(_))
+    | Kernel(mikoshi_kernel.InvalidIssuerUri(_))
+    | Kernel(mikoshi_kernel.InvalidBackChannelLogoutUri(_))
+    | Kernel(mikoshi_kernel.NegativeTimestamp(_))
+    | Kernel(mikoshi_kernel.InvalidTokenHashLength(_, _))
+    | Kernel(mikoshi_kernel.InvalidTokenHashHex) ->
+      Some(#(RedirectServerError, "internal server error"))
+    // Untrusted caller, client verification, redirect binding, CSRF, and
+    // flow-state mismatch errors MUST render directly without redirecting.
+    NotFound("client")
+    | NotFound("auth_flow")
+    | NotFound(_)
+    | InvalidClientSecret(_)
+    | ClientSecretRequired(_)
+    | GrantClientMismatch(_, _)
+    | GrantRevoked(_)
+    | RefreshTokenRevoked
+    | RefreshTokenExpired
+    | GraceParameterMismatch
+    | ReplayDetected(_, _)
+    | AuthorizationCodeReused(_)
+    | ClientPolicy(_)
+    | Refresh(_)
+    | Grant(grant.GrantAlreadyRevoked(_))
+    | Grant(grant.GrantIsRevoked(_))
+    | Grant(grant.EmptyGrantSid)
+    | Grant(grant.EmptyGrantAmr)
+    | Grant(grant.EmptyGrantAcr)
+    | Grant(grant.InvalidGrantTimestamps)
+    | Consent(consent.InvalidConsentTimestamp)
+    | Credential(_)
+    | Authn(_)
+    | Kernel(mikoshi_kernel.InvalidRedirectUri(_))
+    | Kernel(mikoshi_kernel.EmptyIdentifier(_))
+    | Flow(kukuri_flow.RedirectUriNotAllowed(_))
+    | Flow(kukuri_flow.InvalidRequestUri)
+    | Flow(kukuri_flow.ClientMismatch(_, _))
+    | Flow(kukuri_flow.ParRequiredForConfidentialClient(_))
+    | Flow(kukuri_flow.LoginCsrfMismatch)
+    | Flow(kukuri_flow.ConsentCookieMismatch)
+    | Flow(kukuri_flow.ConsentCsrfMismatch)
+    | Flow(kukuri_flow.AuthFlowIdMismatch(_, _))
+    | Flow(kukuri_flow.SessionIdMismatch(_, _))
+    | Flow(kukuri_flow.SubjectMismatch(_, _))
+    | Flow(kukuri_flow.InvalidVerifier)
+    | Flow(kukuri_flow.VerifierExpired)
+    | Flow(kukuri_flow.AuthorizationCodeAlreadyIssued)
+    | Flow(kukuri_flow.AuthorizationCodeExpired)
+    | Flow(kukuri_flow.InvalidAuthorizationCode)
+    | Flow(kukuri_flow.InvalidPkceVerifier)
+    | Flow(kukuri_flow.InvalidFlowState(_, _))
+    | Flow(kukuri_flow.EmptyPkceChallenge)
+    | Flow(kukuri_flow.EmptyNonce)
+    | Flow(kukuri_flow.InvalidTtlSeconds(_))
+    | Flow(kukuri_flow.InvalidFlowTimestamps)
+    | Flow(kukuri_flow.InvalidLoginClaims(_))
+    | Flow(kukuri_flow.InvalidAuthenticationTime)
+    | Flow(kukuri_flow.FutureAuthenticationTime(_, _)) -> None
+  }
 }

@@ -1,4 +1,3 @@
-import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -6,7 +5,7 @@ import gleam/string
 import kukuri_client.{type Client}
 import kukuri_grant/claims.{type ClaimError}
 import kukuri_session.{type Session, type TerminationReason}
-import mikoshi_contracts.{type ExternalLoginResult}
+import mikoshi_contracts.{type ClaimMaterial, type ExternalLoginResult}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type RedirectUri,
   type ResourceUri, type Scope, type SessionId, type Subject, type Timestamp,
@@ -24,6 +23,59 @@ pub type PkceVerify =
 /// PKCE `S256` code challenge value (plain method is rejected by construction).
 pub opaque type PkceChallenge {
   PkceS256(String)
+}
+
+/// Distinguishes a fresh external login (carrying `ClaimMaterial`) from a
+/// reused active browser session (SSO, carrying no `ClaimMaterial` so DI can
+/// resolve user claims by `Subject` without storing PII on `Session`).
+pub type FlowAuthContext {
+  FreshExternalLogin(login_result: ExternalLoginResult)
+  ReusedActiveSession(
+    subject: Subject,
+    authenticated_at: Timestamp,
+    amr: List(String),
+    acr: Option(String),
+  )
+}
+
+pub fn flow_auth_subject(ctx: FlowAuthContext) -> Subject {
+  case ctx {
+    FreshExternalLogin(login_result:) ->
+      mikoshi_contracts.external_login_subject(login_result)
+    ReusedActiveSession(subject:, ..) -> subject
+  }
+}
+
+pub fn flow_auth_authenticated_at(ctx: FlowAuthContext) -> Timestamp {
+  case ctx {
+    FreshExternalLogin(login_result:) ->
+      mikoshi_contracts.external_login_authenticated_at(login_result)
+    ReusedActiveSession(authenticated_at:, ..) -> authenticated_at
+  }
+}
+
+pub fn flow_auth_amr(ctx: FlowAuthContext) -> List(String) {
+  case ctx {
+    FreshExternalLogin(login_result:) ->
+      mikoshi_contracts.external_login_amr(login_result)
+    ReusedActiveSession(amr:, ..) -> amr
+  }
+}
+
+pub fn flow_auth_acr(ctx: FlowAuthContext) -> Option(String) {
+  case ctx {
+    FreshExternalLogin(login_result:) ->
+      mikoshi_contracts.external_login_acr(login_result)
+    ReusedActiveSession(acr:, ..) -> acr
+  }
+}
+
+pub fn flow_auth_claim_material(ctx: FlowAuthContext) -> Option(ClaimMaterial) {
+  case ctx {
+    FreshExternalLogin(login_result:) ->
+      Some(mikoshi_contracts.external_login_claim_material(login_result))
+    ReusedActiveSession(..) -> None
+  }
 }
 
 pub type AuthorizationRequest {
@@ -60,14 +112,14 @@ pub type FlowState {
     browser_cookie_hash: TokenHash,
     consent_csrf_hash: TokenHash,
     session_id: SessionId,
-    login_result: ExternalLoginResult,
+    auth_context: FlowAuthContext,
     expires_at: Timestamp,
   )
   ConsentSatisfied(
     browser_cookie_hash: TokenHash,
     consent_csrf_hash: TokenHash,
     session_id: SessionId,
-    login_result: ExternalLoginResult,
+    auth_context: FlowAuthContext,
     expires_at: Timestamp,
   )
   AuthorizationCodeIssued(
@@ -75,7 +127,7 @@ pub type FlowState {
     code_hash: TokenHash,
     code_expires_at: Timestamp,
     session_id: SessionId,
-    login_result: ExternalLoginResult,
+    auth_context: FlowAuthContext,
   )
   FlowTerminated(terminated_at: Timestamp, reason: FlowTerminationReason)
 }
@@ -124,7 +176,7 @@ pub type CodeConsumptionResult {
   CodeConsumptionResult(
     flow: AuthFlow,
     session_id: SessionId,
-    login_result: ExternalLoginResult,
+    auth_context: FlowAuthContext,
     request: AuthorizationRequest,
   )
 }
@@ -316,11 +368,7 @@ pub fn start_authorization_from_par_with_session(
       use _ <- result.try(ensure_client_matches(flow.request, client))
       use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
       use _ <- result.try(validate_request(client, flow.request))
-      use login_result <- result.try(login_result_from_session(
-        flow.id,
-        session,
-        now,
-      ))
+      use auth_context <- result.try(auth_context_from_session(session, now))
       let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use consent_expires_at <- result.try(add_positive_ttl(
         effective_now,
@@ -331,7 +379,7 @@ pub fn start_authorization_from_par_with_session(
           browser_cookie_hash,
           consent_csrf_hash,
           kukuri_session.session_id(session),
-          login_result,
+          auth_context,
           consent_expires_at,
           consent_already_covered,
         )
@@ -365,7 +413,7 @@ pub fn start_public_authorization_with_session(
     False -> Ok(Nil)
   })
   use _ <- result.try(validate_request(client, request))
-  use login_result <- result.try(login_result_from_session(id, session, now))
+  use auth_context <- result.try(auth_context_from_session(session, now))
   use consent_expires_at <- result.try(add_positive_ttl(
     now,
     consent_ttl_seconds,
@@ -375,7 +423,7 @@ pub fn start_public_authorization_with_session(
       browser_cookie_hash,
       consent_csrf_hash,
       kukuri_session.session_id(session),
-      login_result,
+      auth_context,
       consent_expires_at,
       consent_already_covered,
     )
@@ -385,42 +433,29 @@ pub fn start_public_authorization_with_session(
   ))
 }
 
-fn login_result_from_session(
-  flow_id: AuthFlowId,
+fn auth_context_from_session(
   session: Session,
   now: Timestamp,
-) -> Result(ExternalLoginResult, FlowError) {
+) -> Result(FlowAuthContext, FlowError) {
   use _ <- result.try(case kukuri_session.is_active_at(session, now) {
     True -> Ok(Nil)
     False -> Error(SessionNotActiveForCodeExchange)
   })
-  use empty_claims <- result.try(
-    mikoshi_contracts.new_claim_material(1, dict.new())
-    |> result.map_error(fn(_) {
-      InvalidLoginClaims(claims.InvalidUserClaimValue(
-        key: "claim_material",
-        expected: "empty_dict",
-      ))
-    }),
-  )
-  use login_result <- result.try(
-    mikoshi_contracts.new_external_login_result(
-      auth_flow_id: flow_id,
-      subject: kukuri_session.session_subject(session),
-      authenticated_at: kukuri_session.session_authenticated_at(session),
-      amr: kukuri_session.session_amr(session),
-      acr: kukuri_session.session_acr(session),
-      claim_material: empty_claims,
-    )
-    |> result.map_error(fn(_) {
-      InvalidLoginClaims(claims.InvalidUserClaimValue(
-        key: "session_auth_metadata",
-        expected: "valid_amr_acr",
-      ))
-    }),
-  )
-  use _ <- result.try(validate_login_auth_time(login_result, now))
-  Ok(login_result)
+  let authenticated_at = kukuri_session.session_authenticated_at(session)
+  let amr = kukuri_session.session_amr(session)
+  let acr = kukuri_session.session_acr(session)
+  use _ <- result.try(validate_reused_session_metadata(
+    authenticated_at,
+    amr,
+    acr,
+    now,
+  ))
+  Ok(ReusedActiveSession(
+    subject: kukuri_session.session_subject(session),
+    authenticated_at: authenticated_at,
+    amr: amr,
+    acr: acr,
+  ))
 }
 
 /// Records completion of external login (e.g., from `vault`) and arms a one-time verifier.
@@ -547,7 +582,7 @@ pub fn verify_login_return(
                       browser_cookie_hash,
                       consent_csrf_hash,
                       target_session_id,
-                      login_result,
+                      FreshExternalLogin(login_result),
                       consent_expires_at,
                       consent_already_covered,
                     )
@@ -588,14 +623,14 @@ pub fn record_consent_approval(
       browser_cookie_hash:,
       consent_csrf_hash:,
       session_id: expected_sid,
-      login_result:,
+      auth_context:,
       expires_at:,
     )
     | ConsentSatisfied(
         browser_cookie_hash:,
         consent_csrf_hash:,
         session_id: expected_sid,
-        login_result:,
+        auth_context:,
         expires_at:,
       ) -> {
       use _ <- result.try(
@@ -623,7 +658,7 @@ pub fn record_consent_approval(
             browser_cookie_hash: browser_cookie_hash,
             consent_csrf_hash: consent_csrf_hash,
             session_id: expected_sid,
-            login_result: login_result,
+            auth_context: auth_context,
             expires_at: expires_at,
           ),
         ),
@@ -653,7 +688,7 @@ pub fn issue_authorization_code(
     ConsentSatisfied(
       browser_cookie_hash:,
       session_id: expected_sid,
-      login_result:,
+      auth_context:,
       expires_at:,
       ..,
     ) -> {
@@ -674,8 +709,8 @@ pub fn issue_authorization_code(
         effective_now,
         code_ttl_seconds,
       ))
-      use _ <- result.try(validate_login_auth_time(
-        login_result,
+      use _ <- result.try(validate_auth_time(
+        flow_auth_authenticated_at(auth_context),
         code_expires_at,
       ))
       Ok(
@@ -686,7 +721,7 @@ pub fn issue_authorization_code(
             code_hash: code_hash,
             code_expires_at: code_expires_at,
             session_id: expected_sid,
-            login_result: login_result,
+            auth_context: auth_context,
           ),
         ),
       )
@@ -847,7 +882,7 @@ pub fn extend_deadline(
       browser_cookie_hash:,
       consent_csrf_hash:,
       session_id: expected_sid,
-      login_result:,
+      auth_context:,
       expires_at:,
     ) -> {
       use _ <- result.try(
@@ -865,8 +900,8 @@ pub fn extend_deadline(
         extension_seconds,
         max_cap,
       ))
-      use _ <- result.try(validate_login_auth_time(
-        login_result,
+      use _ <- result.try(validate_auth_time(
+        flow_auth_authenticated_at(auth_context),
         next_expires_at,
       ))
       Ok(#(
@@ -876,7 +911,7 @@ pub fn extend_deadline(
             browser_cookie_hash: browser_cookie_hash,
             consent_csrf_hash: consent_csrf_hash,
             session_id: expected_sid,
-            login_result: login_result,
+            auth_context: auth_context,
             expires_at: next_expires_at,
           ),
         ),
@@ -887,7 +922,7 @@ pub fn extend_deadline(
       browser_cookie_hash:,
       consent_csrf_hash:,
       session_id: expected_sid,
-      login_result:,
+      auth_context:,
       expires_at:,
     ) -> {
       use _ <- result.try(
@@ -905,8 +940,8 @@ pub fn extend_deadline(
         extension_seconds,
         max_cap,
       ))
-      use _ <- result.try(validate_login_auth_time(
-        login_result,
+      use _ <- result.try(validate_auth_time(
+        flow_auth_authenticated_at(auth_context),
         next_expires_at,
       ))
       Ok(#(
@@ -916,7 +951,7 @@ pub fn extend_deadline(
             browser_cookie_hash: browser_cookie_hash,
             consent_csrf_hash: consent_csrf_hash,
             session_id: expected_sid,
-            login_result: login_result,
+            auth_context: auth_context,
             expires_at: next_expires_at,
           ),
         ),
@@ -991,7 +1026,7 @@ pub fn consume_authorization_code(
       code_hash:,
       code_expires_at:,
       session_id: expected_sid,
-      login_result:,
+      auth_context:,
     ) -> {
       use _ <- result.try(case hash_equal(presented_code_hash, code_hash) {
         True -> Ok(Nil)
@@ -1024,15 +1059,12 @@ pub fn consume_authorization_code(
         False ->
           Error(SessionIdMismatch(expected: expected_sid, actual: actual_sid))
       })
-      let login_subject = mikoshi_contracts.external_login_subject(login_result)
+      let auth_subject = flow_auth_subject(auth_context)
       let session_subject = kukuri_session.session_subject(sess)
-      use _ <- result.try(case session_subject == login_subject {
+      use _ <- result.try(case session_subject == auth_subject {
         True -> Ok(Nil)
         False ->
-          Error(SubjectMismatch(
-            expected: login_subject,
-            actual: session_subject,
-          ))
+          Error(SubjectMismatch(expected: auth_subject, actual: session_subject))
       })
       use _ <- result.try(case kukuri_session.is_active_at(sess, now) {
         True -> Ok(Nil)
@@ -1054,7 +1086,7 @@ pub fn consume_authorization_code(
         CodeConsumedAccepted(CodeConsumptionResult(
           flow: terminated,
           session_id: expected_sid,
-          login_result: login_result,
+          auth_context: auth_context,
           request: flow.request,
         )),
       )
@@ -1119,18 +1151,19 @@ pub fn from_stored(
       ))
       ensure_not_before(verifier_expires_at, created_at)
     }
-    AwaitingExternalConsent(expires_at:, login_result:, ..)
-    | ConsentSatisfied(expires_at:, login_result:, ..) -> {
-      use _ <- result.try(ensure_login_flow_id(id, login_result))
-      use _ <- result.try(ensure_login_claims(login_result))
-      use _ <- result.try(validate_login_auth_time(login_result, expires_at))
+    AwaitingExternalConsent(expires_at:, auth_context:, ..)
+    | ConsentSatisfied(expires_at:, auth_context:, ..) -> {
+      use _ <- result.try(validate_stored_auth_context(
+        id,
+        auth_context,
+        expires_at,
+      ))
       ensure_not_before(expires_at, created_at)
     }
-    AuthorizationCodeIssued(code_expires_at:, login_result:, ..) -> {
-      use _ <- result.try(ensure_login_flow_id(id, login_result))
-      use _ <- result.try(ensure_login_claims(login_result))
-      use _ <- result.try(validate_login_auth_time(
-        login_result,
+    AuthorizationCodeIssued(code_expires_at:, auth_context:, ..) -> {
+      use _ <- result.try(validate_stored_auth_context(
+        id,
+        auth_context,
         code_expires_at,
       ))
       ensure_not_before(code_expires_at, created_at)
@@ -1309,11 +1342,76 @@ fn ensure_login_claims(
   |> result.map_error(InvalidLoginClaims)
 }
 
+fn validate_stored_auth_context(
+  flow_id: AuthFlowId,
+  auth_context: FlowAuthContext,
+  reference_upper: Timestamp,
+) -> Result(Nil, FlowError) {
+  case auth_context {
+    FreshExternalLogin(login_result:) -> {
+      use _ <- result.try(ensure_login_flow_id(flow_id, login_result))
+      use _ <- result.try(ensure_login_claims(login_result))
+      validate_login_auth_time(login_result, reference_upper)
+    }
+    ReusedActiveSession(subject: _, authenticated_at:, amr:, acr:) ->
+      validate_reused_session_metadata(
+        authenticated_at,
+        amr,
+        acr,
+        reference_upper,
+      )
+  }
+}
+
+fn validate_reused_session_metadata(
+  authenticated_at: Timestamp,
+  amr: List(String),
+  acr: Option(String),
+  reference_upper: Timestamp,
+) -> Result(Nil, FlowError) {
+  use _ <- result.try(validate_auth_time(authenticated_at, reference_upper))
+  let amr_valid =
+    list.all(amr, fn(entry) { entry != "" && string.trim(entry) == entry })
+  use _ <- result.try(case amr_valid {
+    True -> Ok(Nil)
+    False ->
+      Error(
+        InvalidLoginClaims(claims.InvalidUserClaimValue(
+          key: "amr",
+          expected: "non_empty_trimmed_strings",
+        )),
+      )
+  })
+  case acr {
+    None -> Ok(Nil)
+    Some(value) ->
+      case value != "" && string.trim(value) == value {
+        True -> Ok(Nil)
+        False ->
+          Error(
+            InvalidLoginClaims(claims.InvalidUserClaimValue(
+              key: "acr",
+              expected: "non_empty_trimmed_string",
+            )),
+          )
+      }
+  }
+}
+
 fn validate_login_auth_time(
   login_result: ExternalLoginResult,
   reference_upper: Timestamp,
 ) -> Result(Nil, FlowError) {
-  let auth_at = mikoshi_contracts.external_login_authenticated_at(login_result)
+  validate_auth_time(
+    mikoshi_contracts.external_login_authenticated_at(login_result),
+    reference_upper,
+  )
+}
+
+fn validate_auth_time(
+  auth_at: Timestamp,
+  reference_upper: Timestamp,
+) -> Result(Nil, FlowError) {
   case mikoshi_kernel.timestamp_to_unix_seconds(auth_at) {
     0 -> Error(InvalidAuthenticationTime)
     _ ->
@@ -1368,7 +1466,7 @@ fn post_login_consent_state(
   browser_cookie_hash: TokenHash,
   consent_csrf_hash: TokenHash,
   session_id: SessionId,
-  login_result: ExternalLoginResult,
+  auth_context: FlowAuthContext,
   expires_at: Timestamp,
   consent_already_covered: Bool,
 ) -> #(FlowState, PostLoginStep) {
@@ -1378,7 +1476,7 @@ fn post_login_consent_state(
         browser_cookie_hash: browser_cookie_hash,
         consent_csrf_hash: consent_csrf_hash,
         session_id: session_id,
-        login_result: login_result,
+        auth_context: auth_context,
         expires_at: expires_at,
       ),
       SkipConsentReadyToIssueCode,
@@ -1388,7 +1486,7 @@ fn post_login_consent_state(
         browser_cookie_hash: browser_cookie_hash,
         consent_csrf_hash: consent_csrf_hash,
         session_id: session_id,
-        login_result: login_result,
+        auth_context: auth_context,
         expires_at: expires_at,
       ),
       RequireConsent,
