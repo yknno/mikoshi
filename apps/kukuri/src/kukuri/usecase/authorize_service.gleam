@@ -1666,14 +1666,26 @@ fn apply_session_action(
           }
         None -> Error(types.NotFound("session"))
       })
-      use touched <- result.try(
-        kukuri_session.touch(sess, now) |> result.map_error(types.Session),
+      let authenticated_at =
+        mikoshi_kernel.timestamp_min(
+          mikoshi_contracts.external_login_authenticated_at(login_result),
+          now,
+        )
+      use reauthenticated <- result.try(
+        kukuri_session.record_reauthentication(
+          session: sess,
+          authenticated_at: authenticated_at,
+          amr: mikoshi_contracts.external_login_amr(login_result),
+          acr: mikoshi_contracts.external_login_acr(login_result),
+          now: now,
+        )
+        |> result.map_error(types.Session),
       )
       use _ <- result.try(
         repos.update_flow(updated_flow) |> result.map_error(types.Storage),
       )
       use _ <- result.try(
-        repos.update_session(touched) |> result.map_error(types.Storage),
+        repos.update_session(reauthenticated) |> result.map_error(types.Storage),
       )
       Ok(#(session_id, reused_cookie, KeepSessionCookie))
     }
@@ -1770,4 +1782,90 @@ fn create_session(
     absolute_timeout_seconds: deps.config.session_absolute_ttl_seconds,
   )
   |> result.map_error(types.Session)
+}
+
+/// Idempotent browser self-logout (R-42).
+/// Pre-hashes the session cookie outside any transaction, verifies the cookie
+/// secret in constant time before mutating state, and always instructs the
+/// HTTP adapter to clear `__Host-kukuri_session`.
+pub fn logout_session(
+  deps: Deps,
+  raw_session_cookie: Option(String),
+) -> Result(types.LogoutResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  let parsed = case raw_session_cookie {
+    None -> {
+      types.dummy_hash_check(deps, "kukuri-dummy-logout")
+      None
+    }
+    Some(raw) ->
+      case credential.parse_session_cookie(raw) {
+        Error(_) -> {
+          types.dummy_hash_check(deps, raw)
+          None
+        }
+        Ok(cookie) -> {
+          let sid = credential.session_cookie_session_id(cookie)
+          let secret = credential.session_cookie_secret(cookie)
+          let secret_hash = deps.crypto.sha256_hash(<<secret:utf8>>)
+          Some(#(sid, secret_hash))
+        }
+      }
+  }
+  case parsed {
+    None -> Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+    Some(#(sid, secret_hash)) ->
+      types.with_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use sess_opt <- result.try(
+          repos.get_session(sid) |> result.map_error(types.Storage),
+        )
+        case sess_opt {
+          None -> {
+            types.dummy_compare_with(deps.crypto, secret_hash, dummy_hash)
+            Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+          }
+          Some(sess) ->
+            case
+              deps.crypto.hash_equal(
+                secret_hash,
+                kukuri_session.session_cookie_hash(sess),
+              )
+            {
+              False ->
+                Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+              True ->
+                case kukuri_session.session_status(sess) {
+                  kukuri_session.Terminated(..) ->
+                    Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+                  kukuri_session.Active -> {
+                    use #(terminated, jobs) <- result.try(
+                      kukuri_session.terminate(
+                        sess,
+                        now,
+                        kukuri_session.UserLogout,
+                      )
+                      |> result.map_error(types.Session),
+                    )
+                    use _ <- result.try(
+                      repos.update_session(terminated)
+                      |> result.map_error(types.Storage),
+                    )
+                    use _ <- result.try(types.revoke_session_grants_and_tokens(
+                      repos,
+                      sid,
+                      now,
+                    ))
+                    use _ <- result.try(
+                      repos.enqueue_bcl_jobs(jobs)
+                      |> result.map_error(types.Storage),
+                    )
+                    Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+                  }
+                }
+            }
+        }
+      })
+  }
 }

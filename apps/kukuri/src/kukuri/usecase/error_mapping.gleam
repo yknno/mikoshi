@@ -48,6 +48,7 @@ pub type EndpointContext {
   AuthorizeEndpoint
   ConsentEndpoint
   TokenEndpoint
+  RevokeEndpoint
   AdminEndpoint
 }
 
@@ -110,7 +111,7 @@ pub fn map_usecase_error(
         TokenEndpoint -> uniform_invalid_grant()
         AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint ->
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | RevokeEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -119,7 +120,7 @@ pub fn map_usecase_error(
         TokenEndpoint -> uniform_invalid_grant()
         AdminEndpoint ->
           mapped(InvalidRequest, 409, ClientError, False, "resource conflict")
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint ->
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | RevokeEndpoint ->
           mapped(
             TemporarilyUnavailable,
             503,
@@ -136,7 +137,7 @@ pub fn map_usecase_error(
       case endpoint {
         AuthorizeEndpoint | ConsentEndpoint ->
           mapped(AccessDenied, 401, ClientError, False, "authentication failed")
-        ParEndpoint | TokenEndpoint | AdminEndpoint ->
+        ParEndpoint | TokenEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(
             InvalidClient,
             401,
@@ -152,7 +153,11 @@ pub fn map_usecase_error(
     NotFound("refresh_token") ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | RevokeEndpoint
+        | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
@@ -169,7 +174,7 @@ pub fn map_usecase_error(
         TokenEndpoint -> uniform_invalid_grant()
         ConsentEndpoint ->
           mapped(AccessDenied, 403, ClientError, False, "invalid consent flow")
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
@@ -184,7 +189,7 @@ pub fn map_usecase_error(
             "authentication required",
           )
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
@@ -192,7 +197,11 @@ pub fn map_usecase_error(
       case endpoint {
         AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | TokenEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | TokenEndpoint
+        | RevokeEndpoint ->
           mapped(
             ServerError,
             500,
@@ -210,7 +219,7 @@ pub fn map_usecase_error(
         TokenEndpoint -> uniform_invalid_grant()
         AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint ->
+        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | RevokeEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -250,7 +259,7 @@ pub fn map_usecase_error(
             False,
             "consent does not cover the requested permissions",
           )
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(
             InvalidRequest,
             400,
@@ -271,7 +280,7 @@ pub fn map_usecase_error(
             False,
             "invalid authorization request",
           )
-        ParEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint | ConsentEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -288,7 +297,11 @@ pub fn map_usecase_error(
             False,
             "keyring operation rejected",
           )
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | TokenEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | TokenEndpoint
+        | RevokeEndpoint ->
           mapped(
             ServerError,
             500,
@@ -318,7 +331,7 @@ pub fn map_usecase_error(
             "session is no longer active",
           )
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid session")
       }
 
@@ -391,7 +404,11 @@ fn map_flow_error(
     kukuri_flow.RedirectUriNotAllowed(_) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | RevokeEndpoint
+        | AdminEndpoint ->
           mapped(
             InvalidRequest,
             400,
@@ -416,7 +433,7 @@ fn map_flow_error(
             False,
             "session is no longer active",
           )
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid session")
       }
 
@@ -431,7 +448,7 @@ fn map_flow_error(
             False,
             "invalid or expired request_uri",
           )
-        ParEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint | ConsentEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -445,6 +462,8 @@ fn map_flow_error(
             False,
             "authorization code already issued for this request",
           )
+        RevokeEndpoint ->
+          mapped(InvalidRequest, 400, ClientError, False, "invalid request")
         ParEndpoint | AuthorizeEndpoint | TokenEndpoint | AdminEndpoint ->
           uniform_invalid_grant()
       }
@@ -454,7 +473,11 @@ fn map_flow_error(
     | kukuri_flow.ConsentCsrfMismatch ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | RevokeEndpoint
+        | AdminEndpoint ->
           mapped(
             AccessDenied,
             403,
@@ -478,7 +501,7 @@ fn map_flow_error(
             False,
             "authorization flow is expired or closed",
           )
-        ParEndpoint | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -493,11 +516,12 @@ fn map_flow_error(
             False,
             "authorization flow state changed; reload to continue",
           )
-        ParEndpoint | AuthorizeEndpoint | AdminEndpoint ->
+        ParEndpoint | AuthorizeEndpoint | RevokeEndpoint | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
     kukuri_flow.EmptyPkceChallenge
+    | kukuri_flow.InvalidPkceChallenge
     | kukuri_flow.EmptyNonce
     | kukuri_flow.InvalidAuthenticationTime
     | kukuri_flow.FutureAuthenticationTime(_, _) ->
@@ -517,7 +541,11 @@ fn map_flow_error(
     | kukuri_flow.SubjectMismatch(_, _) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | ConsentEndpoint
+        | RevokeEndpoint
+        | AdminEndpoint ->
           mapped(
             AccessDenied,
             403,
@@ -538,7 +566,7 @@ fn uniform_invalid_grant() -> MappedError {
 
 fn uniform_invalid_client(endpoint: EndpointContext) -> MappedError {
   case endpoint {
-    TokenEndpoint | ParEndpoint ->
+    TokenEndpoint | ParEndpoint | RevokeEndpoint ->
       mapped(
         InvalidClient,
         401,
@@ -806,6 +834,7 @@ fn browser_redirect_error_for(
     | Flow(kukuri_flow.InvalidPkceVerifier)
     | Flow(kukuri_flow.InvalidFlowState(_, _))
     | Flow(kukuri_flow.EmptyPkceChallenge)
+    | Flow(kukuri_flow.InvalidPkceChallenge)
     | Flow(kukuri_flow.EmptyNonce)
     | Flow(kukuri_flow.InvalidTtlSeconds(_))
     | Flow(kukuri_flow.InvalidFlowTimestamps)

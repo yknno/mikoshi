@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -191,6 +192,7 @@ pub type ConsumeCodeOutcome {
 
 pub type FlowError {
   EmptyPkceChallenge
+  InvalidPkceChallenge
   EmptyScope
   EmptyNonce
   OfflineAccessRequiresPrimaryScope
@@ -236,12 +238,69 @@ pub opaque type AuthFlow {
   )
 }
 
+/// Validates a canonical RFC 7636 S256 `code_challenge`: exactly 43 unpadded
+/// base64url characters decoding to 32 bytes with zero trailing pad bits.
 pub fn new_pkce_s256_challenge(
   challenge: String,
 ) -> Result(PkceChallenge, FlowError) {
-  case challenge != "" && string.trim(challenge) == challenge {
-    True -> Ok(PkceS256(challenge))
-    False -> Error(EmptyPkceChallenge)
+  case string.trim(challenge) == "" {
+    True -> Error(EmptyPkceChallenge)
+    False -> {
+      let bytes = <<challenge:utf8>>
+      case bit_array.byte_size(bytes) == 43 && is_base64url_bytes(bytes) {
+        False -> Error(InvalidPkceChallenge)
+        True ->
+          case bit_array.base64_url_decode(challenge) {
+            Ok(decoded) ->
+              case
+                bit_array.byte_size(decoded) == 32
+                && bit_array.base64_url_encode(decoded, False) == challenge
+              {
+                True -> Ok(PkceS256(challenge))
+                False -> Error(InvalidPkceChallenge)
+              }
+            Error(Nil) -> Error(InvalidPkceChallenge)
+          }
+      }
+    }
+  }
+}
+
+/// Validates an RFC 7636 §4.1 `code_verifier`: 43..128 bytes of unreserved ASCII
+/// `[A-Za-z0-9._~-]`.
+pub fn is_valid_pkce_verifier(verifier: String) -> Bool {
+  let bytes = <<verifier:utf8>>
+  let len = bit_array.byte_size(bytes)
+  len >= 43 && len <= 128 && is_pkce_verifier_bytes(bytes)
+}
+
+fn is_base64url_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>>
+      if { byte >= 0x41 && byte <= 0x5A }
+      || { byte >= 0x61 && byte <= 0x7A }
+      || { byte >= 0x30 && byte <= 0x39 }
+      || byte == 0x2D
+      || byte == 0x5F
+    -> is_base64url_bytes(rest)
+    _ -> False
+  }
+}
+
+fn is_pkce_verifier_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>>
+      if { byte >= 0x41 && byte <= 0x5A }
+      || { byte >= 0x61 && byte <= 0x7A }
+      || { byte >= 0x30 && byte <= 0x39 }
+      || byte == 0x2D
+      || byte == 0x2E
+      || byte == 0x5F
+      || byte == 0x7E
+    -> is_pkce_verifier_bytes(rest)
+    _ -> False
   }
 }
 
@@ -1070,8 +1129,9 @@ pub fn consume_authorization_code(
         True -> Ok(Nil)
         False -> Error(SessionNotActiveForCodeExchange)
       })
+      let verified = pkce_verify(pkce_verifier, flow.request.pkce_challenge)
       use _ <- result.try(
-        case pkce_verify(pkce_verifier, flow.request.pkce_challenge) {
+        case is_valid_pkce_verifier(pkce_verifier) && verified {
           True -> Ok(Nil)
           False -> Error(InvalidPkceVerifier)
         },

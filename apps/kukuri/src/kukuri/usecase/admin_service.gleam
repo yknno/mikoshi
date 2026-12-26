@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -13,7 +14,8 @@ import kukuri_grant/refresh
 import kukuri_keyring.{type JwkEntry}
 import kukuri_session.{type BackChannelLogoutJob, type TerminationReason}
 import mikoshi_kernel.{
-  type ClientId, type KeyId, type SessionId, type Subject, type Timestamp,
+  type BackChannelLogoutUri, type ClientId, type KeyId, type RedirectUri,
+  type ResourceUri, type Scope, type SessionId, type Subject, type Timestamp,
   type TokenHash,
 }
 
@@ -180,14 +182,63 @@ pub fn update_client(deps: Deps, client: Client) -> Result(Nil, UsecaseError) {
   })
 }
 
+/// Generates a confidential client secret server-side (outside any tx) with
+/// the `kcs1.` prefix and at least 32 bytes of token entropy, returning both
+/// the newly registered client and the one-time raw secret.
+pub fn register_confidential_client(
+  deps deps: Deps,
+  id id: ClientId,
+  redirect_uris redirect_uris: List(RedirectUri),
+  allowed_scopes allowed_scopes: List(Scope),
+  allowed_resources allowed_resources: List(ResourceUri),
+  backchannel_logout_uri backchannel_logout_uri: Option(BackChannelLogoutUri),
+  initial_secret_id initial_secret_id: String,
+) -> Result(#(Client, types.IssuedClientSecret), UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  use #(raw_secret, secret_hash) <- result.try(generate_client_secret_material(
+    deps,
+  ))
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use secret <- result.try(
+      kukuri_client.new_client_secret(initial_secret_id, secret_hash, now)
+      |> result.map_error(types.ClientPolicy),
+    )
+    use client <- result.try(
+      kukuri_client.new_client(
+        id: id,
+        redirect_uris: redirect_uris,
+        allowed_scopes: allowed_scopes,
+        allowed_resources: allowed_resources,
+        profile: kukuri_client.ConfidentialClient(
+          kukuri_client.new_single_secret(secret),
+        ),
+        backchannel_logout_uri: backchannel_logout_uri,
+      )
+      |> result.map_error(types.ClientPolicy),
+    )
+    use _ <- result.try(
+      repos.insert_client(client) |> result.map_error(types.Storage),
+    )
+    Ok(#(
+      client,
+      types.IssuedClientSecret(
+        secret_id: initial_secret_id,
+        raw_secret: raw_secret,
+      ),
+    ))
+  })
+}
+
 pub fn start_client_secret_rotation(
   deps: Deps,
   client_id: ClientId,
   new_secret_id: String,
-  raw_new_secret: String,
-) -> Result(Nil, UsecaseError) {
+) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
+  use #(raw_new_secret, secret_hash) <- result.try(
+    generate_client_secret_material(deps),
+  )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
@@ -205,7 +256,13 @@ pub fn start_client_secret_rotation(
       )
       |> result.map_error(types.ClientPolicy),
     )
-    repos.update_client(updated) |> result.map_error(types.Storage)
+    use _ <- result.try(
+      repos.update_client(updated) |> result.map_error(types.Storage),
+    )
+    Ok(types.IssuedClientSecret(
+      secret_id: new_secret_id,
+      raw_secret: raw_new_secret,
+    ))
   })
 }
 
@@ -214,10 +271,11 @@ pub fn replace_client_secret_immediately(
   deps: Deps,
   client_id: ClientId,
   new_secret_id: String,
-  raw_new_secret: String,
-) -> Result(Nil, UsecaseError) {
+) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
+  use #(raw_new_secret, secret_hash) <- result.try(
+    generate_client_secret_material(deps),
+  )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
@@ -230,8 +288,28 @@ pub fn replace_client_secret_immediately(
       kukuri_client.replace_client_secret_immediately(client, secret)
       |> result.map_error(types.ClientPolicy),
     )
-    repos.update_client(updated) |> result.map_error(types.Storage)
+    use _ <- result.try(
+      repos.update_client(updated) |> result.map_error(types.Storage),
+    )
+    Ok(types.IssuedClientSecret(
+      secret_id: new_secret_id,
+      raw_secret: raw_new_secret,
+    ))
   })
+}
+
+fn generate_client_secret_material(
+  deps: Deps,
+) -> Result(#(String, TokenHash), UsecaseError) {
+  let token = deps.crypto.random_token()
+  case bit_array.byte_size(<<token:utf8>>) >= 32 {
+    False -> Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+    True -> {
+      let raw_secret = "kcs1." <> token
+      let secret_hash = deps.crypto.sha256_hash(<<raw_secret:utf8>>)
+      Ok(#(raw_secret, secret_hash))
+    }
+  }
 }
 
 /// Cancels an in-progress client secret rotation while the previous secret is still valid (R-17).

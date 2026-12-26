@@ -1283,12 +1283,16 @@ fn client_params(query: pog.Query(a), client: Client) -> pog.Query(a) {
       let prev = kukuri_client.previous_secret(secrets)
       #(
         "confidential",
-        Some(cur.id),
-        Some(codec.hash_to_bytes(cur.hash)),
-        Some(codec.ts_to_int(cur.created_at)),
-        option.map(prev, fn(s) { s.id }),
-        option.map(prev, fn(s) { codec.hash_to_bytes(s.hash) }),
-        option.map(prev, fn(s) { codec.ts_to_int(s.created_at) }),
+        Some(kukuri_client.client_secret_id(cur)),
+        Some(codec.hash_to_bytes(kukuri_client.client_secret_hash(cur))),
+        Some(codec.ts_to_int(kukuri_client.client_secret_created_at(cur))),
+        option.map(prev, kukuri_client.client_secret_id),
+        option.map(prev, fn(s) {
+          codec.hash_to_bytes(kukuri_client.client_secret_hash(s))
+        }),
+        option.map(prev, fn(s) {
+          codec.ts_to_int(kukuri_client.client_secret_created_at(s))
+        }),
         option.map(
           kukuri_client.secret_rotation_started_at(secrets),
           codec.ts_to_int,

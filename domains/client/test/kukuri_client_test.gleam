@@ -381,3 +381,17 @@ pub fn client_rotation_helpers_and_validation_test() {
     )
   assert conf_rot_hydrated == conf_rot
 }
+
+pub fn client_secret_opaque_accessors_and_validation_test() {
+  let assert Ok(secret) =
+    kukuri_client.new_client_secret("sec-1", hash(9), ts(500))
+  assert kukuri_client.client_secret_id(secret) == "sec-1"
+  assert kukuri_client.client_secret_hash(secret) == hash(9)
+  assert kukuri_client.client_secret_created_at(secret) == ts(500)
+  assert kukuri_client.new_client_secret("sec\n1", hash(9), ts(500))
+    == Error(kukuri_client.EmptySecretId)
+  assert kukuri_client.new_client_secret("sec\t1", hash(9), ts(500))
+    == Error(kukuri_client.EmptySecretId)
+  assert kukuri_client.new_client_secret("sec\u{7f}1", hash(9), ts(500))
+    == Error(kukuri_client.EmptySecretId)
+}

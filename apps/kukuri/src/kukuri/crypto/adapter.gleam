@@ -80,7 +80,8 @@ pub fn base64url_decode(encoded: String) -> Result(BitArray, Nil) {
 pub fn pkce_s256_verify(verifier: String, challenge: PkceChallenge) -> Bool {
   let computed = base64url_encode(sha256_bytes(<<verifier:utf8>>))
   let expected = kukuri_flow.pkce_challenge_to_string(challenge)
-  secure_equal_bytes(<<computed:utf8>>, <<expected:utf8>>)
+  let matched = secure_equal_bytes(<<computed:utf8>>, <<expected:utf8>>)
+  matched && kukuri_flow.is_valid_pkce_verifier(verifier)
 }
 
 /// Computes the domain-separated SHA-256 lookup hash for a refresh token.

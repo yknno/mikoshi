@@ -452,6 +452,14 @@ pub type LoginReturnResult {
   )
 }
 
+pub type LogoutResult {
+  LogoutResult(session_cookie: SessionCookieDirective)
+}
+
+pub type IssuedClientSecret {
+  IssuedClientSecret(secret_id: String, raw_secret: String)
+}
+
 pub type AuthorizationCodeResult {
   AuthorizationCodeResult(
     code: AuthorizationCode,

@@ -570,29 +570,24 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
   let assert Ok(Nil) = admin_service.register_client(deps, conf_client)
   let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
   // 2-generation secret rotation round-trips through PostgreSQL (verify previous secret works mid-rotation).
-  let assert Ok(Nil) =
-    admin_service.start_client_secret_rotation(
-      deps,
-      cid("pg-conf"),
-      "s2",
-      "pg-secret-2",
-    )
+  let assert Ok(issued_s2) =
+    admin_service.start_client_secret_rotation(deps, cid("pg-conf"), "s2")
   let mid_rot_req =
     make_auth_request(
       cid("pg-conf"),
       cb,
       scopes,
       [api],
-      "pkce-mid-rot-0123456789abcdefghij",
+      "pkce-mid-rot-0123456789abcdefghij-012345678",
     )
   let assert Ok(_) =
     authorize_service.submit_par(deps, mid_rot_req, Some(raw_secret))
   let assert Ok(Nil) =
     admin_service.complete_client_secret_rotation(deps, cid("pg-conf"))
-  let active_secret = "pg-secret-2"
+  let active_secret = issued_s2.raw_secret
 
   // Full PAR -> login (with complex nested ClaimMaterial & Int vs Float) -> consent prompt/extend/approve -> code exchange.
-  let pkce = "pkce-pg-e2e-0123456789abcdefghij"
+  let pkce = "pkce-pg-e2e-0123456789abcdefghij-0123456789"
   let req = make_auth_request(cid("pg-conf"), cb, scopes, [api], pkce)
   let assert Ok(par1) =
     authorize_service.submit_par(deps, req, Some(active_secret))
@@ -737,7 +732,7 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
     )
 
   // Public SSO (allowed_resources: [], DI user claims) & AuthorizationCodeReused (R-29).
-  let pkce_spa = "pkce-pg-spa-0123456789abcdefghij"
+  let pkce_spa = "pkce-pg-spa-0123456789abcdefghij-0123456789"
   let req_spa =
     make_auth_request(
       cid("pg-spa"),
@@ -790,7 +785,7 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
     )
 
   // amr: [] fresh login persists and hydrates cleanly through PostgreSQL.
-  let pkce_amr = "pkce-pg-amr-0123456789abcdefghij"
+  let pkce_amr = "pkce-pg-amr-0123456789abcdefghij-0123456789"
   let req_amr =
     make_auth_request(cid("pg-spa"), cb_pub, [scope("openid")], [], pkce_amr)
   let assert Ok(start_amr) =
@@ -1133,7 +1128,7 @@ pub fn pg_read_only_tx_reentrancy_duplicates_rollback_and_fk_test() {
       cb_uri("https://app.example.com/cb"),
       [scope("openid")],
       [],
-      "pkce-variants-0123456789abcdefghij",
+      "pkce-variants-0123456789abcdefghij-01234567",
     )
   let assert Ok(claim_flow) =
     kukuri_flow.from_stored(
@@ -1353,7 +1348,7 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
     )
   let assert Ok(Nil) = admin_service.register_client(deps, client)
 
-  let pkce = "pkce-conc-0123456789abcdefghijkl"
+  let pkce = "pkce-conc-0123456789abcdefghijkl-0123456789"
   let req = make_auth_request(cid("conc-app"), cb, scopes, [api], pkce)
   let assert Ok(par) = authorize_service.submit_par(deps, req, Some(raw_secret))
   let assert Ok(start) =
@@ -2146,4 +2141,184 @@ pub fn pg_purge_expired_fk_safety_closure_and_salt_scrub_test() {
       let assert Ok(None) = repos.get_consent(sub("u-p"), cid("c-purge"))
       Ok(Nil)
     })
+}
+
+pub fn stage6d_pre_http_completion_postgres_test() {
+  let conn = start_pg_pool("stage6d", 2)
+  let s = pg_store.new_store(conn)
+  let api = res_uri("https://api.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let di_claims =
+    id_token_claims.oidc_id_token_claims_with_user_loader(fn(_) {
+      Ok(empty_mat)
+    })
+  let #(deps, clock, _c) = make_pg_deps(conn, 1_700_000_000, di_claims)
+
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-k6d-1"))
+  let assert Ok(#(_client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("pg-conf-6d"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
+    )
+  assert string.starts_with(issued.raw_secret, "kcs1.")
+
+  // Initial login at t=1_700_000_000.
+  let pkce1 = "pkce-pg-6d-1-0123456789abcdef0123456789ABCD"
+  let req1 = make_auth_request(cid("pg-conf-6d"), cb, scopes, [api], pkce1)
+  let assert Ok(par1) =
+    authorize_service.submit_par(deps, req1, Some(issued.raw_secret))
+  let assert Ok(start1) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("pg-conf-6d"),
+      credential.par_request_uri_to_string(par1.request_uri),
+      None,
+    )
+  let assert Ok(login1) =
+    authorize_service.complete_external_login(
+      deps,
+      par1.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("pg-user-6d"),
+        authenticated_at: ts(1_700_000_000),
+        amr: ["pwd"],
+        acr: Some("urn:mikoshi:aal1"),
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret1) =
+    authorize_service.verify_login_return(
+      deps,
+      start1.browser_cookie,
+      login1.verifier,
+      None,
+    )
+  let assert Some(csrf1) = ret1.consent_csrf_token
+  let assert Ok(types.AuthorizationCodeResult(code: code1, ..)) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start1.browser_cookie,
+      ret1.session_cookie,
+      csrf1,
+    )
+  let assert Ok(tokens1) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code1),
+      pkce_verifier: pkce1,
+      client_id: cid("pg-conf-6d"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt1) = tokens1.refresh_token
+  let session_cookie_str =
+    credential.session_cookie_to_string(ret1.session_cookie)
+
+  // Re-authentication reusing the existing session persists authenticated_at > created_at in PG18.
+  let _ = fake_clock.advance_seconds(clock, 180)
+  let pkce2 = "pkce-pg-6d-2-0123456789abcdef0123456789ABCD"
+  let req2 = make_auth_request(cid("pg-conf-6d"), cb, scopes, [api], pkce2)
+  let assert Ok(par2) =
+    authorize_service.submit_par(deps, req2, Some(issued.raw_secret))
+  let assert Ok(start2) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("pg-conf-6d"),
+      credential.par_request_uri_to_string(par2.request_uri),
+      None,
+    )
+  let assert Ok(login2) =
+    authorize_service.complete_external_login(
+      deps,
+      par2.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: sub("pg-user-6d"),
+        authenticated_at: ts(1_700_000_175),
+        amr: ["pwd", "hwk"],
+        acr: Some("urn:mikoshi:aal2"),
+        claim_material: empty_mat,
+      ),
+    )
+  let assert Ok(ret2) =
+    authorize_service.verify_login_return(
+      deps,
+      start2.browser_cookie,
+      login2.verifier,
+      Some(ret1.session_cookie),
+    )
+  assert ret2.session_id == ret1.session_id
+  let assert Ok(Some(reauth_sess)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_session(ret1.session_id)
+    })
+  assert kukuri_session.session_authenticated_at(reauth_sess)
+    == ts(1_700_000_175)
+  assert kukuri_session.session_amr(reauth_sess) == ["pwd", "hwk"]
+  assert kukuri_session.session_acr(reauth_sess) == Some("urn:mikoshi:aal2")
+  let assert Ok(types.AuthorizationCodeResult(code: code2, ..)) =
+    authorize_service.issue_code_with_skipped_consent(
+      deps,
+      start2.browser_cookie,
+      ret1.session_cookie,
+    )
+  let assert Ok(tokens2) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code2),
+      pkce_verifier: pkce2,
+      client_id: cid("pg-conf-6d"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt2) = tokens2.refresh_token
+
+  // RFC 7009 revoke_token revokes rt1's grant in PG18.
+  let assert Ok(Nil) =
+    token_service.revoke_token(
+      deps: deps,
+      raw_token: credential.refresh_token_to_string(rt1),
+      token_type_hint: Some("refresh_token"),
+      client_id: cid("pg-conf-6d"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt1),
+      client_id: cid("pg-conf-6d"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt1)))
+
+  // Browser logout_session terminates session, revokes rt2's grant, and enqueues BCL job in PG18.
+  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+    == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
+  assert authorize_service.logout_session(deps, Some(session_cookie_str))
+    == Ok(types.LogoutResult(session_cookie: types.ClearSessionCookie))
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt2),
+      client_id: cid("pg-conf-6d"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: None,
+    )
+    == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt2)))
+  let assert Ok(bcl_jobs) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_due_bcl_jobs(ts(1_700_000_180), 10)
+    })
+  assert list.length(bcl_jobs) == 1
 }

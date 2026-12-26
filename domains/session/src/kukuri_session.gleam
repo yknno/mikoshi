@@ -144,36 +144,14 @@ pub fn from_stored(
     },
   )
   use _ <- result.try(
-    case
-      mikoshi_kernel.timestamp_to_unix_seconds(authenticated_at) != 0
-      && !mikoshi_kernel.timestamp_is_after(authenticated_at, created_at)
-    {
-      True -> Ok(Nil)
-      False -> Error(InvalidAuthenticationTime)
-    },
-  )
-  use _ <- result.try(
-    list.try_each(amr, fn(entry) {
-      case entry != "" && string.trim(entry) == entry {
-        True -> Ok(Nil)
-        False -> Error(EmptyAmrValue)
-      }
-    }),
-  )
-  use _ <- result.try(case acr {
-    None -> Ok(Nil)
-    Some(value) ->
-      case value != "" && string.trim(value) == value {
-        True -> Ok(Nil)
-        False -> Error(EmptyAcrValue)
-      }
-  })
-  use _ <- result.try(
     case mikoshi_kernel.timestamp_is_before(last_seen_at, created_at) {
       True -> Error(LastSeenBeforeCreated)
       False -> Ok(Nil)
     },
   )
+  use _ <- result.try(validate_authenticated_at(authenticated_at, last_seen_at))
+  use _ <- result.try(validate_amr(amr))
+  use _ <- result.try(validate_acr(acr))
   use _ <- result.try(case status {
     Active -> Ok(Nil)
     Terminated(terminated_at:, ..) ->
@@ -392,6 +370,67 @@ pub fn expire_if_due(
       case terminate(session, now, reason) {
         Ok(#(terminated, jobs)) -> Some(#(terminated, reason, jobs))
         Error(_) -> None
+      }
+  }
+}
+
+/// Updates authentication context (`authenticated_at`, `amr`, `acr`) on an
+/// active session upon fresh re-authentication and advances `last_seen_at`.
+pub fn record_reauthentication(
+  session session: Session,
+  authenticated_at authenticated_at: Timestamp,
+  amr amr: List(String),
+  acr acr: Option(String),
+  now now: Timestamp,
+) -> Result(Session, SessionError) {
+  use _ <- result.try(check_active(session, now))
+  let next_last_seen = mikoshi_kernel.timestamp_max(now, session.last_seen_at)
+  use _ <- result.try(validate_authenticated_at(
+    authenticated_at,
+    next_last_seen,
+  ))
+  use _ <- result.try(validate_amr(amr))
+  use _ <- result.try(validate_acr(acr))
+  Ok(
+    Session(
+      ..session,
+      authenticated_at: authenticated_at,
+      amr: amr,
+      acr: acr,
+      last_seen_at: next_last_seen,
+    ),
+  )
+}
+
+fn validate_authenticated_at(
+  authenticated_at: Timestamp,
+  upper_bound: Timestamp,
+) -> Result(Nil, SessionError) {
+  case
+    mikoshi_kernel.timestamp_to_unix_seconds(authenticated_at) != 0
+    && !mikoshi_kernel.timestamp_is_after(authenticated_at, upper_bound)
+  {
+    True -> Ok(Nil)
+    False -> Error(InvalidAuthenticationTime)
+  }
+}
+
+fn validate_amr(amr: List(String)) -> Result(Nil, SessionError) {
+  list.try_each(amr, fn(entry) {
+    case entry != "" && string.trim(entry) == entry {
+      True -> Ok(Nil)
+      False -> Error(EmptyAmrValue)
+    }
+  })
+}
+
+fn validate_acr(acr: Option(String)) -> Result(Nil, SessionError) {
+  case acr {
+    None -> Ok(Nil)
+    Some(value) ->
+      case value != "" && string.trim(value) == value {
+        True -> Ok(Nil)
+        False -> Error(EmptyAcrValue)
       }
   }
 }

@@ -1975,3 +1975,137 @@ fn sign_id_token(
   deps.crypto.sign_rs256_jws(kid, pub_key, claims.IdTokenJwt, priv, claim_map)
   |> result.map_error(types.CryptoFailure)
 }
+
+/// RFC 7009 Token Revocation endpoint usecase.
+/// Authenticates the calling client first, pre-hashes credentials outside the
+/// transaction, and revokes the owning client's grant and refresh token family
+/// without leaking cross-client ownership or unknown/stateless token existence.
+pub fn revoke_token(
+  deps deps: Deps,
+  raw_token raw_token: String,
+  token_type_hint _token_type_hint: Option(String),
+  client_id client_id: ClientId,
+  raw_client_secret raw_client_secret: Option(String),
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  let parsed_rt = case credential.parse_refresh_token(raw_token) {
+    Ok(rt) -> {
+      let gid = credential.refresh_token_grant_id(rt)
+      let rt_id = credential.refresh_token_id(rt)
+      let rt_secret = credential.refresh_token_secret(rt)
+      let presented_hash = deps.crypto.refresh_token_hash(rt_secret)
+      Some(#(gid, rt_id, presented_hash))
+    }
+    Error(_) -> {
+      let _ = deps.crypto.refresh_token_hash(raw_token)
+      None
+    }
+  }
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use client_opt <- result.try(
+      repos.get_client(client_id) |> result.map_error(types.Storage),
+    )
+    use client <- result.try(case client_opt {
+      Some(c) -> Ok(c)
+      None -> {
+        types.dummy_compare_with(
+          deps.crypto,
+          option.unwrap(client_secret_hash, dummy_hash),
+          dummy_hash,
+        )
+        Error(types.NotFound("client"))
+      }
+    })
+    use _ <- result.try(types.verify_client_authentication_with_hash(
+      deps.crypto,
+      client,
+      client_secret_hash,
+      now,
+    ))
+    case parsed_rt {
+      None -> {
+        types.dummy_compare_with(deps.crypto, dummy_hash, dummy_hash)
+        Ok(Nil)
+      }
+      Some(#(gid, rt_id, presented_hash)) -> {
+        use grant_opt <- result.try(
+          repos.get_grant(gid) |> result.map_error(types.Storage),
+        )
+        case grant_opt {
+          None -> {
+            types.dummy_compare_with(deps.crypto, presented_hash, dummy_hash)
+            Ok(Nil)
+          }
+          Some(g) ->
+            case grant.grant_client_id(g) != client_id {
+              True -> {
+                types.dummy_compare_with(
+                  deps.crypto,
+                  presented_hash,
+                  dummy_hash,
+                )
+                Ok(Nil)
+              }
+              False -> {
+                use grant_tokens <- result.try(
+                  repos.list_refresh_tokens_by_grant(gid)
+                  |> result.map_error(types.Storage),
+                )
+                case
+                  list.find(grant_tokens, fn(rt) {
+                    refresh.refresh_token_id(rt) == rt_id
+                  })
+                {
+                  Error(Nil) -> {
+                    types.dummy_compare_with(
+                      deps.crypto,
+                      presented_hash,
+                      dummy_hash,
+                    )
+                    Ok(Nil)
+                  }
+                  Ok(rec) ->
+                    case
+                      deps.crypto.hash_equal(
+                        presented_hash,
+                        refresh.refresh_token_hash(rec),
+                      )
+                    {
+                      False -> Ok(Nil)
+                      True -> {
+                        use _ <- result.try(case grant.is_active(g) {
+                          False -> Ok(Nil)
+                          True -> {
+                            use revoked_g <- result.try(
+                              grant.revoke(g, now, grant.UserRevoked)
+                              |> result.map_error(types.Grant),
+                            )
+                            repos.update_grant(revoked_g)
+                            |> result.map_error(types.Storage)
+                          }
+                        })
+                        list.try_each(grant_tokens, fn(rt) {
+                          case refresh.refresh_token_state(rt) {
+                            refresh.Revoked(..) -> Ok(Nil)
+                            refresh.Unused | refresh.Rotated(..) ->
+                              repos.update_refresh_token(refresh.mark_revoked(
+                                rt,
+                                now,
+                                refresh.RevokedByUser,
+                              ))
+                              |> result.map_error(types.Storage)
+                          }
+                        })
+                      }
+                    }
+                }
+              }
+            }
+        }
+      }
+    }
+  })
+}

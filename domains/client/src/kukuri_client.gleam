@@ -7,7 +7,7 @@ import mikoshi_kernel.{
   type Scope, type Timestamp, type TokenHash,
 }
 
-pub type ClientSecret {
+pub opaque type ClientSecret {
   ClientSecret(id: String, hash: TokenHash, created_at: Timestamp)
 }
 
@@ -63,10 +63,33 @@ pub fn new_client_secret(
   hash: TokenHash,
   created_at: Timestamp,
 ) -> Result(ClientSecret, ClientError) {
-  case id != "" && string.trim(id) == id {
+  case
+    id != "" && string.trim(id) == id && is_printable_ascii_bytes(<<id:utf8>>)
+  {
     True -> Ok(ClientSecret(id: id, hash: hash, created_at: created_at))
     False -> Error(EmptySecretId)
   }
+}
+
+fn is_printable_ascii_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>> if byte >= 0x20 && byte <= 0x7E ->
+      is_printable_ascii_bytes(rest)
+    _ -> False
+  }
+}
+
+pub fn client_secret_id(secret: ClientSecret) -> String {
+  secret.id
+}
+
+pub fn client_secret_hash(secret: ClientSecret) -> TokenHash {
+  secret.hash
+}
+
+pub fn client_secret_created_at(secret: ClientSecret) -> Timestamp {
+  secret.created_at
 }
 
 pub fn new_single_secret(secret: ClientSecret) -> ClientSecrets {
