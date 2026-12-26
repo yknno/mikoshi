@@ -1,4 +1,5 @@
 import gleam/list
+import kukuri/internal/postgres/codec
 import kukuri/port/store.{type StoreError, StorageFailure}
 import pog
 
@@ -82,7 +83,7 @@ pub fn ddl_statements() -> List(String) {
         termination_reason IS NULL
         OR termination_reason IN ('user_logout', 'switched_account', 'admin_revoked', 'idle_expired', 'absolute_expired')
       ),
-      bcl_targets_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      bcl_targets_json JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(bcl_targets_json) = 'array'),
       CONSTRAINT sessions_status_chk CHECK (
         (status = 'active' AND terminated_at IS NULL AND termination_reason IS NULL)
         OR (status = 'terminated' AND terminated_at IS NOT NULL AND termination_reason IS NOT NULL)
@@ -90,6 +91,7 @@ pub fn ddl_statements() -> List(String) {
     )",
     "CREATE INDEX IF NOT EXISTS sessions_subject_idx ON sessions (subject, id)",
     "CREATE INDEX IF NOT EXISTS sessions_active_expiry_idx ON sessions (effective_expires_at, id) WHERE status = 'active'",
+    "CREATE INDEX IF NOT EXISTS sessions_terminated_at_idx ON sessions (terminated_at) WHERE status = 'terminated'",
     // 3. consents (rank 4)
     "CREATE TABLE IF NOT EXISTS consents (
       subject TEXT COLLATE \"C\" NOT NULL,
@@ -165,7 +167,7 @@ pub fn ddl_statements() -> List(String) {
         OR auth_context_kind IN ('fresh_external_login', 'reused_active_session')
       ),
       auth_subject TEXT COLLATE \"C\",
-      authenticated_at BIGINT CHECK (authenticated_at IS NULL OR authenticated_at >= 0),
+      authenticated_at BIGINT CHECK (authenticated_at IS NULL OR authenticated_at > 0),
       amr TEXT[],
       acr TEXT,
       claim_schema_version INTEGER,
@@ -384,6 +386,8 @@ pub fn ddl_statements() -> List(String) {
     "CREATE INDEX IF NOT EXISTS refresh_tokens_grant_id_idx ON refresh_tokens (grant_id, id)",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_successor_id_idx ON refresh_tokens (successor_id) WHERE successor_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_abs_exp_idx ON refresh_tokens (absolute_expires_at)",
+    "CREATE INDEX IF NOT EXISTS refresh_tokens_revoked_at_idx ON refresh_tokens (revoked_at) WHERE state = 'revoked'",
+    "CREATE INDEX IF NOT EXISTS refresh_tokens_rotation_salt_idx ON refresh_tokens (rotated_at) WHERE state = 'rotated' AND rotation_salt IS NOT NULL",
     // 7. bcl_outbox (rank 7)
     "CREATE TABLE IF NOT EXISTS bcl_outbox (
       session_id TEXT COLLATE \"C\" NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
@@ -479,7 +483,7 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
   list.try_each(ddl_statements(), fn(sql) {
     case pog.query(sql) |> pog.execute(conn) {
       Ok(_) -> Ok(Nil)
-      Error(err) -> Error(StorageFailure(format_query_error(err)))
+      Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
     }
   })
 }
@@ -490,21 +494,6 @@ pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
     "TRUNCATE TABLE bcl_outbox, refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
   case pog.query(sql) |> pog.execute(conn) {
     Ok(_) -> Ok(Nil)
-    Error(err) -> Error(StorageFailure(format_query_error(err)))
-  }
-}
-
-fn format_query_error(err: pog.QueryError) -> String {
-  case err {
-    pog.ConstraintViolated(message:, constraint:, ..) ->
-      "constraint_violated(" <> constraint <> "): " <> message
-    pog.PostgresqlError(code:, name:, message:) ->
-      "pg_error(" <> code <> "/" <> name <> "): " <> message
-    pog.UnexpectedArgumentCount(..) -> "unexpected_argument_count"
-    pog.UnexpectedArgumentType(expected:, got:) ->
-      "unexpected_argument_type(" <> expected <> " vs " <> got <> ")"
-    pog.UnexpectedResultType(_) -> "unexpected_result_type"
-    pog.QueryTimeout -> "query_timeout"
-    pog.ConnectionUnavailable -> "connection_unavailable"
+    Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
   }
 }

@@ -4,9 +4,12 @@ import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/order
 import gleam/otp/actor
 import gleam/result
 import gleam/set
+import gleam/string
+import gleam/uri
 import kukuri/internal/postgres/codec
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
@@ -66,24 +69,257 @@ fn handle_guard_message(
   }
 }
 
-/// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone and
-/// tuple row decoding (`rows_as_map: False`).
+/// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone,
+/// tuple row decoding (`rows_as_map: False`), strict query parameter validation,
+/// IPv6 and percent-decoding support, and secure TLS defaults
+/// (`SslVerified` for remote hosts; `SslDisabled` allowed only on loopback).
+/// Never echoes the input URL or credentials in error strings.
 pub fn config_from_url(
   pool_name: process.Name(pog.Message),
   database_url: String,
   pool_size: Int,
 ) -> Result(pog.Config, String) {
-  use cfg <- result.try(
-    pog.url_config(pool_name, database_url)
-    |> result.replace_error("invalid_database_url"),
+  case string.contains(database_url, "#") {
+    True -> Error("invalid_database_url")
+    False -> {
+      let #(before_query, raw_query) = case
+        string.split_once(database_url, "?")
+      {
+        Ok(#(left, right)) -> #(left, Some(right))
+        Error(Nil) -> #(database_url, None)
+      }
+      use query_params <- result.try(parse_url_query(raw_query))
+      use #(scheme, after_scheme) <- result.try(
+        string.split_once(before_query, "://")
+        |> result.replace_error("invalid_database_url"),
+      )
+      use _ <- result.try(case string.lowercase(scheme) {
+        "postgres" | "postgresql" -> Ok(Nil)
+        _ -> Error("invalid_database_url")
+      })
+      use #(authority, raw_db) <- result.try(
+        case string.split(after_scheme, "/") {
+          [auth, db] if auth != "" && db != "" -> Ok(#(auth, db))
+          _ -> Error("invalid_database_url")
+        },
+      )
+      use database <- result.try(decode_non_empty_no_nul(raw_db))
+      use #(raw_userinfo, raw_hostport) <- result.try(
+        case string.split(authority, "@") {
+          [ui, hp] if ui != "" && hp != "" -> Ok(#(ui, hp))
+          _ -> Error("invalid_database_url")
+        },
+      )
+      use #(user, password) <- result.try(parse_userinfo(raw_userinfo))
+      use #(host, port, ip_version) <- result.try(parse_hostport(raw_hostport))
+      let is_loopback = is_loopback_host(host)
+      use #(ssl, app_name) <- result.try(parse_url_options(
+        query_params,
+        is_loopback,
+      ))
+      let safe_size = int.max(pool_size, 1)
+      let base_cfg =
+        pog.default_config(pool_name)
+        |> pog.host(host)
+        |> pog.port(port)
+        |> pog.database(database)
+        |> pog.user(user)
+        |> pog.password(password)
+        |> pog.ssl(ssl)
+        |> pog.ip_version(ip_version)
+        |> pog.pool_size(safe_size)
+        |> pog.rows_as_map(False)
+        |> pog.connection_parameter(name: "timezone", value: "UTC")
+      Ok(case app_name {
+        Some(name) ->
+          pog.connection_parameter(
+            base_cfg,
+            name: "application_name",
+            value: name,
+          )
+        None -> base_cfg
+      })
+    }
+  }
+}
+
+fn parse_url_query(
+  raw_query: Option(String),
+) -> Result(List(#(String, String)), String) {
+  case raw_query {
+    None | Some("") -> Ok([])
+    Some(q) -> {
+      use pairs <- result.try(
+        uri.parse_query(q) |> result.replace_error("invalid_database_url"),
+      )
+      use _ <- result.try(ensure_unique_query_keys(pairs, set.new()))
+      Ok(pairs)
+    }
+  }
+}
+
+fn ensure_unique_query_keys(
+  pairs: List(#(String, String)),
+  seen: set.Set(String),
+) -> Result(Nil, String) {
+  case pairs {
+    [] -> Ok(Nil)
+    [#(k, _), ..rest] ->
+      case set.contains(seen, k) {
+        True -> Error("invalid_database_url")
+        False -> ensure_unique_query_keys(rest, set.insert(seen, k))
+      }
+  }
+}
+
+fn decode_non_empty_no_nul(raw: String) -> Result(String, String) {
+  use decoded <- result.try(
+    uri.percent_decode(raw) |> result.replace_error("invalid_database_url"),
   )
-  let safe_size = int.max(pool_size, 1)
-  Ok(
-    cfg
-    |> pog.pool_size(safe_size)
-    |> pog.rows_as_map(False)
-    |> pog.connection_parameter(name: "timezone", value: "UTC"),
+  case decoded != "" && !string.contains(decoded, "\u{0000}") {
+    True -> Ok(decoded)
+    False -> Error("invalid_database_url")
+  }
+}
+
+fn decode_no_nul(raw: String) -> Result(String, String) {
+  use decoded <- result.try(
+    uri.percent_decode(raw) |> result.replace_error("invalid_database_url"),
   )
+  case string.contains(decoded, "\u{0000}") {
+    True -> Error("invalid_database_url")
+    False -> Ok(decoded)
+  }
+}
+
+fn parse_userinfo(
+  raw_userinfo: String,
+) -> Result(#(String, Option(String)), String) {
+  case string.split_once(raw_userinfo, ":") {
+    Error(Nil) -> {
+      use user <- result.try(decode_non_empty_no_nul(raw_userinfo))
+      Ok(#(user, None))
+    }
+    Ok(#(raw_user, raw_pass)) -> {
+      use user <- result.try(decode_non_empty_no_nul(raw_user))
+      use pass <- result.try(decode_no_nul(raw_pass))
+      Ok(#(user, Some(pass)))
+    }
+  }
+}
+
+fn parse_hostport(
+  raw_hostport: String,
+) -> Result(#(String, Int, pog.IpVersion), String) {
+  case string.starts_with(raw_hostport, "[") {
+    True -> {
+      let without_open = string.drop_start(raw_hostport, 1)
+      use #(ipv6_host, rest) <- result.try(
+        string.split_once(without_open, "]")
+        |> result.replace_error("invalid_database_url"),
+      )
+      use _ <- result.try(
+        case
+          ipv6_host != ""
+          && string.contains(ipv6_host, ":")
+          && !string.contains(ipv6_host, "[")
+          && !string.contains(ipv6_host, "\u{0000}")
+        {
+          True -> Ok(Nil)
+          False -> Error("invalid_database_url")
+        },
+      )
+      use port <- result.try(case rest {
+        "" -> Ok(5432)
+        ":" <> port_str -> parse_port_number(port_str)
+        _ -> Error("invalid_database_url")
+      })
+      Ok(#(ipv6_host, port, pog.Ipv6))
+    }
+    False -> {
+      use _ <- result.try(
+        case
+          string.contains(raw_hostport, "[")
+          || string.contains(raw_hostport, "]")
+        {
+          True -> Error("invalid_database_url")
+          False -> Ok(Nil)
+        },
+      )
+      case string.split(raw_hostport, ":") {
+        [raw_host] -> {
+          use host <- result.try(decode_non_empty_no_nul(raw_host))
+          Ok(#(host, 5432, pog.Ipv4))
+        }
+        [raw_host, port_str] -> {
+          use host <- result.try(decode_non_empty_no_nul(raw_host))
+          use port <- result.try(parse_port_number(port_str))
+          Ok(#(host, port, pog.Ipv4))
+        }
+        _ -> Error("invalid_database_url")
+      }
+    }
+  }
+}
+
+fn parse_port_number(raw: String) -> Result(Int, String) {
+  case raw != "" && is_ascii_digits(string.to_graphemes(raw)) {
+    False -> Error("invalid_database_url")
+    True ->
+      case int.parse(raw) {
+        Ok(port) if port >= 1 && port <= 65_535 -> Ok(port)
+        _ -> Error("invalid_database_url")
+      }
+  }
+}
+
+fn is_ascii_digits(chars: List(String)) -> Bool {
+  list.all(chars, fn(ch) {
+    case ch {
+      "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" -> True
+      _ -> False
+    }
+  })
+}
+
+fn is_loopback_host(host: String) -> Bool {
+  case string.lowercase(host) {
+    "127.0.0.1" | "::1" | "localhost" -> True
+    _ -> False
+  }
+}
+
+fn parse_url_options(
+  pairs: List(#(String, String)),
+  is_loopback: Bool,
+) -> Result(#(pog.Ssl, Option(String)), String) {
+  let default_ssl = case is_loopback {
+    True -> pog.SslDisabled
+    False -> pog.SslVerified
+  }
+  list.try_fold(pairs, #(default_ssl, None), fn(acc, pair) {
+    let #(cur_ssl, cur_app) = acc
+    case pair {
+      #("sslmode", mode) ->
+        case mode {
+          "verify-full" | "verify-ca" -> Ok(#(pog.SslVerified, cur_app))
+          "disable" ->
+            case is_loopback {
+              True -> Ok(#(pog.SslDisabled, cur_app))
+              False -> Error("insecure_sslmode_for_remote_host")
+            }
+          "require" | "prefer" | "allow" ->
+            Error("unverified_sslmode_not_supported")
+          _ -> Error("invalid_database_url")
+        }
+      #("application_name", name) ->
+        case name != "" && !string.contains(name, "\u{0000}") {
+          True -> Ok(#(cur_ssl, Some(name)))
+          False -> Error("invalid_database_url")
+        }
+      _ -> Error("unsupported_database_url_parameter")
+    }
+  })
 }
 
 /// Polls `SELECT 1` until the asynchronous `pog` connection pool becomes ready
@@ -99,14 +335,21 @@ fn wait_until_ready_loop(
   conn: pog.Connection,
   remaining_ms: Int,
 ) -> Result(Nil, StoreError) {
-  case pog.query("SELECT 1") |> pog.execute(conn) {
+  let query_timeout_ms = int.max(int.min(remaining_ms, 1000), 50)
+  case
+    pog.query("SELECT 1") |> pog.timeout(query_timeout_ms) |> pog.execute(conn)
+  {
     Ok(_) -> Ok(Nil)
-    Error(pog.ConnectionUnavailable) if remaining_ms > 0 -> {
+    Error(pog.ConnectionUnavailable)
+      | Error(pog.QueryTimeout)
+      | Error(pog.PostgresqlError(code: "57P03", ..))
+      if remaining_ms > 0
+    -> {
       let wait = int.min(ready_poll_interval_ms, remaining_ms)
       process.sleep(wait)
       wait_until_ready_loop(conn, remaining_ms - wait)
     }
-    Error(err) -> Error(StorageFailure(format_query_error(err)))
+    Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
   }
 }
 
@@ -159,6 +402,10 @@ pub fn new_store_with_retry_limit(
             process.send(guard, ReleaseOwner(caller))
           })
           let transient_box = process.new_subject()
+          use <- exception.defer(fn() {
+            let _ = drain_last_reason(transient_box, None)
+            Nil
+          })
           let res =
             pog.transaction(conn, fn(tx_conn) {
               case
@@ -202,15 +449,25 @@ fn run_write_tx_with_retry(
   retries_left: Int,
 ) -> Result(Nil, TxError) {
   let transient_box = process.new_subject()
+  use <- exception.defer(fn() {
+    let _ = drain_last_reason(transient_box, None)
+    Nil
+  })
   let res =
     pog.transaction(conn, fn(tx_conn) {
       let repos = build_repos(tx_conn, False, transient_box)
       callback(repos) |> result.replace_error(TxCallbackAbort)
     })
+  let recorded_transient = drain_last_reason(transient_box, None)
   case res {
-    Ok(Nil) -> Ok(Nil)
+    Ok(Nil) ->
+      case recorded_transient {
+        Some(reason) ->
+          retry_or_fail(conn, callback, attempt, retries_left, reason)
+        None -> Ok(Nil)
+      }
     Error(pog.TransactionRolledBack(TxCallbackAbort)) ->
-      case drain_last_reason(transient_box, None) {
+      case recorded_transient {
         Some(reason) ->
           retry_or_fail(conn, callback, attempt, retries_left, reason)
         None -> Error(AbortedByCallback)
@@ -218,7 +475,7 @@ fn run_write_tx_with_retry(
     Error(pog.TransactionRolledBack(TxSetupError(err))) ->
       Error(TransactionStoreError(err))
     Error(pog.TransactionQueryError(err)) ->
-      case transient_reason(err) {
+      case transient_reason(err) |> option.or(recorded_transient) {
         Some(reason) ->
           retry_or_fail(conn, callback, attempt, retries_left, reason)
         None ->
@@ -264,7 +521,7 @@ fn transient_reason(err: pog.QueryError) -> Option(String) {
 fn map_tx_setup_error(err: pog.QueryError) -> InternalTxAbort {
   case transient_reason(err) {
     Some(reason) -> TxSetupError(Retryable(reason))
-    None -> TxSetupError(StorageFailure(format_query_error(err)))
+    None -> TxSetupError(StorageFailure(codec.format_query_error(err)))
   }
 }
 
@@ -279,11 +536,11 @@ fn map_query_error(
     }
     None ->
       case err {
-        pog.ConstraintViolated(constraint:, message:, ..) ->
-          Conflict(constraint <> ": " <> message)
+        pog.ConstraintViolated(constraint:, ..) ->
+          codec.classify_constraint_violation(constraint)
         pog.QueryTimeout -> Retryable("query_timeout")
         pog.ConnectionUnavailable -> Retryable("connection_unavailable")
-        _ -> StorageFailure(format_query_error(err))
+        _ -> StorageFailure(codec.format_query_error(err))
       }
   }
 }
@@ -310,18 +567,78 @@ fn map_insert_error(
   }
 }
 
-fn format_query_error(err: pog.QueryError) -> String {
-  case err {
-    pog.ConstraintViolated(message:, constraint:, ..) ->
-      "constraint_violated(" <> constraint <> "): " <> message
-    pog.PostgresqlError(code:, name:, message:) ->
-      "pg_error(" <> code <> "/" <> name <> "): " <> message
-    pog.UnexpectedArgumentCount(..) -> "unexpected_argument_count"
-    pog.UnexpectedArgumentType(expected:, got:) ->
-      "unexpected_argument_type(" <> expected <> " vs " <> got <> ")"
-    pog.UnexpectedResultType(_) -> "unexpected_result_type"
-    pog.QueryTimeout -> "query_timeout"
-    pog.ConnectionUnavailable -> "connection_unavailable"
+type SavepointId {
+  SavepointBclEnqueue
+  SavepointKeyringInit
+  SavepointKeyringUpdate
+}
+
+fn savepoint_sqls(id: SavepointId) -> #(String, String, String) {
+  case id {
+    SavepointBclEnqueue -> #(
+      "SAVEPOINT kukuri_bcl_enq",
+      "RELEASE SAVEPOINT kukuri_bcl_enq",
+      "ROLLBACK TO SAVEPOINT kukuri_bcl_enq",
+    )
+    SavepointKeyringInit -> #(
+      "SAVEPOINT kukuri_kr_init",
+      "RELEASE SAVEPOINT kukuri_kr_init",
+      "ROLLBACK TO SAVEPOINT kukuri_kr_init",
+    )
+    SavepointKeyringUpdate -> #(
+      "SAVEPOINT kukuri_kr_upd",
+      "RELEASE SAVEPOINT kukuri_kr_upd",
+      "ROLLBACK TO SAVEPOINT kukuri_kr_upd",
+    )
+  }
+}
+
+/// Runs a multi-statement operation inside a named savepoint.
+/// If a `40001`/`40P01` transient error occurs inside the savepoint, forwards
+/// the reason to `transient_box` without rolling back to the savepoint so the
+/// outer transaction aborts and retries cleanly.
+fn with_savepoint(
+  conn: pog.Connection,
+  sp_id: SavepointId,
+  transient_box: Subject(String),
+  work: fn(Subject(String)) -> Result(a, StoreError),
+) -> Result(a, StoreError) {
+  let #(save_sql, release_sql, rollback_sql) = savepoint_sqls(sp_id)
+  use _ <- result.try(case pog.query(save_sql) |> pog.execute(conn) {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  })
+  let sub_box = process.new_subject()
+  use <- exception.defer(fn() {
+    let _ = drain_last_reason(sub_box, None)
+    Nil
+  })
+  case work(sub_box) {
+    Ok(val) ->
+      case pog.query(release_sql) |> pog.execute(conn) {
+        Ok(_) -> Ok(val)
+        Error(err) -> Error(map_query_error(err, transient_box))
+      }
+    Error(orig_err) ->
+      case drain_last_reason(sub_box, None) {
+        Some(reason) -> {
+          process.send(transient_box, reason)
+          Error(Retryable(reason))
+        }
+        None -> {
+          use _ <- result.try(
+            case pog.query(rollback_sql) |> pog.execute(conn) {
+              Ok(_) -> Ok(Nil)
+              Error(err) -> Error(map_query_error(err, transient_box))
+            },
+          )
+          use _ <- result.try(case pog.query(release_sql) |> pog.execute(conn) {
+            Ok(_) -> Ok(Nil)
+            Error(err) -> Error(map_query_error(err, transient_box))
+          })
+          Error(orig_err)
+        }
+      }
   }
 }
 
@@ -380,6 +697,7 @@ fn build_repos(
     get_keyring: fn() { read_keyring(conn, for_share, transient_box) },
     init_keyring: fn(ring) {
       use _ <- result.try(ensure_writable(is_read_only))
+      use sub_box <- with_savepoint(conn, SavepointKeyringInit, transient_box)
       let sql =
         "INSERT INTO keyring_meta (id, updated_at) VALUES (TRUE, 0) ON CONFLICT (id) DO NOTHING"
       case pog.query(sql) |> pog.execute(conn) {
@@ -387,18 +705,15 @@ fn build_repos(
           Error(Conflict("keyring_already_initialized"))
         Ok(_) ->
           list.try_each(kukuri_keyring.to_records(ring), fn(rec) {
-            upsert_keyring_key(conn, rec, transient_box)
+            upsert_keyring_key(conn, rec, sub_box)
           })
         Error(err) ->
-          Error(map_insert_error(
-            err,
-            "keyring_already_initialized",
-            transient_box,
-          ))
+          Error(map_insert_error(err, "keyring_already_initialized", sub_box))
       }
     },
     update_keyring: fn(ring) {
       use _ <- result.try(ensure_writable(is_read_only))
+      use sub_box <- with_savepoint(conn, SavepointKeyringUpdate, transient_box)
       case
         pog.query("SELECT id FROM keyring_meta WHERE id = TRUE FOR UPDATE")
         |> pog.execute(conn)
@@ -420,14 +735,25 @@ fn build_repos(
               |> pog.execute(conn)
             {
               Ok(_) -> Ok(Nil)
-              Error(err) -> Error(exec_err(err))
+              Error(err) -> Error(map_query_error(err, sub_box))
             },
           )
-          list.try_each(records, fn(rec) {
-            upsert_keyring_key(conn, rec, transient_box)
-          })
+          use _ <- result.try(
+            list.try_each(records, fn(rec) {
+              upsert_keyring_key(conn, rec, sub_box)
+            }),
+          )
+          case
+            pog.query(
+              "UPDATE keyring_meta SET updated_at = updated_at + 1 WHERE id = TRUE",
+            )
+            |> pog.execute(conn)
+          {
+            Ok(_) -> Ok(Nil)
+            Error(err) -> Error(map_query_error(err, sub_box))
+          }
         }
-        Error(err) -> Error(exec_err(err))
+        Error(err) -> Error(map_query_error(err, sub_box))
       }
     },
     // -----------------------------------------------------------------------
@@ -450,19 +776,28 @@ fn build_repos(
     },
     insert_private_key: fn(kid, priv) {
       use _ <- result.try(ensure_writable(is_read_only))
-      let sql =
-        "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ($1, $2::bytea) ON CONFLICT (key_id) DO NOTHING"
-      case
-        pog.query(sql)
-        |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(kid)))
-        |> pog.parameter(pog.bytea(priv))
-        |> pog.execute(conn)
-      {
-        Ok(pog.Returned(count: 0, ..)) ->
-          Error(Conflict("duplicate_private_key_id"))
-        Ok(_) -> Ok(Nil)
-        Error(err) ->
-          Error(map_insert_error(err, "duplicate_private_key_id", transient_box))
+      case priv {
+        <<>> -> Error(StorageFailure("empty_wrapped_private_key"))
+        _ -> {
+          let sql =
+            "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ($1, $2::bytea) ON CONFLICT (key_id) DO NOTHING"
+          case
+            pog.query(sql)
+            |> pog.parameter(pog.text(mikoshi_kernel.key_id_to_string(kid)))
+            |> pog.parameter(pog.bytea(priv))
+            |> pog.execute(conn)
+          {
+            Ok(pog.Returned(count: 0, ..)) ->
+              Error(Conflict("duplicate_private_key_id"))
+            Ok(_) -> Ok(Nil)
+            Error(err) ->
+              Error(map_insert_error(
+                err,
+                "duplicate_private_key_id",
+                transient_box,
+              ))
+          }
+        }
       }
     },
     delete_private_key: fn(kid) {
@@ -819,7 +1154,7 @@ fn build_repos(
         False -> {
           let sql =
             bcl_select_sql()
-            <> " WHERE (state = 'pending' AND next_attempt_at <= $1::bigint) OR (state = 'leased' AND lease_until <= $1::bigint) ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $2::integer"
+            <> " WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $2::integer"
           case
             pog.query(sql)
             |> pog.parameter(pog.int(codec.ts_to_int(now)))
@@ -1733,65 +2068,59 @@ fn enqueue_bcl_jobs_atomic(
           }
         })
       use _ <- result.try(seen)
-      use _ <- result.try(
-        case pog.query("SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn) {
-          Ok(_) -> Ok(Nil)
-          Error(err) -> Error(map_query_error(err, transient_box))
-        },
-      )
-      let insert_sql =
-        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
-      let batch_res =
-        list.try_each(jobs, fn(job) {
+      // Insert in deterministic COLLATE "C" primary-key order to avoid
+      // opposite-order deadlocks across concurrent enqueue batches.
+      let sorted_jobs =
+        list.sort(jobs, fn(a, b) {
           case
-            pog.query(insert_sql)
-            |> pog.parameter(
-              pog.text(mikoshi_kernel.session_id_to_string(job.session_id)),
+            string.compare(
+              mikoshi_kernel.session_id_to_string(a.session_id),
+              mikoshi_kernel.session_id_to_string(b.session_id),
             )
-            |> pog.parameter(
-              pog.text(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
-            )
-            |> pog.parameter(
-              pog.text(mikoshi_kernel.subject_to_string(job.subject)),
-            )
-            |> pog.parameter(
-              pog.text(mikoshi_kernel.client_id_to_string(job.client_id)),
-            )
-            |> pog.parameter(
-              pog.text(mikoshi_kernel.backchannel_logout_uri_to_string(
-                job.logout_uri,
-              )),
-            )
-            |> pog.parameter(pog.int(codec.ts_to_int(job.triggered_at)))
-            |> pog.parameter(
-              pog.text(codec.termination_reason_to_string(job.reason)),
-            )
-            |> pog.execute(conn)
           {
-            Ok(pog.Returned(count: 0, ..)) ->
-              Error(Conflict("duplicate_bcl_job"))
-            Ok(_) -> Ok(Nil)
-            Error(err) ->
-              Error(map_insert_error(err, "duplicate_bcl_job", transient_box))
+            order.Eq ->
+              string.compare(
+                mikoshi_kernel.client_id_to_string(a.client_id),
+                mikoshi_kernel.client_id_to_string(b.client_id),
+              )
+            other -> other
           }
         })
-      case batch_res {
-        Ok(Nil) ->
-          case
-            pog.query("RELEASE SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn)
-          {
-            Ok(_) -> Ok(Nil)
-            Error(err) -> Error(map_query_error(err, transient_box))
-          }
-        Error(orig_err) -> {
-          let _ =
-            pog.query("ROLLBACK TO SAVEPOINT kukuri_bcl_enq")
-            |> pog.execute(conn)
-          let _ =
-            pog.query("RELEASE SAVEPOINT kukuri_bcl_enq") |> pog.execute(conn)
-          Error(orig_err)
+      use sub_box <- with_savepoint(conn, SavepointBclEnqueue, transient_box)
+      let insert_sql =
+        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
+      list.try_each(sorted_jobs, fn(job) {
+        case
+          pog.query(insert_sql)
+          |> pog.parameter(
+            pog.text(mikoshi_kernel.session_id_to_string(job.session_id)),
+          )
+          |> pog.parameter(
+            pog.text(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
+          )
+          |> pog.parameter(
+            pog.text(mikoshi_kernel.subject_to_string(job.subject)),
+          )
+          |> pog.parameter(
+            pog.text(mikoshi_kernel.client_id_to_string(job.client_id)),
+          )
+          |> pog.parameter(
+            pog.text(mikoshi_kernel.backchannel_logout_uri_to_string(
+              job.logout_uri,
+            )),
+          )
+          |> pog.parameter(pog.int(codec.ts_to_int(job.triggered_at)))
+          |> pog.parameter(
+            pog.text(codec.termination_reason_to_string(job.reason)),
+          )
+          |> pog.execute(conn)
+        {
+          Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_bcl_job"))
+          Ok(_) -> Ok(Nil)
+          Error(err) ->
+            Error(map_insert_error(err, "duplicate_bcl_job", sub_box))
         }
-      }
+      })
     }
   }
 }
@@ -1804,7 +2133,7 @@ fn claim_due_bcl_jobs_sql(
   transient_box: Subject(String),
 ) -> Result(List(BclOutboxRecord), StoreError) {
   let sql =
-    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE (state = 'pending' AND next_attempt_at <= $1::bigint) OR (state = 'leased' AND lease_until <= $1::bigint) ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
+    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
   case
     pog.query(sql)
     |> pog.parameter(pog.int(codec.ts_to_int(now)))
@@ -1932,8 +2261,8 @@ fn do_purge_expired(
     "WITH to_delete AS (SELECT session_id, client_id FROM bcl_outbox WHERE state = 'delivered' AND delivered_at <= $1::bigint FOR UPDATE SKIP LOCKED) DELETE FROM bcl_outbox b USING to_delete d WHERE b.session_id = d.session_id AND b.client_id = d.client_id",
   ))
 
-  // 2a. Delete eligible refresh tokens leaf-first so ON DELETE RESTRICT on
-  //     successor_id never rejects multi-hop expired chains.
+  // 2a. Delete eligible refresh tokens predecessor/referencer-first so
+  //     ON DELETE RESTRICT on successor_id never rejects multi-hop expired chains.
   use rt_deleted <- result.try(purge_refresh_tokens_leaf_loop(
     conn,
     cutoff_int,
@@ -1941,11 +2270,12 @@ fn do_purge_expired(
     transient_box,
   ))
 
-  // 2b. Scrub rotation_salt on surviving rotated tokens past max grace.
+  // 2b. Scrub rotation_salt on surviving rotated tokens past max grace using
+  //     deterministic order, a sargable predicate, and SKIP LOCKED.
   use _ <- result.try(
     case
       pog.query(
-        "UPDATE refresh_tokens SET rotation_salt = NULL WHERE state = 'rotated' AND rotation_salt IS NOT NULL AND ($1::bigint - rotated_at) > $2::bigint",
+        "WITH to_scrub AS (SELECT id FROM refresh_tokens WHERE state = 'rotated' AND rotation_salt IS NOT NULL AND rotated_at < ($1::bigint - $2::bigint) ORDER BY id COLLATE \"C\" ASC FOR UPDATE SKIP LOCKED) UPDATE refresh_tokens rt SET rotation_salt = NULL FROM to_scrub s WHERE rt.id = s.id",
       )
       |> pog.parameter(pog.int(cutoff_int))
       |> pog.parameter(pog.int(refresh.max_grace_period_seconds))
@@ -1993,7 +2323,7 @@ fn purge_refresh_tokens_leaf_loop(
   transient_box: Subject(String),
 ) -> Result(Int, StoreError) {
   let sql =
-    "WITH RECURSIVE base_kept AS (SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt LEFT JOIN grants g ON g.id = rt.grant_id WHERE NOT (rt.absolute_expires_at <= $1::bigint OR (rt.state = 'revoked' AND rt.revoked_at <= $1::bigint AND (g.id IS NULL OR (g.status = 'revoked' AND g.revoked_at <= $1::bigint))))), kept AS (SELECT id, state, successor_id FROM base_kept UNION SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt JOIN kept k ON k.state = 'rotated' AND k.successor_id = rt.id), to_delete AS (SELECT rt.id FROM refresh_tokens rt WHERE rt.id NOT IN (SELECT id FROM kept) AND NOT EXISTS (SELECT 1 FROM refresh_tokens parent WHERE parent.successor_id = rt.id) FOR UPDATE OF rt SKIP LOCKED) DELETE FROM refresh_tokens rt USING to_delete d WHERE rt.id = d.id"
+    "WITH RECURSIVE base_kept AS (SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt LEFT JOIN grants g ON g.id = rt.grant_id WHERE NOT (rt.absolute_expires_at <= $1::bigint OR (rt.state = 'revoked' AND rt.revoked_at <= $1::bigint AND (g.id IS NULL OR (g.status = 'revoked' AND g.revoked_at <= $1::bigint))))), kept AS (SELECT id, state, successor_id FROM base_kept UNION SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt JOIN kept k ON k.state = 'rotated' AND k.successor_id = rt.id), to_delete AS (SELECT rt.id FROM refresh_tokens rt WHERE NOT EXISTS (SELECT 1 FROM kept k WHERE k.id = rt.id) AND NOT EXISTS (SELECT 1 FROM refresh_tokens parent WHERE parent.successor_id = rt.id) ORDER BY rt.id COLLATE \"C\" ASC FOR UPDATE OF rt SKIP LOCKED) DELETE FROM refresh_tokens rt USING to_delete d WHERE rt.id = d.id"
   case
     pog.query(sql) |> pog.parameter(pog.int(cutoff_int)) |> pog.execute(conn)
   {

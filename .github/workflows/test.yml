@@ -26,7 +26,7 @@ jobs:
           TZ: UTC
           PGTZ: UTC
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd="pg_isready -U mikoshi -d mikoshi"
           --health-interval=2s

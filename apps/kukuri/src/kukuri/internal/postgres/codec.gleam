@@ -4,9 +4,10 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri/port/store.{
   type BclDeliveryState, type BclOutboxRecord, type StoreError, BclDelivered,
-  BclLeased, BclOutboxRecord, BclPending, StorageFailure,
+  BclLeased, BclOutboxRecord, BclPending, Conflict, StorageFailure,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -23,6 +24,39 @@ import mikoshi_kernel.{
   type AuthFlowId, type BackChannelLogoutUri, type ClientId, type GrantId,
   type KeyId, type RedirectUri, type RefreshTokenId, type ResourceUri,
   type Scope, type SessionId, type Subject, type Timestamp, type TokenHash,
+}
+import pog
+
+/// Formats a `pog.QueryError` without embedding raw parameter values (`got`)
+/// or raw PostgreSQL `message`/`detail` text that may contain secrets or PII.
+pub fn format_query_error(err: pog.QueryError) -> String {
+  case err {
+    pog.ConstraintViolated(constraint:, ..) ->
+      "constraint_violated:" <> constraint
+    pog.PostgresqlError(code:, name:, ..) -> "pg_error:" <> code <> ":" <> name
+    pog.UnexpectedArgumentCount(..) -> "unexpected_argument_count"
+    pog.UnexpectedArgumentType(expected:, ..) ->
+      "unexpected_argument_type:" <> expected
+    pog.UnexpectedResultType(_) -> "unexpected_result_type"
+    pog.QueryTimeout -> "query_timeout"
+    pog.ConnectionUnavailable -> "connection_unavailable"
+  }
+}
+
+/// Classifies PostgreSQL constraint violations by constraint name suffix
+/// because `pog` discards SQLSTATE codes on `ConstraintViolated`.
+pub fn classify_constraint_violation(constraint: String) -> StoreError {
+  case
+    string.ends_with(constraint, "_pkey")
+    || string.ends_with(constraint, "_key")
+  {
+    True -> Conflict("unique_constraint_violated:" <> constraint)
+    False ->
+      case string.ends_with(constraint, "_fkey") {
+        True -> Conflict("foreign_key_violated:" <> constraint)
+        False -> StorageFailure("check_constraint_violated:" <> constraint)
+      }
+  }
 }
 
 pub fn ts_to_int(ts: Timestamp) -> Int {

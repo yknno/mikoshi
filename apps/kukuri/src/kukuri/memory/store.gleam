@@ -913,18 +913,22 @@ fn build_repos(
     },
     insert_private_key: fn(kid, priv) {
       use _ <- result.try(lock_rank(rank_private_key))
-      try_write(fn(db) {
-        case dict.has_key(db.private_keys, kid) {
-          True -> Error(Conflict("duplicate_private_key_id"))
-          False ->
-            Ok(
-              MemoryDb(
-                ..db,
-                private_keys: dict.insert(db.private_keys, kid, priv),
-              ),
-            )
-        }
-      })
+      case priv {
+        <<>> -> Error(StorageFailure("empty_wrapped_private_key"))
+        _ ->
+          try_write(fn(db) {
+            case dict.has_key(db.private_keys, kid) {
+              True -> Error(Conflict("duplicate_private_key_id"))
+              False ->
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    private_keys: dict.insert(db.private_keys, kid, priv),
+                  ),
+                )
+            }
+          })
+      }
     },
     delete_private_key: fn(kid) {
       use _ <- result.try(lock_rank(rank_private_key))
