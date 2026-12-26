@@ -1,5 +1,5 @@
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri/port/store.{type BclOutboxRecord, type PurgeStats}
 import kukuri/usecase/types.{
@@ -304,57 +304,88 @@ pub fn sweep_expired_sessions(
   deps: Deps,
   limit: Int,
 ) -> Result(ExpiredSessionSweepStats, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use expired_sessions <- result.try(
-      repos.list_expired_active_sessions(now, limit)
-      |> result.map_error(types.Storage),
-    )
-    // Pass 1: update all expired Session rows before touching Grant rows (DAG: Session -> Grant).
-    use #(expired_ids_rev, jobs_rev) <- result.try(
-      list.try_fold(expired_sessions, #([], []), fn(acc, sess) {
-        let #(ids_acc, jobs_acc) = acc
-        case kukuri_session.expire_if_due(sess, now) {
-          None -> Ok(acc)
-          Some(#(terminated, _reason, jobs)) -> {
-            use _ <- result.try(
-              repos.update_session(terminated)
-              |> result.map_error(types.Storage),
-            )
-            Ok(#(
-              [kukuri_session.session_id(sess), ..ids_acc],
-              list.append(list.reverse(jobs), jobs_acc),
-            ))
+  case limit <= 0 {
+    True ->
+      Ok(ExpiredSessionSweepStats(
+        sessions_expired: 0,
+        grants_revoked: 0,
+        bcl_jobs_enqueued: 0,
+      ))
+    False -> sweep_expired_sessions_loop(deps, limit, 0, 0, 0)
+  }
+}
+
+fn sweep_expired_sessions_loop(
+  deps: Deps,
+  remaining: Int,
+  acc_sessions: Int,
+  acc_grants: Int,
+  acc_bcl: Int,
+) -> Result(ExpiredSessionSweepStats, UsecaseError) {
+  case remaining <= 0 {
+    True ->
+      Ok(ExpiredSessionSweepStats(
+        sessions_expired: acc_sessions,
+        grants_revoked: acc_grants,
+        bcl_jobs_enqueued: acc_bcl,
+      ))
+    False -> {
+      use step <- result.try(
+        types.with_tx(deps, fn(repos) {
+          let now = deps.clock.now()
+          use candidates <- result.try(
+            repos.list_expired_active_sessions(now, 1)
+            |> result.map_error(types.Storage),
+          )
+          case candidates {
+            [] -> Ok(None)
+            [sess, ..] ->
+              case kukuri_session.expire_if_due(sess, now) {
+                None -> Ok(None)
+                Some(#(terminated, _reason, jobs)) -> {
+                  use _ <- result.try(
+                    repos.update_session(terminated)
+                    |> result.map_error(types.Storage),
+                  )
+                  let sid = kukuri_session.session_id(sess)
+                  use grants <- result.try(
+                    repos.list_grants_by_session(sid)
+                    |> result.map_error(types.Storage),
+                  )
+                  use grants_revoked <- result.try(revoke_grants_and_tokens(
+                    repos,
+                    grants,
+                    now,
+                    grant.SessionTerminated,
+                  ))
+                  use _ <- result.try(
+                    repos.enqueue_bcl_jobs(jobs)
+                    |> result.map_error(types.Storage),
+                  )
+                  Ok(Some(#(grants_revoked, list.length(jobs))))
+                }
+              }
           }
-        }
-      }),
-    )
-    let expired_ids = list.reverse(expired_ids_rev)
-    let all_jobs = list.reverse(jobs_rev)
-    // Pass 2: revoke grants & refresh tokens for each newly expired session.
-    use grants_revoked <- result.try(
-      list.try_fold(expired_ids, 0, fn(count, sid) {
-        use grants <- result.try(
-          repos.list_grants_by_session(sid) |> result.map_error(types.Storage),
-        )
-        use revoked_here <- result.try(revoke_grants_and_tokens(
-          repos,
-          grants,
-          now,
-          grant.SessionTerminated,
-        ))
-        Ok(count + revoked_here)
-      }),
-    )
-    use _ <- result.try(
-      repos.enqueue_bcl_jobs(all_jobs) |> result.map_error(types.Storage),
-    )
-    Ok(ExpiredSessionSweepStats(
-      sessions_expired: list.length(expired_ids),
-      grants_revoked: grants_revoked,
-      bcl_jobs_enqueued: list.length(all_jobs),
-    ))
-  })
+        }),
+      )
+      case step {
+        None ->
+          Ok(ExpiredSessionSweepStats(
+            sessions_expired: acc_sessions,
+            grants_revoked: acc_grants,
+            bcl_jobs_enqueued: acc_bcl,
+          ))
+        Some(#(grants_revoked, bcl_count)) ->
+          sweep_expired_sessions_loop(
+            deps,
+            remaining - 1,
+            acc_sessions + 1,
+            acc_grants + grants_revoked,
+            acc_bcl + bcl_count,
+          )
+      }
+    }
+  }
 }
 
 pub fn list_bcl_jobs(
@@ -379,10 +410,14 @@ pub fn list_due_bcl_jobs(
   deps: Deps,
   limit: Int,
 ) -> Result(List(BclOutboxRecord), UsecaseError) {
-  types.with_read_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    repos.list_due_bcl_jobs(now, limit) |> result.map_error(types.Storage)
-  })
+  case limit <= 0 {
+    True -> Ok([])
+    False ->
+      types.with_read_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        repos.list_due_bcl_jobs(now, limit) |> result.map_error(types.Storage)
+      })
+  }
 }
 
 /// Atomically leases up to `limit` due Back-Channel Logout jobs for `lease_seconds`.
@@ -401,15 +436,19 @@ pub fn claim_due_bcl_jobs(
         )),
       )
   })
-  types.with_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use lease_until <- result.try(
-      mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
-      |> result.map_error(types.Kernel),
-    )
-    repos.claim_due_bcl_jobs(now, lease_until, limit)
-    |> result.map_error(types.Storage)
-  })
+  case limit <= 0 {
+    True -> Ok([])
+    False ->
+      types.with_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use lease_until <- result.try(
+          mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
+          |> result.map_error(types.Kernel),
+        )
+        repos.claim_due_bcl_jobs(now, lease_until, limit)
+        |> result.map_error(types.Storage)
+      })
+  }
 }
 
 /// Mints a signed OIDC Back-Channel Logout 1.0 Token (`typ: "logout+jwt"`) for `job`.
@@ -471,7 +510,21 @@ pub fn complete_bcl_job(
 ) -> Result(Nil, UsecaseError) {
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    repos.complete_bcl_job(session_id, client_id, now)
+    repos.complete_bcl_job(session_id, client_id, None, now)
+    |> result.map_error(types.Storage)
+  })
+}
+
+/// Completes a leased Back-Channel Logout job using its monotonic fencing `lease_token`.
+pub fn complete_leased_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  lease_token: Int,
+) -> Result(Nil, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    repos.complete_bcl_job(session_id, client_id, Some(lease_token), now)
     |> result.map_error(types.Storage)
   })
 }
@@ -480,6 +533,43 @@ pub fn retry_bcl_job(
   deps: Deps,
   session_id: SessionId,
   client_id: ClientId,
+  backoff_seconds: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_retry_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    None,
+    backoff_seconds,
+    error_message,
+  )
+}
+
+/// Schedules a retry for a leased Back-Channel Logout job using its monotonic fencing `lease_token`.
+pub fn retry_leased_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  lease_token: Int,
+  backoff_seconds: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_retry_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    Some(lease_token),
+    backoff_seconds,
+    error_message,
+  )
+}
+
+fn do_retry_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  expected_lease_token: Option(Int),
   backoff_seconds: Int,
   error_message: String,
 ) -> Result(Nil, UsecaseError) {
@@ -493,7 +583,13 @@ pub fn retry_bcl_job(
       mikoshi_kernel.timestamp_add_seconds(now, effective_backoff)
       |> result.map_error(types.Kernel),
     )
-    repos.retry_bcl_job(session_id, client_id, retry_at, error_message)
+    repos.retry_bcl_job(
+      session_id,
+      client_id,
+      expected_lease_token,
+      retry_at,
+      error_message,
+    )
     |> result.map_error(types.Storage)
   })
 }
@@ -621,7 +717,8 @@ fn revoke_grants_and_tokens(
   let rt_reason = case reason {
     grant.UserRevoked -> refresh.RevokedByUser
     grant.AdminRevoked -> refresh.RevokedByAdmin
-    grant.ReplayDetected | grant.CodeReuseDetected | grant.SessionTerminated ->
+    grant.SessionTerminated -> refresh.RevokedBySessionTermination
+    grant.ReplayDetected | grant.CodeReuseDetected ->
       refresh.RevokedByGrantRevocation
   }
   list.try_fold(grants, 0, fn(count, g) {

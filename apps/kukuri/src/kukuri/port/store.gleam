@@ -30,7 +30,7 @@ pub type TxError {
 
 pub type BclDeliveryState {
   BclPending(next_attempt_at: Timestamp)
-  BclLeased(lease_until: Timestamp)
+  BclLeased(lease_until: Timestamp, lease_token: Int)
   BclDelivered(delivered_at: Timestamp)
 }
 
@@ -38,6 +38,7 @@ pub type BclOutboxRecord {
   BclOutboxRecord(
     job: BackChannelLogoutJob,
     attempts: Int,
+    lease_token: Int,
     last_error: Option(String),
     state: BclDeliveryState,
   )
@@ -76,15 +77,27 @@ pub type PurgeStats {
 ///   `ORDER BY id COLLATE "C"` order; `delete_consents_by_subject` locks
 ///   matching consent rows in deterministic `ORDER BY client_id COLLATE "C"`
 ///   order before deleting.
-/// - `list_expired_active_sessions(now, limit)` selects active sessions with
-///   `effective_expires_at <= now` in deterministic `ORDER BY id COLLATE "C"`
+/// - `list_expired_active_sessions(now, limit)` returns `Ok([])` when `limit <= 0`
+///   (never passes a negative `LIMIT` to SQL); otherwise it selects active sessions
+///   with `effective_expires_at <= now` in deterministic `ORDER BY id COLLATE "C"`
 ///   order using `FOR UPDATE SKIP LOCKED`.
+/// - `list_due_bcl_jobs(now, limit)` and `claim_due_bcl_jobs(now, lease_until, limit)`
+///   return `Ok([])` when `limit <= 0` (never passes a negative `LIMIT` to SQL) and
+///   order deterministically by
+///   `(due_at ASC, triggered_at ASC, session_id COLLATE "C" ASC, client_id COLLATE "C" ASC)`.
 /// - `claim_due_bcl_jobs(now, lease_until, limit)` atomically claims rows where
 ///   `(state = 'pending' AND next_attempt_at <= now) OR (state = 'leased' AND lease_until <= now)`
-///   using `FOR UPDATE SKIP LOCKED` and transitions them to `BclLeased(lease_until)`.
+///   using `FOR UPDATE SKIP LOCKED`, increments `lease_token = lease_token + 1` on every
+///   claim, increments `attempts = attempts + 1` when reclaiming an expired `BclLeased` row,
+///   and transitions them to `BclLeased(lease_until, lease_token)`.
+/// - `complete_bcl_job(session_id, client_id, expected_lease_token, delivered_at)` and
+///   `retry_bcl_job(session_id, client_id, expected_lease_token, retry_at, error_message)`
+///   enforce `expected_lease_token` fencing (returning `Conflict("bcl_lease_mismatch")` on
+///   stale or mismatched lease tokens).
 /// - `purge_expired` deletes child-to-parent (using `FOR UPDATE SKIP LOCKED` or
 ///   `40P01` deadlock retry in PostgreSQL) and scrubs `Rotated.rotation_salt`
-///   to `None` on surviving rotated refresh tokens once `rotated_at + 60s <= cutoff`.
+///   to `None` on surviving rotated refresh tokens once `rotated_at + 60s < cutoff`
+///   (`cutoff - rotated_at > 60`).
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
@@ -128,9 +141,9 @@ pub type Repositories {
       Result(List(BclOutboxRecord), StoreError),
     claim_due_bcl_jobs: fn(Timestamp, Timestamp, Int) ->
       Result(List(BclOutboxRecord), StoreError),
-    complete_bcl_job: fn(SessionId, ClientId, Timestamp) ->
+    complete_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp) ->
       Result(Nil, StoreError),
-    retry_bcl_job: fn(SessionId, ClientId, Timestamp, String) ->
+    retry_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp, String) ->
       Result(Nil, StoreError),
     /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
     /// `flows`, `grants`, `sessions`, `consents`) while preserving active grants'

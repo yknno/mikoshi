@@ -296,7 +296,28 @@ pub fn client_rotation_helpers_and_validation_test() {
     == Error(kukuri_client.InvalidRotationWindow)
   assert kukuri_client.client_secrets_from_stored(s1, Some(s2), None, None)
     == Error(kukuri_client.InvalidSecretCount(2))
+  assert kukuri_client.client_secrets_from_stored(
+      s1,
+      Some(s2),
+      Some(ts(200)),
+      None,
+    )
+    == Error(kukuri_client.InvalidRotationWindow)
+  assert kukuri_client.client_secrets_from_stored(
+      s1,
+      Some(s2),
+      None,
+      Some(ts(800)),
+    )
+    == Error(kukuri_client.InvalidRotationWindow)
   assert kukuri_client.client_secrets_from_stored(s1, None, Some(ts(200)), None)
+    == Error(kukuri_client.SecretRotationNotInProgress)
+  assert kukuri_client.cancel_secret_rotation(
+      kukuri_client.new_single_secret(s1),
+      ts(200),
+    )
+    == Error(kukuri_client.SecretRotationNotInProgress)
+  assert kukuri_client.cancel_client_secret_rotation(conf, ts(200))
     == Error(kukuri_client.SecretRotationNotInProgress)
   let assert Ok(hydrated) =
     kukuri_client.client_secrets_from_stored(

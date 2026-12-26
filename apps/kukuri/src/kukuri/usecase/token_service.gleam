@@ -698,12 +698,16 @@ pub fn exchange_refresh_token(
             )
             |> result.map_error(types.Refresh),
           )
+          let to_persist_current = case deps.config.refresh_grace_seconds <= 0 {
+            True -> refresh.clear_rotation_salt(rotated_current)
+            False -> rotated_current
+          }
           use _ <- result.try(
             repos.insert_refresh_token(next_record)
             |> result.map_error(types.Storage),
           )
           use _ <- result.try(
-            repos.update_refresh_token(rotated_current)
+            repos.update_refresh_token(to_persist_current)
             |> result.map_error(types.Storage),
           )
 

@@ -275,12 +275,17 @@ pub fn evaluate_presentation_with_grace(
             grant_id: record.grant_id,
             reason: "successor refresh token already used",
           ))
-        SuccessorUnused | SuccessorRevoked | SuccessorMissing -> {
-          let elapsed = mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
-          case elapsed < -max_negative_clock_skew_seconds {
-            True -> Ok(GraceClockSkew)
-            False ->
-              case effective_grace > 0 && elapsed <= effective_grace {
+        SuccessorUnused | SuccessorRevoked | SuccessorMissing ->
+          case effective_grace == 0 {
+            True ->
+              Ok(CompromisedReplayDetected(
+                grant_id: record.grant_id,
+                reason: "refresh token replayed outside 0s grace period",
+              ))
+            False -> {
+              let elapsed =
+                mikoshi_kernel.timestamp_diff_seconds(now, rotated_at)
+              case elapsed <= effective_grace {
                 False ->
                   Ok(CompromisedReplayDetected(
                     grant_id: record.grant_id,
@@ -298,57 +303,65 @@ pub fn evaluate_presentation_with_grace(
                         reason: "successor refresh token already used",
                       ))
                     SuccessorUnused ->
-                      case ttl.is_expired(record.absolute_expires_at, now) {
-                        True -> Ok(RejectedExpired)
+                      case elapsed < -max_negative_clock_skew_seconds {
+                        True -> Ok(GraceClockSkew)
                         False ->
-                          case rotation_salt {
-                            None ->
-                              Ok(CompromisedReplayDetected(
-                                grant_id: record.grant_id,
-                                reason: "refresh token rotation salt already scrubbed",
-                              ))
-                            Some(salt) -> {
-                              let clean_req_scopes =
-                                scope_math.normalize_scopes(requested_scopes)
-                              let clean_req_resources =
-                                scope_math.normalize_resources(
-                                  requested_resources,
-                                )
-                              case
-                                clean_req_scopes == Ok(expected_scopes)
-                                && clean_req_resources == expected_resources
-                              {
-                                False ->
-                                  Ok(GraceParameterMismatch(
-                                    expected_scopes: expected_scopes,
-                                    expected_resources: expected_resources,
-                                    expected_aud: expected_aud,
+                          case ttl.is_expired(record.absolute_expires_at, now) {
+                            True -> Ok(RejectedExpired)
+                            False ->
+                              case rotation_salt {
+                                None ->
+                                  Ok(CompromisedReplayDetected(
+                                    grant_id: record.grant_id,
+                                    reason: "refresh token rotation salt already scrubbed",
                                   ))
-                                True -> {
-                                  use resolved_aud <- result.try(resolve_aud())
-                                  case resolved_aud == expected_aud {
-                                    True ->
-                                      Ok(ReplayWithinGrace(
-                                        successor_id: successor_id,
-                                        rotation_salt: salt,
-                                        resolved_aud: resolved_aud,
-                                      ))
+                                Some(salt) -> {
+                                  let clean_req_scopes =
+                                    scope_math.normalize_scopes(
+                                      requested_scopes,
+                                    )
+                                  let clean_req_resources =
+                                    scope_math.normalize_resources(
+                                      requested_resources,
+                                    )
+                                  case
+                                    clean_req_scopes == Ok(expected_scopes)
+                                    && clean_req_resources == expected_resources
+                                  {
                                     False ->
                                       Ok(GraceParameterMismatch(
                                         expected_scopes: expected_scopes,
                                         expected_resources: expected_resources,
                                         expected_aud: expected_aud,
                                       ))
+                                    True -> {
+                                      use resolved_aud <- result.try(
+                                        resolve_aud(),
+                                      )
+                                      case resolved_aud == expected_aud {
+                                        True ->
+                                          Ok(ReplayWithinGrace(
+                                            successor_id: successor_id,
+                                            rotation_salt: salt,
+                                            resolved_aud: resolved_aud,
+                                          ))
+                                        False ->
+                                          Ok(GraceParameterMismatch(
+                                            expected_scopes: expected_scopes,
+                                            expected_resources: expected_resources,
+                                            expected_aud: expected_aud,
+                                          ))
+                                      }
+                                    }
                                   }
                                 }
                               }
-                            }
                           }
                       }
                   }
               }
+            }
           }
-        }
       }
   }
 }

@@ -4,13 +4,14 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/otp/actor
+import gleam/result
 import gleam/set
 import gleam/string
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
   type StoreError, AbortedByCallback, BclDelivered, BclLeased, BclOutboxRecord,
-  BclPending, Conflict, NotFound, PurgeStats, Repositories, StorageFailure,
-  Store, TransactionStoreError,
+  BclPending, Conflict, NotFound, PurgeStats, Repositories, Retryable,
+  StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -42,7 +43,7 @@ pub type MemoryDb {
 }
 
 type StoreMessage {
-  ReadSnapshot(reply: Subject(MemoryDb))
+  ReadSnapshot(owner: Pid, reply: Subject(Result(MemoryDb, StoreError)))
   BeginSnapshot(
     owner: Pid,
     reply: Subject(Result(#(Int, MemoryDb), StoreError)),
@@ -87,9 +88,21 @@ fn handle_store_message(
 ) -> actor.Next(#(Int, MemoryDb, List(Pid)), StoreMessage) {
   let #(version, db, owners) = state
   case message {
-    ReadSnapshot(reply:) -> {
-      process.send(reply, db)
-      actor.continue(state)
+    ReadSnapshot(owner:, reply:) -> {
+      let live_owners = list.filter(owners, process.is_alive)
+      case list.contains(live_owners, owner) {
+        True -> {
+          process.send(
+            reply,
+            Error(StorageFailure("reentrant_transaction_not_supported")),
+          )
+          actor.continue(#(version, db, live_owners))
+        }
+        False -> {
+          process.send(reply, Ok(db))
+          actor.continue(#(version, db, [owner, ..live_owners]))
+        }
+      }
     }
     BeginSnapshot(owner:, reply:) -> {
       let live_owners = list.filter(owners, process.is_alive)
@@ -121,7 +134,7 @@ fn handle_store_message(
         False -> {
           process.send(
             reply,
-            Error(Conflict("concurrent_transaction_conflict")),
+            Error(Retryable("concurrent_transaction_conflict")),
           )
           actor.continue(#(version, db, next_owners))
         }
@@ -275,7 +288,7 @@ fn do_purge_expired(
         refresh.Rotated(rotated_at:, rotation_salt: Some(_), ..) ->
           case
             mikoshi_kernel.timestamp_diff_seconds(cutoff, rotated_at)
-            >= refresh.max_grace_period_seconds
+            > refresh.max_grace_period_seconds
           {
             True -> #(rt_id, refresh.clear_rotation_salt(rt))
             False -> entry
@@ -537,25 +550,31 @@ pub fn new_store() -> Store {
       }
     },
     run_read_transaction: fn(callback) {
-      let snapshot =
-        actor.call(
-          store_subject,
-          waiting: actor_timeout_ms,
-          sending: ReadSnapshot,
-        )
-      let read = fn() { snapshot }
-      let reject_write = fn(_updater: fn(MemoryDb) -> MemoryDb) {
-        Error(StorageFailure("write_not_allowed_in_read_transaction"))
-      }
-      let reject_try_write = fn(
-        _updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
-      ) {
-        Error(StorageFailure("write_not_allowed_in_read_transaction"))
-      }
-      let repos = build_repos(read, reject_write, reject_try_write)
-      case callback(repos) {
-        Ok(Nil) -> Ok(Nil)
-        Error(_) -> Error(AbortedByCallback)
+      let caller_pid = process.self()
+      case
+        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
+          ReadSnapshot(owner: caller_pid, reply: r)
+        })
+      {
+        Error(err) -> Error(TransactionStoreError(err))
+        Ok(snapshot) -> {
+          let read = fn() { snapshot }
+          let reject_write = fn(_updater: fn(MemoryDb) -> MemoryDb) {
+            Error(StorageFailure("write_not_allowed_in_read_transaction"))
+          }
+          let reject_try_write = fn(
+            _updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
+          ) {
+            Error(StorageFailure("write_not_allowed_in_read_transaction"))
+          }
+          let repos = build_repos(read, reject_write, reject_try_write)
+          let result = callback(repos)
+          process.send(store_subject, ReleaseOwner(caller_pid))
+          case result {
+            Ok(Nil) -> Ok(Nil)
+            Error(_) -> Error(AbortedByCallback)
+          }
+        }
       }
     },
   )
@@ -659,6 +678,7 @@ fn build_repos(
       )
     },
     list_expired_active_sessions: fn(now, limit) {
+      use _ <- result.try(try_write(fn(db) { Ok(db) }))
       case limit <= 0 {
         True -> Ok([])
         False ->
@@ -794,7 +814,17 @@ fn build_repos(
     list_refresh_tokens_by_grant: fn(grant_id) {
       Ok(
         dict.values(read().refresh_tokens)
-        |> list.filter(fn(rt) { refresh.refresh_token_grant_id(rt) == grant_id }),
+        |> list.filter(fn(rt) { refresh.refresh_token_grant_id(rt) == grant_id })
+        |> list.sort(fn(a, b) {
+          string.compare(
+            mikoshi_kernel.refresh_token_id_to_string(refresh.refresh_token_id(
+              a,
+            )),
+            mikoshi_kernel.refresh_token_id_to_string(refresh.refresh_token_id(
+              b,
+            )),
+          )
+        }),
       )
     },
     insert_refresh_token: fn(rt) {
@@ -838,6 +868,7 @@ fn build_repos(
                 BclOutboxRecord(
                   job: job,
                   attempts: 0,
+                  lease_token: 0,
                   last_error: None,
                   state: BclPending(next_attempt_at: job.triggered_at),
                 )
@@ -858,6 +889,7 @@ fn build_repos(
       Ok(select_due_bcl_records(read(), now, limit))
     },
     claim_due_bcl_jobs: fn(now, lease_until, limit) {
+      use _ <- result.try(try_write(fn(db) { Ok(db) }))
       case mikoshi_kernel.timestamp_is_after(lease_until, now) {
         False -> Error(StorageFailure("invalid_bcl_lease_until"))
         True ->
@@ -872,10 +904,20 @@ fn build_repos(
                     list.fold(due, #(db.bcl_outbox, []), fn(acc, rec) {
                       let #(outbox_acc, claimed_acc) = acc
                       let key = #(rec.job.session_id, rec.job.client_id)
+                      let next_token = rec.lease_token + 1
+                      let next_attempts = case rec.state {
+                        BclLeased(..) -> rec.attempts + 1
+                        BclPending(..) | BclDelivered(..) -> rec.attempts
+                      }
                       let leased =
                         BclOutboxRecord(
                           ..rec,
-                          state: BclLeased(lease_until: lease_until),
+                          attempts: next_attempts,
+                          lease_token: next_token,
+                          state: BclLeased(
+                            lease_until: lease_until,
+                            lease_token: next_token,
+                          ),
                         )
                       #(dict.insert(outbox_acc, key, leased), [
                         leased,
@@ -895,15 +937,20 @@ fn build_repos(
           }
       }
     },
-    complete_bcl_job: fn(session_id, client_id, delivered_at) {
+    complete_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      delivered_at,
+    ) {
       try_write(fn(db) {
         let key = #(session_id, client_id)
         case dict.get(db.bcl_outbox, key) {
           Error(_) -> Error(NotFound("bcl_job_not_found"))
           Ok(rec) ->
-            case rec.state {
-              BclDelivered(..) -> Ok(db)
-              BclPending(..) | BclLeased(..) -> {
+            case rec.state, expected_lease_token {
+              BclDelivered(..), _ -> Ok(db)
+              BclPending(..), None -> {
                 let updated =
                   BclOutboxRecord(
                     ..rec,
@@ -916,19 +963,56 @@ fn build_repos(
                   ),
                 )
               }
+              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+              BclLeased(..), None -> {
+                let updated =
+                  BclOutboxRecord(
+                    ..rec,
+                    state: BclDelivered(delivered_at: delivered_at),
+                  )
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                  ),
+                )
+              }
+              BclLeased(lease_token: current_tok, ..), Some(tok)
+                if tok == current_tok
+              -> {
+                let updated =
+                  BclOutboxRecord(
+                    ..rec,
+                    state: BclDelivered(delivered_at: delivered_at),
+                  )
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                  ),
+                )
+              }
+              BclLeased(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
             }
         }
       })
     },
-    retry_bcl_job: fn(session_id, client_id, retry_at, error_message) {
+    retry_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      retry_at,
+      error_message,
+    ) {
       try_write(fn(db) {
         let key = #(session_id, client_id)
         case dict.get(db.bcl_outbox, key) {
           Error(_) -> Error(NotFound("bcl_job_not_found"))
           Ok(rec) ->
-            case rec.state {
-              BclDelivered(..) -> Error(Conflict("bcl_job_already_delivered"))
-              BclPending(..) | BclLeased(..) -> {
+            case rec.state, expected_lease_token {
+              BclDelivered(..), _ ->
+                Error(Conflict("bcl_job_already_delivered"))
+              BclPending(..), None -> {
                 let updated =
                   BclOutboxRecord(
                     ..rec,
@@ -943,6 +1027,26 @@ fn build_repos(
                   ),
                 )
               }
+              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+              BclLeased(lease_token: current_tok, ..), Some(tok)
+                if tok == current_tok
+              -> {
+                let updated =
+                  BclOutboxRecord(
+                    ..rec,
+                    attempts: rec.attempts + 1,
+                    last_error: Some(error_message),
+                    state: BclPending(next_attempt_at: retry_at),
+                  )
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                  ),
+                )
+              }
+              BclLeased(..), None | BclLeased(..), Some(_) ->
+                Error(Conflict("bcl_lease_mismatch"))
             }
         }
       })
@@ -977,7 +1081,7 @@ fn select_due_bcl_records(
         case rec.state {
           BclPending(next_attempt_at:) ->
             mikoshi_kernel.timestamp_is_at_or_before(next_attempt_at, now)
-          BclLeased(lease_until:) ->
+          BclLeased(lease_until:, ..) ->
             mikoshi_kernel.timestamp_is_at_or_before(lease_until, now)
           BclDelivered(..) -> False
         }
@@ -987,10 +1091,28 @@ fn select_due_bcl_records(
         let tb = bcl_due_at(b)
         case mikoshi_kernel.timestamp_compare(ta, tb) {
           order.Eq ->
-            mikoshi_kernel.timestamp_compare(
-              a.job.triggered_at,
-              b.job.triggered_at,
-            )
+            case
+              mikoshi_kernel.timestamp_compare(
+                a.job.triggered_at,
+                b.job.triggered_at,
+              )
+            {
+              order.Eq ->
+                case
+                  string.compare(
+                    mikoshi_kernel.session_id_to_string(a.job.session_id),
+                    mikoshi_kernel.session_id_to_string(b.job.session_id),
+                  )
+                {
+                  order.Eq ->
+                    string.compare(
+                      mikoshi_kernel.client_id_to_string(a.job.client_id),
+                      mikoshi_kernel.client_id_to_string(b.job.client_id),
+                    )
+                  other -> other
+                }
+              other -> other
+            }
           other -> other
         }
       })
@@ -1001,7 +1123,7 @@ fn select_due_bcl_records(
 fn bcl_due_at(rec: BclOutboxRecord) -> Timestamp {
   case rec.state {
     BclPending(next_attempt_at:) -> next_attempt_at
-    BclLeased(lease_until:) -> lease_until
+    BclLeased(lease_until:, ..) -> lease_until
     BclDelivered(delivered_at:) -> delivered_at
   }
 }

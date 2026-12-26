@@ -1786,11 +1786,15 @@ pub fn store_error_propagation_and_panic_rollback_test() {
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
+  let ready = process.new_subject()
   let worker_pid =
     process.spawn_unlinked(fn() {
+      let go = process.new_subject()
       let _ =
         store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
           let assert Ok(Nil) = repos.insert_client(panic_client)
+          process.send(ready, go)
+          let assert Ok(Nil) = process.receive(go, within: 5000)
           process.kill(process.self())
           Ok(Nil)
         })
@@ -1799,12 +1803,33 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let mon = process.monitor(worker_pid)
   let selector =
     process.new_selector() |> process.select_specific_monitor(mon, fn(d) { d })
+  let assert Ok(go) = process.receive(ready, within: 5000)
+  process.send(go, Nil)
   let assert Ok(process.ProcessDown(reason: process.Killed, ..)) =
     process.selector_receive(selector, within: 5000)
   let assert Ok(Ok(None)) =
     store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
       Ok(repos.get_client(cid("panic-rolled-back")))
     })
+  // Confirm store mutex/owner state recovered cleanly for subsequent writes.
+  let assert Ok(recovery_client) =
+    kukuri_client.new_client(
+      id: cid("post-rollback-client"),
+      redirect_uris: [cb_uri("https://panic.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_client(recovery_client)
+    })
+  let assert Ok(Ok(Some(persisted))) =
+    store.with_read_transaction(s, fn(_) { "store_error" }, fn(repos) {
+      Ok(repos.get_client(cid("post-rollback-client")))
+    })
+  assert persisted == recovery_client
 
   // 2. Commit failure returns StorageFailure, does not leak mailbox messages, and does not commit.
   let fail_commit =
@@ -4231,8 +4256,8 @@ fn dummy_repositories() -> store.Repositories {
     list_bcl_jobs: fn() { Error(err) },
     list_due_bcl_jobs: fn(_, _) { Error(err) },
     claim_due_bcl_jobs: fn(_, _, _) { Error(err) },
-    complete_bcl_job: fn(_, _, _) { Error(err) },
-    retry_bcl_job: fn(_, _, _, _) { Error(err) },
+    complete_bcl_job: fn(_, _, _, _) { Error(err) },
+    retry_bcl_job: fn(_, _, _, _, _) { Error(err) },
     purge_expired: fn(_) { Error(err) },
   )
 }
@@ -4385,7 +4410,7 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
   process.send(wr_proceed, Nil)
   let assert Ok(worker_wr) = process.receive(wr_done, within: 1000)
   assert main_wr == Ok(Nil)
-  assert worker_wr == Error(store.Conflict("concurrent_transaction_conflict"))
+  assert worker_wr == Error(store.Retryable("concurrent_transaction_conflict"))
 
   // 2d. Reentrant nested transaction in the same process is rejected.
   let reentrant =
@@ -6955,6 +6980,10 @@ pub fn stage6b_secret_rotation_policy_r17_test() {
   let scopes = [scope("openid"), scope("items:read")]
   let pkce = "pkce-stage6b-r17-0123456789abcdef012345"
 
+  // Canceling when no rotation is in progress is rejected.
+  assert admin_service.cancel_client_secret_rotation(deps, cid("conf-app"))
+    == Error(types.ClientPolicy(kukuri_client.SecretRotationNotInProgress))
+
   // Duplicate secret hash is rejected on both rotation start and immediate replacement.
   assert admin_service.start_client_secret_rotation(
       deps,
@@ -7078,7 +7107,7 @@ pub fn stage6b_keyring_policy_r19_test() {
   let assert Ok(Nil) =
     admin_service.retire_key(deps, kid("key-1"), ts(1_700_000_310))
 
-  // validate_config rejects min_key_retain_seconds < max(access_token_ttl, id_token_ttl).
+  // validate_config rejects min_key_retain_seconds < max(access_token_ttl, id_token_ttl, logout_token_ttl).
   let issuer = iss_uri("https://id.example.com")
   let bad_cfg =
     types.Config(
@@ -7088,6 +7117,19 @@ pub fn stage6b_keyring_policy_r19_test() {
       min_key_retain_seconds: 599,
     )
   assert types.validate_config(bad_cfg)
+    == Error(types.KeyRetainBelowTokenTtl(
+      min_retain_seconds: 599,
+      required_seconds: 600,
+    ))
+  let bad_logout_cfg =
+    types.Config(
+      ..types.default_config(issuer),
+      access_token_ttl_seconds: 300,
+      id_token_ttl_seconds: 300,
+      logout_token_ttl_seconds: 600,
+      min_key_retain_seconds: 599,
+    )
+  assert types.validate_config(bad_logout_cfg)
     == Error(types.KeyRetainBelowTokenTtl(
       min_retain_seconds: 599,
       required_seconds: 600,
@@ -7260,14 +7302,34 @@ pub fn stage6b_expired_session_bcl_r20_test() {
     )
   let assert Some(rt_c) = tokens_c.refresh_token
   let _ = fake_clock.advance_seconds(clock2, 15)
-  let assert Ok(sweep) = admin_service.sweep_expired_sessions(deps2, 100)
-  // Both ret_b2.session_id and sid_c expired after 15s (idle TTL = 10s).
-  assert sweep.sessions_expired == 2
-  assert sweep.grants_revoked >= 1
-  assert sweep.bcl_jobs_enqueued >= 1
+  // limit <= 0 performs no work.
+  assert admin_service.sweep_expired_sessions(deps2, 0)
+    == Ok(types.ExpiredSessionSweepStats(
+      sessions_expired: 0,
+      grants_revoked: 0,
+      bcl_jobs_enqueued: 0,
+    ))
+  // Both ret_b2.session_id and sid_c expired after 15s (idle TTL = 10s); limit = 1 sweeps only one.
+  let assert Ok(sweep1) = admin_service.sweep_expired_sessions(deps2, 1)
+  assert sweep1.sessions_expired == 1
+  let assert Ok(sweep2) = admin_service.sweep_expired_sessions(deps2, 100)
+  assert sweep2.sessions_expired == 1
+  assert sweep1.grants_revoked + sweep2.grants_revoked >= 1
+  assert sweep1.bcl_jobs_enqueued + sweep2.bcl_jobs_enqueued >= 1
   let assert Ok(jobs_after_sweep) = admin_service.list_bcl_jobs(deps2)
   assert list.any(jobs_after_sweep, fn(j) {
     j.session_id == sid_c && j.reason == kukuri_session.IdleExpired
+  })
+  // Swept refresh token records RevokedBySessionTermination (not RevokedByGrantRevocation).
+  let assert Ok(rt_c_records) =
+    store.with_read_transaction(s2, fn(e) { e }, fn(repos) {
+      repos.list_refresh_tokens_by_grant(credential.refresh_token_grant_id(rt_c))
+    })
+  assert list.any(rt_c_records, fn(r) {
+    case refresh.refresh_token_state(r) {
+      refresh.Revoked(reason: refresh.RevokedBySessionTermination, ..) -> True
+      _ -> False
+    }
   })
   let assert Error(types.GrantRevoked(_)) =
     token_service.exchange_refresh_token(
@@ -7280,14 +7342,66 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       None,
     )
 
-  // Deliver all BCL jobs, then purge_expired removes the expired sessions.
+  // Path D: start_public_authorization with an expired active session (AbsoluteExpired)
+  // triggers ProceedToExternalLogin and enqueues AbsoluteExpired BCL job.
+  let pub_cb = cb_uri("https://pub.example.com/cb")
+  let assert Ok(pub_client) =
+    kukuri_client.new_client(
+      id: cid("pub-r20"),
+      redirect_uris: [pub_cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.PublicClient,
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(Nil) = admin_service.register_client(deps2, pub_client)
+  let #(sid_d, cookie_d, _tokens_d) =
+    complete_par_to_tokens_with_cookie(
+      deps2,
+      "r20-d",
+      cid("conf-app"),
+      cb,
+      raw_secret,
+      sub("user-r20-d"),
+      scopes,
+      [api],
+      pkce,
+    )
+  // Touch sid_d at +8s, then +8s more -> +16s (idle=10s ok, wait: abs=30s; touch at +8, +16, +24, then +6 -> +30s hits AbsoluteExpired!).
+  let pub_req =
+    make_auth_request(cid("pub-r20"), pub_cb, [scope("openid")], [], pkce)
+  let _ = fake_clock.advance_seconds(clock2, 8)
+  let assert Ok(_) =
+    authorize_service.start_public_authorization(deps2, pub_req, Some(cookie_d))
+  let _ = fake_clock.advance_seconds(clock2, 8)
+  let assert Ok(_) =
+    authorize_service.start_public_authorization(deps2, pub_req, Some(cookie_d))
+  let _ = fake_clock.advance_seconds(clock2, 8)
+  let assert Ok(_) =
+    authorize_service.start_public_authorization(deps2, pub_req, Some(cookie_d))
+  let _ = fake_clock.advance_seconds(clock2, 6)
+  let assert Ok(start_d_exp) =
+    authorize_service.start_public_authorization(deps2, pub_req, Some(cookie_d))
+  assert start_d_exp.step == types.ProceedToExternalLogin
+  let assert Ok(jobs_final) = admin_service.list_bcl_jobs(deps2)
+  assert list.any(jobs_final, fn(j) {
+    j.session_id == sid_d && j.reason == kukuri_session.AbsoluteExpired
+  })
+
+  // Deliver all BCL jobs; sid_d remains protected while its 3 consent flows (900s TTL) are live.
   let assert Ok(Nil) =
-    list.try_each(jobs_after_sweep, fn(j) {
+    list.try_each(jobs_final, fn(j) {
       admin_service.complete_bcl_job(deps2, j.session_id, j.client_id)
     })
-  let assert Ok(purge_stats) =
+  let assert Ok(purge_stats1) =
     admin_service.purge_expired(deps2, deps2.clock.now())
-  assert purge_stats.sessions_deleted >= 2
+  assert purge_stats1.sessions_deleted >= 2
+  // Once those consent flows expire (+1000s), purging deletes sid_d as well.
+  let _ = fake_clock.advance_seconds(clock2, 1000)
+  let assert Ok(purge_stats2) =
+    admin_service.purge_expired(deps2, deps2.clock.now())
+  assert purge_stats2.sessions_deleted >= 1
+  assert purge_stats1.sessions_deleted + purge_stats2.sessions_deleted >= 3
 }
 
 pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
@@ -7413,8 +7527,22 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
     }
   })
 
-  // Advancing past 60s and running purge_expired scrubs RT2's rotation_salt as well.
+  // Advancing exactly 60s keeps RT2's rotation_salt (boundary is strictly > 60s).
   let _ = fake_clock.advance_seconds(clock, 60)
+  let assert Ok(_) = admin_service.purge_expired(deps, deps.clock.now())
+  let assert Ok(rt_records_at_60) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.list_refresh_tokens_by_grant(credential.refresh_token_grant_id(rt3))
+    })
+  assert list.any(rt_records_at_60, fn(r) {
+    case refresh.refresh_token_state(r) {
+      refresh.Rotated(rotation_salt: Some(_), ..) -> True
+      _ -> False
+    }
+  })
+
+  // Advancing 1 more second (+61s) and running purge_expired scrubs RT2's rotation_salt.
+  let _ = fake_clock.advance_seconds(clock, 1)
   let assert Ok(_) = admin_service.purge_expired(deps, deps.clock.now())
   let assert Ok(rt_records_after_purge) =
     store.with_read_transaction(s, fn(e) { e }, fn(repos) {
@@ -7439,7 +7567,7 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       None,
     )
 
-  // Verify 0s grace disables retries immediately.
+  // Verify 0s grace scrubs rotation_salt immediately and disables retries (even under negative skew).
   let clock0 = fake_clock.new(ts(1_700_000_000))
   let c0 = adapter.default_crypto()
   let s0 = memory_store.new_store()
@@ -7479,6 +7607,19 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       None,
       None,
     )
+  // rt0's rotation_salt must already be None without waiting for purge_expired.
+  let assert Ok(rt0_records) =
+    store.with_read_transaction(s0, fn(e) { e }, fn(repos) {
+      repos.list_refresh_tokens_by_grant(credential.refresh_token_grant_id(rt0))
+    })
+  assert list.all(rt0_records, fn(r) {
+    case refresh.refresh_token_state(r) {
+      refresh.Rotated(rotation_salt: Some(_), ..) -> False
+      _ -> True
+    }
+  })
+  // Rewinding clock by -6s still rejects as ReplayDetected (not GraceClockSkew) when grace == 0.
+  let _ = fake_clock.advance_seconds(clock0, -6)
   let assert Error(types.ReplayDetected(..)) =
     token_service.exchange_refresh_token(
       deps0,
@@ -7518,14 +7659,19 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
       kukuri_session.AdminRevoked,
     )
 
-  // Non-positive lease_seconds is rejected.
+  // Non-positive lease_seconds is rejected; limit <= 0 returns empty list.
   assert admin_service.claim_due_bcl_jobs(deps, 0, 10)
     == Error(types.InvalidConfig(types.NonPositiveTtl("bcl_lease_seconds", 0)))
+  assert admin_service.claim_due_bcl_jobs(deps, 30, 0) == Ok([])
+  assert admin_service.list_due_bcl_jobs(deps, 0) == Ok([])
 
   // Worker 1 claims the due job for 30s; Worker 2 sees nothing while leased.
   let assert Ok([leased1]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
   assert leased1.job.session_id == job.session_id
-  assert leased1.state == store.BclLeased(lease_until: ts(1_700_000_030))
+  assert leased1.attempts == 0
+  assert leased1.lease_token == 1
+  assert leased1.state
+    == store.BclLeased(lease_until: ts(1_700_000_030), lease_token: 1)
   assert admin_service.claim_due_bcl_jobs(deps, 30, 10) == Ok([])
 
   // Mint OIDC Back-Channel Logout 1.0 Token (`typ: "logout+jwt"`).
@@ -7547,31 +7693,90 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
   assert list.contains(logout_keys, "events")
   assert !list.contains(logout_keys, "nonce")
 
-  // After lease expires (+30s), Worker 2 can reclaim and retry from BclLeased.
+  // After lease expires (+30s), Worker 2 reclaims with bumped lease_token & attempts.
   let _ = fake_clock.advance_seconds(clock, 30)
   let assert Ok([reclaimed]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
   assert reclaimed.job.session_id == job.session_id
-  let assert Ok(Nil) =
-    admin_service.retry_bcl_job(
+  assert reclaimed.lease_token == 2
+  assert reclaimed.attempts == 1
+  // Stale Worker 1 (token 1) and unleased retry cannot clobber Worker 2's active lease.
+  assert admin_service.retry_leased_bcl_job(
       deps,
       job.session_id,
       job.client_id,
+      1,
+      15,
+      "stale",
+    )
+    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
+  assert admin_service.complete_leased_bcl_job(
+      deps,
+      job.session_id,
+      job.client_id,
+      1,
+    )
+    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
+  assert admin_service.retry_bcl_job(
+      deps,
+      job.session_id,
+      job.client_id,
+      15,
+      "unleased",
+    )
+    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
+  // Worker 2 retries with matching lease_token (2).
+  let assert Ok(Nil) =
+    admin_service.retry_leased_bcl_job(
+      deps,
+      job.session_id,
+      job.client_id,
+      2,
       15,
       "502 bad gateway",
     )
   assert admin_service.claim_due_bcl_jobs(deps, 30, 10) == Ok([])
   let _ = fake_clock.advance_seconds(clock, 15)
   let assert Ok([leased_final]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert leased_final.attempts == 1
+  assert leased_final.lease_token == 3
+  assert leased_final.attempts == 2
   assert leased_final.last_error == Some("502 bad gateway")
   let assert Ok(Nil) =
-    admin_service.complete_bcl_job(deps, job.session_id, job.client_id)
+    admin_service.complete_leased_bcl_job(
+      deps,
+      job.session_id,
+      job.client_id,
+      3,
+    )
 
-  // Read-only transaction allows reads and rejects writes.
+  // Read-only transaction allows reads and rejects writes, FOR UPDATE SKIP LOCKED queries, and reentrancy.
   assert store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
       repos.update_client(client)
     })
     == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+  assert store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.list_expired_active_sessions(deps.clock.now(), 10)
+      |> result_map_list_to_nil
+    })
+    == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+  assert store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.claim_due_bcl_jobs(deps.clock.now(), ts(1_700_000_100), 0)
+      |> result_map_list_to_nil
+    })
+    == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
+  assert store.with_transaction(deps.store, fn(e) { e }, fn(_repos) {
+      store.with_read_transaction(deps.store, fn(e) { e }, fn(_) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+  assert store.with_read_transaction(deps.store, fn(e) { e }, fn(_repos) {
+      store.with_transaction(deps.store, fn(e) { e }, fn(_) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+  let unified = store.new_unified_store(deps.store.run_transaction)
+  assert store.with_read_transaction(unified, fn(e) { e }, fn(repos) {
+      repos.get_client(cid("conf-app"))
+      |> result_map_opt_to_nil
+    })
+    == Ok(Nil)
   let assert Ok(jwks) = admin_service.public_jwks(deps)
   assert list.length(jwks) == 1
 
@@ -7598,4 +7803,22 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
   assert retry_err.http_status == 503
   assert retry_err.retryable == True
   assert retry_err.oauth_code == error_mapping.TemporarilyUnavailable
+}
+
+fn result_map_list_to_nil(
+  res: Result(List(a), store.StoreError),
+) -> Result(Nil, store.StoreError) {
+  case res {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(err)
+  }
+}
+
+fn result_map_opt_to_nil(
+  res: Result(Option(a), store.StoreError),
+) -> Result(Nil, store.StoreError) {
+  case res {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(err)
+  }
 }

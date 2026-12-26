@@ -1901,6 +1901,58 @@ pub fn stage6b_refresh_grace_window_and_salt_scrub_test() {
       grant_id: gid("g-s6b"),
       reason: "refresh token rotation salt already scrubbed",
     ))
+
+  // With grace_seconds = 0, negative clock skew (-3s and -10s) must still detect replay
+  // rather than returning GraceClockSkew.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1007),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 0,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorUnused,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 0,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.CompromisedReplayDetected(
+      grant_id: gid("g-s6b"),
+      reason: "refresh token replayed outside 0s grace period",
+    ))
+
+  // With grace_seconds = 30 and -10s skew, SuccessorRevoked / SuccessorMissing must not
+  // be masked as GraceClockSkew.
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorRevoked,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.RejectedRevoked)
+  assert refresh.evaluate_presentation_with_grace(
+      record: rotated,
+      now: ts(1000),
+      successor_status: refresh.SuccessorMissing,
+      requested_scopes: scopes,
+      requested_resources: [api],
+      grace_seconds: 30,
+      resolve_aud: fn() { Ok(api) },
+    )
+    == Ok(refresh.RejectedSuccessorMissing)
 }
 
 pub fn stage6b_logout_token_claims_test() {

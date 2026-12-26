@@ -102,7 +102,9 @@ pub fn client_secrets_from_stored(
           }
       }
     None, Some(_), _ | None, _, Some(_) -> Error(SecretRotationNotInProgress)
-    Some(_), _, _ -> Error(InvalidSecretCount(2))
+    Some(_), None, None -> Error(InvalidSecretCount(2))
+    Some(_), Some(_), None | Some(_), None, Some(_) ->
+      Error(InvalidRotationWindow)
   }
 }
 

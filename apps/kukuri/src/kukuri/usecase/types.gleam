@@ -172,7 +172,10 @@ pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
     },
   )
   let required_key_retain =
-    int.max(config.access_token_ttl_seconds, config.id_token_ttl_seconds)
+    int.max(
+      config.access_token_ttl_seconds,
+      int.max(config.id_token_ttl_seconds, config.logout_token_ttl_seconds),
+    )
   use _ <- result.try(
     case config.min_key_retain_seconds >= required_key_retain {
       True -> Ok(Nil)
