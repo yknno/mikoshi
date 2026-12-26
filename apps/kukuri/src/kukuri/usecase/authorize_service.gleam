@@ -45,7 +45,9 @@ pub fn submit_par(
   raw_client_secret: Option(String),
 ) -> Result(ParResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, request.client_id, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
   use auth_flow_id <- result.try(
     mikoshi_kernel.new_auth_flow_id("flow-" <> deps.crypto.random_token())
     |> result.map_error(types.Kernel),
@@ -58,7 +60,13 @@ pub fn submit_par(
   let request_uri_hash = deps.crypto.sha256_hash(<<uri_secret:utf8>>)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
-    use client <- result.try(types.require_client(repos, request.client_id))
+    use client <- result.try(types.require_client_with_dummy(
+      deps.crypto,
+      repos,
+      request.client_id,
+      client_secret_hash,
+      dummy_hash,
+    ))
     use _ <- result.try(types.verify_client_authentication_with_hash(
       deps.crypto,
       client,
@@ -2063,7 +2071,8 @@ pub fn authenticate_client_only(
   raw_client_secret: Option(String),
 ) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
   let dummy_hash = types.precompute_dummy_hash(deps)
   types.with_read_tx(deps, fn(repos) {
     let now = deps.clock.now()

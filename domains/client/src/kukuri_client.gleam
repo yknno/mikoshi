@@ -49,7 +49,6 @@ pub type ClientError {
   ScopeNotAllowed(Scope)
   ResourceNotAllowed(ResourceUri)
   ClientIsNotConfidential(ClientId)
-  ClientProfileMismatch(ClientId)
 }
 
 pub opaque type Client {

@@ -1,6 +1,7 @@
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -11,14 +12,16 @@ import gleam/string
 import gleam/uri
 import kukuri/crypto/adapter
 import kukuri/http/public as http_public
+import kukuri/internal/http/client_auth
+import kukuri/internal/http/wire
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
+import kukuri/port/crypto as port_crypto
 import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/types
-import kukuri_client
 import kukuri_grant/claims
 import mikoshi_contracts
 import mikoshi_kernel
@@ -124,17 +127,11 @@ fn make_env(
 fn register_conf_client(
   deps: types.Deps,
   client_id_str: String,
-  secret_str: String,
   redirects: List(String),
-) -> Nil {
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s1",
-      deps.crypto.sha256_hash(<<secret_str:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client) =
-    kukuri_client.new_client(
+) -> String {
+  let assert Ok(#(_client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid(client_id_str),
       redirect_uris: list.map(redirects, cb_uri),
       allowed_scopes: [
@@ -147,13 +144,10 @@ fn register_conf_client(
         res_uri("https://api-a.example.com"),
         res_uri("https://api-b.example.com"),
       ],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
-  Nil
+  issued.raw_secret
 }
 
 fn register_pub_client(
@@ -493,10 +487,8 @@ pub fn http_public_discovery_and_jwks_root_and_prefixed_test() {
 
 pub fn http_public_confidential_full_e2e_test() {
   let #(deps, clock, cfg) = make_env("https://id.example.com")
-  let special_secret = "sec+with%20special:chars=ok/1"
-  register_conf_client(deps, "conf-1", special_secret, [
-    "https://app.example.com/cb",
-  ])
+  let special_secret =
+    register_conf_client(deps, "conf-1", ["https://app.example.com/cb"])
   let pkce_ver = "pkce-http-conf-0123456789abcdef0123456789XY"
   let challenge = pkce_challenge(pkce_ver)
 
@@ -1176,9 +1168,8 @@ pub fn http_public_security_and_wire_hardening_test() {
       consent_ui_url: "https://id.example.com/consent",
       max_body_bytes: 256,
     )
-  register_conf_client(deps, "conf-sec", "sec-1", [
-    "https://conf.example.com/cb",
-  ])
+  let conf_sec_secret =
+    register_conf_client(deps, "conf-sec", ["https://conf.example.com/cb"])
   register_pub_client(deps, "pub-sec", ["https://pub.example.com/cb"])
 
   // Open-redirect blocks: unknown client, unregistered redirect_uri, confidential client direct authorize, extra PAR query param.
@@ -1307,11 +1298,11 @@ pub fn http_public_security_and_wire_hardening_test() {
   let dual_auth =
     req_post_form("/oauth/token", [
       #("grant_type", "authorization_code"),
-      #("client_secret", "sec-1"),
+      #("client_secret", conf_sec_secret),
     ])
     |> request.set_header(
       "authorization",
-      basic_auth_header("conf-sec", "sec-1"),
+      basic_auth_header("conf-sec", conf_sec_secret),
     )
   assert http_public.handle(deps, cfg, dual_auth).status == 400
 
@@ -1322,7 +1313,7 @@ pub fn http_public_security_and_wire_hardening_test() {
     ])
     |> request.set_header(
       "authorization",
-      basic_auth_header("conf-sec", "sec-1"),
+      basic_auth_header("conf-sec", conf_sec_secret),
     )
   assert http_public.handle(deps, cfg, mismatch_cid).status == 400
 
@@ -1348,7 +1339,7 @@ pub fn http_public_security_and_wire_hardening_test() {
     ])
     |> request.set_header(
       "authorization",
-      basic_auth_header("conf-sec", "sec-1"),
+      basic_auth_header("conf-sec", conf_sec_secret),
     )
   assert http_public.handle(deps, cfg, par_with_req_uri).status == 400
 
@@ -1380,11 +1371,11 @@ pub fn http_public_security_and_wire_hardening_test() {
     req_post_form("/oauth/token", [#("grant_type", "refresh_token")])
     |> request.prepend_header(
       "authorization",
-      basic_auth_header("conf-sec", "sec-1"),
+      basic_auth_header("conf-sec", conf_sec_secret),
     )
     |> request.prepend_header(
       "authorization",
-      basic_auth_header("conf-sec", "sec-1"),
+      basic_auth_header("conf-sec", conf_sec_secret),
     )
   assert http_public.handle(deps, cfg, dup_auth).status == 401
 
@@ -1563,10 +1554,8 @@ pub fn http_public_same_origin_browser_and_vary_test() {
 
 pub fn http_public_client_auth_first_and_r64_precedence_test() {
   let #(deps, clock, cfg) = make_env("https://id.example.com")
-  let secret = "post-secret-123"
-  register_conf_client(deps, "conf-post", secret, [
-    "https://app.example.com/cb",
-  ])
+  let secret =
+    register_conf_client(deps, "conf-post", ["https://app.example.com/cb"])
   let pkce = "pkce-post-auth-0123456789abcdef0123456789ABCDEF"
   let challenge = pkce_challenge(pkce)
 
@@ -2488,4 +2477,228 @@ pub fn http_public_status_matrix_503_500_and_wire_edge_cases_test() {
   expect_405("/oauth/token", http.Get, "POST")
   expect_405("/oauth/revoke", http.Get, "POST")
   expect_405("/oauth/logout", http.Get, "POST")
+}
+
+pub fn http_public_basic_percent_decoding_and_special_client_id_test() {
+  // RFC 6749 §2.3.1 percent-decoding covers special chars (+, %20, :, =, /) in both ID and secret.
+  let assert Ok(empty_params) = wire.parse_params("", 256)
+  let raw_id = "conf:basic+pct%20id"
+  let raw_sec = "sec+with%20special:chars=ok/1"
+  let req =
+    request.new()
+    |> request.set_method(http.Post)
+    |> request.set_path("/oauth/par")
+    |> request.set_header("authorization", basic_auth_header(raw_id, raw_sec))
+  let assert Ok(extracted) = client_auth.extract(req, empty_params)
+  assert mikoshi_kernel.client_id_to_string(extracted.client_id) == raw_id
+  assert extracted.raw_client_secret == Some(raw_sec)
+
+  // End-to-end PAR authentication via HTTP with special characters in ClientId and server-generated 32-byte secret.
+  let #(deps, _clock, cfg) = make_env("https://id.example.com")
+  let server_secret =
+    register_conf_client(deps, raw_id, ["https://app.example.com/cb"])
+  assert types.is_canonical_client_secret(server_secret)
+  let pkce = "pkce-basic-pct-0123456789abcdef0123456789ABCDEF"
+  let par_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("response_type", "code"),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("scope", "openid"),
+        #("code_challenge", pkce_challenge(pkce)),
+        #("code_challenge_method", "S256"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header(raw_id, server_secret),
+        ),
+    )
+  assert par_resp.status == 201
+}
+
+pub fn http_public_canonical_client_secret_wire_and_dummy_spy_test() {
+  let #(deps, _clock, cfg) = make_env("https://id.example.com")
+  register_pub_client(deps, "pub-wire", ["https://pub.example.com/cb"])
+  let pkce = "pkce-wire-canon-0123456789abcdef0123456789ABCD"
+  let chal = pkce_challenge(pkce)
+
+  // L-5: Deterministically generate a canonical kcs1. secret containing both '-' and '_'.
+  let dash_underscore_bytes = <<0xFB, 0xFF, 0xBF, 0:232>>
+  let det_deps =
+    types.Deps(
+      ..deps,
+      crypto: port_crypto.Crypto(..deps.crypto, random_bytes: fn(n) {
+        case n == 32 {
+          True -> dash_underscore_bytes
+          False -> deps.crypto.random_bytes(n)
+        }
+      }),
+    )
+  let canon_secret =
+    register_conf_client(det_deps, "conf-wire", ["https://app.example.com/cb"])
+  assert types.is_canonical_client_secret(canon_secret)
+  assert string.contains(canon_secret, "-")
+  assert string.contains(canon_secret, "_")
+
+  // Authenticate with raw Basic, percent-encoded (%2D/%5F/%2E) Basic, and POST form.
+  let par_fields = [
+    #("response_type", "code"),
+    #("redirect_uri", "https://app.example.com/cb"),
+    #("scope", "openid"),
+    #("code_challenge", chal),
+    #("code_challenge_method", "S256"),
+  ]
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", par_fields)
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-wire", canon_secret),
+        ),
+    ).status
+    == 201
+
+  let encoded_secret =
+    canon_secret
+    |> string.replace(each: "-", with: "%2D")
+    |> string.replace(each: "_", with: "%5F")
+    |> string.replace(each: ".", with: "%2E")
+  let encoded_raw_basic = "conf-wire:" <> encoded_secret
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", par_fields)
+        |> request.set_header(
+          "authorization",
+          "Basic " <> bit_array.base64_encode(<<encoded_raw_basic:utf8>>, True),
+        ),
+    ).status
+    == 201
+
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "conf-wire"),
+        #("client_secret", canon_secret),
+        ..par_fields
+      ]),
+    ).status
+    == 201
+
+  // M-2: PublicClient presenting a valid canonical kcs1.<43-char> secret is rejected (401)
+  //      on both /oauth/par and /oauth/token via both client_secret_post and client_secret_basic.
+  let pub_par_post =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "pub-wire"),
+        #("client_secret", canon_secret),
+        ..par_fields
+      ]),
+    )
+  assert pub_par_post.status == 401
+  assert decode_json_string_field(pub_par_post.body, "error")
+    == "invalid_client"
+
+  let pub_par_basic =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", par_fields)
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("pub-wire", canon_secret),
+        ),
+    )
+  assert pub_par_basic.status == 401
+
+  let pub_tok_post =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("client_id", "pub-wire"),
+        #("client_secret", canon_secret),
+      ]),
+    )
+  assert pub_tok_post.status == 401
+
+  let pub_tok_basic =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "authorization_code")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("pub-wire", canon_secret),
+        ),
+    )
+  assert pub_tok_basic.status == 401
+
+  // L-5: Hostile wire inputs: non-UTF-8 Base64 Basic, NUL in client_secret, > 2048B Basic header.
+  let non_utf8_b64 = bit_array.base64_encode(<<0xFF, 0xFE, 0x3A, 0x41>>, True)
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "authorization_code")])
+        |> request.set_header("authorization", "Basic " <> non_utf8_b64),
+    ).status
+    == 401
+
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("client_id", "conf-wire"),
+        #("client_secret", "kcs1.bad\u{0000}secret"),
+      ]),
+    ).status
+    == 401
+
+  let huge_basic =
+    "Basic " <> bit_array.base64_encode(<<string.repeat("a", 1600):utf8>>, True)
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "authorization_code")])
+        |> request.set_header("authorization", huge_basic),
+    ).status
+    == 401
+
+  // L-2: Spy confirms malformed Authorization: Basic triggers dummy_client_secret_check
+  //      (both client_secret_hash and hash_equal).
+  let hmac_hit = process.new_subject()
+  let eq_hit = process.new_subject()
+  let spy_deps =
+    types.Deps(
+      ..deps,
+      crypto: port_crypto.Crypto(
+        ..deps.crypto,
+        client_secret_hash: fn(client_id, bytes) {
+          process.send(hmac_hit, Nil)
+          deps.crypto.client_secret_hash(client_id, bytes)
+        },
+        hash_equal: fn(a, b) {
+          process.send(eq_hit, Nil)
+          deps.crypto.hash_equal(a, b)
+        },
+      ),
+    )
+  let bad_basic_resp =
+    http_public.handle(
+      spy_deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "authorization_code")])
+        |> request.set_header("authorization", "Basic !!!"),
+    )
+  assert bad_basic_resp.status == 401
+  assert process.receive(hmac_hit, within: 0) == Ok(Nil)
+  assert process.receive(eq_hit, within: 0) == Ok(Nil)
 }
