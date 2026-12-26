@@ -1195,7 +1195,13 @@ pub fn deny_consent(
             consent_csrf_hash:,
             session_id: expected_sid,
             ..,
-          ) -> {
+          )
+          | kukuri_flow.ConsentSatisfied(
+              browser_cookie_hash:,
+              consent_csrf_hash:,
+              session_id: expected_sid,
+              ..,
+            ) -> {
             use _ <- result.try(
               case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
                 True -> Ok(Nil)
@@ -1210,6 +1216,23 @@ pub fn deny_consent(
             )
             Ok(#(f, expected_sid))
           }
+          kukuri_flow.AuthorizationCodeIssued(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            code_expires_at:,
+            ..,
+          ) ->
+            duplicate_code_rejection(
+              deps.crypto,
+              repos,
+              cookie_hash,
+              browser_cookie_hash,
+              prehashed_session,
+              dummy_hash,
+              expected_sid,
+              now,
+              code_expires_at,
+            )
           _ -> {
             types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
             Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
@@ -1417,6 +1440,23 @@ pub fn extend_consent_ttl(
               True -> Ok(#(f, expected_sid))
               False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
             }
+          kukuri_flow.AuthorizationCodeIssued(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            code_expires_at:,
+            ..,
+          ) ->
+            duplicate_code_rejection(
+              deps.crypto,
+              repos,
+              cookie_hash,
+              browser_cookie_hash,
+              prehashed_session,
+              dummy_hash,
+              expected_sid,
+              now,
+              code_expires_at,
+            )
           _ -> {
             types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
             Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
@@ -2012,4 +2052,38 @@ pub fn resolve_verified_flow_redirect_target(
       }
     }
   }
+}
+
+/// Verifies client authentication in a non-locking read transaction without
+/// performing any state mutation. Used by HTTP adapters so invalid client
+/// credentials return `401 invalid_client` before parameter validation errors.
+pub fn authenticate_client_only(
+  deps: Deps,
+  client_id: ClientId,
+  raw_client_secret: Option(String),
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  types.with_read_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    case repos.get_client(client_id) {
+      Ok(None) -> {
+        types.dummy_compare_client_secret(
+          deps.crypto,
+          client_secret_hash,
+          dummy_hash,
+        )
+        Error(types.NotFound("client"))
+      }
+      Ok(Some(client)) ->
+        types.verify_client_authentication_with_hash(
+          deps.crypto,
+          client,
+          client_secret_hash,
+          now,
+        )
+      Error(err) -> Error(types.Storage(err))
+    }
+  })
 }

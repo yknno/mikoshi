@@ -2520,8 +2520,9 @@ pub fn http_public_postgres_e2e_test() {
   let #(deps, clock, _c) = make_pg_deps(conn, 1_700_000_000, di_claims)
   let assert Ok(http_cfg) =
     http_public.new_config(
-      login_ui_url: "https://login.example.com/sign-in",
-      consent_ui_url: "https://consent.example.com/approve",
+      issuer: iss_uri("https://id.example.com"),
+      login_ui_url: "https://id.example.com/login",
+      consent_ui_url: "https://id.example.com/consent",
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-http-k1"))
   let api = res_uri("https://api.example.com")

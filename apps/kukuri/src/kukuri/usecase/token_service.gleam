@@ -2195,3 +2195,149 @@ pub fn revoke_token(
       })
   }
 }
+
+/// Runs client authentication and R-64 compromised-replay detection before an
+/// HTTP adapter returns a `400 invalid_scope` / `400 invalid_target` error on a
+/// refresh request with malformed `scope` or `resource` parameters.
+pub fn guard_refresh_before_param_error(
+  deps deps: Deps,
+  raw_refresh_token raw_refresh_token: String,
+  client_id client_id: ClientId,
+  raw_client_secret raw_client_secret: Option(String),
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  let parsed_rt = case credential.parse_refresh_token(raw_refresh_token) {
+    Ok(rt) -> {
+      let gid = credential.refresh_token_grant_id(rt)
+      let rt_id = credential.refresh_token_id(rt)
+      let rt_secret = credential.refresh_token_secret(rt)
+      let presented_hash = deps.crypto.refresh_token_hash(rt_secret)
+      Some(#(gid, rt_id, presented_hash))
+    }
+    Error(_) -> {
+      types.dummy_hash_check_with(deps.crypto, raw_refresh_token, dummy_hash)
+      None
+    }
+  }
+  use replay_target <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      let snap_now = deps.clock.now()
+      use client_opt <- result.try(
+        repos.get_client(client_id) |> result.map_error(types.Storage),
+      )
+      use client <- result.try(case client_opt {
+        Some(c) -> Ok(c)
+        None -> {
+          types.dummy_compare_client_secret(
+            deps.crypto,
+            client_secret_hash,
+            dummy_hash,
+          )
+          Error(types.NotFound("client"))
+        }
+      })
+      use _ <- result.try(types.verify_client_authentication_with_hash(
+        deps.crypto,
+        client,
+        client_secret_hash,
+        snap_now,
+      ))
+      case parsed_rt {
+        None -> Ok(None)
+        Some(#(gid, rt_id, presented_hash)) ->
+          case
+            read_and_verify_refresh_target(
+              deps,
+              repos,
+              gid,
+              rt_id,
+              presented_hash,
+              dummy_hash,
+              client_id,
+            )
+          {
+            Error(types.Storage(err)) -> Error(types.Storage(err))
+            Error(_) -> Ok(None)
+            Ok(#(g, grant_tokens, record)) -> {
+              let #(successor_status, _succ_opt) =
+                check_successor_status_in_list(grant_tokens, record)
+              case
+                refresh.evaluate_presentation_with_grace(
+                  record: record,
+                  now: snap_now,
+                  successor_status: successor_status,
+                  requested_scopes: grant.granted_scopes(g),
+                  requested_resources: grant.granted_resources(g),
+                  grace_seconds: deps.config.refresh_grace_seconds,
+                  resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
+                )
+              {
+                Ok(refresh.CompromisedReplayDetected(reason:, ..)) ->
+                  Ok(Some(#(gid, rt_id, presented_hash, reason)))
+                _ -> Ok(None)
+              }
+            }
+          }
+      }
+    }),
+  )
+  case replay_target {
+    None -> Ok(Nil)
+    Some(#(gid, rt_id, presented_hash, reason)) -> {
+      let tx_res =
+        types.with_tx(deps, fn(repos) {
+          let now = deps.clock.now()
+          use client <- result.try(types.require_client(repos, client_id))
+          use _ <- result.try(types.verify_client_authentication_with_hash(
+            deps.crypto,
+            client,
+            client_secret_hash,
+            now,
+          ))
+          use #(g, grant_tokens, record) <- result.try(
+            read_and_verify_refresh_target(
+              deps,
+              repos,
+              gid,
+              rt_id,
+              presented_hash,
+              dummy_hash,
+              client_id,
+            ),
+          )
+          let #(successor_status, _succ_opt) =
+            check_successor_status_in_list(grant_tokens, record)
+          case
+            refresh.evaluate_presentation_with_grace(
+              record: record,
+              now: now,
+              successor_status: successor_status,
+              requested_scopes: grant.granted_scopes(g),
+              requested_resources: grant.granted_resources(g),
+              grace_seconds: deps.config.refresh_grace_seconds,
+              resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
+            )
+          {
+            Ok(refresh.CompromisedReplayDetected(reason: latest_reason, ..)) ->
+              commit_replay_revocation(
+                repos,
+                g,
+                grant_tokens,
+                gid,
+                latest_reason,
+                now,
+              )
+            _ -> Ok(CommittedReplayRevocation(grant_id: gid, reason: reason))
+          }
+        })
+      case tx_res {
+        Ok(CommittedReplayRevocation(grant_id:, reason: r)) ->
+          Error(types.ReplayDetected(grant_id: grant_id, reason: r))
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(err)
+      }
+    }
+  }
+}

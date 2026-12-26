@@ -41,6 +41,7 @@ const max_allowed_body_bytes = 65_536
 
 pub opaque type PublicConfig {
   PublicConfig(
+    issuer: IssuerUri,
     login_ui_url: String,
     consent_ui_url: String,
     max_body_bytes: Int,
@@ -54,13 +55,17 @@ pub type PublicConfigError {
 }
 
 /// Constructs a `PublicConfig` with default request body size limits.
-/// `login_ui_url` and `consent_ui_url` must be `https://` URLs (or loopback
-/// `http://` for local development) with no userinfo or fragment.
+/// `consent_ui_url` MUST be an `https://` URL on the same origin as `issuer`
+/// and outside reserved `/.well-known/*` and `/oauth/*` paths.
+/// `login_ui_url` MUST be an `https://` URL (and outside reserved paths when
+/// same-origin with `issuer`).
 pub fn new_config(
+  issuer issuer: IssuerUri,
   login_ui_url login_ui_url: String,
   consent_ui_url consent_ui_url: String,
 ) -> Result(PublicConfig, PublicConfigError) {
   new_config_with_limits(
+    issuer: issuer,
     login_ui_url: login_ui_url,
     consent_ui_url: consent_ui_url,
     max_body_bytes: default_max_body_bytes,
@@ -68,18 +73,27 @@ pub fn new_config(
 }
 
 pub fn new_config_with_limits(
+  issuer issuer: IssuerUri,
   login_ui_url login_ui_url: String,
   consent_ui_url consent_ui_url: String,
   max_body_bytes max_body_bytes: Int,
 ) -> Result(PublicConfig, PublicConfigError) {
-  use login_url <- result.try(validate_ui_url(login_ui_url, InvalidLoginUiUrl))
+  use login_url <- result.try(validate_ui_url(
+    issuer,
+    login_ui_url,
+    False,
+    InvalidLoginUiUrl,
+  ))
   use consent_url <- result.try(validate_ui_url(
+    issuer,
     consent_ui_url,
+    True,
     InvalidConsentUiUrl,
   ))
   case max_body_bytes > 0 && max_body_bytes <= max_allowed_body_bytes {
     True ->
       Ok(PublicConfig(
+        issuer: issuer,
         login_ui_url: login_url,
         consent_ui_url: consent_url,
         max_body_bytes: max_body_bytes,
@@ -89,22 +103,60 @@ pub fn new_config_with_limits(
 }
 
 fn validate_ui_url(
+  issuer: IssuerUri,
   raw: String,
+  require_same_origin: Bool,
   wrap_error: fn(String) -> PublicConfigError,
 ) -> Result(String, PublicConfigError) {
   case mikoshi_kernel.new_redirect_uri(raw), uri.parse(raw) {
     Ok(_), Ok(parsed) ->
-      case parsed.scheme {
-        Some("https") | Some("http") -> Ok(raw)
-        _ ->
-          Error(wrap_error(
-            "UI URL must use https scheme (or http on loopback hosts)",
-          ))
+      case parsed.scheme, parsed.host {
+        Some("https"), Some(host) -> {
+          let port_suffix = case parsed.port {
+            Some(p) -> ":" <> int.to_string(p)
+            None -> ""
+          }
+          let origin = "https://" <> host <> port_suffix
+          let same_origin = mikoshi_kernel.issuer_origin_matches(issuer, origin)
+          case require_same_origin && !same_origin {
+            True ->
+              Error(wrap_error(
+                "consent UI URL must share the exact https origin of issuer",
+              ))
+            False ->
+              case same_origin && is_reserved_public_path(issuer, parsed.path) {
+                True ->
+                  Error(wrap_error(
+                    "UI URL path must not collide with reserved /.well-known or /oauth endpoints",
+                  ))
+                False -> Ok(raw)
+              }
+          }
+        }
+        _, _ -> Error(wrap_error("UI URL must use https scheme"))
       }
-    Error(_), _ ->
-      Error(wrap_error("UI URL must be a valid https or loopback http URL"))
-    _, Error(_) ->
-      Error(wrap_error("UI URL must be a valid https or loopback http URL"))
+    Error(_), _ -> Error(wrap_error("UI URL must be a valid https URL"))
+    _, Error(_) -> Error(wrap_error("UI URL must be a valid https URL"))
+  }
+}
+
+fn is_reserved_public_path(issuer: IssuerUri, path: String) -> Bool {
+  let effective_path = case path {
+    "" -> "/"
+    other -> other
+  }
+  let segments =
+    effective_path
+    |> string.split("/")
+    |> list.filter(fn(seg) { seg != "" })
+  let issuer_prefix = wire.issuer_path_segments(issuer)
+  case segments {
+    [".well-known", ..] -> True
+    _ ->
+      case wire.strip_prefix_segments(segments, issuer_prefix) {
+        Ok([".well-known", ..]) | Ok(["oauth", ..]) -> True
+        _ -> False
+      }
   }
 }
 
@@ -114,24 +166,35 @@ pub fn handle(
   http_config: PublicConfig,
   req: Request(String),
 ) -> Response(String) {
-  case wire.strict_path_segments(req.path) {
-    Error(Nil) -> wire.not_found_json()
-    Ok(segments) -> {
-      let issuer_prefix = wire.issuer_path_segments(deps.config.issuer)
-      let rfc8414_path =
-        list.append(
-          [".well-known", "oauth-authorization-server"],
-          issuer_prefix,
-        )
-      case segments == rfc8414_path {
-        True -> require_method(req, Get, "GET", fn() { handle_discovery(deps) })
-        False ->
-          case wire.strip_prefix_segments(segments, issuer_prefix) {
-            Error(Nil) -> wire.not_found_json()
-            Ok(rel) -> dispatch(deps, http_config, req, rel)
+  case http_config.issuer == deps.config.issuer {
+    False ->
+      wire.oauth_error_json(
+        500,
+        "server_error",
+        "server configuration error",
+        False,
+      )
+    True ->
+      case wire.strict_path_segments(req.path) {
+        Error(Nil) -> wire.not_found_json()
+        Ok(segments) -> {
+          let issuer_prefix = wire.issuer_path_segments(deps.config.issuer)
+          let rfc8414_path =
+            list.append(
+              [".well-known", "oauth-authorization-server"],
+              issuer_prefix,
+            )
+          case segments == rfc8414_path {
+            True ->
+              require_method(req, Get, "GET", fn() { handle_discovery(deps) })
+            False ->
+              case wire.strip_prefix_segments(segments, issuer_prefix) {
+                Error(Nil) -> wire.not_found_json()
+                Ok(rel) -> dispatch(deps, http_config, req, rel)
+              }
           }
+        }
       }
-    }
   }
 }
 
@@ -154,32 +217,45 @@ fn dispatch(
       require_method(req, Get, "GET", fn() {
         handle_authorize(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "login", "callback"] ->
       require_method(req, Get, "GET", fn() {
         handle_login_callback(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "login", "extend"] ->
       require_method(req, Post, "POST", fn() {
         handle_login_extend(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "login", "cancel"] ->
       require_method(req, Post, "POST", fn() {
         handle_login_cancel(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "consent"] ->
       require_method(req, Get, "GET", fn() { handle_consent_prompt(deps, req) })
+      |> wire.with_vary_cookie
     ["oauth", "consent", "approve"] ->
       require_method(req, Post, "POST", fn() {
         handle_consent_approve(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "consent", "deny"] ->
       require_method(req, Post, "POST", fn() {
         handle_consent_deny(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     ["oauth", "consent", "extend"] ->
       require_method(req, Post, "POST", fn() {
         handle_consent_extend(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
+    ["oauth", "consent", "continue"] ->
+      require_method(req, Post, "POST", fn() {
+        handle_consent_continue(deps, http_config, req)
+      })
+      |> wire.with_vary_cookie
     ["oauth", "token"] ->
       require_method(req, Post, "POST", fn() {
         handle_token(deps, http_config, req)
@@ -192,6 +268,7 @@ fn dispatch(
       require_method(req, Post, "POST", fn() {
         handle_logout(deps, http_config, req)
       })
+      |> wire.with_vary_cookie
     _ -> wire.not_found_json()
   }
 }
@@ -360,23 +437,43 @@ fn handle_par(
   case parse_form_body(req, http_config.max_body_bytes, ["resource"]) {
     Error(resp) -> resp
     Ok(params) ->
-      case
-        wire.has_param(params, "request_uri")
-        || wire.has_param(params, "request")
-      {
-        True ->
-          wire.oauth_error_json(
-            400,
-            "invalid_request",
-            "request_uri and request parameters are not allowed at PAR endpoint",
-            False,
-          )
-        False ->
-          case client_auth.extract(req, params) {
-            Error(auth_err) -> client_auth_error_response(auth_err)
-            Ok(auth) ->
+      case client_auth.extract(req, params) {
+        Error(auth_err) -> client_auth_error_response(deps, auth_err)
+        Ok(auth) ->
+          case
+            wire.has_param(params, "request_uri")
+            || wire.has_param(params, "request")
+          {
+            True ->
+              case
+                authorize_service.authenticate_client_only(
+                  deps,
+                  auth.client_id,
+                  auth.raw_client_secret,
+                )
+              {
+                Error(err) -> mapped_error_response(err, ParEndpoint, True)
+                Ok(Nil) ->
+                  wire.oauth_error_json(
+                    400,
+                    "invalid_request",
+                    "request_uri and request parameters are not allowed at PAR endpoint",
+                    False,
+                  )
+              }
+            False ->
               case parse_authorization_request(params, Some(auth.client_id)) {
-                Error(err_kind) -> direct_auth_param_error(err_kind)
+                Error(err_kind) ->
+                  case
+                    authorize_service.authenticate_client_only(
+                      deps,
+                      auth.client_id,
+                      auth.raw_client_secret,
+                    )
+                  {
+                    Error(err) -> mapped_error_response(err, ParEndpoint, True)
+                    Ok(Nil) -> direct_auth_param_error(err_kind)
+                  }
                 Ok(auth_req) ->
                   case
                     authorize_service.submit_par(
@@ -1022,90 +1119,101 @@ fn handle_login_cancel(
 // ---------------------------------------------------------------------------
 
 fn handle_consent_prompt(deps: Deps, req: Request(String)) -> Response(String) {
-  let raw_query = option.unwrap(req.query, "")
-  case wire.parse_params(raw_query, wire.max_query_bytes) {
+  case wire.verify_sec_fetch_site(req, True) {
     Error(Nil) ->
       wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "invalid query string",
+        403,
+        "access_denied",
+        "invalid request origin",
         False,
       )
-    Ok(params) ->
-      case params {
-        [#("flow_id", raw_flow_id)] ->
-          case
-            wire.is_valid_vschar_bounded(raw_flow_id, 256),
-            mikoshi_kernel.new_auth_flow_id(raw_flow_id)
-          {
-            False, _ | _, Error(_) ->
-              wire.oauth_error_json(
-                400,
-                "invalid_request",
-                "invalid flow_id",
-                False,
-              )
-            True, Ok(flow_id) -> {
-              let sess = read_optional_session_cookie(req)
-              case read_flow_cookie(deps, req, flow_id) {
-                Error(resp) -> resp
-                Ok(browser_cookie) ->
-                  case sess.parsed {
-                    None ->
-                      wire.oauth_error_json(
-                        401,
-                        "login_required",
-                        "authentication required",
-                        False,
-                      )
-                      |> wire.apply_cookie_directives(
-                        sess.initial_directive,
-                        deps.config,
-                        None,
-                        sess.had_raw,
-                      )
-                    Some(session_cookie) ->
-                      case
-                        authorize_service.get_consent_prompt(
-                          deps,
-                          browser_cookie,
-                          session_cookie,
-                        )
-                      {
-                        Ok(status) ->
-                          encode_consent_prompt_response(
-                            deps,
-                            flow_id,
-                            status,
-                            sess,
-                          )
-                        Error(err) ->
-                          browser_error_to_http(
-                            deps,
-                            error_mapping.map_browser_error_for_endpoint(
-                              err,
-                              ConsentEndpoint,
-                              None,
-                              sess.had_raw,
-                            ),
-                            sess.initial_directive,
-                            Some(#(flow_id, True)),
-                            sess.had_raw,
-                            True,
-                          )
-                      }
-                  }
-              }
-            }
-          }
-        _ ->
+    Ok(Nil) -> {
+      let raw_query = option.unwrap(req.query, "")
+      case wire.parse_params(raw_query, wire.max_query_bytes) {
+        Error(Nil) ->
           wire.oauth_error_json(
             400,
             "invalid_request",
-            "flow_id query parameter is required",
+            "invalid query string",
             False,
           )
+        Ok(params) ->
+          case params {
+            [#("flow_id", raw_flow_id)] ->
+              case
+                wire.is_valid_vschar_bounded(raw_flow_id, 256),
+                mikoshi_kernel.new_auth_flow_id(raw_flow_id)
+              {
+                False, _ | _, Error(_) ->
+                  wire.oauth_error_json(
+                    400,
+                    "invalid_request",
+                    "invalid flow_id",
+                    False,
+                  )
+                True, Ok(flow_id) -> {
+                  let sess = read_optional_session_cookie(req)
+                  case read_flow_cookie(deps, req, flow_id) {
+                    Error(resp) -> resp
+                    Ok(browser_cookie) ->
+                      case sess.parsed {
+                        None ->
+                          wire.oauth_error_json(
+                            401,
+                            "login_required",
+                            "authentication required",
+                            False,
+                          )
+                          |> wire.apply_cookie_directives(
+                            sess.initial_directive,
+                            deps.config,
+                            None,
+                            sess.had_raw,
+                          )
+                        Some(session_cookie) ->
+                          case
+                            authorize_service.get_consent_prompt(
+                              deps,
+                              browser_cookie,
+                              session_cookie,
+                            )
+                          {
+                            Ok(status) ->
+                              encode_consent_prompt_response(
+                                deps,
+                                flow_id,
+                                status,
+                                sess,
+                              )
+                            Error(err) ->
+                              browser_error_to_http(
+                                deps,
+                                error_mapping.map_browser_error_for_endpoint(
+                                  err,
+                                  ConsentEndpoint,
+                                  None,
+                                  sess.had_raw,
+                                ),
+                                sess.initial_directive,
+                                Some(#(flow_id, True)),
+                                sess.had_raw,
+                                True,
+                              )
+                          }
+                      }
+                  }
+                }
+              }
+            _ ->
+              wire.oauth_error_json(
+                400,
+                "invalid_request",
+                "flow_id query parameter is required",
+                False,
+              )
+          }
       }
+    }
   }
 }
 
@@ -1179,7 +1287,13 @@ fn encode_consent_prompt_response(
       |> wire.with_no_store
     types.ConsentCodeAlreadyIssued(redirect_uri:, state:, issuer:) -> {
       let url =
-        build_error_redirect_url(redirect_uri, "invalid_request", state, issuer)
+        build_error_redirect_url(
+          redirect_uri,
+          "invalid_request",
+          Some("authorization code already issued"),
+          state,
+          issuer,
+        )
       wire.json_response(
         200,
         json.object([
@@ -1192,7 +1306,13 @@ fn encode_consent_prompt_response(
     }
     types.ConsentPromptExpired(redirect_uri:, state:, issuer:, cookies:) -> {
       let url =
-        build_error_redirect_url(redirect_uri, "invalid_request", state, issuer)
+        build_error_redirect_url(
+          redirect_uri,
+          "invalid_request",
+          Some("authorization flow is expired or closed"),
+          state,
+          issuer,
+        )
       let merged =
         wire.merge_sequential_cookie_directives(sess.initial_directive, cookies)
       wire.json_response(
@@ -1479,6 +1599,105 @@ fn handle_consent_extend(
   }
 }
 
+fn handle_consent_continue(
+  deps: Deps,
+  http_config: PublicConfig,
+  req: Request(String),
+) -> Response(String) {
+  case verify_same_origin_post(deps, req) {
+    Error(resp) -> resp
+    Ok(Nil) ->
+      case parse_action_body(req, http_config.max_body_bytes, False) {
+        Error(resp) -> resp
+        Ok(body) ->
+          case require_body_flow_id(body) {
+            Error(resp) -> resp
+            Ok(flow_id) -> {
+              let sess = read_optional_session_cookie(req)
+              case read_flow_cookie(deps, req, flow_id) {
+                Error(resp) -> resp
+                Ok(browser_cookie) ->
+                  case sess.parsed {
+                    None ->
+                      wire.oauth_error_json(
+                        401,
+                        "login_required",
+                        "authentication required",
+                        False,
+                      )
+                      |> wire.apply_cookie_directives(
+                        sess.initial_directive,
+                        deps.config,
+                        None,
+                        sess.had_raw,
+                      )
+                    Some(session_cookie) ->
+                      case
+                        authorize_service.issue_code_with_skipped_consent(
+                          deps,
+                          browser_cookie,
+                          session_cookie,
+                        )
+                      {
+                        Ok(code_res) -> {
+                          let url =
+                            build_code_redirect_url(
+                              code_res.redirect_uri,
+                              code_res.code,
+                              code_res.state,
+                              code_res.issuer,
+                            )
+                          let merged =
+                            wire.merge_sequential_cookie_directives(
+                              sess.initial_directive,
+                              code_res.cookies,
+                            )
+                          let resp = case body.is_json {
+                            True ->
+                              wire.json_response(
+                                200,
+                                json.object([#("redirect_to", json.string(url))]),
+                              )
+                              |> wire.with_no_store
+                            False -> wire.redirect_303(url)
+                          }
+                          wire.apply_cookie_directives(
+                            resp,
+                            merged,
+                            deps.config,
+                            Some(#(flow_id, True)),
+                            sess.had_raw,
+                          )
+                        }
+                        Error(err) -> {
+                          let verified_target =
+                            authorize_service.resolve_verified_flow_redirect_target(
+                              deps,
+                              browser_cookie,
+                            )
+                          browser_error_to_http(
+                            deps,
+                            error_mapping.map_browser_error_for_endpoint(
+                              err,
+                              ConsentEndpoint,
+                              verified_target,
+                              sess.had_raw,
+                            ),
+                            sess.initial_directive,
+                            Some(#(flow_id, True)),
+                            sess.had_raw,
+                            body.is_json,
+                          )
+                        }
+                      }
+                  }
+              }
+            }
+          }
+      }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // POST /oauth/token
 // ---------------------------------------------------------------------------
@@ -1492,29 +1711,51 @@ fn handle_token(
     Error(resp) -> resp
     Ok(params) ->
       case client_auth.extract(req, params) {
-        Error(auth_err) -> client_auth_error_response(auth_err)
+        Error(auth_err) -> client_auth_error_response(deps, auth_err)
         Ok(auth) ->
           case wire.get_unique_param(params, "grant_type") {
             Error(Nil) | Ok(None) ->
-              wire.oauth_error_json(
-                400,
-                "invalid_request",
-                "grant_type is required",
-                False,
-              )
+              authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+                wire.oauth_error_json(
+                  400,
+                  "invalid_request",
+                  "grant_type is required",
+                  False,
+                )
+              })
             Ok(Some("authorization_code")) ->
               handle_token_authorization_code(deps, params, auth)
             Ok(Some("refresh_token")) ->
               handle_token_refresh_token(deps, params, auth)
             Ok(Some(_)) ->
-              wire.oauth_error_json(
-                400,
-                error_mapping.oauth_code_to_string(UnsupportedGrantType),
-                "unsupported grant_type",
-                False,
-              )
+              authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+                wire.oauth_error_json(
+                  400,
+                  error_mapping.oauth_code_to_string(UnsupportedGrantType),
+                  "unsupported grant_type",
+                  False,
+                )
+              })
           }
       }
+  }
+}
+
+fn authenticate_then_respond(
+  deps: Deps,
+  auth: client_auth.ExtractedClientAuth,
+  endpoint: EndpointContext,
+  fallback: fn() -> Response(String),
+) -> Response(String) {
+  case
+    authorize_service.authenticate_client_only(
+      deps,
+      auth.client_id,
+      auth.raw_client_secret,
+    )
+  {
+    Error(err) -> mapped_error_response(err, endpoint, True)
+    Ok(Nil) -> fallback()
   }
 }
 
@@ -1531,7 +1772,9 @@ fn handle_token_authorization_code(
     Some(raw_code), Some(raw_redir), Some(raw_verifier), [] ->
       case mikoshi_kernel.new_redirect_uri(raw_redir) {
         Error(_) ->
-          wire.oauth_error_json(400, "invalid_grant", "invalid grant", False)
+          authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+            wire.oauth_error_json(400, "invalid_grant", "invalid grant", False)
+          })
         Ok(redirect_uri) ->
           call_exchange_code(
             deps,
@@ -1557,29 +1800,37 @@ fn handle_token_authorization_code(
             Some(resource_uri),
           )
         _, Error(_) ->
-          wire.oauth_error_json(
-            400,
-            "invalid_target",
-            "invalid target resource",
-            False,
-          )
+          authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_target",
+              "invalid target resource",
+              False,
+            )
+          })
         Error(_), _ ->
-          wire.oauth_error_json(400, "invalid_grant", "invalid grant", False)
+          authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+            wire.oauth_error_json(400, "invalid_grant", "invalid grant", False)
+          })
       }
     Some(_), Some(_), Some(_), _ ->
-      wire.oauth_error_json(
-        400,
-        "invalid_target",
-        "multiple resource parameters are not supported for authorization_code exchange",
-        False,
-      )
+      authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+        wire.oauth_error_json(
+          400,
+          "invalid_target",
+          "multiple resource parameters are not supported for authorization_code exchange",
+          False,
+        )
+      })
     _, _, _, _ ->
-      wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "code, redirect_uri, and code_verifier are required",
-        False,
-      )
+      authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+        wire.oauth_error_json(
+          400,
+          "invalid_request",
+          "code, redirect_uri, and code_verifier are required",
+          False,
+        )
+      })
   }
 }
 
@@ -1614,12 +1865,14 @@ fn handle_token_refresh_token(
 ) -> Response(String) {
   case unwrap_unique(params, "refresh_token") {
     None ->
-      wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "refresh_token is required",
-        False,
-      )
+      authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
+        wire.oauth_error_json(
+          400,
+          "invalid_request",
+          "refresh_token is required",
+          False,
+        )
+      })
     Some(raw_rt) -> {
       let scopes_res = case unwrap_unique(params, "scope") {
         None -> Ok(None)
@@ -1633,14 +1886,18 @@ fn handle_token_refresh_token(
       }
       case scopes_res, resources_res {
         Error(_), _ ->
-          wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
+          guard_refresh_then_respond(deps, raw_rt, auth, fn() {
+            wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
+          })
         _, Error(_) ->
-          wire.oauth_error_json(
-            400,
-            "invalid_target",
-            "invalid target resource",
-            False,
-          )
+          guard_refresh_then_respond(deps, raw_rt, auth, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_target",
+              "invalid target resource",
+              False,
+            )
+          })
         Ok(requested_scopes), Ok(requested_resources) ->
           // Pass requested_aud: None so R-64 replay revocation executes inside
           // token_service before audience ambiguity checks.
@@ -1660,6 +1917,25 @@ fn handle_token_refresh_token(
           }
       }
     }
+  }
+}
+
+fn guard_refresh_then_respond(
+  deps: Deps,
+  raw_rt: String,
+  auth: client_auth.ExtractedClientAuth,
+  fallback: fn() -> Response(String),
+) -> Response(String) {
+  case
+    token_service.guard_refresh_before_param_error(
+      deps: deps,
+      raw_refresh_token: raw_rt,
+      client_id: auth.client_id,
+      raw_client_secret: auth.raw_client_secret,
+    )
+  {
+    Error(err) -> mapped_error_response(err, TokenEndpoint, True)
+    Ok(Nil) -> fallback()
   }
 }
 
@@ -1696,7 +1972,7 @@ fn handle_revoke(
     Error(resp) -> resp
     Ok(params) ->
       case client_auth.extract(req, params) {
-        Error(auth_err) -> client_auth_error_response(auth_err)
+        Error(auth_err) -> client_auth_error_response(deps, auth_err)
         Ok(auth) -> {
           // Always pass through revoke_token even when `token` is omitted so
           // unauthenticated callers receive 401 invalid_client first (RFC 7009 §2.1).
@@ -1727,51 +2003,63 @@ fn handle_logout(
   case bit_array.byte_size(<<req.body:utf8>>) > http_config.max_body_bytes {
     True -> wire.payload_too_large_json()
     False ->
-      case wire.get_single_header(req, "origin") {
+      case wire.verify_sec_fetch_site(req, False) {
         Error(Nil) ->
           mapped_error_response(types.LogoutCsrfRejected, LogoutEndpoint, False)
-        Ok(origin_opt) ->
-          case types.verify_same_origin_logout_post(deps, "POST", origin_opt) {
-            Error(err) -> mapped_error_response(err, LogoutEndpoint, False)
-            Ok(origin_proof) -> {
-              let raw_session_cookie = case wire.parse_cookies(req) {
-                Error(Nil) -> None
-                Ok(cookies) ->
+        Ok(Nil) ->
+          case wire.get_single_header(req, "origin") {
+            Error(Nil) ->
+              mapped_error_response(
+                types.LogoutCsrfRejected,
+                LogoutEndpoint,
+                False,
+              )
+            Ok(origin_opt) ->
+              case
+                types.verify_same_origin_logout_post(deps, "POST", origin_opt)
+              {
+                Error(err) -> mapped_error_response(err, LogoutEndpoint, False)
+                Ok(origin_proof) -> {
+                  let raw_session_cookie = case wire.parse_cookies(req) {
+                    Error(Nil) -> None
+                    Ok(cookies) ->
+                      case
+                        wire.lookup_single_cookie(
+                          cookies,
+                          credential.session_cookie_name,
+                        )
+                      {
+                        wire.CookiePresent(raw) -> Some(raw)
+                        wire.CookieAbsent | wire.CookieDuplicate -> None
+                      }
+                  }
                   case
-                    wire.lookup_single_cookie(
-                      cookies,
-                      credential.session_cookie_name,
+                    authorize_service.logout_session(
+                      deps,
+                      origin_proof,
+                      raw_session_cookie,
                     )
                   {
-                    wire.CookiePresent(raw) -> Some(raw)
-                    wire.CookieAbsent | wire.CookieDuplicate -> None
+                    Ok(logout_res) ->
+                      wire.json_response(
+                        200,
+                        json.object([#("status", json.string("logged_out"))]),
+                      )
+                      |> wire.with_no_store
+                      |> wire.apply_cookie_directives(
+                        CookieDirectives(
+                          flow_cookie: KeepFlowBrowserCookie,
+                          session_cookie: logout_res.session_cookie,
+                        ),
+                        deps.config,
+                        None,
+                        True,
+                      )
+                    Error(err) ->
+                      mapped_error_response(err, LogoutEndpoint, False)
                   }
+                }
               }
-              case
-                authorize_service.logout_session(
-                  deps,
-                  origin_proof,
-                  raw_session_cookie,
-                )
-              {
-                Ok(logout_res) ->
-                  wire.json_response(
-                    200,
-                    json.object([#("status", json.string("logged_out"))]),
-                  )
-                  |> wire.with_no_store
-                  |> wire.apply_cookie_directives(
-                    CookieDirectives(
-                      flow_cookie: KeepFlowBrowserCookie,
-                      session_cookie: logout_res.session_cookie,
-                    ),
-                    deps.config,
-                    None,
-                    True,
-                  )
-                Error(err) -> mapped_error_response(err, LogoutEndpoint, False)
-              }
-            }
           }
       }
   }
@@ -1973,7 +2261,7 @@ fn verify_same_origin_post(
   deps: Deps,
   req: Request(String),
 ) -> Result(Nil, Response(String)) {
-  case wire.get_single_header(req, "origin") {
+  case wire.verify_sec_fetch_site(req, False) {
     Error(Nil) ->
       Error(wire.oauth_error_json(
         403,
@@ -1981,16 +2269,26 @@ fn verify_same_origin_post(
         "invalid request origin",
         False,
       ))
-    Ok(origin_opt) ->
-      case types.verify_same_origin_logout_post(deps, "POST", origin_opt) {
-        Ok(_) -> Ok(Nil)
-        Error(_) ->
+    Ok(Nil) ->
+      case wire.get_single_header(req, "origin") {
+        Error(Nil) ->
           Error(wire.oauth_error_json(
             403,
             "access_denied",
             "invalid request origin",
             False,
           ))
+        Ok(origin_opt) ->
+          case types.verify_same_origin_logout_post(deps, "POST", origin_opt) {
+            Ok(_) -> Ok(Nil)
+            Error(_) ->
+              Error(wire.oauth_error_json(
+                403,
+                "access_denied",
+                "invalid request origin",
+                False,
+              ))
+          }
       }
   }
 }
@@ -2091,52 +2389,61 @@ fn read_flow_cookie(
 }
 
 type AuthParamError {
-  DirectInvalidRequest(String)
+  NonRedirectableInvalidRequest(String)
+  RedirectableInvalidRequest(String)
   UnsupportedResponseTypeParam
   InvalidScopeParam
   InvalidTargetParam
-  InvalidPkceChallengeParam
-  InvalidStateParam
-  InvalidNonceParam
 }
 
 fn parse_authorization_request(
   params: ParsedParams,
   authenticated_client_id: Option(mikoshi_kernel.ClientId),
 ) -> Result(AuthorizationRequest, AuthParamError) {
-  use _ <- result.try(case wire.has_param(params, "request") {
-    True -> Error(DirectInvalidRequest("request parameter is not supported"))
-    False -> Ok(Nil)
-  })
-  use _ <- result.try(case unwrap_unique(params, "response_mode") {
-    None | Some("query") -> Ok(Nil)
-    Some(_) -> Error(DirectInvalidRequest("unsupported response_mode"))
-  })
   use client_id <- result.try(case authenticated_client_id {
     Some(cid) -> Ok(cid)
     None ->
       case unwrap_unique(params, "client_id") {
-        None -> Error(DirectInvalidRequest("client_id is required"))
+        None -> Error(NonRedirectableInvalidRequest("client_id is required"))
         Some(raw_cid) ->
           case
             wire.is_valid_vschar_bounded(raw_cid, 256),
             mikoshi_kernel.new_client_id(raw_cid)
           {
             True, Ok(cid) -> Ok(cid)
-            _, _ -> Error(DirectInvalidRequest("invalid client_id"))
+            _, _ -> Error(NonRedirectableInvalidRequest("invalid client_id"))
           }
       }
   })
-  use _ <- result.try(case unwrap_unique(params, "response_type") {
-    None -> Error(DirectInvalidRequest("response_type is required"))
-    Some("code") -> Ok(Nil)
-    Some(_) -> Error(UnsupportedResponseTypeParam)
-  })
   use redirect_uri <- result.try(case unwrap_unique(params, "redirect_uri") {
-    None -> Error(DirectInvalidRequest("redirect_uri is required"))
+    None -> Error(NonRedirectableInvalidRequest("redirect_uri is required"))
     Some(raw_redir) ->
       mikoshi_kernel.new_redirect_uri(raw_redir)
-      |> result.replace_error(DirectInvalidRequest("invalid redirect_uri"))
+      |> result.replace_error(NonRedirectableInvalidRequest(
+        "invalid redirect_uri",
+      ))
+  })
+  use state <- result.try(case unwrap_unique(params, "state") {
+    None -> Ok(None)
+    Some(raw_state) ->
+      case authorize_service.is_valid_oauth_state(raw_state) {
+        True -> Ok(Some(raw_state))
+        False -> Error(NonRedirectableInvalidRequest("invalid state"))
+      }
+  })
+  use _ <- result.try(case wire.has_param(params, "request") {
+    True ->
+      Error(RedirectableInvalidRequest("request parameter is not supported"))
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(case unwrap_unique(params, "response_mode") {
+    None | Some("query") -> Ok(Nil)
+    Some(_) -> Error(RedirectableInvalidRequest("unsupported response_mode"))
+  })
+  use _ <- result.try(case unwrap_unique(params, "response_type") {
+    None -> Error(RedirectableInvalidRequest("response_type is required"))
+    Some("code") -> Ok(Nil)
+    Some(_) -> Error(UnsupportedResponseTypeParam)
   })
   use scopes <- result.try(case unwrap_unique(params, "scope") {
     None -> Error(InvalidScopeParam)
@@ -2145,24 +2452,18 @@ fn parse_authorization_request(
   })
   use _ <- result.try(case unwrap_unique(params, "code_challenge_method") {
     Some("S256") -> Ok(Nil)
-    _ -> Error(DirectInvalidRequest("code_challenge_method must be S256"))
+    _ -> Error(RedirectableInvalidRequest("code_challenge_method must be S256"))
   })
   use pkce_challenge <- result.try(
     case unwrap_unique(params, "code_challenge") {
-      None -> Error(DirectInvalidRequest("code_challenge is required"))
+      None -> Error(RedirectableInvalidRequest("code_challenge is required"))
       Some(raw_challenge) ->
         kukuri_flow.new_pkce_s256_challenge(raw_challenge)
-        |> result.replace_error(InvalidPkceChallengeParam)
+        |> result.replace_error(RedirectableInvalidRequest(
+          "invalid code_challenge",
+        ))
     },
   )
-  use state <- result.try(case unwrap_unique(params, "state") {
-    None -> Ok(None)
-    Some(raw_state) ->
-      case authorize_service.is_valid_oauth_state(raw_state) {
-        True -> Ok(Some(raw_state))
-        False -> Error(InvalidStateParam)
-      }
-  })
   use nonce <- result.try(case unwrap_unique(params, "nonce") {
     None -> Ok(None)
     Some(raw_nonce) ->
@@ -2171,7 +2472,7 @@ fn parse_authorization_request(
         && string.trim(raw_nonce) != ""
       {
         True -> Ok(Some(raw_nonce))
-        False -> Error(InvalidNonceParam)
+        False -> Error(RedirectableInvalidRequest("invalid nonce"))
       }
   })
   use resources <- result.try(
@@ -2203,7 +2504,7 @@ fn parse_scopes(raw_scope: String) -> Result(List(Scope), Nil) {
 
 fn direct_auth_param_error(err_kind: AuthParamError) -> Response(String) {
   case err_kind {
-    DirectInvalidRequest(desc) ->
+    NonRedirectableInvalidRequest(desc) | RedirectableInvalidRequest(desc) ->
       wire.oauth_error_json(400, "invalid_request", desc, False)
     UnsupportedResponseTypeParam ->
       wire.oauth_error_json(
@@ -2221,17 +2522,6 @@ fn direct_auth_param_error(err_kind: AuthParamError) -> Response(String) {
         "invalid target resource",
         False,
       )
-    InvalidPkceChallengeParam ->
-      wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "invalid code_challenge",
-        False,
-      )
-    InvalidStateParam ->
-      wire.oauth_error_json(400, "invalid_request", "invalid state", False)
-    InvalidNonceParam ->
-      wire.oauth_error_json(400, "invalid_request", "invalid nonce", False)
   }
 }
 
@@ -2255,10 +2545,10 @@ fn auth_param_error_for_browser(
           build_error_redirect_url(
             target.redirect_uri,
             code_str,
+            Some(desc),
             target.state,
             target.issuer,
           )
-        let _ = desc
         wire.redirect_303(url)
         |> wire.apply_cookie_directives(
           initial_directive,
@@ -2270,8 +2560,11 @@ fn auth_param_error_for_browser(
     }
   }
   case err_kind {
-    DirectInvalidRequest(_) | InvalidStateParam ->
-      direct_auth_param_error(err_kind)
+    NonRedirectableInvalidRequest(_) -> direct_auth_param_error(err_kind)
+    RedirectableInvalidRequest(desc) ->
+      redirect_with(types.RedirectInvalidRequest, desc, fn() {
+        direct_auth_param_error(err_kind)
+      })
     UnsupportedResponseTypeParam ->
       redirect_with(
         types.RedirectUnsupportedResponseType,
@@ -2288,20 +2581,14 @@ fn auth_param_error_for_browser(
         "invalid target resource",
         fn() { direct_auth_param_error(err_kind) },
       )
-    InvalidPkceChallengeParam ->
-      redirect_with(types.RedirectInvalidRequest, "invalid request", fn() {
-        direct_auth_param_error(err_kind)
-      })
-    InvalidNonceParam ->
-      redirect_with(types.RedirectInvalidRequest, "invalid request", fn() {
-        direct_auth_param_error(err_kind)
-      })
   }
 }
 
 fn client_auth_error_response(
+  deps: Deps,
   err: client_auth.ClientAuthParseError,
 ) -> Response(String) {
+  types.dummy_hash_check(deps, "kukuri-invalid-client-auth")
   case err {
     client_auth.InvalidBasicHeader ->
       wire.oauth_error_json(
@@ -2341,6 +2628,20 @@ fn mapped_error_response(
   )
 }
 
+fn redirect_error_http_status(
+  code: types.AuthorizationRedirectErrorCode,
+) -> Int {
+  case code {
+    types.RedirectTemporarilyUnavailable -> 503
+    types.RedirectServerError -> 500
+    types.RedirectLoginRequired -> 401
+    types.RedirectAccessDenied -> 403
+    types.RedirectInvalidRequest
+    | types.RedirectInvalidScope
+    | types.RedirectUnsupportedResponseType -> 400
+  }
+}
+
 fn browser_error_to_http(
   deps: Deps,
   browser_err: BrowserErrorResponse,
@@ -2368,21 +2669,27 @@ fn browser_error_to_http(
     }
     RedirectErrorToClient(
       redirect_uri:,
+      error:,
       error_string:,
       state:,
       issuer:,
       safe_description:,
       cookies:,
-      ..,
     ) -> {
       let url =
-        build_error_redirect_url(redirect_uri, error_string, state, issuer)
+        build_error_redirect_url(
+          redirect_uri,
+          error_string,
+          Some(safe_description),
+          state,
+          issuer,
+        )
       let merged =
         wire.merge_sequential_cookie_directives(initial_cookies, cookies)
       let resp = case prefer_json {
         True ->
           wire.json_response(
-            400,
+            redirect_error_http_status(error),
             json.object([
               #("error", json.string(error_string)),
               #("error_description", json.string(safe_description)),
@@ -2429,6 +2736,7 @@ fn build_denial_redirect_url(denial: types.ConsentDenialResult) -> String {
   build_error_redirect_url(
     denial.redirect_uri,
     types.redirect_error_code_to_string(denial.error),
+    Some("access denied"),
     denial.state,
     denial.issuer,
   )
@@ -2437,21 +2745,26 @@ fn build_denial_redirect_url(denial: types.ConsentDenialResult) -> String {
 fn build_error_redirect_url(
   redirect_uri: mikoshi_kernel.RedirectUri,
   error_code: String,
+  description: Option(String),
   state: Option(String),
   issuer: IssuerUri,
 ) -> String {
   let base = mikoshi_kernel.redirect_uri_to_string(redirect_uri)
-  let params = case state {
-    Some(s) -> [
+  let with_desc = case description {
+    Some(d) if d != "" -> [
       #("error", error_code),
-      #("state", s),
-      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
+      #("error_description", d),
     ]
-    None -> [
-      #("error", error_code),
-      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
-    ]
+    _ -> [#("error", error_code)]
   }
+  let with_state = case state {
+    Some(s) -> list.append(with_desc, [#("state", s)])
+    None -> with_desc
+  }
+  let params =
+    list.append(with_state, [
+      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
+    ])
   wire.append_query_params(base, params)
 }
 

@@ -317,21 +317,29 @@ fn trim_leading_ows(value: String) -> String {
 
 fn trim_trailing_ows(value: String) -> String {
   let bytes = <<value:utf8>>
-  let size = bit_array.byte_size(bytes)
-  case size > 0 {
-    False -> ""
-    True ->
-      case bit_array.slice(bytes, size - 1, 1) {
-        Ok(<<0x20>>) | Ok(<<0x09>>) ->
-          case bit_array.slice(bytes, 0, size - 1) {
-            Ok(prefix) ->
-              case bit_array.to_string(prefix) {
-                Ok(s) -> trim_trailing_ows(s)
-                Error(_) -> value
-              }
+  let total = bit_array.byte_size(bytes)
+  let trimmed_len = find_trimmed_end_len(bytes, total)
+  case trimmed_len == total {
+    True -> value
+    False ->
+      case bit_array.slice(bytes, 0, trimmed_len) {
+        Ok(prefix) ->
+          case bit_array.to_string(prefix) {
+            Ok(s) -> s
             Error(_) -> value
           }
-        _ -> value
+        Error(_) -> value
+      }
+  }
+}
+
+fn find_trimmed_end_len(bytes: BitArray, len: Int) -> Int {
+  case len > 0 {
+    False -> 0
+    True ->
+      case bit_array.slice(bytes, len - 1, 1) {
+        Ok(<<0x20>>) | Ok(<<0x09>>) -> find_trimmed_end_len(bytes, len - 1)
+        _ -> len
       }
   }
 }
@@ -637,5 +645,31 @@ fn is_vschar_bytes(bytes: BitArray) -> Bool {
     <<>> -> True
     <<byte, rest:bits>> if byte >= 0x20 && byte <= 0x7E -> is_vschar_bytes(rest)
     _ -> False
+  }
+}
+
+/// Marks a response as varying on the `Cookie` request header so shared
+/// intermediaries never mix cookie-dependent browser responses.
+pub fn with_vary_cookie(resp: Response(String)) -> Response(String) {
+  response.set_header(resp, "vary", "Cookie")
+}
+
+/// Validates the Fetch Metadata `Sec-Fetch-Site` header when present.
+/// Absent header is allowed (non-browser/legacy clients); duplicate headers
+/// and `cross-site` / `same-site` values are rejected. `none` is permitted
+/// only when `allow_none_navigation` is `True` (e.g. direct top-level GET).
+pub fn verify_sec_fetch_site(
+  req: Request(a),
+  allow_none_navigation: Bool,
+) -> Result(Nil, Nil) {
+  case get_single_header(req, "sec-fetch-site") {
+    Error(Nil) -> Error(Nil)
+    Ok(None) -> Ok(Nil)
+    Ok(Some(raw)) ->
+      case string.lowercase(string.trim(raw)) {
+        "same-origin" -> Ok(Nil)
+        "none" if allow_none_navigation -> Ok(Nil)
+        _ -> Error(Nil)
+      }
   }
 }

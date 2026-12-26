@@ -7,11 +7,7 @@ import kukuri/internal/http/wire.{type ParsedParams}
 import mikoshi_kernel.{type ClientId}
 
 pub type ExtractedClientAuth {
-  ExtractedClientAuth(
-    client_id: ClientId,
-    raw_client_secret: Option(String),
-    used_basic_header: Bool,
-  )
+  ExtractedClientAuth(client_id: ClientId, raw_client_secret: Option(String))
 }
 
 pub type ClientAuthParseError {
@@ -57,7 +53,6 @@ pub fn extract(
       Ok(ExtractedClientAuth(
         client_id: basic_id,
         raw_client_secret: Some(basic_secret),
-        used_basic_header: True,
       ))
     }
     None -> {
@@ -81,7 +76,6 @@ pub fn extract(
       Ok(ExtractedClientAuth(
         client_id: client_id,
         raw_client_secret: raw_secret,
-        used_basic_header: False,
       ))
     }
   }
