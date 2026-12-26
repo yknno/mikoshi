@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -121,15 +122,9 @@ fn setup_env() -> #(
 
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-1"))
 
-  let raw_secret = "super-secret-v1"
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client) =
-    kukuri_client.new_client(
+  let assert Ok(#(client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("conf-app"),
       redirect_uris: [cb_uri("https://app.example.com/cb")],
       allowed_scopes: [
@@ -143,13 +138,10 @@ fn setup_env() -> #(
         uri("https://api-a.example.com"),
         uri("https://api-b.example.com"),
       ],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
-  #(deps, clock, client, raw_secret)
+  #(deps, clock, client, issued.raw_secret)
 }
 
 fn make_auth_request(
@@ -936,16 +928,15 @@ pub fn scenario_refresh_replay_after_11_seconds_revokes_grant_test() {
 /// Scenario 2c (クロス・クライアント RT 流用拒否): Client B cannot steal or DoS Client A's RT.
 pub fn scenario_cross_client_refresh_token_rejected_without_revoking_test() {
   let #(deps, _clock, _client_a, secret_a) = setup_env()
-  let assert Ok(client_b) =
-    kukuri_client.new_client(
+  let assert Ok(_client_b) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("other-pub"),
       redirect_uris: [cb_uri("https://other.example.com/cb")],
       allowed_scopes: [scope("openid"), scope("items:read")],
       allowed_resources: [uri("https://api.example.com")],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client_b)
 
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
@@ -1652,16 +1643,15 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
 pub fn scenario_public_client_flow_test() {
   let #(deps, _clock, _client, _secret) = setup_env()
   let cb = cb_uri("https://spa.example.com/cb")
-  let assert Ok(pub_client) =
-    kukuri_client.new_client(
+  let assert Ok(_pub_client) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("spa"),
       redirect_uris: [cb],
       allowed_scopes: [scope("openid"), scope("items:read")],
       allowed_resources: [uri("https://api.example.com")],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
 
   let pkce = "pkce-spa-verifier-0123456789abcdef0123456-0"
   let req_offline =
@@ -1838,7 +1828,16 @@ pub fn store_error_propagation_and_panic_rollback_test() {
       Error(store.TransactionStoreError(store.StorageFailure("commit_failed")))
     })
   let probe_deps = types.Deps(..setup_env().0, store: fail_commit)
-  assert admin_service.register_client(probe_deps, panic_client)
+  assert admin_service.register_public_client(
+      deps: probe_deps,
+      id: kukuri_client.client_id(panic_client),
+      redirect_uris: kukuri_client.client_redirect_uris(panic_client),
+      allowed_scopes: kukuri_client.client_allowed_scopes(panic_client),
+      allowed_resources: kukuri_client.client_allowed_resources(panic_client),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        panic_client,
+      ),
+    )
     == Error(types.Storage(store.StorageFailure("commit_failed")))
   let assert Ok(Ok(None)) =
     store.with_transaction(s, fn(_) { "store_error" }, fn(repos) {
@@ -1994,16 +1993,15 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
 
   // 1) Unregistered redirect_uri rejected at PAR and public authorization entry.
-  let assert Ok(pub_client) =
-    kukuri_client.new_client(
+  let assert Ok(_pub_client) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("spa-guard"),
       redirect_uris: [cb_uri("https://spa.example.com/cb")],
       allowed_scopes: [scope("openid")],
       allowed_resources: [],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
 
   let bad_conf_req =
     make_auth_request(cid("conf-app"), evil_cb, [scope("openid")], [api], pkce)
@@ -2353,25 +2351,17 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
   // 6) Mismatched redirect_uri at token exchange rejected even when both URIs are registered.
   let cb1 = cb_uri("https://multi.example.com/cb1")
   let cb2 = cb_uri("https://multi.example.com/cb2")
-  let multi_secret = "multi-cb-secret-v1"
-  let assert Ok(secret_obj) =
-    kukuri_client.new_client_secret(
-      "ms1",
-      deps.crypto.sha256_hash(<<multi_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(multi_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_multi_client, multi_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("multi-cb"),
       redirect_uris: [cb1, cb2],
       allowed_scopes: [scope("openid")],
       allowed_resources: [],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret_obj,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "ms1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, multi_client)
+  let multi_secret = multi_issued.raw_secret
 
   let #(_sid_m, code_m) =
     complete_par_to_code(
@@ -3014,18 +3004,17 @@ pub fn scenario_stage3_review_fixes_test() {
     )
 
   // Tighten client: drop items:read from allowed_scopes (keeping openid & offline_access).
-  let assert Ok(tight_client) =
-    kukuri_client.new_client(
+  let assert Ok(_tight_client) =
+    admin_service.update_client_metadata(
+      deps: deps,
       id: cid("conf-app"),
       redirect_uris: [cb],
       allowed_scopes: [scope("openid"), scope("offline_access")],
       allowed_resources: [api],
-      profile: kukuri_client.client_profile(client),
       backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
         client,
       ),
     )
-  let assert Ok(Nil) = admin_service.update_client(deps, tight_client)
 
   // Code exchange rejected by narrowed client allowlist.
   assert token_service.exchange_authorization_code(
@@ -3101,15 +3090,9 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
   let issuer = mikoshi_kernel.issuer_uri_to_resource_uri(deps.config.issuer)
   let api = uri("https://api.example.com")
   let cb = cb_uri("https://claims-app.example.com/cb")
-  let raw_secret = "claims-app-secret"
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s-claims",
-      deps.crypto.sha256_hash(<<raw_secret:utf8>>),
-      deps.clock.now(),
-    )
-  let assert Ok(claims_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_claims_client, claims_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("claims-app"),
       redirect_uris: [cb],
       allowed_scopes: [
@@ -3120,12 +3103,10 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
         scope("offline_access"),
       ],
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s-claims",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, claims_client)
+  let raw_secret = claims_issued.raw_secret
 
   // R-04: email scope consented, profile/phone NOT consented.
   let pkce_verifier = "pkce-stage4-verifier-0123456789abcdef01-012"
@@ -3614,25 +3595,17 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
       key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("di-key-1"))
-  let raw_secret = "di-secret"
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s-di",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(di_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_di_client, di_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("di-app"),
       redirect_uris: [cb],
       allowed_scopes: [scope("openid"), scope("org:read"), scope("items:read")],
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s-di",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, di_client)
+  let raw_secret = di_issued.raw_secret
 
   let pkce_verifier = "pkce-di-verifier-0123456789abcdefghijk-0123"
   let req =
@@ -4028,25 +4001,17 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-authn"))
-  let raw_secret = "authn-secret"
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client, authn_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("conf-app"),
       redirect_uris: [cb],
       allowed_scopes: [scope("openid"), scope("items:read")],
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
+  let raw_secret = authn_issued.raw_secret
 
   let req =
     make_auth_request(
@@ -4888,25 +4853,17 @@ pub fn key_protection_double_init_and_emergency_revocation_test() {
     store.with_transaction(kms_deps.store, fn(e) { e }, fn(repos) {
       repos.get_private_key(kid("kms-k1"))
     })
-  let raw_sec = "kms-secret"
-  let assert Ok(sec) =
-    kukuri_client.new_client_secret(
-      "s1",
-      kms_deps.crypto.sha256_hash(<<raw_sec:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(kms_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_kms_client, kms_issued)) =
+    admin_service.register_confidential_client(
+      deps: kms_deps,
       id: cid("kms-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(kms_deps, kms_client)
+  let raw_sec = kms_issued.raw_secret
   let #(_kms_sid, kms_tokens) =
     complete_par_to_tokens(
       kms_deps,
@@ -4944,22 +4901,48 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let pkce = "pkce-stage5-verifier-0123456789abcdef01-012"
 
-  // R-52: duplicate register_client conflicts; update_client succeeds on existing and fails on missing.
-  assert admin_service.register_client(deps, client)
+  // R-52: duplicate register_confidential_client conflicts; update_client_metadata succeeds on existing and fails on missing.
+  assert admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("conf-app"),
+      redirect_uris: kukuri_client.client_redirect_uris(client),
+      allowed_scopes: kukuri_client.client_allowed_scopes(client),
+      allowed_resources: kukuri_client.client_allowed_resources(client),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        client,
+      ),
+      initial_secret_id: "s-dup",
+    )
     == Error(types.Storage(store.Conflict("duplicate_client_id")))
-  let assert Ok(spa_client) =
-    kukuri_client.new_client(
+  assert admin_service.update_client_metadata(
+      deps: deps,
       id: cid("spa-s5"),
       redirect_uris: [spa_cb],
       allowed_scopes: [scope("openid")],
       allowed_resources: [],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  assert admin_service.update_client(deps, spa_client)
-    == Error(types.Storage(store.NotFound("client_not_found")))
-  let assert Ok(Nil) = admin_service.register_client(deps, spa_client)
-  let assert Ok(Nil) = admin_service.update_client(deps, client)
+    == Error(types.NotFound("client"))
+  let assert Ok(_spa_client) =
+    admin_service.register_public_client(
+      deps: deps,
+      id: cid("spa-s5"),
+      redirect_uris: [spa_cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      backchannel_logout_uri: None,
+    )
+  let assert Ok(_) =
+    admin_service.update_client_metadata(
+      deps: deps,
+      id: cid("conf-app"),
+      redirect_uris: kukuri_client.client_redirect_uris(client),
+      allowed_scopes: kukuri_client.client_allowed_scopes(client),
+      allowed_resources: kukuri_client.client_allowed_resources(client),
+      backchannel_logout_uri: kukuri_client.client_backchannel_logout_uri(
+        client,
+      ),
+    )
 
   // 1. Initial hash-only PAR flow for user-s5 with historical auth_time, amr, acr.
   let original_auth_time = ts(1_699_999_500)
@@ -5402,25 +5385,17 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
   let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
 
   // Register a second confidential client for cross-client anti-oracle checks.
-  let other_secret = "other-secret-v1"
-  let assert Ok(other_cs) =
-    kukuri_client.new_client_secret(
-      "os1",
-      deps.crypto.sha256_hash(<<other_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(other_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_other_client, other_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("other-conf"),
       redirect_uris: [cb_uri("https://other.example.com/cb")],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        other_cs,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "os1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, other_client)
+  let other_secret = other_issued.raw_secret
 
   // 1. Concurrent multi-tab flows have distinct per-flow cookie names distinct from session cookie.
   let assert Ok(par_a) =
@@ -5916,25 +5891,17 @@ pub fn purge_expired_consent_satisfied_flow_test() {
   let api = uri("https://api.example.com")
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let pkce = "pkce-purge-cs-verifier-0123456789abcdef-012"
-  let no_bcl_secret = "no-bcl-secret-v1"
-  let assert Ok(no_bcl_cs) =
-    kukuri_client.new_client_secret(
-      "nb1",
-      deps.crypto.sha256_hash(<<no_bcl_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(no_bcl_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_no_bcl_client, no_bcl_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("no-bcl-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        no_bcl_cs,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "nb1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, no_bcl_client)
+  let no_bcl_secret = no_bcl_issued.raw_secret
   let req = make_auth_request(cid("no-bcl-app"), cb, scopes, [api], pkce)
   let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
 
@@ -6284,25 +6251,17 @@ pub fn stage6a_consent_expiry_revocation_and_withdrawal_test() {
   let pkce = "pkce-stage6a-r22-0123456789abcdef012345-012"
 
   // Register a second confidential client with BCL URI.
-  let secret2 = "other-r22-secret"
-  let assert Ok(cs2) =
-    kukuri_client.new_client_secret(
-      "r22-s1",
-      deps.crypto.sha256_hash(<<secret2:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client2) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client2, issued2)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("other-app"),
       redirect_uris: [cb2],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        cs2,
-      )),
       backchannel_logout_uri: Some(bcl_uri("https://other.example.com/bcl")),
+      initial_secret_id: "r22-s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client2)
+  let secret2 = issued2.raw_secret
 
   // Approve & exchange for user-w on conf-app and other-app.
   let #(_sid1, sess_cookie1, code1) =
@@ -7028,12 +6987,15 @@ pub fn stage6b_secret_rotation_policy_r17_test() {
   assert admin_service.cancel_client_secret_rotation(deps, cid("conf-app"))
     == Error(types.ClientPolicy(kukuri_client.SecretRotationNotInProgress))
 
-  // Start rotation to v2 using a fixed random_token override so duplicate secret hash can be verified.
+  // Start rotation to v2 using a fixed random_bytes override so duplicate secret hash can be verified.
   let fixed_token_deps =
     types.Deps(
       ..deps,
-      crypto: crypto.Crypto(..deps.crypto, random_token: fn() {
-        "fixed-rotation-entropy-0123456789abcdef012345"
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(n) {
+        case n == 32 {
+          True -> <<1:256>>
+          False -> deps.crypto.random_bytes(n)
+        }
       }),
     )
   let assert Ok(issued_v2) =
@@ -7235,31 +7197,24 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       key_protector: test_key_protector(c2),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps2, kid("key-1"))
-  let assert Ok(secret2) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c2.sha256_hash(<<raw_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client2) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client2, issued2)) =
+    admin_service.register_confidential_client(
+      deps: deps2,
       id: cid("conf-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret2,
-      )),
       backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps2, client2)
+  let raw_secret2 = issued2.raw_secret
   let #(sid_b2, cookie_b2, tokens_b2) =
     complete_par_to_tokens_with_cookie(
       deps2,
       "r20-b2",
       cid("conf-app"),
       cb,
-      raw_secret,
+      raw_secret2,
       sub("user-r20-b2"),
       scopes,
       [api],
@@ -7267,7 +7222,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
     )
   let assert Some(rt_b2) = tokens_b2.refresh_token
   let assert Ok(par_b2) =
-    authorize_service.submit_par(deps2, req_b, Some(raw_secret))
+    authorize_service.submit_par(deps2, req_b, Some(raw_secret2))
   let assert Ok(start_b2) =
     authorize_service.start_authorization_from_par(
       deps2,
@@ -7305,7 +7260,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       deps2,
       credential.refresh_token_to_string(rt_b2),
       cid("conf-app"),
-      Some(raw_secret),
+      Some(raw_secret2),
       None,
       None,
       None,
@@ -7319,7 +7274,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       "r20-c",
       cid("conf-app"),
       cb,
-      raw_secret,
+      raw_secret2,
       sub("user-r20-c"),
       scopes,
       [api],
@@ -7361,7 +7316,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       deps2,
       credential.refresh_token_to_string(rt_c),
       cid("conf-app"),
-      Some(raw_secret),
+      Some(raw_secret2),
       None,
       None,
       None,
@@ -7370,23 +7325,22 @@ pub fn stage6b_expired_session_bcl_r20_test() {
   // Path D: start_public_authorization with an expired active session (AbsoluteExpired)
   // triggers ProceedToExternalLogin and enqueues AbsoluteExpired BCL job.
   let pub_cb = cb_uri("https://pub.example.com/cb")
-  let assert Ok(pub_client) =
-    kukuri_client.new_client(
+  let assert Ok(_pub_client) =
+    admin_service.register_public_client(
+      deps: deps2,
       id: cid("pub-r20"),
       redirect_uris: [pub_cb],
       allowed_scopes: [scope("openid")],
       allowed_resources: [],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps2, pub_client)
   let #(sid_d, cookie_d, _tokens_d) =
     complete_par_to_tokens_with_cookie(
       deps2,
       "r20-d",
       cid("conf-app"),
       cb,
-      raw_secret,
+      raw_secret2,
       sub("user-r20-d"),
       scopes,
       [api],
@@ -7435,7 +7389,6 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
   let api = uri("https://api.example.com")
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   let pkce = "pkce-stage6b-r24-0123456789abcdef012345-012"
-  let raw_secret = "super-secret-v1"
 
   // validate_config rejects refresh_grace_seconds > 60 and accepts 0..60.
   assert types.validate_config(
@@ -7462,24 +7415,17 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-1"))
-  let assert Ok(secret) =
-    kukuri_client.new_client_secret(
-      "s1",
-      c.sha256_hash(<<raw_secret:utf8>>),
-      ts(1_700_000_000),
-    )
-  let assert Ok(client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client, issued_r24)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("conf-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        secret,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
+  let raw_secret = issued_r24.raw_secret
 
   let #(_sid, tokens1) =
     complete_par_to_tokens(
@@ -7608,14 +7554,24 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       key_protector: test_key_protector(c0),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps0, kid("key-1"))
-  let assert Ok(Nil) = admin_service.register_client(deps0, client)
+  let assert Ok(#(_client0, issued0)) =
+    admin_service.register_confidential_client(
+      deps: deps0,
+      id: cid("conf-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let raw_secret0 = issued0.raw_secret
   let #(_sid0, tok0) =
     complete_par_to_tokens(
       deps0,
       "r24-0",
       cid("conf-app"),
       cb,
-      raw_secret,
+      raw_secret0,
       sub("user-r24-0"),
       scopes,
       [api],
@@ -7627,7 +7583,7 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       deps0,
       credential.refresh_token_to_string(rt0),
       cid("conf-app"),
-      Some(raw_secret),
+      Some(raw_secret0),
       None,
       None,
       None,
@@ -7650,7 +7606,7 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
       deps0,
       credential.refresh_token_to_string(rt0),
       cid("conf-app"),
-      Some(raw_secret),
+      Some(raw_secret0),
       None,
       None,
       None,
@@ -7891,50 +7847,43 @@ pub fn stage6c_sso_id_token_user_claims_di_test() {
       key_protector: test_key_protector(c),
     )
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-sso-di"))
-  let raw_secret = "secret-sso-di"
-  let sec_hash = c.sha256_hash(<<raw_secret:utf8>>)
-  let assert Ok(sec) =
-    kukuri_client.new_client_secret("s1", sec_hash, ts(1_700_000_000))
   let scopes = [
     scope("openid"),
     scope("profile"),
     scope("email"),
     scope("items:read"),
   ]
-  let assert Ok(client_a) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client_a, issued_a)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("app-a"),
       redirect_uris: [cb_a],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(client_b) =
-    kukuri_client.new_client(
+  let raw_secret = issued_a.raw_secret
+  let assert Ok(#(_client_b, issued_b)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("app-b"),
       redirect_uris: [cb_b],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(client_pub) =
-    kukuri_client.new_client(
+  let raw_secret_b = issued_b.raw_secret
+  let assert Ok(_client_pub) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("spa-sso"),
       redirect_uris: [cb_pub],
       allowed_scopes: [scope("openid"), scope("profile"), scope("email")],
       allowed_resources: [],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client_a)
-  let assert Ok(Nil) = admin_service.register_client(deps, client_b)
-  let assert Ok(Nil) = admin_service.register_client(deps, client_pub)
 
   // 1. Fresh external login for client_a -> ID Token contains email & name.
   let pkce_a = "pkce-sso-di-a-0123456789abcdef-0123456789AB"
@@ -7992,7 +7941,7 @@ pub fn stage6c_sso_id_token_user_claims_di_test() {
   let pkce_b = "pkce-sso-di-b-0123456789abcdef-0123456789AB"
   let req_b = make_auth_request(cid("app-b"), cb_b, scopes, [api], pkce_b)
   let assert Ok(par_b) =
-    authorize_service.submit_par(deps, req_b, Some(raw_secret))
+    authorize_service.submit_par(deps, req_b, Some(raw_secret_b))
   let assert Ok(start_b) =
     authorize_service.start_authorization_from_par(
       deps,
@@ -8019,7 +7968,7 @@ pub fn stage6c_sso_id_token_user_claims_di_test() {
       pkce_verifier: pkce_b,
       client_id: cid("app-b"),
       redirect_uri: cb_b,
-      raw_client_secret: Some(raw_secret),
+      raw_client_secret: Some(raw_secret_b),
       requested_resource: Some(api),
     )
   let assert Some(id_b) = tok_b.id_token
@@ -8702,6 +8651,10 @@ pub fn stage6c_zero_crypto_inside_transactions_test() {
         note("sha256_hash")
         base_crypto.sha256_hash(bytes)
       },
+      client_secret_hash: fn(client_id, bytes) {
+        note("client_secret_hash")
+        base_crypto.client_secret_hash(client_id, bytes)
+      },
       hash_equal: base_crypto.hash_equal,
       random_token: fn() {
         note("random_token")
@@ -8756,35 +8709,29 @@ pub fn stage6c_zero_crypto_inside_transactions_test() {
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-probe-1"))
   let assert Ok(Nil) =
     admin_service.add_publish_only_key(deps, kid("k-probe-2"))
-  let raw_secret = "probe-secret-1"
-  let sec_hash = base_crypto.sha256_hash(<<raw_secret:utf8>>)
-  let assert Ok(sec) =
-    kukuri_client.new_client_secret("s1", sec_hash, ts(1_700_000_000))
   let assert Ok(bcl_uri) =
     mikoshi_kernel.new_backchannel_logout_uri("https://app.example.com/bcl")
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
-  let assert Ok(client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_client, probe_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
       id: cid("conf-probe"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: Some(bcl_uri),
+      initial_secret_id: "s1",
     )
-  let assert Ok(pub_client) =
-    kukuri_client.new_client(
+  let raw_secret = probe_issued.raw_secret
+  let assert Ok(_pub_client) =
+    admin_service.register_public_client(
+      deps: deps,
       id: cid("spa-probe"),
       redirect_uris: [cb_pub],
       allowed_scopes: [scope("openid"), scope("items:read")],
       allowed_resources: [api],
-      profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  let assert Ok(Nil) = admin_service.register_client(deps, client)
-  let assert Ok(Nil) = admin_service.register_client(deps, pub_client)
   let assert Ok(_issued_s2) =
     admin_service.start_client_secret_rotation(deps, cid("conf-probe"), "s2")
 
@@ -9203,22 +9150,7 @@ pub fn stage6c_code_exchange_keyring_deferral_and_key_change_retry_test() {
   let cb = cb_uri("https://app.example.com/cb")
   let c = adapter.default_crypto()
   let kp = test_key_protector(c)
-  let raw_secret = "secret-retry-1"
-  let sec_hash = c.sha256_hash(<<raw_secret:utf8>>)
-  let assert Ok(sec) =
-    kukuri_client.new_client_secret("s1", sec_hash, ts(1_700_000_000))
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
-  let assert Ok(client) =
-    kukuri_client.new_client(
-      id: cid("retry-app"),
-      redirect_uris: [cb],
-      allowed_scopes: scopes,
-      allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
-      backchannel_logout_uri: None,
-    )
 
   // 1. Uninitialized keyring: wrong client / wrong PKCE / expired code fail BEFORE keyring read.
   let no_key_clock = fake_clock.new(ts(1_700_000_000))
@@ -9231,7 +9163,17 @@ pub fn stage6c_code_exchange_keyring_deferral_and_key_change_retry_test() {
       crypto: c,
       key_protector: kp,
     )
-  let assert Ok(Nil) = admin_service.register_client(no_key_deps, client)
+  let assert Ok(#(_client, retry_issued)) =
+    admin_service.register_confidential_client(
+      deps: no_key_deps,
+      id: cid("retry-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let raw_secret = retry_issued.raw_secret
   let pkce = "pkce-defer-keyring-0123456789abc-0123456789"
   let req = make_auth_request(cid("retry-app"), cb, scopes, [api], pkce)
   let assert Ok(par1) =
@@ -9282,18 +9224,16 @@ pub fn stage6c_code_exchange_keyring_deferral_and_key_change_retry_test() {
     )
     == Error(types.Flow(kukuri_flow.InvalidPkceVerifier))
   // Wrong client -> ClientMismatch (not NotFound("keyring")).
-  let assert Ok(other_client) =
-    kukuri_client.new_client(
+  let assert Ok(#(_other_client, other_issued)) =
+    admin_service.register_confidential_client(
+      deps: no_key_deps,
       id: cid("other-app"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
-      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
-        sec,
-      )),
       backchannel_logout_uri: None,
+      initial_secret_id: "s1",
     )
-  let assert Ok(Nil) = admin_service.register_client(no_key_deps, other_client)
   let assert Error(types.Flow(kukuri_flow.ClientMismatch(..))) =
     token_service.exchange_authorization_code(
       deps: no_key_deps,
@@ -9301,7 +9241,7 @@ pub fn stage6c_code_exchange_keyring_deferral_and_key_change_retry_test() {
       pkce_verifier: pkce,
       client_id: cid("other-app"),
       redirect_uri: cb,
-      raw_client_secret: Some(raw_secret),
+      raw_client_secret: Some(other_issued.raw_secret),
       requested_resource: Some(api),
     )
   // Expired code -> AuthorizationCodeExpired (not NotFound("keyring")).
@@ -9506,6 +9446,10 @@ pub fn stage6d_pre_http_completion_test() {
         note("sha256_hash")
         base_crypto.sha256_hash(bytes)
       },
+      client_secret_hash: fn(client_id, bytes) {
+        note("client_secret_hash")
+        base_crypto.client_secret_hash(client_id, bytes)
+      },
       hash_equal: base_crypto.hash_equal,
       random_token: fn() {
         note("random_token")
@@ -9562,7 +9506,7 @@ pub fn stage6d_pre_http_completion_test() {
   let short_entropy_deps =
     types.Deps(
       ..deps,
-      crypto: crypto.Crypto(..deps.crypto, random_token: fn() { "too-short" }),
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(_) { <<1:128>> }),
     )
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
   assert admin_service.register_confidential_client(
@@ -10065,24 +10009,55 @@ pub fn stage6d_review_fixes_test() {
     huge_challenge,
   )
 
-  // 2. 42-char (Error) vs 43-char (Ok) secret entropy boundary & metadata update preserving rotation.
-  let entropy_42_deps =
+  // 2. Exact 32-byte (256-bit) random_bytes boundary & metadata update preserving rotation.
+  let entropy_31_deps =
     types.Deps(
       ..deps,
-      crypto: crypto.Crypto(..deps.crypto, random_token: fn() {
-        "abcdefghijklmnopqrstuvwxyz0123456789._~-AB"
-      }),
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(_) { <<1:248>> }),
     )
-  let entropy_43_deps =
+  let entropy_33_deps =
     types.Deps(
       ..deps,
-      crypto: crypto.Crypto(..deps.crypto, random_token: fn() {
-        "abcdefghijklmnopqrstuvwxyz0123456789._~-ABC"
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(_) { <<1:264>> }),
+    )
+  let entropy_255b_deps =
+    types.Deps(
+      ..deps,
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(_) { <<1:255>> }),
+    )
+  let entropy_32_deps =
+    types.Deps(
+      ..deps,
+      crypto: crypto.Crypto(..deps.crypto, random_bytes: fn(n) {
+        case n == 32 {
+          True -> <<2:256>>
+          False -> deps.crypto.random_bytes(n)
+        }
       }),
     )
   assert admin_service.register_confidential_client(
-      deps: entropy_42_deps,
-      id: cid("conf-42"),
+      deps: entropy_31_deps,
+      id: cid("conf-31"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  assert admin_service.register_confidential_client(
+      deps: entropy_33_deps,
+      id: cid("conf-33"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  assert admin_service.register_confidential_client(
+      deps: entropy_255b_deps,
+      id: cid("conf-255b"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
       allowed_resources: [api],
@@ -10092,7 +10067,7 @@ pub fn stage6d_review_fixes_test() {
     == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
   let assert Ok(#(_c43, issued43)) =
     admin_service.register_confidential_client(
-      deps: entropy_43_deps,
+      deps: entropy_32_deps,
       id: cid("conf-43"),
       redirect_uris: [cb],
       allowed_scopes: scopes,
@@ -10100,8 +10075,9 @@ pub fn stage6d_review_fixes_test() {
       backchannel_logout_uri: None,
       initial_secret_id: "s1",
     )
+  assert types.is_canonical_client_secret(issued43.raw_secret)
   assert admin_service.start_client_secret_rotation(
-      entropy_42_deps,
+      entropy_31_deps,
       cid("conf-43"),
       "s2",
     )
@@ -10124,21 +10100,6 @@ pub fn stage6d_review_fixes_test() {
     authorize_service.submit_par(deps, req, Some(issued43.raw_secret))
   let assert Ok(_) =
     authorize_service.submit_par(deps, req, Some(issued43_v2.raw_secret))
-
-  // 3. update_client refuses Confidential -> Public profile downgrade.
-  let assert Ok(downgraded) =
-    kukuri_client.new_client(
-      id: cid("conf-43"),
-      redirect_uris: [cb],
-      allowed_scopes: [scope("openid")],
-      allowed_resources: [],
-      profile: kukuri_client.PublicClient,
-      backchannel_logout_uri: None,
-    )
-  assert admin_service.update_client(deps, downgraded)
-    == Error(
-      types.ClientPolicy(kukuri_client.ClientProfileMismatch(cid("conf-43"))),
-    )
 
   // 4. R-20: logout_session on an expired un-swept Active session records IdleExpired.
   let assert Ok(par) =
@@ -10272,4 +10233,140 @@ pub fn stage6d_review_fixes_test() {
       assert got_iss == issuer
     },
   )
+}
+
+pub fn client_secret_hmac_pepper_binding_and_canonical_format_test() {
+  // 1. crypto_with_pepper enforces exact 32-byte (256-bit) pepper.
+  assert adapter.crypto_with_pepper(<<>>)
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper(<<1:248>>)
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper(<<1:264>>)
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper(<<1:255>>)
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  let assert Ok(c_a) = adapter.crypto_with_pepper(<<0xAA:256>>)
+  let assert Ok(c_b) = adapter.crypto_with_pepper(<<0xBB:256>>)
+
+  // 2. Domain separation, pepper separation, and length-prefixed ClientId binding.
+  let canonical = "kcs1." <> bit_array.base64_url_encode(<<0x33:256>>, False)
+  assert types.is_canonical_client_secret(canonical)
+  let h_a_c1 = c_a.client_secret_hash(cid("c1"), <<canonical:utf8>>)
+  let h_b_c1 = c_b.client_secret_hash(cid("c1"), <<canonical:utf8>>)
+  let h_a_c2 = c_a.client_secret_hash(cid("c2"), <<canonical:utf8>>)
+  assert h_a_c1 != h_b_c1
+  assert h_a_c1 != h_a_c2
+  assert h_a_c1 != c_a.sha256_hash(<<canonical:utf8>>)
+  assert h_a_c1 != c_a.refresh_token_hash(canonical)
+  // Length prefix prevents concatenation collisions across ClientId and secret bytes.
+  let shifted = "b" <> canonical
+  assert c_a.client_secret_hash(cid("ab"), <<canonical:utf8>>)
+    != c_a.client_secret_hash(cid("a"), <<shifted:utf8>>)
+
+  // 3. Canonical format checks reject wrong prefix, length, padding, non-base64url chars, and non-zero trailing bits.
+  assert !types.is_canonical_client_secret("")
+  assert !types.is_canonical_client_secret(
+    "kcs2." <> bit_array.base64_url_encode(<<0x33:256>>, False),
+  )
+  assert !types.is_canonical_client_secret("kcs1." <> string.repeat("A", 42))
+  assert !types.is_canonical_client_secret("kcs1." <> string.repeat("A", 44))
+  assert !types.is_canonical_client_secret(
+    "kcs1." <> string.repeat("A", 42) <> "=",
+  )
+  assert !types.is_canonical_client_secret(
+    "kcs1." <> string.repeat("A", 42) <> ".",
+  )
+  assert !types.is_canonical_client_secret(
+    "kcs1." <> string.repeat("A", 42) <> "~",
+  )
+  // 32 zero bytes encode to 43 'A's; trailing 'B' sets unused padding bits (must be rejected).
+  let all_zero_canonical = "kcs1." <> string.repeat("A", 43)
+  let non_canonical_trailing = "kcs1." <> string.repeat("A", 42) <> "B"
+  assert types.is_canonical_client_secret(all_zero_canonical)
+  assert !types.is_canonical_client_secret(non_canonical_trailing)
+
+  // 4. Even if a raw non-canonical hash were planted in storage, verify_client_authentication rejects it.
+  let planted_raw = "legacy-short-secret"
+  let planted_hash =
+    c_a.client_secret_hash(cid("planted"), <<planted_raw:utf8>>)
+  let assert Ok(planted_sec) =
+    kukuri_client.new_client_secret("s1", planted_hash, ts(1_700_000_000))
+  let assert Ok(planted_client) =
+    kukuri_client.new_client(
+      id: cid("planted"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        planted_sec,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert types.verify_client_authentication(
+      c_a,
+      planted_client,
+      Some(planted_raw),
+      ts(1_700_000_000),
+    )
+    == Error(types.InvalidClientSecret(cid("planted")))
+
+  // 5. Non-canonical trailing-bit variant of a valid secret is also rejected even if its hash is planted.
+  let non_canon_hash =
+    c_a.client_secret_hash(cid("planted"), <<non_canonical_trailing:utf8>>)
+  let assert Ok(non_canon_sec) =
+    kukuri_client.new_client_secret("s2", non_canon_hash, ts(1_700_000_000))
+  let assert Ok(non_canon_client) =
+    kukuri_client.new_client(
+      id: cid("planted"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        non_canon_sec,
+      )),
+      backchannel_logout_uri: None,
+    )
+  assert types.verify_client_authentication(
+      c_a,
+      non_canon_client,
+      Some(non_canonical_trailing),
+      ts(1_700_000_000),
+    )
+    == Error(types.InvalidClientSecret(cid("planted")))
+
+  // 6. Cross-ClientId prehashed digest is rejected even when secret hash matches.
+  let valid_hash =
+    c_a.client_secret_hash(cid("other"), <<all_zero_canonical:utf8>>)
+  let assert Ok(valid_sec) =
+    kukuri_client.new_client_secret("s3", valid_hash, ts(1_700_000_000))
+  let assert Ok(valid_client) =
+    kukuri_client.new_client(
+      id: cid("target"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      profile: kukuri_client.ConfidentialClient(kukuri_client.new_single_secret(
+        valid_sec,
+      )),
+      backchannel_logout_uri: None,
+    )
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c_a.random_bytes(32))
+  let assert Ok(deps_a) =
+    types.new_deps(
+      config: types.default_config(iss_uri("https://id.example.com")),
+      store: memory_store.new_store(),
+      clock: fake_clock.as_clock(clock),
+      crypto: c_a,
+      key_protector: kp,
+    )
+  let cross_digest =
+    types.prehash_client_secret(deps_a, cid("other"), Some(all_zero_canonical))
+  assert types.verify_client_authentication_with_hash(
+      c_a,
+      valid_client,
+      cross_digest,
+      ts(1_700_000_000),
+    )
+    == Error(types.InvalidClientSecret(cid("target")))
 }

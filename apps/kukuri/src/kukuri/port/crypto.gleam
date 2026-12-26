@@ -3,7 +3,7 @@ import kukuri_flow.{type HashEqual, type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
 import kukuri_keyring.{type PublicKeyJwk}
 import mikoshi_contracts.{type ClaimValue}
-import mikoshi_kernel.{type KeyId, type TokenHash}
+import mikoshi_kernel.{type ClientId, type KeyId, type TokenHash}
 
 pub type RsaKeyPair {
   RsaKeyPair(
@@ -18,6 +18,7 @@ pub type RsaKeyPair {
 pub type Crypto {
   Crypto(
     sha256_hash: fn(BitArray) -> TokenHash,
+    client_secret_hash: fn(ClientId, BitArray) -> TokenHash,
     hash_equal: HashEqual,
     random_token: fn() -> String,
     random_bytes: fn(Int) -> BitArray,

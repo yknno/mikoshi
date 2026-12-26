@@ -15,25 +15,63 @@ import kukuri_flow.{type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
 import kukuri_keyring.{type PublicKeyJwk, RsaPublicKey}
 import mikoshi_contracts.{type ClaimValue}
-import mikoshi_kernel.{type KeyId, type TokenHash}
+import mikoshi_kernel.{type ClientId, type KeyId, type TokenHash}
 
 const rsa_modulus_bits = 2048
 
 const max_context_bytes = 0xffffffff
 
+/// Builds a `Crypto` port with a caller-supplied 256-bit pepper for
+/// `ClientId`-bound, domain-separated `HMAC-SHA256` client secret hashing.
+pub fn crypto_with_pepper(
+  client_secret_pepper: BitArray,
+) -> Result(Crypto, String) {
+  case bit_array.bit_size(client_secret_pepper) == 256 {
+    False -> Error("invalid client secret pepper length (expected 256 bits)")
+    True ->
+      Ok(Crypto(
+        sha256_hash: sha256_hash,
+        client_secret_hash: fn(client_id, secret_bytes) {
+          client_secret_hmac_hash(client_secret_pepper, client_id, secret_bytes)
+        },
+        hash_equal: constant_time_hash_equal,
+        random_token: random_token,
+        random_bytes: random_bytes,
+        refresh_token_hash: refresh_token_lookup_hash,
+        derive_refresh_successor: derive_successor_refresh_token,
+        pkce_s256_verify: pkce_s256_verify,
+        generate_rsa_keypair: generate_rsa_keypair,
+        sign_rs256_jws: sign_rs256_jws,
+        verify_rs256_jws: verify_rs256_jws,
+      ))
+  }
+}
+
+/// Builds a `Crypto` port using a fresh ephemeral 256-bit random pepper.
+/// Production deployments must call `crypto_with_pepper` with a persistent
+/// secret managed outside the database.
 pub fn default_crypto() -> Crypto {
-  Crypto(
-    sha256_hash: sha256_hash,
-    hash_equal: constant_time_hash_equal,
-    random_token: random_token,
-    random_bytes: random_bytes,
-    refresh_token_hash: refresh_token_lookup_hash,
-    derive_refresh_successor: derive_successor_refresh_token,
-    pkce_s256_verify: pkce_s256_verify,
-    generate_rsa_keypair: generate_rsa_keypair,
-    sign_rs256_jws: sign_rs256_jws,
-    verify_rs256_jws: verify_rs256_jws,
-  )
+  let assert Ok(c) = crypto_with_pepper(random_bytes(32))
+  c
+}
+
+fn client_secret_hmac_hash(
+  pepper: BitArray,
+  client_id: ClientId,
+  secret_bytes: BitArray,
+) -> TokenHash {
+  let cid_str = mikoshi_kernel.client_id_to_string(client_id)
+  let cid_bytes = <<cid_str:utf8>>
+  let cid_len = bit_array.byte_size(cid_bytes)
+  let msg = <<
+    "kukuri:client-secret:v1:":utf8,
+    cid_len:32-big,
+    cid_bytes:bits,
+    secret_bytes:bits,
+  >>
+  let mac = crypto.hmac(msg, crypto.Sha256, pepper)
+  let assert Ok(hash) = mikoshi_kernel.token_hash_from_bytes(mac)
+  hash
 }
 
 fn rs256_alg() -> gose.SigningAlg {
