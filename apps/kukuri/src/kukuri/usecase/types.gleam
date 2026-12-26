@@ -603,8 +603,6 @@ pub const client_secret_entropy_bytes = 32
 
 pub const canonical_client_secret_bytes = 48
 
-pub const max_raw_client_secret_bytes = 512
-
 const max_dummy_hash_input_bytes = 128
 
 const dummy_client_secret_payload =
@@ -631,11 +629,23 @@ pub fn is_canonical_client_secret(raw: String) -> Bool {
 }
 
 /// Opaque pre-hashed client secret preventing unbounded hashing, enforcing
-/// canonical 32-byte `kcs1.` formatting, and binding the digest to `ClientId`.
+/// canonical 32-byte `kcs1.` formatting, binding digests to `ClientId`, and
+/// supporting zero-downtime pepper-ring rotation.
 pub opaque type PrehashedClientSecret {
   NoClientSecret
-  ClientSecretDigest(client_id: ClientId, hash: TokenHash)
-  MalformedClientSecret(hash: TokenHash)
+  ClientSecretDigest(client_id: ClientId, candidate_hashes: List(TokenHash))
+  MalformedClientSecret(candidate_hashes: List(TokenHash))
+}
+
+fn compute_candidate_client_secret_hashes(
+  crypto: Crypto,
+  client_id: ClientId,
+  bytes: BitArray,
+) -> List(TokenHash) {
+  [
+    crypto.client_secret_hash(client_id, bytes),
+    ..crypto.client_secret_previous_hashes(client_id, bytes)
+  ]
 }
 
 fn cap_bytes(bytes: BitArray, max_bytes: Int) -> BitArray {
@@ -666,14 +676,17 @@ pub fn dummy_hash_check_with(
 }
 
 /// Performs a constant-time dummy `HMAC-SHA256` client secret check + compare
-/// when HTTP Basic/POST credential parsing fails before reaching a usecase.
+/// across the active pepper ring when HTTP Basic/POST credential parsing fails
+/// before reaching a usecase.
 pub fn dummy_client_secret_check(deps: Deps) -> Nil {
   let assert Ok(dummy_cid) = mikoshi_kernel.new_client_id("kukuri-dummy-client")
-  let presented =
-    deps.crypto.client_secret_hash(dummy_cid, <<
-      dummy_client_secret_payload:utf8,
-    >>)
-  dummy_compare_with(deps.crypto, presented, precompute_dummy_hash(deps))
+  let dummy_hash = precompute_dummy_hash(deps)
+  compute_candidate_client_secret_hashes(deps.crypto, dummy_cid, <<
+    dummy_client_secret_payload:utf8,
+  >>)
+  |> list.each(fn(presented) {
+    dummy_compare_with(deps.crypto, presented, dummy_hash)
+  })
 }
 
 /// Performs a constant-time compare against a fixed dummy digest when the
@@ -688,16 +701,19 @@ pub fn dummy_compare_client_secret(
   secret: PrehashedClientSecret,
   dummy_hash: TokenHash,
 ) -> Nil {
-  let digest = case secret {
-    NoClientSecret -> dummy_hash
-    ClientSecretDigest(hash:, ..) | MalformedClientSecret(hash:) -> hash
+  case secret {
+    NoClientSecret -> dummy_compare_with(crypto, dummy_hash, dummy_hash)
+    ClientSecretDigest(candidate_hashes:, ..)
+    | MalformedClientSecret(candidate_hashes:) ->
+      list.each(candidate_hashes, fn(h) {
+        dummy_compare_with(crypto, h, dummy_hash)
+      })
   }
-  dummy_compare_with(crypto, digest, dummy_hash)
 }
 
 /// Hashes an optional raw client secret outside any DB transaction with
-/// `ClientId`-bound peppered `HMAC-SHA256`, capping malformed inputs to prevent
-/// CPU/memory amplification DoS while preserving constant-time auth work.
+/// `ClientId`-bound peppered `HMAC-SHA256` (including any previous peppers in
+/// the ring), capping malformed inputs to prevent CPU/memory amplification DoS.
 pub fn prehash_client_secret(
   deps: Deps,
   client_id: ClientId,
@@ -718,13 +734,20 @@ fn prehash_client_secret_with_crypto(
         True ->
           ClientSecretDigest(
             client_id: client_id,
-            hash: crypto.client_secret_hash(client_id, <<raw:utf8>>),
+            candidate_hashes: compute_candidate_client_secret_hashes(
+              crypto,
+              client_id,
+              <<raw:utf8>>,
+            ),
           )
         False ->
-          MalformedClientSecret(hash: crypto.client_secret_hash(
-            client_id,
-            cap_bytes(<<raw:utf8>>, max_dummy_hash_input_bytes),
-          ))
+          MalformedClientSecret(
+            candidate_hashes: compute_candidate_client_secret_hashes(
+              crypto,
+              client_id,
+              cap_bytes(<<raw:utf8>>, max_dummy_hash_input_bytes),
+            ),
+          )
       }
   }
 }
@@ -742,27 +765,38 @@ pub fn verify_client_authentication_with_hash(
     kukuri_client.PublicClient ->
       case presented_secret {
         NoClientSecret -> Ok(Nil)
-        ClientSecretDigest(hash: h, ..) | MalformedClientSecret(hash: h) -> {
-          dummy_compare_with(crypto, h, h)
+        ClientSecretDigest(candidate_hashes:, ..)
+        | MalformedClientSecret(candidate_hashes:) -> {
+          list.each(candidate_hashes, fn(h) { dummy_compare_with(crypto, h, h) })
           Error(InvalidClientSecret(expected_client_id))
         }
       }
-    kukuri_client.ConfidentialClient(secrets:) ->
+    kukuri_client.ConfidentialClient(secrets:) -> {
+      let active = kukuri_client.active_secret_hashes(secrets, now)
       case presented_secret {
-        NoClientSecret -> Error(ClientSecretRequired(expected_client_id))
-        MalformedClientSecret(hash: h) -> {
-          kukuri_client.active_secret_hashes(secrets, now)
-          |> list.each(fn(expected: TokenHash) {
-            dummy_compare_with(crypto, h, expected)
+        NoClientSecret -> {
+          list.each(active, fn(expected: TokenHash) {
+            dummy_compare_with(crypto, expected, expected)
+          })
+          Error(ClientSecretRequired(expected_client_id))
+        }
+        MalformedClientSecret(candidate_hashes:) -> {
+          list.each(candidate_hashes, fn(h) {
+            list.each(active, fn(expected: TokenHash) {
+              dummy_compare_with(crypto, h, expected)
+            })
           })
           Error(InvalidClientSecret(expected_client_id))
         }
-        ClientSecretDigest(client_id: digest_cid, hash: presented_hash) -> {
+        ClientSecretDigest(client_id: digest_cid, candidate_hashes:) -> {
           let matched =
-            kukuri_client.active_secret_hashes(secrets, now)
-            |> list.fold(False, fn(acc, expected: TokenHash) {
-              let eq = crypto.hash_equal(presented_hash, expected)
-              acc || eq
+            list.fold(candidate_hashes, False, fn(acc_outer, presented) {
+              let row_match =
+                list.fold(active, False, fn(acc_inner, expected: TokenHash) {
+                  let eq = crypto.hash_equal(presented, expected)
+                  acc_inner || eq
+                })
+              acc_outer || row_match
             })
           case matched && digest_cid == expected_client_id {
             True -> Ok(Nil)
@@ -770,6 +804,7 @@ pub fn verify_client_authentication_with_hash(
           }
         }
       }
+    }
   }
 }
 
@@ -818,6 +853,25 @@ pub fn require_client(
   client_id: ClientId,
 ) -> Result(Client, UsecaseError) {
   require_present(repos.get_client(client_id), "client")
+}
+
+/// Looks up a client and performs constant-time dummy comparisons when absent
+/// so missing-client errors match the comparison work of credential checks.
+pub fn require_client_with_dummy(
+  crypto: Crypto,
+  repos: Repositories,
+  client_id: ClientId,
+  presented_secret: PrehashedClientSecret,
+  dummy_hash: TokenHash,
+) -> Result(Client, UsecaseError) {
+  case repos.get_client(client_id) {
+    Ok(Some(client)) -> Ok(client)
+    Ok(None) -> {
+      dummy_compare_client_secret(crypto, presented_secret, dummy_hash)
+      Error(NotFound("client"))
+    }
+    Error(err) -> Error(Storage(err))
+  }
 }
 
 pub fn require_client_for_update(

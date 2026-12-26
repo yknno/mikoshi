@@ -19,6 +19,7 @@ pub type Crypto {
   Crypto(
     sha256_hash: fn(BitArray) -> TokenHash,
     client_secret_hash: fn(ClientId, BitArray) -> TokenHash,
+    client_secret_previous_hashes: fn(ClientId, BitArray) -> List(TokenHash),
     hash_equal: HashEqual,
     random_token: fn() -> String,
     random_bytes: fn(Int) -> BitArray,

@@ -8655,6 +8655,10 @@ pub fn stage6c_zero_crypto_inside_transactions_test() {
         note("client_secret_hash")
         base_crypto.client_secret_hash(client_id, bytes)
       },
+      client_secret_previous_hashes: fn(client_id, bytes) {
+        note("client_secret_previous_hashes")
+        base_crypto.client_secret_previous_hashes(client_id, bytes)
+      },
       hash_equal: base_crypto.hash_equal,
       random_token: fn() {
         note("random_token")
@@ -9450,6 +9454,10 @@ pub fn stage6d_pre_http_completion_test() {
         note("client_secret_hash")
         base_crypto.client_secret_hash(client_id, bytes)
       },
+      client_secret_previous_hashes: fn(client_id, bytes) {
+        note("client_secret_previous_hashes")
+        base_crypto.client_secret_previous_hashes(client_id, bytes)
+      },
       hash_equal: base_crypto.hash_equal,
       random_token: fn() {
         note("random_token")
@@ -10082,6 +10090,24 @@ pub fn stage6d_review_fixes_test() {
       "s2",
     )
     == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  assert admin_service.replace_client_secret_immediately(
+      entropy_31_deps,
+      cid("conf-43"),
+      "s2-imm",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  assert admin_service.replace_client_secret_immediately(
+      entropy_33_deps,
+      cid("conf-43"),
+      "s2-imm",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
+  assert admin_service.replace_client_secret_immediately(
+      entropy_255b_deps,
+      cid("conf-43"),
+      "s2-imm",
+    )
+    == Error(types.CryptoFailure("insufficient_client_secret_entropy"))
   let assert Ok(issued43_v2) =
     admin_service.start_client_secret_rotation(deps, cid("conf-43"), "s2")
   // update_client_metadata preserves both secrets during active rotation.
@@ -10369,4 +10395,245 @@ pub fn client_secret_hmac_pepper_binding_and_canonical_format_test() {
       ts(1_700_000_000),
     )
     == Error(types.InvalidClientSecret(cid("target")))
+}
+
+pub fn client_secret_pepper_ring_unaligned_and_dummy_work_test() {
+  // 1. crypto_with_pepper_ring validation: lengths, duplicates, and max 4 previous peppers.
+  let p1 = <<0x11:256>>
+  let p2 = <<0x22:256>>
+  let p3 = <<0x33:256>>
+  let p4 = <<0x44:256>>
+  let p5 = <<0x55:256>>
+  let p6 = <<0x66:256>>
+  assert adapter.crypto_with_pepper_ring(p1, [<<>>])
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper_ring(p1, [<<1:248>>])
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper_ring(p1, [<<1:264>>])
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper_ring(p1, [<<1:255>>])
+    == Error("invalid client secret pepper length (expected 256 bits)")
+  assert adapter.crypto_with_pepper_ring(p1, [p1])
+    == Error("duplicate client secret pepper in ring")
+  assert adapter.crypto_with_pepper_ring(p1, [p2, p3, p2])
+    == Error("duplicate client secret pepper in ring")
+  assert adapter.crypto_with_pepper_ring(p1, [p2, p3, p4, p5, p6])
+    == Error("too many previous client secret peppers (max 4)")
+  let assert Ok(c_p1) = adapter.crypto_with_pepper(p1)
+  let assert Ok(c_p2) = adapter.crypto_with_pepper(p2)
+  let assert Ok(c_ring) = adapter.crypto_with_pepper_ring(p2, [p1])
+  let assert Ok(_c_max) = adapter.crypto_with_pepper_ring(p1, [p2, p3, p4, p5])
+
+  // 2. Zero-downtime pepper rotation lifecycle + cross-pepper duplicate rejection.
+  let issuer = iss_uri("https://id.example.com")
+  let cb = cb_uri("https://app.example.com/cb")
+  let api = uri("https://api.example.com")
+  let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let s = memory_store.new_store()
+  let assert Ok(kp) =
+    adapter.jwe_aes256_gcm_key_protector(c_p1.random_bytes(32))
+  let make_deps = fn(c) {
+    let assert Ok(d) =
+      types.new_deps(
+        config: types.default_config(issuer),
+        store: s,
+        clock: fake_clock.as_clock(clock),
+        crypto: c,
+        key_protector: kp,
+      )
+    d
+  }
+  let deps_p1 = make_deps(c_p1)
+  let deps_ring = make_deps(c_ring)
+  let deps_p2 = make_deps(c_p2)
+  let fixed_entropy = <<0x7A:256>>
+  let fixed_ring_deps =
+    types.Deps(
+      ..deps_ring,
+      crypto: crypto.Crypto(..c_ring, random_bytes: fn(n) {
+        case n == 32 {
+          True -> fixed_entropy
+          False -> c_ring.random_bytes(n)
+        }
+      }),
+    )
+  let fixed_p1_deps =
+    types.Deps(
+      ..deps_p1,
+      crypto: crypto.Crypto(..c_p1, random_bytes: fn(n) {
+        case n == 32 {
+          True -> fixed_entropy
+          False -> c_p1.random_bytes(n)
+        }
+      }),
+    )
+
+  let assert Ok(#(_client, issued_s1)) =
+    admin_service.register_confidential_client(
+      deps: fixed_p1_deps,
+      id: cid("ring-app"),
+      redirect_uris: [cb],
+      allowed_scopes: scopes,
+      allowed_resources: [api],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  // Ring (current=p2, previous=[p1]) still authenticates secret hashed under p1.
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("ring-app"),
+      Some(issued_s1.raw_secret),
+    )
+  // Re-issuing the same raw bytes under p2 while p1 is still in the ring is rejected as DuplicateSecretHash.
+  assert admin_service.start_client_secret_rotation(
+      fixed_ring_deps,
+      cid("ring-app"),
+      "s-dup",
+    )
+    == Error(types.ClientPolicy(kukuri_client.DuplicateSecretHash))
+  // Fresh secret s2 is hashed under p2; both s1 (p1) and s2 (p2) authenticate under the ring.
+  let assert Ok(issued_s2) =
+    admin_service.start_client_secret_rotation(deps_ring, cid("ring-app"), "s2")
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("ring-app"),
+      Some(issued_s1.raw_secret),
+    )
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("ring-app"),
+      Some(issued_s2.raw_secret),
+    )
+  // After retiring p1 (deps_p2 only knows p2), s2 succeeds and s1 is rejected.
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_p2,
+      cid("ring-app"),
+      Some(issued_s2.raw_secret),
+    )
+  assert authorize_service.authenticate_client_only(
+      deps_p2,
+      cid("ring-app"),
+      Some(issued_s1.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("ring-app")))
+
+  // 3. L-3: Non-byte-aligned BitArray HMAC succeeds without badarg and stays domain-separated.
+  let unaligned = <<0b1010101:7>>
+  let h_unaligned = c_p1.client_secret_hash(cid("c1"), unaligned)
+  assert h_unaligned != c_p1.client_secret_hash(cid("c1"), <<0b10101010:8>>)
+  assert h_unaligned != c_p1.client_secret_hash(cid("c1"), <<0b01010101:8>>)
+
+  // 4. L-5: Explicit '+' and '/' rejection in is_canonical_client_secret.
+  assert !types.is_canonical_client_secret(
+    "kcs1." <> string.repeat("A", 42) <> "+",
+  )
+  assert !types.is_canonical_client_secret(
+    "kcs1." <> string.repeat("A", 42) <> "/",
+  )
+
+  // 5. M-2: PublicClient presenting a valid canonical kcs1.<43-char> secret is rejected.
+  let assert Ok(_pub) =
+    admin_service.register_public_client(
+      deps: deps_p2,
+      id: cid("pub-canon"),
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      backchannel_logout_uri: None,
+    )
+  assert authorize_service.authenticate_client_only(
+      deps_p2,
+      cid("pub-canon"),
+      Some(issued_s2.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("pub-canon")))
+
+  // 6. L-2: Spy confirms 128-byte cap_bytes truncation on oversized ASCII & multi-byte UTF-8
+  //    secrets AND constant-work hash_equal invocations on missing client, PublicClient
+  //    with canonical secret, and ConfidentialClient with NoClientSecret / MalformedClientSecret.
+  let hmac_sizes = process.new_subject()
+  let eq_calls = process.new_subject()
+  let spy_crypto =
+    crypto.Crypto(
+      ..c_p2,
+      client_secret_hash: fn(client_id, bytes) {
+        process.send(hmac_sizes, bit_array.byte_size(bytes))
+        c_p2.client_secret_hash(client_id, bytes)
+      },
+      hash_equal: fn(a, b) {
+        process.send(eq_calls, Nil)
+        c_p2.hash_equal(a, b)
+      },
+    )
+  let spy_deps = make_deps(spy_crypto)
+
+  // Oversized ASCII (10,000 bytes) -> capped to 128 bytes.
+  let _ =
+    authorize_service.authenticate_client_only(
+      spy_deps,
+      cid("ring-app"),
+      Some(string.repeat("x", 10_000)),
+    )
+  assert drain_subject(hmac_sizes, []) == [128]
+  assert list.length(drain_subject(eq_calls, [])) >= 1
+
+  // Oversized multi-byte UTF-8 ("あ" = 3 bytes, 200x = 600 bytes) -> capped to 128 bytes cleanly.
+  let _ =
+    authorize_service.authenticate_client_only(
+      spy_deps,
+      cid("ring-app"),
+      Some(string.repeat("あ", 200)),
+    )
+  assert drain_subject(hmac_sizes, []) == [128]
+  assert list.length(drain_subject(eq_calls, [])) >= 1
+
+  // Missing client on submit_par invokes dummy hash_equal via require_client_with_dummy.
+  let req_missing =
+    make_auth_request(
+      cid("no-such-client"),
+      cb,
+      [scope("openid")],
+      [],
+      "pkce-missing-cli-0123456789abcdef0123456789AB",
+    )
+  assert authorize_service.submit_par(
+      spy_deps,
+      req_missing,
+      Some(issued_s2.raw_secret),
+    )
+    == Error(types.NotFound("client"))
+  let _ = drain_subject(hmac_sizes, [])
+  assert list.length(drain_subject(eq_calls, [])) >= 1
+
+  // ConfidentialClient with NoClientSecret still invokes dummy hash_equal.
+  assert authorize_service.authenticate_client_only(
+      spy_deps,
+      cid("ring-app"),
+      None,
+    )
+    == Error(types.ClientSecretRequired(cid("ring-app")))
+  let _ = drain_subject(hmac_sizes, [])
+  assert list.length(drain_subject(eq_calls, [])) >= 1
+
+  // PublicClient with canonical secret invokes dummy hash_equal.
+  assert authorize_service.authenticate_client_only(
+      spy_deps,
+      cid("pub-canon"),
+      Some(issued_s2.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("pub-canon")))
+  let _ = drain_subject(hmac_sizes, [])
+  assert list.length(drain_subject(eq_calls, [])) >= 1
+}
+
+fn drain_subject(subj: process.Subject(a), acc: List(a)) -> List(a) {
+  case process.receive(subj, within: 0) {
+    Ok(v) -> drain_subject(subj, [v, ..acc])
+    Error(Nil) -> list.reverse(acc)
+  }
 }

@@ -245,7 +245,13 @@ fn exchange_authorization_code_once(
   use snapshot <- result.try(
     types.with_read_tx(deps, fn(repos) {
       let snap_now = deps.clock.now()
-      use client <- result.try(types.require_client(repos, client_id))
+      use client <- result.try(types.require_client_with_dummy(
+        deps.crypto,
+        repos,
+        client_id,
+        client_secret_hash,
+        dummy_hash,
+      ))
       use _ <- result.try(types.verify_client_authentication_with_hash(
         deps.crypto,
         client,
@@ -318,7 +324,13 @@ fn exchange_authorization_code_once(
       let tx_result =
         types.with_tx(deps, fn(repos) {
           let now = deps.clock.now()
-          use client <- result.try(types.require_client(repos, client_id))
+          use client <- result.try(types.require_client_with_dummy(
+            deps.crypto,
+            repos,
+            client_id,
+            client_secret_hash,
+            dummy_hash,
+          ))
           use _ <- result.try(types.verify_client_authentication_with_hash(
             deps.crypto,
             client,
@@ -483,7 +495,13 @@ fn exchange_authorization_code_once(
           let tx_result =
             types.with_tx(deps, fn(repos) {
               let now = deps.clock.now()
-              use tx_client <- result.try(types.require_client(repos, client_id))
+              use tx_client <- result.try(types.require_client_with_dummy(
+                deps.crypto,
+                repos,
+                client_id,
+                client_secret_hash,
+                dummy_hash,
+              ))
               use _ <- result.try(types.verify_client_authentication_with_hash(
                 deps.crypto,
                 tx_client,
@@ -1208,7 +1226,13 @@ fn load_and_evaluate_refresh(
   requested_aud: Option(ResourceUri),
   now: Timestamp,
 ) -> Result(EvaluatedRefresh, UsecaseError) {
-  use client <- result.try(types.require_client(repos, client_id))
+  use client <- result.try(types.require_client_with_dummy(
+    deps.crypto,
+    repos,
+    client_id,
+    client_secret_hash,
+    dummy_hash,
+  ))
   use _ <- result.try(types.verify_client_authentication_with_hash(
     deps.crypto,
     client,
@@ -2293,7 +2317,13 @@ pub fn guard_refresh_before_param_error(
       let tx_res =
         types.with_tx(deps, fn(repos) {
           let now = deps.clock.now()
-          use client <- result.try(types.require_client(repos, client_id))
+          use client <- result.try(types.require_client_with_dummy(
+            deps.crypto,
+            repos,
+            client_id,
+            client_secret_hash,
+            dummy_hash,
+          ))
           use _ <- result.try(types.verify_client_authentication_with_hash(
             deps.crypto,
             client,

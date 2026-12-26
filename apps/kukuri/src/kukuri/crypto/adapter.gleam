@@ -3,6 +3,7 @@ import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/json
+import gleam/list
 import gleam/result
 import gleam/string
 import gose
@@ -21,35 +22,82 @@ const rsa_modulus_bits = 2048
 
 const max_context_bytes = 0xffffffff
 
+pub const max_previous_peppers = 4
+
+/// Builds a `Crypto` port with a current 256-bit pepper plus up to 4 previous
+/// 256-bit peppers for zero-downtime `HMAC-SHA256` client secret rotation.
+pub fn crypto_with_pepper_ring(
+  current_pepper: BitArray,
+  previous_peppers: List(BitArray),
+) -> Result(Crypto, String) {
+  use _ <- result.try(validate_pepper_bits(current_pepper))
+  use _ <- result.try(
+    case list.length(previous_peppers) <= max_previous_peppers {
+      True -> Ok(Nil)
+      False -> Error("too many previous client secret peppers (max 4)")
+    },
+  )
+  use _ <- result.try(list.try_each(previous_peppers, validate_pepper_bits))
+  use _ <- result.try(
+    reject_duplicate_peppers([current_pepper, ..previous_peppers]),
+  )
+  Ok(Crypto(
+    sha256_hash: sha256_hash,
+    client_secret_hash: fn(client_id, secret_bytes) {
+      client_secret_hmac_hash(current_pepper, client_id, secret_bytes)
+    },
+    client_secret_previous_hashes: fn(client_id, secret_bytes) {
+      list.map(previous_peppers, fn(pepper) {
+        client_secret_hmac_hash(pepper, client_id, secret_bytes)
+      })
+    },
+    hash_equal: constant_time_hash_equal,
+    random_token: random_token,
+    random_bytes: random_bytes,
+    refresh_token_hash: refresh_token_lookup_hash,
+    derive_refresh_successor: derive_successor_refresh_token,
+    pkce_s256_verify: pkce_s256_verify,
+    generate_rsa_keypair: generate_rsa_keypair,
+    sign_rs256_jws: sign_rs256_jws,
+    verify_rs256_jws: verify_rs256_jws,
+  ))
+}
+
+fn validate_pepper_bits(pepper: BitArray) -> Result(Nil, String) {
+  case bit_array.bit_size(pepper) == 256 {
+    True -> Ok(Nil)
+    False -> Error("invalid client secret pepper length (expected 256 bits)")
+  }
+}
+
+fn reject_duplicate_peppers(peppers: List(BitArray)) -> Result(Nil, String) {
+  case peppers {
+    [] -> Ok(Nil)
+    [head, ..rest] -> {
+      let dup =
+        list.fold(rest, False, fn(acc, candidate) {
+          let eq = secure_equal_bytes(head, candidate)
+          acc || eq
+        })
+      case dup {
+        True -> Error("duplicate client secret pepper in ring")
+        False -> reject_duplicate_peppers(rest)
+      }
+    }
+  }
+}
+
 /// Builds a `Crypto` port with a caller-supplied 256-bit pepper for
 /// `ClientId`-bound, domain-separated `HMAC-SHA256` client secret hashing.
 pub fn crypto_with_pepper(
   client_secret_pepper: BitArray,
 ) -> Result(Crypto, String) {
-  case bit_array.bit_size(client_secret_pepper) == 256 {
-    False -> Error("invalid client secret pepper length (expected 256 bits)")
-    True ->
-      Ok(Crypto(
-        sha256_hash: sha256_hash,
-        client_secret_hash: fn(client_id, secret_bytes) {
-          client_secret_hmac_hash(client_secret_pepper, client_id, secret_bytes)
-        },
-        hash_equal: constant_time_hash_equal,
-        random_token: random_token,
-        random_bytes: random_bytes,
-        refresh_token_hash: refresh_token_lookup_hash,
-        derive_refresh_successor: derive_successor_refresh_token,
-        pkce_s256_verify: pkce_s256_verify,
-        generate_rsa_keypair: generate_rsa_keypair,
-        sign_rs256_jws: sign_rs256_jws,
-        verify_rs256_jws: verify_rs256_jws,
-      ))
-  }
+  crypto_with_pepper_ring(client_secret_pepper, [])
 }
 
 /// Builds a `Crypto` port using a fresh ephemeral 256-bit random pepper.
-/// Production deployments must call `crypto_with_pepper` with a persistent
-/// secret managed outside the database.
+/// Production deployments must call `crypto_with_pepper` or
+/// `crypto_with_pepper_ring` with persistent secrets managed outside the DB.
 pub fn default_crypto() -> Crypto {
   let assert Ok(c) = crypto_with_pepper(random_bytes(32))
   c
@@ -63,12 +111,27 @@ fn client_secret_hmac_hash(
   let cid_str = mikoshi_kernel.client_id_to_string(client_id)
   let cid_bytes = <<cid_str:utf8>>
   let cid_len = bit_array.byte_size(cid_bytes)
-  let msg = <<
-    "kukuri:client-secret:v1:":utf8,
-    cid_len:32-big,
-    cid_bytes:bits,
-    secret_bytes:bits,
-  >>
+  let secret_bit_len = bit_array.bit_size(secret_bytes)
+  let rem = secret_bit_len % 8
+  let msg = case rem {
+    0 -> <<
+      "kukuri:client-secret:v1:":utf8,
+      cid_len:32-big,
+      cid_bytes:bits,
+      secret_bytes:bits,
+    >>
+    _ -> {
+      let pad = 8 - rem
+      <<
+        "kukuri:client-secret:unaligned:v1:":utf8,
+        cid_len:32-big,
+        cid_bytes:bits,
+        secret_bit_len:64-big,
+        secret_bytes:bits,
+        0:size(pad),
+      >>
+    }
+  }
   let mac = crypto.hmac(msg, crypto.Sha256, pepper)
   let assert Ok(hash) = mikoshi_kernel.token_hash_from_bytes(mac)
   hash

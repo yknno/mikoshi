@@ -2885,4 +2885,42 @@ pub fn client_secret_hmac_pepper_and_client_id_binding_pg_test() {
       Some(issued_a.raw_secret),
     )
     == Error(types.InvalidClientSecret(cid("hmac-client-b")))
+
+  // Zero-downtime pepper ring (current=pepper_b, previous=[pepper_a]) authenticates
+  // existing pepper_a secrets, and replace_client_secret_immediately persists a new
+  // pepper_b secret that works after pepper_a is retired.
+  let assert Ok(crypto_ring) =
+    adapter.crypto_with_pepper_ring(pepper_b, [pepper_a])
+  let deps_ring = make_deps(crypto_ring)
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("hmac-client-a"),
+      Some(issued_a.raw_secret),
+    )
+  let assert Ok(issued_a_v2) =
+    admin_service.replace_client_secret_immediately(
+      deps_ring,
+      cid("hmac-client-a"),
+      "s2",
+    )
+  assert authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("hmac-client-a"),
+      Some(issued_a.raw_secret),
+    )
+    == Error(types.InvalidClientSecret(cid("hmac-client-a")))
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_ring,
+      cid("hmac-client-a"),
+      Some(issued_a_v2.raw_secret),
+    )
+  // After retiring pepper_a (deps_b only knows pepper_b), v2 still authenticates.
+  let assert Ok(Nil) =
+    authorize_service.authenticate_client_only(
+      deps_b,
+      cid("hmac-client-a"),
+      Some(issued_a_v2.raw_secret),
+    )
 }

@@ -242,10 +242,9 @@ pub fn register_confidential_client(
   initial_secret_id initial_secret_id: String,
 ) -> Result(#(Client, types.IssuedClientSecret), UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  use #(raw_secret, secret_hash) <- result.try(generate_client_secret_material(
-    deps,
-    id,
-  ))
+  use #(raw_secret, secret_hash, _candidate_hashes) <- result.try(
+    generate_client_secret_material(deps, id),
+  )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use secret <- result.try(
@@ -284,13 +283,17 @@ pub fn start_client_secret_rotation(
   new_secret_id: String,
 ) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  use #(raw_new_secret, secret_hash) <- result.try(
+  use #(raw_new_secret, secret_hash, candidate_hashes) <- result.try(
     generate_client_secret_material(deps, client_id),
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client_for_update(repos, client_id))
-    use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
+    use _ <- result.try(reject_duplicate_secret_hashes(
+      deps,
+      client,
+      candidate_hashes,
+    ))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
       |> result.map_error(types.ClientPolicy),
@@ -321,13 +324,17 @@ pub fn replace_client_secret_immediately(
   new_secret_id: String,
 ) -> Result(types.IssuedClientSecret, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  use #(raw_new_secret, secret_hash) <- result.try(
+  use #(raw_new_secret, secret_hash, candidate_hashes) <- result.try(
     generate_client_secret_material(deps, client_id),
   )
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client_for_update(repos, client_id))
-    use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
+    use _ <- result.try(reject_duplicate_secret_hashes(
+      deps,
+      client,
+      candidate_hashes,
+    ))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
       |> result.map_error(types.ClientPolicy),
@@ -349,16 +356,18 @@ pub fn replace_client_secret_immediately(
 fn generate_client_secret_material(
   deps: Deps,
   client_id: ClientId,
-) -> Result(#(String, TokenHash), UsecaseError) {
+) -> Result(#(String, TokenHash, List(TokenHash)), UsecaseError) {
   let secret_bytes = deps.crypto.random_bytes(types.client_secret_entropy_bytes)
   case bit_array.bit_size(secret_bytes) == 256 {
     False -> Error(types.CryptoFailure("insufficient_client_secret_entropy"))
     True -> {
       let raw_secret =
         "kcs1." <> bit_array.base64_url_encode(secret_bytes, False)
-      let secret_hash =
-        deps.crypto.client_secret_hash(client_id, <<raw_secret:utf8>>)
-      Ok(#(raw_secret, secret_hash))
+      let raw_bytes = <<raw_secret:utf8>>
+      let primary_hash = deps.crypto.client_secret_hash(client_id, raw_bytes)
+      let previous_hashes =
+        deps.crypto.client_secret_previous_hashes(client_id, raw_bytes)
+      Ok(#(raw_secret, primary_hash, [primary_hash, ..previous_hashes]))
     }
   }
 }
@@ -740,19 +749,23 @@ pub fn purge_expired(
   })
 }
 
-fn reject_duplicate_secret_hash(
+fn reject_duplicate_secret_hashes(
   deps: Deps,
   client: Client,
-  new_hash: TokenHash,
+  candidate_hashes: List(TokenHash),
 ) -> Result(Nil, UsecaseError) {
   case kukuri_client.client_profile(client) {
     kukuri_client.PublicClient -> Ok(Nil)
     kukuri_client.ConfidentialClient(secrets:) -> {
+      let existing_hashes = kukuri_client.secret_hashes(secrets)
       let duplicated =
-        kukuri_client.secret_hashes(secrets)
-        |> list.fold(False, fn(acc, existing) {
-          let eq = deps.crypto.hash_equal(existing, new_hash)
-          acc || eq
+        list.fold(candidate_hashes, False, fn(acc_outer, candidate) {
+          let row_match =
+            list.fold(existing_hashes, False, fn(acc_inner, existing) {
+              let eq = deps.crypto.hash_equal(existing, candidate)
+              acc_inner || eq
+            })
+          acc_outer || row_match
         })
       case duplicated {
         True -> Error(types.ClientPolicy(kukuri_client.DuplicateSecretHash))
