@@ -445,6 +445,7 @@ pub type AuthorizationRedirectErrorCode {
   RedirectLoginRequired
   RedirectInvalidRequest
   RedirectInvalidScope
+  RedirectUnsupportedResponseType
   RedirectTemporarilyUnavailable
   RedirectServerError
 }
@@ -457,6 +458,7 @@ pub fn redirect_error_code_to_string(
     RedirectLoginRequired -> "login_required"
     RedirectInvalidRequest -> "invalid_request"
     RedirectInvalidScope -> "invalid_scope"
+    RedirectUnsupportedResponseType -> "unsupported_response_type"
     RedirectTemporarilyUnavailable -> "temporarily_unavailable"
     RedirectServerError -> "server_error"
   }

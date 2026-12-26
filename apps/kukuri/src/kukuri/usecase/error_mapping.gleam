@@ -37,6 +37,8 @@ pub type OAuthErrorCode {
   UnauthorizedClient
   InvalidScope
   InvalidTarget
+  UnsupportedGrantType
+  UnsupportedResponseType
   AccessDenied
   LoginRequired
   ServerError
@@ -73,6 +75,8 @@ pub fn oauth_code_to_string(code: OAuthErrorCode) -> String {
     UnauthorizedClient -> "unauthorized_client"
     InvalidScope -> "invalid_scope"
     InvalidTarget -> "invalid_target"
+    UnsupportedGrantType -> "unsupported_grant_type"
+    UnsupportedResponseType -> "unsupported_response_type"
     AccessDenied -> "access_denied"
     LoginRequired -> "login_required"
     ServerError -> "server_error"

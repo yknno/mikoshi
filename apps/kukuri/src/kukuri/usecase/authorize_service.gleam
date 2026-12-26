@@ -1,8 +1,12 @@
+import gleam/bit_array
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import kukuri/port/authn.{type ExternalLoginSubmission}
 import kukuri/port/crypto.{type Crypto}
 import kukuri/port/store.{type Repositories}
+import kukuri/usecase/error_mapping.{
+  type AuthorizationRedirectTarget, AuthorizationRedirectTarget,
+}
 import kukuri/usecase/types.{
   type AuthStartResult, type AuthorizationCodeResult, type ConsentDenialResult,
   type ConsentPromptStatus, type Deps, type FlowExtensionResult,
@@ -16,6 +20,7 @@ import kukuri/usecase/types.{
   ProceedWithActiveSession, RedirectAccessDenied, SetFlowBrowserCookie,
   SetSessionCookie,
 }
+import kukuri_client
 import kukuri_flow.{type AuthorizationRequest}
 import kukuri_grant/consent
 import kukuri_session
@@ -1190,7 +1195,13 @@ pub fn deny_consent(
             consent_csrf_hash:,
             session_id: expected_sid,
             ..,
-          ) -> {
+          )
+          | kukuri_flow.ConsentSatisfied(
+              browser_cookie_hash:,
+              consent_csrf_hash:,
+              session_id: expected_sid,
+              ..,
+            ) -> {
             use _ <- result.try(
               case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
                 True -> Ok(Nil)
@@ -1205,6 +1216,23 @@ pub fn deny_consent(
             )
             Ok(#(f, expected_sid))
           }
+          kukuri_flow.AuthorizationCodeIssued(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            code_expires_at:,
+            ..,
+          ) ->
+            duplicate_code_rejection(
+              deps.crypto,
+              repos,
+              cookie_hash,
+              browser_cookie_hash,
+              prehashed_session,
+              dummy_hash,
+              expected_sid,
+              now,
+              code_expires_at,
+            )
           _ -> {
             types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
             Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
@@ -1412,6 +1440,23 @@ pub fn extend_consent_ttl(
               True -> Ok(#(f, expected_sid))
               False -> Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
             }
+          kukuri_flow.AuthorizationCodeIssued(
+            browser_cookie_hash:,
+            session_id: expected_sid,
+            code_expires_at:,
+            ..,
+          ) ->
+            duplicate_code_rejection(
+              deps.crypto,
+              repos,
+              cookie_hash,
+              browser_cookie_hash,
+              prehashed_session,
+              dummy_hash,
+              expected_sid,
+              now,
+              code_expires_at,
+            )
           _ -> {
             types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
             Error(types.Flow(kukuri_flow.ConsentCookieMismatch))
@@ -1882,4 +1927,163 @@ pub fn logout_session(
         }
       })
   }
+}
+
+/// Validates an OAuth 2.0 `state` parameter per RFC 6749 Appendix A.5 (`VSCHAR`):
+/// non-empty, at most 512 UTF-8 bytes, and strictly printable ASCII `0x20..0x7E`.
+pub fn is_valid_oauth_state(raw_state: String) -> Bool {
+  let bytes = <<raw_state:utf8>>
+  let size = bit_array.byte_size(bytes)
+  size > 0 && size <= 512 && is_vschar_bytes(bytes)
+}
+
+fn is_vschar_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>> if byte >= 0x20 && byte <= 0x7E -> is_vschar_bytes(rest)
+    _ -> False
+  }
+}
+
+/// Resolves a verified client redirect target for direct public-client
+/// `/oauth/authorize` errors (RFC 6749 §4.1.2.1). Returns `None` if `client_id`
+/// is unknown/invalid, if the client requires PAR, if `redirect_uri` is not
+/// registered for the client, or if `state` fails `VSCHAR` validation.
+pub fn resolve_verified_public_redirect_target(
+  deps: Deps,
+  raw_client_id: Option(String),
+  raw_redirect_uri: Option(String),
+  raw_state: Option(String),
+) -> Option(AuthorizationRedirectTarget) {
+  case types.ensure_valid_config(deps), raw_client_id, raw_redirect_uri {
+    Ok(Nil), Some(cid_str), Some(redir_str) -> {
+      let validated_state = case raw_state {
+        None -> Ok(None)
+        Some(s) ->
+          case is_valid_oauth_state(s) {
+            True -> Ok(Some(s))
+            False -> Error(Nil)
+          }
+      }
+      let validated_client_id = case is_valid_oauth_state(cid_str) {
+        True ->
+          mikoshi_kernel.new_client_id(cid_str) |> result.replace_error(Nil)
+        False -> Error(Nil)
+      }
+      case
+        validated_client_id,
+        mikoshi_kernel.new_redirect_uri(redir_str),
+        validated_state
+      {
+        Ok(client_id), Ok(redirect_uri), Ok(state) ->
+          case
+            types.with_read_tx(deps, fn(repos) {
+              repos.get_client(client_id) |> result.map_error(types.Storage)
+            })
+          {
+            Ok(Some(client)) ->
+              case
+                !kukuri_client.requires_par(client)
+                && kukuri_client.is_allowed_redirect_uri(client, redirect_uri)
+              {
+                True ->
+                  Some(AuthorizationRedirectTarget(
+                    redirect_uri: redirect_uri,
+                    state: state,
+                    issuer: deps.config.issuer,
+                  ))
+                False -> None
+              }
+            _ -> None
+          }
+        _, _, _ -> None
+      }
+    }
+    _, _, _ -> None
+  }
+}
+
+/// Resolves a verified client redirect target for an existing browser-bound flow,
+/// requiring a constant-time match against the stored `FlowBrowserCookie` hash so
+/// callers without the matching cookie never learn `redirect_uri` or `state`.
+pub fn resolve_verified_flow_redirect_target(
+  deps: Deps,
+  browser_cookie: FlowBrowserCookie,
+) -> Option(AuthorizationRedirectTarget) {
+  case types.ensure_valid_config(deps) {
+    Error(_) -> None
+    Ok(Nil) -> {
+      let dummy_hash = types.precompute_dummy_hash(deps)
+      let flow_id = credential.flow_browser_cookie_flow_id(browser_cookie)
+      let cookie_secret = credential.flow_browser_cookie_secret(browser_cookie)
+      let cookie_hash = deps.crypto.sha256_hash(<<cookie_secret:utf8>>)
+      case
+        types.with_read_tx(deps, fn(repos) {
+          repos.get_flow(flow_id) |> result.map_error(types.Storage)
+        })
+      {
+        Ok(Some(flow)) ->
+          case kukuri_flow.flow_state(flow) {
+            kukuri_flow.AwaitingExternalLogin(browser_cookie_hash:, ..)
+            | kukuri_flow.LoginCompletedPendingReturn(browser_cookie_hash:, ..)
+            | kukuri_flow.AwaitingExternalConsent(browser_cookie_hash:, ..)
+            | kukuri_flow.ConsentSatisfied(browser_cookie_hash:, ..)
+            | kukuri_flow.AuthorizationCodeIssued(browser_cookie_hash:, ..) ->
+              case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+                True -> {
+                  let req = kukuri_flow.flow_request(flow)
+                  Some(AuthorizationRedirectTarget(
+                    redirect_uri: req.redirect_uri,
+                    state: req.state,
+                    issuer: deps.config.issuer,
+                  ))
+                }
+                False -> None
+              }
+            kukuri_flow.ParStaged(..) | kukuri_flow.FlowTerminated(..) -> {
+              types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
+              None
+            }
+          }
+        Ok(None) | Error(_) -> {
+          types.dummy_compare_with(deps.crypto, cookie_hash, dummy_hash)
+          None
+        }
+      }
+    }
+  }
+}
+
+/// Verifies client authentication in a non-locking read transaction without
+/// performing any state mutation. Used by HTTP adapters so invalid client
+/// credentials return `401 invalid_client` before parameter validation errors.
+pub fn authenticate_client_only(
+  deps: Deps,
+  client_id: ClientId,
+  raw_client_secret: Option(String),
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_secret_hash = types.prehash_client_secret(deps, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  types.with_read_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    case repos.get_client(client_id) {
+      Ok(None) -> {
+        types.dummy_compare_client_secret(
+          deps.crypto,
+          client_secret_hash,
+          dummy_hash,
+        )
+        Error(types.NotFound("client"))
+      }
+      Ok(Some(client)) ->
+        types.verify_client_authentication_with_hash(
+          deps.crypto,
+          client,
+          client_secret_hash,
+          now,
+        )
+      Error(err) -> Error(types.Storage(err))
+    }
+  })
 }
