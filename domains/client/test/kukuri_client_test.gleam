@@ -153,31 +153,51 @@ pub fn secret_rotation_prevents_zero_and_three_secrets_test() {
     == Error(kukuri_client.CannotRemoveLastSecret)
   assert kukuri_client.complete_secret_rotation(secrets)
     == Error(kukuri_client.SecretRotationNotInProgress)
-  assert kukuri_client.begin_secret_rotation(secrets, s1, ts(150))
+  assert kukuri_client.begin_secret_rotation(secrets, s1, ts(150), 3600)
     == Error(kukuri_client.DuplicateSecretId("s1"))
+  let assert Ok(s_dup_hash) =
+    kukuri_client.new_client_secret("s-dup-hash", hash(1), ts(150))
+  assert kukuri_client.begin_secret_rotation(secrets, s_dup_hash, ts(150), 3600)
+    == Error(kukuri_client.DuplicateSecretHash)
+  assert kukuri_client.begin_secret_rotation(secrets, s2, ts(250), 0)
+    == Error(kukuri_client.InvalidRotationWindow)
 
-  // Transition to RotatingSecrets (2 secrets, warning flag on).
+  // Transition to RotatingSecrets (2 secrets, warning flag on, bounded expiry).
   let assert Ok(rotating) =
-    kukuri_client.begin_secret_rotation(secrets, s2, ts(250))
+    kukuri_client.begin_secret_rotation(secrets, s2, ts(250), 3600)
   assert kukuri_client.is_secret_rotation_warning(rotating)
   assert kukuri_client.secret_hashes(rotating) == [hash(2), hash(1)]
+  assert kukuri_client.active_secret_hashes(rotating, ts(3849))
+    == [hash(2), hash(1)]
+  assert kukuri_client.active_secret_hashes(rotating, ts(3850)) == [hash(2)]
+  assert kukuri_client.secret_rotation_expires_at(rotating) == Some(ts(3850))
   assert kukuri_client.current_secret(rotating) == s2
   assert kukuri_client.previous_secret(rotating) == Some(s1)
 
   // Adding a 3rd secret while already rotating is rejected.
-  assert kukuri_client.begin_secret_rotation(rotating, s3, ts(350))
+  assert kukuri_client.begin_secret_rotation(rotating, s3, ts(350), 3600)
     == Error(kukuri_client.SecretRotationAlreadyInProgress)
+
+  // Cancel rotation before expiry restores previous secret; after expiry it fails.
+  assert kukuri_client.cancel_secret_rotation(rotating, ts(3850))
+    == Error(kukuri_client.PreviousSecretExpired)
+  let assert Ok(cancelled) =
+    kukuri_client.cancel_secret_rotation(rotating, ts(3849))
+  assert kukuri_client.current_secret(cancelled) == s1
+  assert !kukuri_client.is_secret_rotation_warning(cancelled)
 
   // Complete rotation drops previous secret and clears warning.
   let assert Ok(after) = kukuri_client.complete_secret_rotation(rotating)
   assert !kukuri_client.is_secret_rotation_warning(after)
   assert kukuri_client.secret_hashes(after) == [hash(2)]
   assert kukuri_client.previous_secret(after) == None
+  assert kukuri_client.secret_rotation_expires_at(after) == None
 }
 
 pub fn client_rotation_helpers_and_validation_test() {
   let assert Ok(s1) = kukuri_client.new_client_secret("s1", hash(1), ts(100))
   let assert Ok(s2) = kukuri_client.new_client_secret("s2", hash(2), ts(200))
+  let assert Ok(s3) = kukuri_client.new_client_secret("s3", hash(3), ts(300))
   let cb = cb_uri("https://app.example.com/callback")
 
   assert kukuri_client.new_client_secret("  ", hash(1), ts(100))
@@ -214,8 +234,21 @@ pub fn client_rotation_helpers_and_validation_test() {
     )
   assert !kukuri_client.has_rotation_warning(conf)
   let assert Ok(conf_rot) =
-    kukuri_client.start_client_secret_rotation(conf, s2, ts(210))
+    kukuri_client.start_client_secret_rotation(conf, s2, ts(210), 600)
   assert kukuri_client.has_rotation_warning(conf_rot)
+  let assert Ok(conf_cancelled) =
+    kukuri_client.cancel_client_secret_rotation(conf_rot, ts(809))
+  assert !kukuri_client.has_rotation_warning(conf_cancelled)
+  let assert Ok(conf_immediate) =
+    kukuri_client.replace_client_secret_immediately(conf_rot, s3)
+  assert !kukuri_client.has_rotation_warning(conf_immediate)
+  let assert Ok(s3_dup_hash) =
+    kukuri_client.new_client_secret("s4", hash(3), ts(310))
+  assert kukuri_client.replace_client_secret_immediately(
+      conf_immediate,
+      s3_dup_hash,
+    )
+    == Error(kukuri_client.DuplicateSecretHash)
   let assert Ok(conf_done) =
     kukuri_client.finish_client_secret_rotation(conf_rot)
   assert !kukuri_client.has_rotation_warning(conf_done)
@@ -229,20 +262,52 @@ pub fn client_rotation_helpers_and_validation_test() {
       profile: kukuri_client.PublicClient,
       backchannel_logout_uri: None,
     )
-  assert kukuri_client.start_client_secret_rotation(pub_client, s2, ts(210))
+  assert kukuri_client.start_client_secret_rotation(
+      pub_client,
+      s2,
+      ts(210),
+      600,
+    )
     == Error(kukuri_client.ClientIsNotConfidential(client_id("pub-1")))
 
   // Hydration validation.
-  assert kukuri_client.client_secrets_from_stored(s1, Some(s1), Some(ts(200)))
+  assert kukuri_client.client_secrets_from_stored(
+      s1,
+      Some(s1),
+      Some(ts(200)),
+      Some(ts(800)),
+    )
     == Error(kukuri_client.DuplicateSecretId("s1"))
-  assert kukuri_client.client_secrets_from_stored(s1, Some(s2), None)
+  let assert Ok(s_same_hash) =
+    kukuri_client.new_client_secret("s-same", hash(1), ts(200))
+  assert kukuri_client.client_secrets_from_stored(
+      s1,
+      Some(s_same_hash),
+      Some(ts(200)),
+      Some(ts(800)),
+    )
+    == Error(kukuri_client.DuplicateSecretHash)
+  assert kukuri_client.client_secrets_from_stored(
+      s1,
+      Some(s2),
+      Some(ts(200)),
+      Some(ts(200)),
+    )
+    == Error(kukuri_client.InvalidRotationWindow)
+  assert kukuri_client.client_secrets_from_stored(s1, Some(s2), None, None)
     == Error(kukuri_client.InvalidSecretCount(2))
-  assert kukuri_client.client_secrets_from_stored(s1, None, Some(ts(200)))
+  assert kukuri_client.client_secrets_from_stored(s1, None, Some(ts(200)), None)
     == Error(kukuri_client.SecretRotationNotInProgress)
   let assert Ok(hydrated) =
-    kukuri_client.client_secrets_from_stored(s2, Some(s1), Some(ts(200)))
+    kukuri_client.client_secrets_from_stored(
+      s2,
+      Some(s1),
+      Some(ts(200)),
+      Some(ts(800)),
+    )
   assert kukuri_client.is_secret_rotation_warning(hydrated)
   assert kukuri_client.secret_rotation_started_at(hydrated) == Some(ts(200))
+  assert kukuri_client.secret_rotation_expires_at(hydrated) == Some(ts(800))
   assert kukuri_client.secret_rotation_started_at(
       kukuri_client.new_single_secret(s1),
     )
@@ -280,6 +345,7 @@ pub fn client_rotation_helpers_and_validation_test() {
       kukuri_client.current_secret(rot_secrets),
       kukuri_client.previous_secret(rot_secrets),
       kukuri_client.secret_rotation_started_at(rot_secrets),
+      kukuri_client.secret_rotation_expires_at(rot_secrets),
     )
   let assert Ok(conf_rot_hydrated) =
     kukuri_client.client_from_stored(

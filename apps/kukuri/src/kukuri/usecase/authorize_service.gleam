@@ -53,6 +53,7 @@ pub fn submit_par(
       deps.crypto,
       client,
       raw_client_secret,
+      now,
     ))
     use flow <- result.try(
       kukuri_flow.stage_par(
@@ -136,58 +137,84 @@ pub fn start_authorization_from_par(
           )),
         )
     })
-    use active_session <- result.try(resolve_active_session_by_cookie(
+    use existing_session <- result.try(resolve_session_by_cookie(
       deps,
       repos,
       existing_session_cookie,
-      now,
     ))
-    case active_session {
-      Some(sess) -> {
-        use covered <- result.try(is_consent_covered(
-          repos,
-          kukuri_session.session_subject(sess),
-          req,
-          now,
-        ))
-        use #(next, next_step) <- result.try(
-          kukuri_flow.start_authorization_from_par_with_session(
-            flow: flow,
-            client: client,
-            presented_request_uri_hash: presented_uri_hash,
-            browser_cookie_hash: cookie_hash,
-            consent_csrf_hash: consent_csrf_hash,
-            session: sess,
-            consent_already_covered: covered,
-            now: now,
-            consent_ttl_seconds: deps.config.consent_ttl_seconds,
-            hash_equal: deps.crypto.hash_equal,
-          )
-          |> result.map_error(types.Flow),
-        )
-        use touched <- result.try(
-          kukuri_session.touch(sess, now) |> result.map_error(types.Session),
-        )
-        // Strict DAG write order: Flow -> Session.
-        use _ <- result.try(
-          repos.update_flow(next) |> result.map_error(types.Storage),
-        )
-        use _ <- result.try(
-          repos.update_session(touched) |> result.map_error(types.Storage),
-        )
-        Ok(AuthStartResult(
-          auth_flow_id: flow_id,
-          browser_cookie: browser_cookie,
-          step: ProceedWithActiveSession(
-            session_id: kukuri_session.session_id(sess),
-            next_step: next_step,
-            consent_csrf_token: consent_csrf_for_step(
-              next_step,
-              consent_csrf_token,
-            ),
-          ),
-        ))
-      }
+    case existing_session {
+      Some(sess) ->
+        case kukuri_session.is_active_at(sess, now) {
+          True -> {
+            use covered <- result.try(is_consent_covered(
+              repos,
+              kukuri_session.session_subject(sess),
+              req,
+              now,
+            ))
+            use #(next, next_step) <- result.try(
+              kukuri_flow.start_authorization_from_par_with_session(
+                flow: flow,
+                client: client,
+                presented_request_uri_hash: presented_uri_hash,
+                browser_cookie_hash: cookie_hash,
+                consent_csrf_hash: consent_csrf_hash,
+                session: sess,
+                consent_already_covered: covered,
+                now: now,
+                consent_ttl_seconds: deps.config.consent_ttl_seconds,
+                hash_equal: deps.crypto.hash_equal,
+              )
+              |> result.map_error(types.Flow),
+            )
+            use touched <- result.try(
+              kukuri_session.touch(sess, now) |> result.map_error(types.Session),
+            )
+            // Strict DAG write order: Flow -> Session.
+            use _ <- result.try(
+              repos.update_flow(next) |> result.map_error(types.Storage),
+            )
+            use _ <- result.try(
+              repos.update_session(touched) |> result.map_error(types.Storage),
+            )
+            Ok(AuthStartResult(
+              auth_flow_id: flow_id,
+              browser_cookie: browser_cookie,
+              step: ProceedWithActiveSession(
+                session_id: kukuri_session.session_id(sess),
+                next_step: next_step,
+                consent_csrf_token: consent_csrf_for_step(
+                  next_step,
+                  consent_csrf_token,
+                ),
+              ),
+            ))
+          }
+          False -> {
+            use next <- result.try(
+              kukuri_flow.start_authorization_from_par(
+                flow: flow,
+                client: client,
+                presented_request_uri_hash: presented_uri_hash,
+                browser_cookie_hash: cookie_hash,
+                now: now,
+                ttl_seconds: deps.config.login_ttl_seconds,
+                hash_equal: deps.crypto.hash_equal,
+              )
+              |> result.map_error(types.Flow),
+            )
+            // Strict DAG write order: Flow -> Session -> Grant -> RefreshToken.
+            use _ <- result.try(
+              repos.update_flow(next) |> result.map_error(types.Storage),
+            )
+            use _ <- result.try(expire_session_if_due(repos, sess, now))
+            Ok(AuthStartResult(
+              auth_flow_id: flow_id,
+              browser_cookie: browser_cookie,
+              step: ProceedToExternalLogin,
+            ))
+          }
+        }
       None -> {
         use next <- result.try(
           kukuri_flow.start_authorization_from_par(
@@ -239,57 +266,82 @@ pub fn start_public_authorization(
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, request.client_id))
-    use active_session <- result.try(resolve_active_session_by_cookie(
+    use existing_session <- result.try(resolve_session_by_cookie(
       deps,
       repos,
       existing_session_cookie,
-      now,
     ))
-    case active_session {
-      Some(sess) -> {
-        use covered <- result.try(is_consent_covered(
-          repos,
-          kukuri_session.session_subject(sess),
-          request,
-          now,
-        ))
-        use #(flow, next_step) <- result.try(
-          kukuri_flow.start_public_authorization_with_session(
-            id: auth_flow_id,
-            client: client,
-            request: request,
-            browser_cookie_hash: cookie_hash,
-            consent_csrf_hash: consent_csrf_hash,
-            session: sess,
-            consent_already_covered: covered,
-            now: now,
-            consent_ttl_seconds: deps.config.consent_ttl_seconds,
-          )
-          |> result.map_error(types.Flow),
-        )
-        use touched <- result.try(
-          kukuri_session.touch(sess, now) |> result.map_error(types.Session),
-        )
-        // Strict DAG write order: Flow -> Session.
-        use _ <- result.try(
-          repos.insert_flow(flow) |> result.map_error(types.Storage),
-        )
-        use _ <- result.try(
-          repos.update_session(touched) |> result.map_error(types.Storage),
-        )
-        Ok(AuthStartResult(
-          auth_flow_id: auth_flow_id,
-          browser_cookie: browser_cookie,
-          step: ProceedWithActiveSession(
-            session_id: kukuri_session.session_id(sess),
-            next_step: next_step,
-            consent_csrf_token: consent_csrf_for_step(
-              next_step,
-              consent_csrf_token,
-            ),
-          ),
-        ))
-      }
+    case existing_session {
+      Some(sess) ->
+        case kukuri_session.is_active_at(sess, now) {
+          True -> {
+            use covered <- result.try(is_consent_covered(
+              repos,
+              kukuri_session.session_subject(sess),
+              request,
+              now,
+            ))
+            use #(flow, next_step) <- result.try(
+              kukuri_flow.start_public_authorization_with_session(
+                id: auth_flow_id,
+                client: client,
+                request: request,
+                browser_cookie_hash: cookie_hash,
+                consent_csrf_hash: consent_csrf_hash,
+                session: sess,
+                consent_already_covered: covered,
+                now: now,
+                consent_ttl_seconds: deps.config.consent_ttl_seconds,
+              )
+              |> result.map_error(types.Flow),
+            )
+            use touched <- result.try(
+              kukuri_session.touch(sess, now) |> result.map_error(types.Session),
+            )
+            // Strict DAG write order: Flow -> Session.
+            use _ <- result.try(
+              repos.insert_flow(flow) |> result.map_error(types.Storage),
+            )
+            use _ <- result.try(
+              repos.update_session(touched) |> result.map_error(types.Storage),
+            )
+            Ok(AuthStartResult(
+              auth_flow_id: auth_flow_id,
+              browser_cookie: browser_cookie,
+              step: ProceedWithActiveSession(
+                session_id: kukuri_session.session_id(sess),
+                next_step: next_step,
+                consent_csrf_token: consent_csrf_for_step(
+                  next_step,
+                  consent_csrf_token,
+                ),
+              ),
+            ))
+          }
+          False -> {
+            use flow <- result.try(
+              kukuri_flow.start_public_authorization(
+                id: auth_flow_id,
+                client: client,
+                request: request,
+                browser_cookie_hash: cookie_hash,
+                now: now,
+                ttl_seconds: deps.config.login_ttl_seconds,
+              )
+              |> result.map_error(types.Flow),
+            )
+            // Strict DAG write order: Flow -> Session -> Grant -> RefreshToken.
+            use _ <- result.try(
+              repos.insert_flow(flow) |> result.map_error(types.Storage),
+            )
+            use _ <- result.try(expire_session_if_due(repos, sess, now))
+            Ok(AuthStartResult(
+              auth_flow_id: auth_flow_id,
+              browser_cookie: browser_cookie,
+              step: ProceedToExternalLogin,
+            ))
+          }
+        }
       None -> {
         use flow <- result.try(
           kukuri_flow.start_public_authorization(
@@ -848,7 +900,7 @@ pub fn get_consent_prompt(
   let auth_flow_id = credential.flow_browser_cookie_flow_id(browser_cookie)
   let cookie_secret = credential.flow_browser_cookie_secret(browser_cookie)
   let cookie_hash = deps.crypto.sha256_hash(<<cookie_secret:utf8>>)
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use flow_opt <- result.try(
       repos.get_flow(auth_flow_id) |> result.map_error(types.Storage),
@@ -1419,24 +1471,24 @@ fn resolve_session_by_cookie(
   }
 }
 
-fn resolve_active_session_by_cookie(
-  deps: Deps,
+fn expire_session_if_due(
   repos: Repositories,
-  existing_session_cookie: Option(SessionCookie),
+  session: kukuri_session.Session,
   now: Timestamp,
-) -> Result(Option(kukuri_session.Session), UsecaseError) {
-  use sess_opt <- result.try(resolve_session_by_cookie(
-    deps,
-    repos,
-    existing_session_cookie,
-  ))
-  case sess_opt {
-    Some(sess) ->
-      case kukuri_session.is_active_at(sess, now) {
-        True -> Ok(Some(sess))
-        False -> Ok(None)
-      }
-    None -> Ok(None)
+) -> Result(Nil, UsecaseError) {
+  case kukuri_session.expire_if_due(session, now) {
+    None -> Ok(Nil)
+    Some(#(terminated, _reason, jobs)) -> {
+      use _ <- result.try(
+        repos.update_session(terminated) |> result.map_error(types.Storage),
+      )
+      use _ <- result.try(types.revoke_session_grants_and_tokens(
+        repos,
+        kukuri_session.session_id(session),
+        now,
+      ))
+      repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage)
+    }
   }
 }
 

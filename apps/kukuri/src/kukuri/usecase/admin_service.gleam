@@ -3,22 +3,25 @@ import gleam/option.{None, Some}
 import gleam/result
 import kukuri/port/store.{type BclOutboxRecord, type PurgeStats}
 import kukuri/usecase/types.{
-  type Deps, type SubjectWithdrawalStats, type UsecaseError,
-  SubjectWithdrawalStats,
+  type Deps, type ExpiredSessionSweepStats, type SubjectWithdrawalStats,
+  type UsecaseError, ExpiredSessionSweepStats, SubjectWithdrawalStats,
 }
 import kukuri_client.{type Client}
+import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_grant/refresh
 import kukuri_keyring.{type JwkEntry}
 import kukuri_session.{type BackChannelLogoutJob, type TerminationReason}
 import mikoshi_kernel.{
   type ClientId, type KeyId, type SessionId, type Subject, type Timestamp,
+  type TokenHash,
 }
 
 pub fn init_signing_key(
   deps: Deps,
   key_id: KeyId,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   use pair <- result.try(
     deps.crypto.generate_rsa_keypair() |> result.map_error(types.CryptoFailure),
   )
@@ -54,6 +57,7 @@ pub fn add_publish_only_key(
   deps: Deps,
   key_id: KeyId,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   use pair <- result.try(
     deps.crypto.generate_rsa_keypair() |> result.map_error(types.CryptoFailure),
   )
@@ -79,11 +83,17 @@ pub fn add_publish_only_key(
 }
 
 pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
-      kukuri_keyring.promote(ring, key_id, now)
+      kukuri_keyring.promote(
+        ring,
+        key_id,
+        now,
+        deps.config.min_key_publish_seconds,
+      )
       |> result.map_error(types.Keyring),
     )
     repos.update_keyring(next) |> result.map_error(types.Storage)
@@ -95,11 +105,18 @@ pub fn retire_key(
   key_id: KeyId,
   retain_until: Timestamp,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use next <- result.try(
-      kukuri_keyring.retire(ring, key_id, now, retain_until)
+      kukuri_keyring.retire(
+        ring,
+        key_id,
+        now,
+        retain_until,
+        deps.config.min_key_retain_seconds,
+      )
       |> result.map_error(types.Keyring),
     )
     use _ <- result.try(
@@ -114,6 +131,7 @@ pub fn revoke_key_compromised(
   key_id: KeyId,
   reason: String,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
@@ -129,7 +147,7 @@ pub fn revoke_key_compromised(
 }
 
 pub fn public_jwks(deps: Deps) -> Result(List(JwkEntry), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     Ok(kukuri_keyring.public_jwks(ring, now))
@@ -137,7 +155,7 @@ pub fn public_jwks(deps: Deps) -> Result(List(JwkEntry), UsecaseError) {
 }
 
 pub fn active_signing_key_id(deps: Deps) -> Result(KeyId, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
     use active <- result.try(
       kukuri_keyring.signing_key(ring)
@@ -168,16 +186,65 @@ pub fn start_client_secret_rotation(
   new_secret_id: String,
   raw_new_secret: String,
 ) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
   let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use client <- result.try(types.require_client(repos, client_id))
+    use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
     use secret <- result.try(
       kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
       |> result.map_error(types.ClientPolicy),
     )
     use updated <- result.try(
-      kukuri_client.start_client_secret_rotation(client, secret, now)
+      kukuri_client.start_client_secret_rotation(
+        client,
+        secret,
+        now,
+        deps.config.client_secret_rotation_ttl_seconds,
+      )
+      |> result.map_error(types.ClientPolicy),
+    )
+    repos.update_client(updated) |> result.map_error(types.Storage)
+  })
+}
+
+/// Immediately replaces a confidential client's secret(s), invalidating old secret(s) at once (R-17).
+pub fn replace_client_secret_immediately(
+  deps: Deps,
+  client_id: ClientId,
+  new_secret_id: String,
+  raw_new_secret: String,
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let secret_hash = deps.crypto.sha256_hash(<<raw_new_secret:utf8>>)
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use client <- result.try(types.require_client(repos, client_id))
+    use _ <- result.try(reject_duplicate_secret_hash(deps, client, secret_hash))
+    use secret <- result.try(
+      kukuri_client.new_client_secret(new_secret_id, secret_hash, now)
+      |> result.map_error(types.ClientPolicy),
+    )
+    use updated <- result.try(
+      kukuri_client.replace_client_secret_immediately(client, secret)
+      |> result.map_error(types.ClientPolicy),
+    )
+    repos.update_client(updated) |> result.map_error(types.Storage)
+  })
+}
+
+/// Cancels an in-progress client secret rotation while the previous secret is still valid (R-17).
+pub fn cancel_client_secret_rotation(
+  deps: Deps,
+  client_id: ClientId,
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use client <- result.try(types.require_client(repos, client_id))
+    use updated <- result.try(
+      kukuri_client.cancel_client_secret_rotation(client, now)
       |> result.map_error(types.ClientPolicy),
     )
     repos.update_client(updated) |> result.map_error(types.Storage)
@@ -230,10 +297,70 @@ pub fn force_terminate_session(
   })
 }
 
+/// Sweeps expired `Active` sessions (R-20): terminates them with `IdleExpired` or
+/// `AbsoluteExpired`, cascades revocation to session-bound grants and refresh
+/// tokens, and enqueues Back-Channel Logout jobs in deterministic DAG order.
+pub fn sweep_expired_sessions(
+  deps: Deps,
+  limit: Int,
+) -> Result(ExpiredSessionSweepStats, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use expired_sessions <- result.try(
+      repos.list_expired_active_sessions(now, limit)
+      |> result.map_error(types.Storage),
+    )
+    // Pass 1: update all expired Session rows before touching Grant rows (DAG: Session -> Grant).
+    use #(expired_ids_rev, jobs_rev) <- result.try(
+      list.try_fold(expired_sessions, #([], []), fn(acc, sess) {
+        let #(ids_acc, jobs_acc) = acc
+        case kukuri_session.expire_if_due(sess, now) {
+          None -> Ok(acc)
+          Some(#(terminated, _reason, jobs)) -> {
+            use _ <- result.try(
+              repos.update_session(terminated)
+              |> result.map_error(types.Storage),
+            )
+            Ok(#(
+              [kukuri_session.session_id(sess), ..ids_acc],
+              list.append(list.reverse(jobs), jobs_acc),
+            ))
+          }
+        }
+      }),
+    )
+    let expired_ids = list.reverse(expired_ids_rev)
+    let all_jobs = list.reverse(jobs_rev)
+    // Pass 2: revoke grants & refresh tokens for each newly expired session.
+    use grants_revoked <- result.try(
+      list.try_fold(expired_ids, 0, fn(count, sid) {
+        use grants <- result.try(
+          repos.list_grants_by_session(sid) |> result.map_error(types.Storage),
+        )
+        use revoked_here <- result.try(revoke_grants_and_tokens(
+          repos,
+          grants,
+          now,
+          grant.SessionTerminated,
+        ))
+        Ok(count + revoked_here)
+      }),
+    )
+    use _ <- result.try(
+      repos.enqueue_bcl_jobs(all_jobs) |> result.map_error(types.Storage),
+    )
+    Ok(ExpiredSessionSweepStats(
+      sessions_expired: list.length(expired_ids),
+      grants_revoked: grants_revoked,
+      bcl_jobs_enqueued: list.length(all_jobs),
+    ))
+  })
+}
+
 pub fn list_bcl_jobs(
   deps: Deps,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     repos.list_bcl_jobs()
     |> result.map(fn(records) { list.map(records, fn(r) { r.job }) })
     |> result.map_error(types.Storage)
@@ -243,7 +370,7 @@ pub fn list_bcl_jobs(
 pub fn list_bcl_outbox(
   deps: Deps,
 ) -> Result(List(BclOutboxRecord), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     repos.list_bcl_jobs() |> result.map_error(types.Storage)
   })
 }
@@ -252,9 +379,88 @@ pub fn list_due_bcl_jobs(
   deps: Deps,
   limit: Int,
 ) -> Result(List(BclOutboxRecord), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_read_tx(deps, fn(repos) {
     let now = deps.clock.now()
     repos.list_due_bcl_jobs(now, limit) |> result.map_error(types.Storage)
+  })
+}
+
+/// Atomically leases up to `limit` due Back-Channel Logout jobs for `lease_seconds`.
+pub fn claim_due_bcl_jobs(
+  deps: Deps,
+  lease_seconds: Int,
+  limit: Int,
+) -> Result(List(BclOutboxRecord), UsecaseError) {
+  use _ <- result.try(case lease_seconds > 0 {
+    True -> Ok(Nil)
+    False ->
+      Error(
+        types.InvalidConfig(types.NonPositiveTtl(
+          "bcl_lease_seconds",
+          lease_seconds,
+        )),
+      )
+  })
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use lease_until <- result.try(
+      mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
+      |> result.map_error(types.Kernel),
+    )
+    repos.claim_due_bcl_jobs(now, lease_until, limit)
+    |> result.map_error(types.Storage)
+  })
+}
+
+/// Mints a signed OIDC Back-Channel Logout 1.0 Token (`typ: "logout+jwt"`) for `job`.
+pub fn mint_backchannel_logout_token(
+  deps: Deps,
+  job: BackChannelLogoutJob,
+) -> Result(String, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_read_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use active <- result.try(
+      kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
+    )
+    use wrapped <- result.try(types.require_present(
+      repos.get_private_key(active.id),
+      "private_key",
+    ))
+    use priv <- result.try(
+      deps.key_protector.unwrap_private_key(active.id, wrapped)
+      |> result.map_error(types.CryptoFailure),
+    )
+    use exp <- result.try(
+      mikoshi_kernel.timestamp_add_seconds(
+        now,
+        deps.config.logout_token_ttl_seconds,
+      )
+      |> result.map_error(types.Kernel),
+    )
+    let logout_claims =
+      claims.LogoutTokenClaims(
+        iss: deps.config.issuer,
+        sub: Some(job.subject),
+        aud: job.client_id,
+        iat: now,
+        exp: exp,
+        jti: "jti-" <> deps.crypto.random_token(),
+        sid: Some(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
+      )
+    use claim_map <- result.try(
+      claims.build_logout_token_claims(logout_claims)
+      |> result.map_error(types.Claim),
+    )
+    deps.crypto.sign_rs256_jws(
+      active.id,
+      active.public_key,
+      claims.LogoutTokenJwt,
+      priv,
+      claim_map,
+    )
+    |> result.map_error(types.CryptoFailure)
   })
 }
 
@@ -299,6 +505,28 @@ pub fn purge_expired(
   types.with_tx(deps, fn(repos) {
     repos.purge_expired(cutoff) |> result.map_error(types.Storage)
   })
+}
+
+fn reject_duplicate_secret_hash(
+  deps: Deps,
+  client: Client,
+  new_hash: TokenHash,
+) -> Result(Nil, UsecaseError) {
+  case kukuri_client.client_profile(client) {
+    kukuri_client.PublicClient -> Ok(Nil)
+    kukuri_client.ConfidentialClient(secrets:) -> {
+      let duplicated =
+        kukuri_client.secret_hashes(secrets)
+        |> list.fold(False, fn(acc, existing) {
+          let eq = deps.crypto.hash_equal(existing, new_hash)
+          acc || eq
+        })
+      case duplicated {
+        True -> Error(types.ClientPolicy(kukuri_client.DuplicateSecretHash))
+        False -> Ok(Nil)
+      }
+    }
+  }
 }
 
 /// Deletes stored consent for `(subject, client_id)` and revokes all active

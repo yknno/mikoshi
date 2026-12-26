@@ -1,3 +1,4 @@
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -44,6 +45,11 @@ pub type Config {
     id_token_ttl_seconds: Int,
     refresh_idle_ttl_seconds: Int,
     refresh_absolute_ttl_seconds: Int,
+    refresh_grace_seconds: Int,
+    client_secret_rotation_ttl_seconds: Int,
+    min_key_publish_seconds: Int,
+    min_key_retain_seconds: Int,
+    logout_token_ttl_seconds: Int,
   )
 }
 
@@ -63,6 +69,11 @@ pub fn default_config(issuer: IssuerUri) -> Config {
     id_token_ttl_seconds: 300,
     refresh_idle_ttl_seconds: 3600,
     refresh_absolute_ttl_seconds: 86_400,
+    refresh_grace_seconds: refresh.default_grace_period_seconds,
+    client_secret_rotation_ttl_seconds: kukuri_client.default_secret_rotation_ttl_seconds,
+    min_key_publish_seconds: 10,
+    min_key_retain_seconds: 300,
+    logout_token_ttl_seconds: 120,
   )
 }
 
@@ -74,6 +85,8 @@ pub type ConfigError {
     ttl_seconds: Int,
     max_lifetime_seconds: Int,
   )
+  InvalidRefreshGraceSeconds(seconds: Int, max_seconds: Int)
+  KeyRetainBelowTokenTtl(min_retain_seconds: Int, required_seconds: Int)
 }
 
 pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
@@ -129,6 +142,47 @@ pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
     "refresh_absolute_ttl_seconds",
     config.refresh_absolute_ttl_seconds,
   ))
+  use _ <- result.try(require_positive_ttl(
+    "client_secret_rotation_ttl_seconds",
+    config.client_secret_rotation_ttl_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "min_key_publish_seconds",
+    config.min_key_publish_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "min_key_retain_seconds",
+    config.min_key_retain_seconds,
+  ))
+  use _ <- result.try(require_positive_ttl(
+    "logout_token_ttl_seconds",
+    config.logout_token_ttl_seconds,
+  ))
+  use _ <- result.try(
+    case
+      config.refresh_grace_seconds >= 0
+      && config.refresh_grace_seconds <= refresh.max_grace_period_seconds
+    {
+      True -> Ok(Nil)
+      False ->
+        Error(InvalidRefreshGraceSeconds(
+          seconds: config.refresh_grace_seconds,
+          max_seconds: refresh.max_grace_period_seconds,
+        ))
+    },
+  )
+  let required_key_retain =
+    int.max(config.access_token_ttl_seconds, config.id_token_ttl_seconds)
+  use _ <- result.try(
+    case config.min_key_retain_seconds >= required_key_retain {
+      True -> Ok(Nil)
+      False ->
+        Error(KeyRetainBelowTokenTtl(
+          min_retain_seconds: config.min_key_retain_seconds,
+          required_seconds: required_key_retain,
+        ))
+    },
+  )
   use _ <- result.try(
     case config.login_ttl_seconds <= config.max_flow_lifetime_seconds {
       True -> Ok(Nil)
@@ -410,6 +464,14 @@ pub type SubjectWithdrawalStats {
   )
 }
 
+pub type ExpiredSessionSweepStats {
+  ExpiredSessionSweepStats(
+    sessions_expired: Int,
+    grants_revoked: Int,
+    bcl_jobs_enqueued: Int,
+  )
+}
+
 pub type TokenResponse {
   TokenResponse(
     access_token: String,
@@ -440,6 +502,7 @@ pub fn verify_client_authentication(
   crypto: Crypto,
   client: Client,
   raw_client_secret: Option(String),
+  now: Timestamp,
 ) -> Result(Nil, UsecaseError) {
   case kukuri_client.client_profile(client) {
     kukuri_client.PublicClient -> Ok(Nil)
@@ -449,7 +512,7 @@ pub fn verify_client_authentication(
         Some(raw) -> {
           let presented_hash = crypto.sha256_hash(<<raw:utf8>>)
           let matched =
-            kukuri_client.secret_hashes(secrets)
+            kukuri_client.active_secret_hashes(secrets, now)
             |> list.fold(False, fn(acc, expected: TokenHash) {
               let eq = crypto.hash_equal(presented_hash, expected)
               acc || eq
@@ -468,6 +531,13 @@ pub fn with_tx(
   body: fn(Repositories) -> Result(a, UsecaseError),
 ) -> Result(a, UsecaseError) {
   store.with_transaction(deps.store, Storage, body)
+}
+
+pub fn with_read_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(a, UsecaseError),
+) -> Result(a, UsecaseError) {
+  store.with_read_transaction(deps.store, Storage, body)
 }
 
 pub fn require_present(

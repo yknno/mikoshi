@@ -13,7 +13,9 @@ import mikoshi_kernel.{
 }
 
 pub type StoreError {
+  NotFound(String)
   Conflict(String)
+  Retryable(String)
   StorageFailure(String)
 }
 
@@ -28,6 +30,7 @@ pub type TxError {
 
 pub type BclDeliveryState {
   BclPending(next_attempt_at: Timestamp)
+  BclLeased(lease_until: Timestamp)
   BclDelivered(delivered_at: Timestamp)
 }
 
@@ -52,8 +55,10 @@ pub type PurgeStats {
 }
 
 /// Repository operations scoped to a single transaction boundary.
-/// In Phase 1 PostgreSQL, `run_transaction` maps directly to `pog.transaction`
-/// (callback-scoped commit/rollback with no FFI inside the port).
+/// In Phase 1 PostgreSQL, `run_transaction` maps to a read-write `pog.transaction`
+/// and `run_read_transaction` maps to `SET TRANSACTION READ ONLY` (no `FOR UPDATE`
+/// locks; used for `public_jwks`, `get_consent_prompt`, `mint_backchannel_logout_token`,
+/// and outbox inspection).
 ///
 /// PostgreSQL locking & FK contract:
 /// - Live transactions lock existing rows strictly along the DAG:
@@ -62,14 +67,24 @@ pub type PurgeStats {
 ///   before FK-referencing updates and lock no pre-existing rows).
 /// - `get_flow`, `get_session`, `get_consent`, `get_grant`, and `get_refresh_token`
 ///   acquire row locks (`SELECT ... FOR UPDATE`) inside write transactions.
+/// - `get_keyring` uses a plain `SELECT` in read transactions and token-signing
+///   reads, and `SELECT ... FROM keyring_meta WHERE id = TRUE FOR UPDATE` inside
+///   keyring admin mutations.
 /// - `list_grants_by_session`, `list_grants_by_subject_and_client`,
 ///   `list_grants_by_subject`, `list_sessions_by_subject`, and
 ///   `list_refresh_tokens_by_grant` lock rows in deterministic
 ///   `ORDER BY id COLLATE "C"` order; `delete_consents_by_subject` locks
 ///   matching consent rows in deterministic `ORDER BY client_id COLLATE "C"`
 ///   order before deleting.
-/// - `purge_expired` deletes child-to-parent and should use `FOR UPDATE SKIP LOCKED`
-///   (or `40P01` deadlock retry) in PostgreSQL to avoid contending with live traffic.
+/// - `list_expired_active_sessions(now, limit)` selects active sessions with
+///   `effective_expires_at <= now` in deterministic `ORDER BY id COLLATE "C"`
+///   order using `FOR UPDATE SKIP LOCKED`.
+/// - `claim_due_bcl_jobs(now, lease_until, limit)` atomically claims rows where
+///   `(state = 'pending' AND next_attempt_at <= now) OR (state = 'leased' AND lease_until <= now)`
+///   using `FOR UPDATE SKIP LOCKED` and transitions them to `BclLeased(lease_until)`.
+/// - `purge_expired` deletes child-to-parent (using `FOR UPDATE SKIP LOCKED` or
+///   `40P01` deadlock retry in PostgreSQL) and scrubs `Rotated.rotation_salt`
+///   to `None` on surviving rotated refresh tokens once `rotated_at + 60s <= cutoff`.
 pub type Repositories {
   Repositories(
     get_client: fn(ClientId) -> Result(Option(Client), StoreError),
@@ -86,6 +101,8 @@ pub type Repositories {
     update_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     get_session: fn(SessionId) -> Result(Option(Session), StoreError),
     list_sessions_by_subject: fn(Subject) -> Result(List(Session), StoreError),
+    list_expired_active_sessions: fn(Timestamp, Int) ->
+      Result(List(Session), StoreError),
     insert_session: fn(Session) -> Result(Nil, StoreError),
     update_session: fn(Session) -> Result(Nil, StoreError),
     get_consent: fn(Subject, ClientId) -> Result(Option(Consent), StoreError),
@@ -109,13 +126,16 @@ pub type Repositories {
     list_bcl_jobs: fn() -> Result(List(BclOutboxRecord), StoreError),
     list_due_bcl_jobs: fn(Timestamp, Int) ->
       Result(List(BclOutboxRecord), StoreError),
+    claim_due_bcl_jobs: fn(Timestamp, Timestamp, Int) ->
+      Result(List(BclOutboxRecord), StoreError),
     complete_bcl_job: fn(SessionId, ClientId, Timestamp) ->
       Result(Nil, StoreError),
     retry_bcl_job: fn(SessionId, ClientId, Timestamp, String) ->
       Result(Nil, StoreError),
     /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
     /// `flows`, `grants`, `sessions`, `consents`) while preserving active grants'
-    /// `CodeConsumed` tombstones (R-29) and any referenced parent rows.
+    /// `CodeConsumed` tombstones (R-29) and any referenced parent rows. Also scrubs
+    /// `Rotated.rotation_salt` on surviving rotated tokens past max grace.
     /// Note: `Revoked.prior_successor_id` is historical audit metadata and must
     /// NOT carry `ON DELETE RESTRICT` in PostgreSQL.
     purge_expired: fn(Timestamp) -> Result(PurgeStats, StoreError),
@@ -126,21 +146,49 @@ pub type Store {
   Store(
     run_transaction: fn(fn(Repositories) -> Result(Nil, TxAbort)) ->
       Result(Nil, TxError),
+    run_read_transaction: fn(fn(Repositories) -> Result(Nil, TxAbort)) ->
+      Result(Nil, TxError),
   )
 }
 
-/// Executes `body` inside a callback-scoped transaction, committing on `Ok`
-/// and rolling back on `Error` or raised exceptions (handled by the adapter).
-/// Retry-safe: drains all callback outcomes and keeps only the final attempt,
-/// failing closed if an adapter commits despite an abort signal.
+/// Constructs a `Store` backed by a single transaction runner for both read and
+/// write transactions (useful for simple test stubs).
+pub fn new_unified_store(
+  run_transaction: fn(fn(Repositories) -> Result(Nil, TxAbort)) ->
+    Result(Nil, TxError),
+) -> Store {
+  Store(run_transaction: run_transaction, run_read_transaction: run_transaction)
+}
+
+/// Executes `body` inside a callback-scoped read-write transaction, committing on
+/// `Ok` and rolling back on `Error` or raised exceptions (handled by the adapter).
 pub fn with_transaction(
   store: Store,
   map_store_error: fn(StoreError) -> e,
   body: fn(Repositories) -> Result(a, e),
 ) -> Result(a, e) {
+  run_scoped_transaction(store.run_transaction, map_store_error, body)
+}
+
+/// Executes `body` inside a callback-scoped read-only transaction.
+pub fn with_read_transaction(
+  store: Store,
+  map_store_error: fn(StoreError) -> e,
+  body: fn(Repositories) -> Result(a, e),
+) -> Result(a, e) {
+  run_scoped_transaction(store.run_read_transaction, map_store_error, body)
+}
+
+/// Retry-safe runner: drains all callback outcomes and keeps only the final attempt,
+/// failing closed if an adapter commits despite an abort signal.
+fn run_scoped_transaction(
+  runner: fn(fn(Repositories) -> Result(Nil, TxAbort)) -> Result(Nil, TxError),
+  map_store_error: fn(StoreError) -> e,
+  body: fn(Repositories) -> Result(a, e),
+) -> Result(a, e) {
   let outcome_subject = process.new_subject()
   let tx_result =
-    store.run_transaction(fn(repos) {
+    runner(fn(repos) {
       let outcome = body(repos)
       process.send(outcome_subject, outcome)
       case outcome {

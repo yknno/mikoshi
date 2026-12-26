@@ -48,8 +48,14 @@ pub fn as_clock(fake: FakeClock) -> Clock {
   Clock(now: fn() { actor.call(fake.subject, waiting: 5000, sending: GetNow) })
 }
 
+pub fn try_advance_seconds(
+  fake: FakeClock,
+  seconds: Int,
+) -> Result(Timestamp, KernelError) {
+  actor.call(fake.subject, waiting: 5000, sending: Advance(seconds, _))
+}
+
 pub fn advance_seconds(fake: FakeClock, seconds: Int) -> Timestamp {
-  let assert Ok(next) =
-    actor.call(fake.subject, waiting: 5000, sending: Advance(seconds, _))
+  let assert Ok(next) = try_advance_seconds(fake, seconds)
   next
 }

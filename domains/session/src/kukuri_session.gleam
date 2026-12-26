@@ -350,6 +350,52 @@ pub fn terminate(
   }
 }
 
+/// Returns the expiration reason if an `Active` session has reached its
+/// absolute or idle deadline at `now`. Already-terminated sessions return `None`.
+pub fn expiration_reason_at(
+  session: Session,
+  now: Timestamp,
+) -> Option(TerminationReason) {
+  case session.status {
+    Terminated(..) -> None
+    Active ->
+      case
+        mikoshi_kernel.timestamp_is_at_or_after(
+          now,
+          absolute_expires_at(session),
+        )
+      {
+        True -> Some(AbsoluteExpired)
+        False ->
+          case
+            mikoshi_kernel.timestamp_is_at_or_after(
+              now,
+              idle_expires_at(session),
+            )
+          {
+            True -> Some(IdleExpired)
+            False -> None
+          }
+      }
+  }
+}
+
+/// Terminates an expired `Active` session with the appropriate expiration reason
+/// and produces its Back-Channel Logout jobs; returns `None` otherwise.
+pub fn expire_if_due(
+  session: Session,
+  now: Timestamp,
+) -> Option(#(Session, TerminationReason, List(BackChannelLogoutJob))) {
+  case expiration_reason_at(session, now) {
+    None -> None
+    Some(reason) ->
+      case terminate(session, now, reason) {
+        Ok(#(terminated, jobs)) -> Some(#(terminated, reason, jobs))
+        Error(_) -> None
+      }
+  }
+}
+
 fn check_active(session: Session, now: Timestamp) -> Result(Nil, SessionError) {
   case session.status {
     Terminated(..) -> Error(SessionAlreadyTerminated(session.id))

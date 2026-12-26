@@ -1182,25 +1182,36 @@ fn decide_session_action(
   case existing_session {
     None -> #(CreateNewSession(subject: login_subject), new_session_id)
     Some(session) ->
-      case kukuri_session.is_active_at(session, now) {
-        False -> #(CreateNewSession(subject: login_subject), new_session_id)
-        True -> {
-          let existing_id = kukuri_session.session_id(session)
-          case kukuri_session.session_subject(session) == login_subject {
-            True -> #(
-              ReuseExistingSession(session_id: existing_id),
-              existing_id,
-            )
-            False -> #(
-              SwitchAccountTerminateOld(
-                old_session_id: existing_id,
-                new_subject: login_subject,
-                termination_reason: kukuri_session.SwitchedAccount,
-              ),
-              new_session_id,
-            )
+      case kukuri_session.expiration_reason_at(session, now) {
+        Some(expired_reason) -> #(
+          SwitchAccountTerminateOld(
+            old_session_id: kukuri_session.session_id(session),
+            new_subject: login_subject,
+            termination_reason: expired_reason,
+          ),
+          new_session_id,
+        )
+        None ->
+          case kukuri_session.is_active_at(session, now) {
+            False -> #(CreateNewSession(subject: login_subject), new_session_id)
+            True -> {
+              let existing_id = kukuri_session.session_id(session)
+              case kukuri_session.session_subject(session) == login_subject {
+                True -> #(
+                  ReuseExistingSession(session_id: existing_id),
+                  existing_id,
+                )
+                False -> #(
+                  SwitchAccountTerminateOld(
+                    old_session_id: existing_id,
+                    new_subject: login_subject,
+                    termination_reason: kukuri_session.SwitchedAccount,
+                  ),
+                  new_session_id,
+                )
+              }
+            }
           }
-        }
       }
   }
 }

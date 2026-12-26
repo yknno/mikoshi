@@ -50,13 +50,36 @@ pub fn full_zero_downtime_rotation_and_jwks_expiry_test() {
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k1
 
-  // Once promoted, both are ActiveSigning and newest activated_at wins.
-  let assert Ok(ring) = kukuri_keyring.promote(ring, k2, t2)
+  // Once promoted after warm-up, both are ActiveSigning and newest activated_at wins.
+  assert kukuri_keyring.promote(ring, k2, ts(1109), 10)
+    == Error(kukuri_keyring.KeyWarmupNotElapsed(
+      key_id: k2,
+      published_at: t1,
+      earliest_activation_at: ts(1110),
+      attempted_at: ts(1109),
+    ))
+  assert kukuri_keyring.promote(ring, k2, t2, 0)
+    == Error(kukuri_keyring.InvalidKeyPolicySeconds(0))
+  let assert Ok(ring) = kukuri_keyring.promote(ring, k2, t2, 10)
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == k2
 
-  // Retire k1; it remains in JWKS until retain_until.
-  let assert Ok(ring) = kukuri_keyring.retire(ring, k1, t3, retain_until)
+  // Retire k1; retention below min_retain_seconds is rejected.
+  assert kukuri_keyring.retire(ring, k1, t3, t3, 300)
+    == Error(kukuri_keyring.InsufficientRetainWindow(
+      retired_at: t3,
+      retain_until: t3,
+      min_retain_until: ts(1600),
+    ))
+  assert kukuri_keyring.retire(ring, k1, t3, ts(1599), 300)
+    == Error(kukuri_keyring.InsufficientRetainWindow(
+      retired_at: t3,
+      retain_until: ts(1599),
+      min_retain_until: ts(1600),
+    ))
+  assert kukuri_keyring.retire(ring, k1, t3, retain_until, 0)
+    == Error(kukuri_keyring.InvalidKeyPolicySeconds(0))
+  let assert Ok(ring) = kukuri_keyring.retire(ring, k1, t3, retain_until, 300)
   assert list.map(kukuri_keyring.public_jwks(ring, ts(2299)), fn(e) { e.kid })
     == [k1, k2]
   assert list.map(kukuri_keyring.public_jwks(ring, retain_until), fn(e) {
@@ -71,8 +94,9 @@ pub fn signing_key_tie_breaks_by_key_id_when_activated_at_matches_test() {
   let t0 = ts(1000)
 
   let assert Ok(ring) = kukuri_keyring.new(ka, jwk("a"), t0)
-  let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, kb, jwk("b"), t0)
-  let assert Ok(ring) = kukuri_keyring.promote(ring, kb, t0)
+  let assert Ok(ring) =
+    kukuri_keyring.add_publish_only(ring, kb, jwk("b"), ts(990))
+  let assert Ok(ring) = kukuri_keyring.promote(ring, kb, t0, 10)
 
   let assert Ok(active) = kukuri_keyring.signing_key(ring)
   assert active.id == kb
@@ -84,14 +108,14 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
   let t0 = ts(1000)
 
   let assert Ok(ring) = kukuri_keyring.new(k1, jwk("1"), t0)
-  assert kukuri_keyring.retire(ring, k1, ts(1100), ts(2000))
+  assert kukuri_keyring.retire(ring, k1, ts(1100), ts(2000), 300)
     == Error(kukuri_keyring.LastActiveSigningKeyCannotBeRemoved(k1))
   assert kukuri_keyring.revoke_compromised(ring, k1, ts(1100), "leaked")
     == Error(kukuri_keyring.LastActiveSigningKeyCannotBeRemoved(k1))
 
   // Promote replacement first, then emergency revocation succeeds and drops k1 from JWKS immediately.
   let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t0)
-  let assert Ok(ring) = kukuri_keyring.promote(ring, k2, ts(1050))
+  let assert Ok(ring) = kukuri_keyring.promote(ring, k2, ts(1050), 10)
   let assert Ok(ring) =
     kukuri_keyring.revoke_compromised(ring, k1, ts(1100), "leaked")
 
@@ -140,8 +164,8 @@ pub fn last_active_signing_key_cannot_be_retired_or_revoked_test() {
 
   let assert Ok(ring) =
     kukuri_keyring.add_publish_only(ring, k4, jwk("4"), ts(1110))
-  let assert Ok(ring) = kukuri_keyring.promote(ring, k4, ts(1120))
-  let assert Ok(ring) = kukuri_keyring.retire(ring, k2, ts(1130), ts(2000))
+  let assert Ok(ring) = kukuri_keyring.promote(ring, k4, ts(1120), 10)
+  let assert Ok(ring) = kukuri_keyring.retire(ring, k2, ts(1130), ts(2000), 300)
   let assert Ok(ring) =
     kukuri_keyring.revoke_compromised(ring, k2, ts(1140), "compromised-retired")
   assert list.map(kukuri_keyring.public_jwks(ring, ts(1140)), fn(e) { e.kid })
@@ -203,19 +227,19 @@ pub fn invalid_transitions_and_hydration_checks_test() {
     == Error(kukuri_keyring.DuplicateKeyId(k1))
   let assert Ok(ring) = kukuri_keyring.add_publish_only(ring, k2, jwk("2"), t0)
 
-  assert kukuri_keyring.retire(ring, k2, ts(1100), ts(2000))
+  assert kukuri_keyring.retire(ring, k2, ts(1100), ts(2000), 300)
     == Error(kukuri_keyring.InvalidKeyTransition(
       key_id: k2,
       from: kukuri_keyring.PublishOnlyState,
       to: kukuri_keyring.RetiredState,
     ))
-  assert kukuri_keyring.promote(ring, k1, ts(1100))
+  assert kukuri_keyring.promote(ring, k1, ts(1100), 10)
     == Error(kukuri_keyring.InvalidKeyTransition(
       key_id: k1,
       from: kukuri_keyring.ActiveSigningState,
       to: kukuri_keyring.ActiveSigningState,
     ))
-  assert kukuri_keyring.retire(ring, k1, ts(1100), ts(1099))
+  assert kukuri_keyring.retire(ring, k1, ts(1100), ts(1099), 300)
     == Error(kukuri_keyring.InvalidRetainUntil(
       retired_at: ts(1100),
       retain_until: ts(1099),

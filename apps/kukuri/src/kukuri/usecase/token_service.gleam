@@ -49,6 +49,7 @@ pub fn exchange_authorization_code(
         deps.crypto,
         client,
         raw_client_secret,
+        now,
       ))
       use parsed_code <- result.try(
         case credential.parse_authorization_code(raw_code) {
@@ -407,6 +408,7 @@ pub fn exchange_refresh_token(
         deps.crypto,
         client,
         raw_client_secret,
+        now,
       ))
       use parsed_rt <- result.try(
         case credential.parse_refresh_token(raw_refresh_token) {
@@ -502,12 +504,13 @@ pub fn exchange_refresh_token(
         check_successor_status(repos, record),
       )
       use outcome <- result.try(
-        refresh.evaluate_presentation(
+        refresh.evaluate_presentation_with_grace(
           record: record,
           now: now,
           successor_status: successor_status,
           requested_scopes: effective_scopes,
           requested_resources: effective_resources,
+          grace_seconds: deps.config.refresh_grace_seconds,
           resolve_aud: fn() {
             resolve_refresh_audience(
               g,
@@ -630,6 +633,22 @@ pub fn exchange_refresh_token(
               effective_resources,
               aud,
             ),
+          )
+          // Forward secrecy: scrub rotation_salt on ancestor Rotated tokens once
+          // their successor is rotated to a new token.
+          use grant_tokens <- result.try(
+            repos.list_refresh_tokens_by_grant(gid)
+            |> result.map_error(types.Storage),
+          )
+          use _ <- result.try(
+            list.try_each(grant_tokens, fn(anc) {
+              case refresh.refresh_token_state(anc) {
+                refresh.Rotated(rotation_salt: Some(_), ..) ->
+                  repos.update_refresh_token(refresh.clear_rotation_salt(anc))
+                  |> result.map_error(types.Storage)
+                _ -> Ok(Nil)
+              }
+            }),
           )
           // `from_stored` + `evaluate_presentation` guarantee
           // `max(now, issued_at) < idle_expires_at <= absolute_expires_at`.
