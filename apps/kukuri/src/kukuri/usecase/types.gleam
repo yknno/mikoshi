@@ -13,16 +13,19 @@ import kukuri_grant/claims.{type ClaimError}
 import kukuri_grant/consent.{type ConsentError}
 import kukuri_grant/grant.{type GrantError}
 import kukuri_grant/refresh.{type RefreshError}
+import kukuri_grant/scope.{type ScopeGrant}
 import kukuri_keyring.{type KeyringError}
 import kukuri_session.{type SessionError}
 import mikoshi_contracts.{type ContractError}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
-  type ResourceUri, type SessionId, type Timestamp, type TokenHash,
+  type RedirectUri, type ResourceUri, type SessionId, type Subject,
+  type Timestamp, type TokenHash,
 }
 import mikoshi_kernel/credential.{
-  type ConsentCsrfToken, type CredentialError, type FlowBrowserCookie,
-  type LoginVerifier, type ParRequestUri, type RefreshToken, type SessionCookie,
+  type AuthorizationCode, type ConsentCsrfToken, type CredentialError,
+  type FlowBrowserCookie, type LoginVerifier, type ParRequestUri,
+  type RefreshToken, type SessionCookie,
 }
 
 pub type Config {
@@ -32,6 +35,8 @@ pub type Config {
     login_ttl_seconds: Int,
     verifier_ttl_seconds: Int,
     consent_ttl_seconds: Int,
+    max_flow_lifetime_seconds: Int,
+    consent_record_ttl_seconds: Option(Int),
     code_ttl_seconds: Int,
     session_idle_ttl_seconds: Int,
     session_absolute_ttl_seconds: Int,
@@ -46,9 +51,11 @@ pub fn default_config(issuer: IssuerUri) -> Config {
   Config(
     issuer: issuer,
     par_ttl_seconds: 60,
-    login_ttl_seconds: 300,
+    login_ttl_seconds: 900,
     verifier_ttl_seconds: 60,
-    consent_ttl_seconds: 300,
+    consent_ttl_seconds: 900,
+    max_flow_lifetime_seconds: 1800,
+    consent_record_ttl_seconds: None,
     code_ttl_seconds: 60,
     session_idle_ttl_seconds: 1800,
     session_absolute_ttl_seconds: 86_400,
@@ -62,6 +69,11 @@ pub fn default_config(issuer: IssuerUri) -> Config {
 pub type ConfigError {
   NonPositiveTtl(field: String, seconds: Int)
   IdleExceedsAbsoluteTtl(kind: String, idle_seconds: Int, absolute_seconds: Int)
+  FlowTtlExceedsMaxLifetime(
+    field: String,
+    ttl_seconds: Int,
+    max_lifetime_seconds: Int,
+  )
 }
 
 pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
@@ -81,6 +93,14 @@ pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
     "consent_ttl_seconds",
     config.consent_ttl_seconds,
   ))
+  use _ <- result.try(require_positive_ttl(
+    "max_flow_lifetime_seconds",
+    config.max_flow_lifetime_seconds,
+  ))
+  use _ <- result.try(case config.consent_record_ttl_seconds {
+    None -> Ok(Nil)
+    Some(seconds) -> require_positive_ttl("consent_record_ttl_seconds", seconds)
+  })
   use _ <- result.try(require_positive_ttl(
     "code_ttl_seconds",
     config.code_ttl_seconds,
@@ -109,6 +129,28 @@ pub fn validate_config(config: Config) -> Result(Config, ConfigError) {
     "refresh_absolute_ttl_seconds",
     config.refresh_absolute_ttl_seconds,
   ))
+  use _ <- result.try(
+    case config.login_ttl_seconds <= config.max_flow_lifetime_seconds {
+      True -> Ok(Nil)
+      False ->
+        Error(FlowTtlExceedsMaxLifetime(
+          field: "login_ttl_seconds",
+          ttl_seconds: config.login_ttl_seconds,
+          max_lifetime_seconds: config.max_flow_lifetime_seconds,
+        ))
+    },
+  )
+  use _ <- result.try(
+    case config.consent_ttl_seconds <= config.max_flow_lifetime_seconds {
+      True -> Ok(Nil)
+      False ->
+        Error(FlowTtlExceedsMaxLifetime(
+          field: "consent_ttl_seconds",
+          ttl_seconds: config.consent_ttl_seconds,
+          max_lifetime_seconds: config.max_flow_lifetime_seconds,
+        ))
+    },
+  )
   use _ <- result.try(
     case
       config.session_idle_ttl_seconds <= config.session_absolute_ttl_seconds
@@ -307,6 +349,64 @@ pub type LoginReturnResult {
     session_cookie: SessionCookie,
     next_step: PostLoginStep,
     consent_csrf_token: Option(ConsentCsrfToken),
+  )
+}
+
+pub type AuthorizationCodeResult {
+  AuthorizationCodeResult(
+    code: AuthorizationCode,
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    issuer: IssuerUri,
+  )
+}
+
+pub type ConsentDenialResult {
+  ConsentDenialResult(
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    issuer: IssuerUri,
+    error: String,
+  )
+}
+
+pub type ConsentPromptContext {
+  ConsentPromptContext(
+    auth_flow_id: AuthFlowId,
+    client_id: ClientId,
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    subject: Subject,
+    requested_permissions: List(ScopeGrant),
+    missing_permissions: List(ScopeGrant),
+    expires_at: Timestamp,
+    remaining_seconds: Int,
+  )
+}
+
+pub type ConsentPromptStatus {
+  ConsentPromptRequired(ConsentPromptContext)
+  ConsentAlreadySatisfied(
+    auth_flow_id: AuthFlowId,
+    redirect_uri: RedirectUri,
+    state: Option(String),
+    expires_at: Timestamp,
+    remaining_seconds: Int,
+  )
+  ConsentCodeAlreadyIssued(redirect_uri: RedirectUri, state: Option(String))
+  ConsentPromptExpired(redirect_uri: RedirectUri, state: Option(String))
+}
+
+pub type FlowExtensionResult {
+  FlowExtensionResult(expires_at: Timestamp, remaining_seconds: Int)
+}
+
+pub type SubjectWithdrawalStats {
+  SubjectWithdrawalStats(
+    consents_deleted: Int,
+    grants_revoked: Int,
+    sessions_terminated: Int,
+    bcl_jobs_enqueued: Int,
   )
 }
 

@@ -200,9 +200,15 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       scopes: [scope("openid"), scope("items:read"), scope("profile")],
       resources: [api],
       granted_at: ts(900),
+      expires_at: None,
     )
   let assert Ok(covered) =
-    consent.should_skip_consent(stored_consent, req.scopes, req.resources)
+    consent.should_skip_consent(
+      stored_consent,
+      req.scopes,
+      req.resources,
+      ts(1000),
+    )
 
   // ParStaged -> reject wrong request_uri_hash -> accept matching hash.
   let assert Ok(flow) =
@@ -1075,6 +1081,7 @@ pub fn from_stored_enforces_invariants_test() {
       req,
       ts(1000),
       kukuri_flow.AuthorizationCodeIssued(
+        hash(2),
         hash(4),
         ts(1060),
         sid("s1"),
@@ -1353,6 +1360,7 @@ pub fn complete_external_login_and_from_stored_reject_invalid_claims_test() {
       req,
       ts(1000),
       kukuri_flow.AuthorizationCodeIssued(
+        hash(2),
         hash(4),
         ts(1080),
         sid("s-r66"),
@@ -1562,6 +1570,7 @@ pub fn flow_from_stored_round_trip_all_states_test() {
       expires_at: ts(1300),
     ),
     kukuri_flow.AuthorizationCodeIssued(
+      browser_cookie_hash: hash(2),
       code_hash: hash(4),
       code_expires_at: ts(1060),
       session_id: sid("sess-rt"),
@@ -2095,5 +2104,361 @@ pub fn consent_approval_and_csrf_guards_r03_r55_test() {
     == Error(kukuri_flow.InvalidFlowState(
       expected: kukuri_flow.AwaitingExternalConsentState,
       actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
+}
+
+pub fn deny_consent_cancel_and_extend_deadline_r57_r58_test() {
+  let client = conf_client()
+  let req =
+    make_request(
+      cid("conf-1"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid")],
+      [],
+    )
+  let flow_id = fid("flow-ux")
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(login_flow) =
+    kukuri_flow.start_authorization_from_par(
+      staged,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+
+  // extend_deadline on AwaitingExternalLogin: hash-first, caps at created_at + max_lifetime, never moves backwards.
+  assert kukuri_flow.extend_deadline(
+      login_flow,
+      hash(99),
+      None,
+      ts(1500),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.LoginCsrfMismatch)
+  assert kukuri_flow.extend_deadline(
+      login_flow,
+      hash(2),
+      None,
+      ts(1310),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.FlowIsExpired)
+  let assert Ok(#(ext_login, ext_exp1)) =
+    kukuri_flow.extend_deadline(
+      login_flow,
+      hash(2),
+      None,
+      ts(1200),
+      300,
+      600,
+      eq_hash,
+    )
+  assert ext_exp1 == ts(1500)
+  // Cannot move backwards even if extension would yield an earlier deadline.
+  let assert Ok(#(ext_login2, ext_exp2)) =
+    kukuri_flow.extend_deadline(
+      ext_login,
+      hash(2),
+      None,
+      ts(1100),
+      100,
+      600,
+      eq_hash,
+    )
+  assert ext_exp2 == ts(1500)
+  // Capped at flow.created_at (1000) + max_flow_lifetime_seconds (600) = 1600.
+  let assert Ok(#(_ext_login3, ext_exp3)) =
+    kukuri_flow.extend_deadline(
+      ext_login2,
+      hash(2),
+      None,
+      ts(1450),
+      500,
+      600,
+      eq_hash,
+    )
+  assert ext_exp3 == ts(1600)
+
+  // cancel_flow on AwaitingExternalLogin (hash-first).
+  assert kukuri_flow.cancel_flow(login_flow, hash(99), None, ts(1500), eq_hash)
+    == Error(kukuri_flow.LoginCsrfMismatch)
+  let assert Ok(cancelled_login) =
+    kukuri_flow.cancel_flow(login_flow, hash(2), None, ts(1100), eq_hash)
+  assert kukuri_flow.flow_state(cancelled_login)
+    == kukuri_flow.FlowTerminated(ts(1100), kukuri_flow.Cancelled)
+
+  // Advance to AwaitingExternalConsent.
+  let assert Ok(pending) =
+    kukuri_flow.complete_external_login(
+      login_flow,
+      make_login(flow_id, sub("u-ux"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      pending,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-ux"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  let consent_flow = decision.flow
+
+  // extend_deadline on AwaitingExternalConsent.
+  assert kukuri_flow.extend_deadline(
+      consent_flow,
+      hash(99),
+      Some(sid("sess-other")),
+      ts(1500),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.extend_deadline(
+      consent_flow,
+      hash(2),
+      None,
+      ts(1100),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionNotActiveForCodeExchange)
+  let assert Ok(#(_ext_consent, ext_consent_exp)) =
+    kukuri_flow.extend_deadline(
+      consent_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1250),
+      300,
+      600,
+      eq_hash,
+    )
+  assert ext_consent_exp == ts(1550)
+
+  // deny_consent: hash-first before CSRF, session, and expiry.
+  assert kukuri_flow.deny_consent(
+      consent_flow,
+      hash(99),
+      hash(5),
+      sid("sess-other"),
+      ts(1500),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCookieMismatch)
+  assert kukuri_flow.deny_consent(
+      consent_flow,
+      hash(2),
+      hash(99),
+      sid("sess-other"),
+      ts(1500),
+      eq_hash,
+    )
+    == Error(kukuri_flow.ConsentCsrfMismatch)
+  assert kukuri_flow.deny_consent(
+      consent_flow,
+      hash(2),
+      hash(5),
+      sid("sess-other"),
+      ts(1500),
+      eq_hash,
+    )
+    == Error(kukuri_flow.SessionIdMismatch(
+      expected: sid("sess-ux"),
+      actual: sid("sess-other"),
+    ))
+  assert kukuri_flow.deny_consent(
+      consent_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1330),
+      eq_hash,
+    )
+    == Error(kukuri_flow.FlowIsExpired)
+  let assert Ok(denied) =
+    kukuri_flow.deny_consent(
+      consent_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1040),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(denied)
+    == kukuri_flow.FlowTerminated(ts(1040), kukuri_flow.UserDeniedConsent)
+  assert kukuri_flow.deny_consent(
+      denied,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1041),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.FlowTerminatedState,
+    ))
+
+  // cancel_flow on AwaitingExternalConsent.
+  let assert Ok(cancelled_consent) =
+    kukuri_flow.cancel_flow(
+      consent_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1040),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(cancelled_consent)
+    == kukuri_flow.FlowTerminated(ts(1040), kukuri_flow.Cancelled)
+
+  // extend_deadline rejects non-positive extension_seconds.
+  assert kukuri_flow.extend_deadline(
+      consent_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1040),
+      0,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+
+  // ConsentSatisfied: extend_deadline and cancel_flow succeed; deny_consent rejects with InvalidFlowState.
+  let assert Ok(satisfied_flow) =
+    kukuri_flow.record_consent_approval(
+      consent_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1045),
+      eq_hash,
+    )
+  let assert Ok(#(_ext_sat, ext_sat_exp)) =
+    kukuri_flow.extend_deadline(
+      satisfied_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1250),
+      300,
+      600,
+      eq_hash,
+    )
+  assert ext_sat_exp == ts(1550)
+  let assert Ok(cancelled_sat) =
+    kukuri_flow.cancel_flow(
+      satisfied_flow,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1046),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(cancelled_sat)
+    == kukuri_flow.FlowTerminated(ts(1046), kukuri_flow.Cancelled)
+  assert kukuri_flow.deny_consent(
+      satisfied_flow,
+      hash(2),
+      hash(5),
+      sid("sess-ux"),
+      ts(1046),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ConsentSatisfiedState,
+    ))
+
+  // Invalid states: ParStaged, AuthorizationCodeIssued, and FlowTerminated.
+  let assert Ok(code_issued) =
+    kukuri_flow.issue_authorization_code(
+      satisfied_flow,
+      hash(2),
+      sid("sess-ux"),
+      hash(4),
+      ts(1050),
+      60,
+      eq_hash,
+    )
+  assert kukuri_flow.extend_deadline(
+      staged,
+      hash(2),
+      None,
+      ts(1010),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ParStagedState,
+    ))
+  assert kukuri_flow.extend_deadline(
+      code_issued,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1055),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
+  assert kukuri_flow.extend_deadline(
+      denied,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1041),
+      300,
+      600,
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.FlowTerminatedState,
+    ))
+  assert kukuri_flow.cancel_flow(staged, hash(2), None, ts(1010), eq_hash)
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.ParStagedState,
+    ))
+  assert kukuri_flow.cancel_flow(
+      code_issued,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1055),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.AuthorizationCodeIssuedState,
+    ))
+  assert kukuri_flow.cancel_flow(
+      denied,
+      hash(2),
+      Some(sid("sess-ux")),
+      ts(1041),
+      eq_hash,
+    )
+    == Error(kukuri_flow.InvalidFlowState(
+      expected: kukuri_flow.AwaitingExternalConsentState,
+      actual: kukuri_flow.FlowTerminatedState,
     ))
 }

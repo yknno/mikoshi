@@ -1,5 +1,6 @@
 import gleam/list
 import gleam/order
+import gleam/set
 import kukuri_grant/scope.{type ScopeGrant, ScopeGrant}
 import mikoshi_kernel.{type ResourceUri, type Scope}
 
@@ -100,7 +101,18 @@ pub fn is_subset(
   required: List(ScopeGrant),
   granted: List(ScopeGrant),
 ) -> Bool {
-  list.all(required, fn(item) { list.contains(granted, item) })
+  let granted_set = set.from_list(granted)
+  list.all(required, fn(item) { set.contains(granted_set, item) })
+}
+
+pub fn difference(
+  required: List(ScopeGrant),
+  granted: List(ScopeGrant),
+) -> List(ScopeGrant) {
+  let granted_set = set.from_list(granted)
+  required
+  |> list.filter(fn(item) { !set.contains(granted_set, item) })
+  |> sort_and_dedupe
 }
 
 pub fn external_resources(

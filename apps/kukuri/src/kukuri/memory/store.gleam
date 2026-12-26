@@ -4,6 +4,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/set
+import gleam/string
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Store, type StoreError,
   AbortedByCallback, BclDelivered, BclOutboxRecord, BclPending, Conflict,
@@ -379,11 +380,28 @@ fn do_purge_expired(
     })
   let next_sessions = dict.from_list(kept_sessions)
 
+  // 6. Purge expired consent records whose expires_at <= cutoff (R-22).
+  let #(kept_consents, purged_consent_count) =
+    list.fold(dict.to_list(db.consents), #([], 0), fn(acc, entry) {
+      let #(kept, count) = acc
+      let #(_key, c) = entry
+      let eligible = case consent.consent_expires_at(c) {
+        None -> False
+        Some(exp) -> mikoshi_kernel.timestamp_is_at_or_before(exp, cutoff)
+      }
+      case eligible {
+        True -> #(kept, count + 1)
+        False -> #([entry, ..kept], count)
+      }
+    })
+  let next_consents = dict.from_list(kept_consents)
+
   #(
     MemoryDb(
       ..db,
       flows: next_flows,
       sessions: next_sessions,
+      consents: next_consents,
       grants: next_grants,
       refresh_tokens: next_refresh_tokens,
       bcl_outbox: next_bcl_outbox,
@@ -395,6 +413,7 @@ fn do_purge_expired(
       grants_deleted: purged_grant_count,
       refresh_tokens_deleted: purged_rt_count,
       bcl_jobs_deleted: purged_bcl_count,
+      consents_deleted: purged_consent_count,
     ),
   )
 }
@@ -537,6 +556,24 @@ pub fn new_store() -> Store {
               })
             },
             get_session: fn(id) { lookup(read().sessions, id) },
+            list_sessions_by_subject: fn(subject) {
+              Ok(
+                dict.values(read().sessions)
+                |> list.filter(fn(s) {
+                  kukuri_session.session_subject(s) == subject
+                })
+                |> list.sort(fn(a, b) {
+                  string.compare(
+                    mikoshi_kernel.session_id_to_string(
+                      kukuri_session.session_id(a),
+                    ),
+                    mikoshi_kernel.session_id_to_string(
+                      kukuri_session.session_id(b),
+                    ),
+                  )
+                }),
+              )
+            },
             insert_session: fn(session) {
               try_write(fn(db) {
                 let id = kukuri_session.session_id(session)
@@ -579,11 +616,73 @@ pub fn new_store() -> Store {
                 MemoryDb(..db, consents: dict.insert(db.consents, key, c))
               })
             },
+            delete_consent: fn(subject, client_id) {
+              write(fn(db) {
+                MemoryDb(
+                  ..db,
+                  consents: dict.delete(db.consents, #(subject, client_id)),
+                )
+              })
+            },
+            delete_consents_by_subject: fn(subject) {
+              let snapshot = read()
+              let #(kept, deleted) =
+                list.fold(
+                  dict.to_list(snapshot.consents),
+                  #([], 0),
+                  fn(acc, entry) {
+                    let #(acc_kept, count) = acc
+                    let #(#(entry_sub, _cid), _c) = entry
+                    case entry_sub == subject {
+                      True -> #(acc_kept, count + 1)
+                      False -> #([entry, ..acc_kept], count)
+                    }
+                  },
+                )
+              let next_consents = dict.from_list(kept)
+              case write(fn(db) { MemoryDb(..db, consents: next_consents) }) {
+                Ok(Nil) -> Ok(deleted)
+                Error(err) -> Error(err)
+              }
+            },
             get_grant: fn(id) { lookup(read().grants, id) },
             list_grants_by_session: fn(session_id) {
               Ok(
                 dict.values(read().grants)
-                |> list.filter(fn(g) { grant.grant_session_id(g) == session_id }),
+                |> list.filter(fn(g) { grant.grant_session_id(g) == session_id })
+                |> list.sort(fn(a, b) {
+                  string.compare(
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
+                  )
+                }),
+              )
+            },
+            list_grants_by_subject_and_client: fn(subject, client_id) {
+              Ok(
+                dict.values(read().grants)
+                |> list.filter(fn(g) {
+                  grant.grant_subject(g) == subject
+                  && grant.grant_client_id(g) == client_id
+                })
+                |> list.sort(fn(a, b) {
+                  string.compare(
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
+                  )
+                }),
+              )
+            },
+            list_grants_by_subject: fn(subject) {
+              Ok(
+                dict.values(read().grants)
+                |> list.filter(fn(g) { grant.grant_subject(g) == subject })
+                |> list.sort(fn(a, b) {
+                  string.compare(
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(a)),
+                    mikoshi_kernel.grant_id_to_string(grant.grant_id(b)),
+                  )
+                }),
               )
             },
             insert_grant: fn(g) {

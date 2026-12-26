@@ -2,11 +2,18 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import kukuri/port/store.{type BclOutboxRecord, type PurgeStats}
-import kukuri/usecase/types.{type Deps, type UsecaseError}
+import kukuri/usecase/types.{
+  type Deps, type SubjectWithdrawalStats, type UsecaseError,
+  SubjectWithdrawalStats,
+}
 import kukuri_client.{type Client}
+import kukuri_grant/grant
+import kukuri_grant/refresh
 import kukuri_keyring.{type JwkEntry}
 import kukuri_session.{type BackChannelLogoutJob, type TerminationReason}
-import mikoshi_kernel.{type ClientId, type KeyId, type SessionId, type Timestamp}
+import mikoshi_kernel.{
+  type ClientId, type KeyId, type SessionId, type Subject, type Timestamp,
+}
 
 pub fn init_signing_key(
   deps: Deps,
@@ -291,5 +298,123 @@ pub fn purge_expired(
 ) -> Result(PurgeStats, UsecaseError) {
   types.with_tx(deps, fn(repos) {
     repos.purge_expired(cutoff) |> result.map_error(types.Storage)
+  })
+}
+
+/// Deletes stored consent for `(subject, client_id)` and revokes all active
+/// grants and their refresh tokens for that pair (R-22).
+/// DAG order: `Consent -> Grant -> RefreshToken`.
+pub fn revoke_consent(
+  deps: Deps,
+  subject: Subject,
+  client_id: ClientId,
+  reason: grant.GrantRevocationReason,
+) -> Result(Int, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use _ <- result.try(
+      repos.delete_consent(subject, client_id)
+      |> result.map_error(types.Storage),
+    )
+    use grants <- result.try(
+      repos.list_grants_by_subject_and_client(subject, client_id)
+      |> result.map_error(types.Storage),
+    )
+    revoke_grants_and_tokens(repos, grants, now, reason)
+  })
+}
+
+/// Withdraws a subject by terminating all active sessions, deleting all stored
+/// consents, revoking all active grants and refresh tokens, and enqueueing BCL
+/// jobs atomically (R-22).
+/// DAG order: `Session -> Consent -> Grant -> RefreshToken`.
+pub fn withdraw_subject(
+  deps: Deps,
+  subject: Subject,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError) {
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use sessions <- result.try(
+      repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
+    )
+    use #(terminated_count, jobs_rev) <- result.try(
+      list.try_fold(sessions, #(0, []), fn(acc, sess) {
+        let #(count, jobs_acc) = acc
+        case kukuri_session.session_status(sess) {
+          kukuri_session.Terminated(..) -> Ok(acc)
+          kukuri_session.Active -> {
+            use #(terminated, jobs) <- result.try(
+              kukuri_session.terminate(sess, now, session_reason)
+              |> result.map_error(types.Session),
+            )
+            use _ <- result.try(
+              repos.update_session(terminated)
+              |> result.map_error(types.Storage),
+            )
+            Ok(#(count + 1, list.append(list.reverse(jobs), jobs_acc)))
+          }
+        }
+      }),
+    )
+    let all_jobs = list.reverse(jobs_rev)
+    use consents_deleted <- result.try(
+      repos.delete_consents_by_subject(subject)
+      |> result.map_error(types.Storage),
+    )
+    use grants <- result.try(
+      repos.list_grants_by_subject(subject) |> result.map_error(types.Storage),
+    )
+    use grants_revoked <- result.try(revoke_grants_and_tokens(
+      repos,
+      grants,
+      now,
+      grant_reason,
+    ))
+    use _ <- result.try(
+      repos.enqueue_bcl_jobs(all_jobs) |> result.map_error(types.Storage),
+    )
+    Ok(SubjectWithdrawalStats(
+      consents_deleted: consents_deleted,
+      grants_revoked: grants_revoked,
+      sessions_terminated: terminated_count,
+      bcl_jobs_enqueued: list.length(all_jobs),
+    ))
+  })
+}
+
+fn revoke_grants_and_tokens(
+  repos: store.Repositories,
+  grants: List(grant.Grant),
+  now: Timestamp,
+  reason: grant.GrantRevocationReason,
+) -> Result(Int, UsecaseError) {
+  let rt_reason = case reason {
+    grant.UserRevoked -> refresh.RevokedByUser
+    grant.AdminRevoked -> refresh.RevokedByAdmin
+    grant.ReplayDetected | grant.CodeReuseDetected | grant.SessionTerminated ->
+      refresh.RevokedByGrantRevocation
+  }
+  list.try_fold(grants, 0, fn(count, g) {
+    use next_count <- result.try(case grant.is_active(g) {
+      False -> Ok(count)
+      True -> {
+        use revoked <- result.try(
+          grant.revoke(g, now, reason) |> result.map_error(types.Grant),
+        )
+        use _ <- result.try(
+          repos.update_grant(revoked) |> result.map_error(types.Storage),
+        )
+        Ok(count + 1)
+      }
+    })
+    use _ <- result.try(types.revoke_grant_refresh_tokens(
+      repos,
+      grant.grant_id(g),
+      now,
+      rt_reason,
+    ))
+    Ok(next_count)
   })
 }

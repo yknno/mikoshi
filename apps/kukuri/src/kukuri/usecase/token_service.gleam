@@ -9,6 +9,7 @@ import kukuri/usecase/types.{
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/claims
+import kukuri_grant/consent
 import kukuri_grant/grant.{type Grant}
 import kukuri_grant/refresh.{type RefreshTokenRecord}
 import kukuri_keyring
@@ -189,6 +190,26 @@ pub fn exchange_authorization_code(
 
           let subject =
             mikoshi_contracts.external_login_subject(consumed.login_result)
+          use consent_opt <- result.try(
+            repos.get_consent(subject, client_id)
+            |> result.map_error(types.Storage),
+          )
+          use _ <- result.try(case consent_opt {
+            None -> Error(types.ConsentNotCovered)
+            Some(stored_consent) ->
+              case
+                consent.should_skip_consent(
+                  stored_consent,
+                  consumed.request.scopes,
+                  consumed.request.resources,
+                  now,
+                )
+              {
+                Ok(True) -> Ok(Nil)
+                Ok(False) -> Error(types.ConsentNotCovered)
+                Error(err) -> Error(types.Consent(err))
+              }
+          })
           let sid_str =
             kukuri_session.oidc_sid_to_string(kukuri_session.session_oidc_sid(
               session,
