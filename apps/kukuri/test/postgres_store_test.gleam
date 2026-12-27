@@ -37,6 +37,7 @@ import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
 import kukuri_client
 import kukuri_flow
+import kukuri_grant/claims
 import kukuri_grant/consent as kukuri_grant_consent
 import kukuri_grant/grant
 import kukuri_grant/refresh
@@ -4046,4 +4047,194 @@ pub fn pg_bcl_outbox_migration_upgrade_and_delivered_fencing_test() {
       claimed.lease_token,
     )
     == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
+}
+
+pub fn pg_client_credentials_jwks_rotation_and_zero_writes_test() {
+  let conn = start_pg_pool("client_creds", 2)
+  let di_claims = id_token_claims.default_oidc_id_token_claims()
+  let #(deps, clock, _crypto) = make_pg_deps(conn, 1_700_000_000, di_claims)
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: deps.config.issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: "https://id.example.com/consent",
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-cc-k1"))
+  let assert Ok(#(_, issued1)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("pg-cc-app"),
+      redirect_uris: [cb_uri("https://m2m.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("items:read"),
+        scope("items:write"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [res_uri("https://api.example.com")],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+
+  let call_cc = fn(secret: String) {
+    let body =
+      uri.query_to_string([
+        #("grant_type", "client_credentials"),
+        #("client_id", "pg-cc-app"),
+        #("client_secret", secret),
+      ])
+    let req =
+      request.new()
+      |> request.set_method(http.Post)
+      |> request.set_scheme(http.Https)
+      |> request.set_host("id.example.com")
+      |> request.set_path("/oauth/token")
+      |> request.set_header("content-type", "application/x-www-form-urlencoded")
+      |> request.set_body(body)
+    http_public.handle(deps, pub_cfg, req)
+  }
+
+  let r1 = call_cc(issued1.raw_secret)
+  assert r1.status == 200
+  assert response.get_header(r1, "cache-control") == Ok("no-store")
+  assert response.get_header(r1, "pragma") == Ok("no-cache")
+  let assert Ok(resp_obj) =
+    json.parse(r1.body, decode.dict(decode.string, decode.dynamic))
+  assert list.sort(dict.keys(resp_obj), string.compare)
+    == ["access_token", "expires_in", "scope", "token_type"]
+  let assert Ok(tok_type) =
+    json.parse(r1.body, decode.at(["token_type"], decode.string))
+  assert tok_type == "Bearer"
+  let assert Ok(expires_in) =
+    json.parse(r1.body, decode.at(["expires_in"], decode.int))
+  assert expires_in == deps.config.access_token_ttl_seconds
+  let assert Ok(at1) =
+    json.parse(r1.body, decode.at(["access_token"], decode.string))
+  let assert Ok(scope1) =
+    json.parse(r1.body, decode.at(["scope"], decode.string))
+  assert scope1 == "items:read items:write"
+  assert adapter.extract_jws_typ(at1) == Ok("at+jwt")
+
+  // Verify signature strictly against JWKS endpoint output and assert all 8 RFC 9068 claims.
+  let jwks_req =
+    request.new()
+    |> request.set_method(http.Get)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path("/.well-known/jwks.json")
+  let jwks_resp = http_public.handle(deps, pub_cfg, jwks_req)
+  assert jwks_resp.status == 200
+  let assert Ok(jwk_kid) = adapter.extract_jws_kid(at1)
+  assert jwk_kid == "pg-cc-k1"
+  let jwk_decoder = {
+    use k <- decode.field("kid", decode.string)
+    use n <- decode.field("n", decode.string)
+    use e <- decode.field("e", decode.string)
+    decode.success(#(k, n, e))
+  }
+  let assert Ok(keys) =
+    json.parse(jwks_resp.body, decode.at(["keys"], decode.list(jwk_decoder)))
+  let assert Ok(#(_, n, e)) = list.find(keys, fn(entry) { entry.0 == jwk_kid })
+  assert adapter.verify_rs256_jws(at1, claims.AccessTokenJwt, n, e)
+  let assert [_, payload_b64, _] = string.split(at1, ".")
+  let assert Ok(payload_bytes) = adapter.base64url_decode(payload_b64)
+  let assert Ok(claim_dict) =
+    json.parse_bits(payload_bytes, decode.dict(decode.string, decode.dynamic))
+  assert list.sort(dict.keys(claim_dict), string.compare)
+    == ["aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub"]
+  assert json.parse_bits(payload_bytes, decode.at(["iss"], decode.string))
+    == Ok("https://id.example.com")
+  assert json.parse_bits(payload_bytes, decode.at(["sub"], decode.string))
+    == Ok("pg-cc-app")
+  assert json.parse_bits(payload_bytes, decode.at(["client_id"], decode.string))
+    == Ok("pg-cc-app")
+  assert json.parse_bits(payload_bytes, decode.at(["aud"], decode.string))
+    == Ok("https://api.example.com")
+  assert json.parse_bits(payload_bytes, decode.at(["scope"], decode.string))
+    == Ok("items:read items:write")
+  assert json.parse_bits(payload_bytes, decode.at(["iat"], decode.int))
+    == Ok(1_700_000_000)
+  assert json.parse_bits(payload_bytes, decode.at(["exp"], decode.int))
+    == Ok(1_700_000_000 + deps.config.access_token_ttl_seconds)
+  let assert Ok(jti1) =
+    json.parse_bits(payload_bytes, decode.at(["jti"], decode.string))
+  assert jti1 != ""
+
+  // Rotate client secret on PG18: both new and unexpired old work; expired old fails 401.
+  let assert Ok(issued2) =
+    admin_service.start_client_secret_rotation(deps, cid("pg-cc-app"), "s2")
+  assert call_cc(issued2.raw_secret).status == 200
+  assert call_cc(issued1.raw_secret).status == 200
+  let _ =
+    fake_clock.advance_seconds(
+      clock,
+      deps.config.client_secret_rotation_ttl_seconds,
+    )
+  assert call_cc(issued1.raw_secret).status == 401
+  assert call_cc(issued2.raw_secret).status == 200
+
+  // Deterministic 2-process REPEATABLE READ snapshot test: reader pinned before
+  // pg-cc-k2 promotion + pg-cc-k1 retirement still reads pg-cc-k1's private key.
+  let reader_ready = process.new_subject()
+  let reader_done = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let my_proceed = process.new_subject()
+      let res =
+        types.with_read_tx(deps, fn(repos) {
+          use ring_opt <- result.try(
+            repos.get_keyring() |> result.map_error(types.Storage),
+          )
+          let assert Some(ring) = ring_opt
+          let assert Ok(active_before) = kukuri_keyring.signing_key(ring)
+          assert active_before.id == kid("pg-cc-k1")
+          process.send(reader_ready, my_proceed)
+          let assert Ok(Nil) = process.receive(my_proceed, within: 5000)
+          use priv_opt <- result.try(
+            repos.get_private_key(kid("pg-cc-k1"))
+            |> result.map_error(types.Storage),
+          )
+          assert option.is_some(priv_opt)
+          Ok(Nil)
+        })
+      process.send(reader_done, res)
+    })
+  let assert Ok(reader_proceed) = process.receive(reader_ready, within: 5000)
+
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-cc-k2"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-cc-k2"))
+  let now_ret = fake_clock.as_clock(clock).now()
+  let assert Ok(retain_until) =
+    mikoshi_kernel.timestamp_add_seconds(
+      now_ret,
+      deps.config.min_key_retain_seconds,
+    )
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("pg-cc-k1"), retain_until)
+
+  process.send(reader_proceed, Nil)
+  assert process.receive(reader_done, within: 5000) == Ok(Ok(Nil))
+
+  // A fresh client_credentials request after retirement signs with pg-cc-k2.
+  let r_k2 = call_cc(issued2.raw_secret)
+  assert r_k2.status == 200
+  let assert Ok(at_k2) =
+    json.parse(r_k2.body, decode.at(["access_token"], decode.string))
+  assert adapter.extract_jws_kid(at_k2) == Ok("pg-cc-k2")
+
+  // Verify zero side effects written to grants, sessions, flows, refresh_tokens, consents, or bcl_outbox.
+  let count_table = fn(table_name: String) {
+    let assert Ok(pog.Returned(rows: [count], ..)) =
+      pog.query("SELECT count(*)::integer FROM " <> table_name)
+      |> pog.returning(decode.at([0], decode.int))
+      |> pog.execute(conn)
+    count
+  }
+  assert count_table("grants") == 0
+  assert count_table("sessions") == 0
+  assert count_table("flows") == 0
+  assert count_table("refresh_tokens") == 0
+  assert count_table("consents") == 0
+  assert count_table("bcl_outbox") == 0
 }

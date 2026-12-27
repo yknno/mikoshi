@@ -3,9 +3,11 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
-  type Deps, type TokenResponse, type UsecaseError, TokenResponse,
+  type ClientCredentialsTokenResponse, type Deps, type TokenResponse,
+  type UsecaseError, ClientCredentialsTokenResponse, TokenResponse,
 }
 import kukuri_client
 import kukuri_flow
@@ -2271,4 +2273,272 @@ pub fn guard_refresh_before_param_error(
         }
       })
   }
+}
+
+/// Authenticates a client in constant time and verifies that its profile is
+/// `ConfidentialClient` (returning `ClientPolicy(ClientIsNotConfidential(_))`
+/// for `PublicClient`). Used by `POST /oauth/token` (`grant_type=client_credentials`)
+/// before surfacing syntactic parameter errors so anti-oracle ordering holds.
+pub fn authenticate_confidential_client_only(
+  deps: Deps,
+  client_id: ClientId,
+  raw_client_secret: Option(String),
+) -> Result(Nil, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  types.with_read_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use client <- result.try(load_and_verify_confidential_client(
+      deps,
+      repos,
+      client_id,
+      client_secret_hash,
+      dummy_hash,
+      now,
+    ))
+    let _ = client
+    Ok(Nil)
+  })
+}
+
+/// Issues a stateless RFC 9068 `at+jwt` Access Token for an authenticated
+/// `ConfidentialClient` (`grant_type=client_credentials`, RFC 6749 §4.4).
+/// Performs zero DB writes and zero crypto inside the read-only snapshot.
+pub fn issue_client_credentials_token(
+  deps deps: Deps,
+  client_id client_id: ClientId,
+  raw_client_secret raw_client_secret: Option(String),
+  requested_scopes requested_scopes: Option(List(Scope)),
+  requested_resource requested_resource: Option(ResourceUri),
+) -> Result(ClientCredentialsTokenResponse, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  // Phase 0: Pre-hash client secret and dummy digest outside any transaction.
+  let client_secret_hash =
+    types.prehash_client_secret(deps, client_id, raw_client_secret)
+  let dummy_hash = types.precompute_dummy_hash(deps)
+  // Phase 1: Consistent read-only snapshot in DAG order Client (1) -> Keyring (8) -> PrivateKey (9).
+  use #(now, scopes, aud, signing_key) <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      let now = deps.clock.now()
+      use client <- result.try(load_and_verify_confidential_client(
+        deps,
+        repos,
+        client_id,
+        client_secret_hash,
+        dummy_hash,
+        now,
+      ))
+      use scopes <- result.try(resolve_client_credentials_scopes(
+        client,
+        requested_scopes,
+      ))
+      use aud <- result.try(resolve_client_credentials_audience(
+        deps.config.issuer,
+        client,
+        requested_resource,
+      ))
+      use signing_key <- result.try(load_active_signing_key_ref(repos))
+      Ok(#(now, scopes, aud, signing_key))
+    }),
+  )
+  // Phase 2: Generate JTI, unwrap private key, and sign RS256 at+jwt outside any transaction.
+  let access_jti = "jti-" <> deps.crypto.random_token()
+  use priv <- result.try(
+    deps.key_protector.unwrap_private_key(
+      signing_key.id,
+      signing_key.wrapped_private_key,
+    )
+    |> result.map_error(types.CryptoFailure),
+  )
+  use subject <- result.try(
+    mikoshi_kernel.new_subject(mikoshi_kernel.client_id_to_string(client_id))
+    |> result.map_error(types.Kernel),
+  )
+  use exp <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(
+      now,
+      deps.config.access_token_ttl_seconds,
+    )
+    |> result.map_error(types.Kernel),
+  )
+  let token_claims =
+    claims.AccessTokenClaims(
+      iss: deps.config.issuer,
+      sub: subject,
+      aud: aud,
+      iat: now,
+      exp: exp,
+      jti: access_jti,
+      client_id: client_id,
+      scopes: scopes,
+    )
+  use claim_map <- result.try(
+    claims.build_access_token_claims(token_claims)
+    |> result.map_error(types.Claim),
+  )
+  use access_token <- result.try(
+    deps.crypto.sign_rs256_jws(
+      signing_key.id,
+      signing_key.public_key,
+      claims.AccessTokenJwt,
+      priv,
+      claim_map,
+    )
+    |> result.map_error(types.CryptoFailure),
+  )
+  Ok(ClientCredentialsTokenResponse(
+    access_token: access_token,
+    token_type: "Bearer",
+    expires_in: deps.config.access_token_ttl_seconds,
+    aud: aud,
+    scopes: scopes,
+  ))
+}
+
+fn load_and_verify_confidential_client(
+  deps: Deps,
+  repos: Repositories,
+  client_id: ClientId,
+  client_secret_hash: types.PrehashedClientSecret,
+  dummy_hash: TokenHash,
+  now: Timestamp,
+) -> Result(kukuri_client.Client, UsecaseError) {
+  use client_opt <- result.try(
+    repos.get_client(client_id) |> result.map_error(types.Storage),
+  )
+  use client <- result.try(case client_opt {
+    Some(c) -> Ok(c)
+    None -> {
+      types.dummy_compare_client_secret(
+        deps.crypto,
+        client_secret_hash,
+        dummy_hash,
+      )
+      Error(types.NotFound("client"))
+    }
+  })
+  use _ <- result.try(types.verify_client_authentication_with_hash(
+    deps.crypto,
+    client,
+    client_secret_hash,
+    now,
+  ))
+  case kukuri_client.is_confidential(client) {
+    True -> Ok(client)
+    False ->
+      Error(
+        types.ClientPolicy(kukuri_client.ClientIsNotConfidential(client_id)),
+      )
+  }
+}
+
+fn resolve_client_credentials_scopes(
+  client: kukuri_client.Client,
+  requested_scopes: Option(List(Scope)),
+) -> Result(List(Scope), UsecaseError) {
+  case requested_scopes {
+    Some(raw_scopes) -> {
+      use clean_scopes <- result.try(
+        grant.normalize_scopes(raw_scopes)
+        |> result.replace_error(types.ClientCredentials(
+          types.NoAllowedApiScopes,
+        )),
+      )
+      use _ <- result.try(
+        case
+          list.find(clean_scopes, fn(s) { !mikoshi_kernel.is_api_scope(s) })
+        {
+          Ok(non_api) ->
+            Error(types.ClientCredentials(types.NonApiScopeNotAllowed(non_api)))
+          Error(Nil) -> Ok(Nil)
+        },
+      )
+      use _ <- result.try(
+        kukuri_client.validate_requested_scopes(client, clean_scopes)
+        |> result.map_error(types.ClientPolicy),
+      )
+      Ok(clean_scopes)
+    }
+    None -> {
+      let api_scopes =
+        kukuri_client.client_allowed_scopes(client)
+        |> list.filter(mikoshi_kernel.is_api_scope)
+      case api_scopes {
+        [] -> Error(types.ClientCredentials(types.NoAllowedApiScopes))
+        _ -> Ok(api_scopes)
+      }
+    }
+  }
+}
+
+fn resolve_client_credentials_audience(
+  issuer: mikoshi_kernel.IssuerUri,
+  client: kukuri_client.Client,
+  requested_resource: Option(ResourceUri),
+) -> Result(ResourceUri, UsecaseError) {
+  let external_allowed =
+    kukuri_client.client_allowed_resources(client)
+    |> list.filter(fn(r) { !is_same_canonical_issuer_uri(r, issuer) })
+  case requested_resource {
+    Some(res) ->
+      case is_same_canonical_issuer_uri(res, issuer) {
+        True ->
+          Error(
+            types.ClientCredentials(types.SelfIssuerAudienceNotAllowed(res)),
+          )
+        False ->
+          case list.contains(external_allowed, res) {
+            True -> Ok(res)
+            False ->
+              Error(types.ClientPolicy(kukuri_client.ResourceNotAllowed(res)))
+          }
+      }
+    None ->
+      case external_allowed {
+        [only] -> Ok(only)
+        [] -> Error(types.ClientCredentials(types.NoAllowedExternalResource))
+        multiple ->
+          Error(
+            types.ClientCredentials(types.AmbiguousExternalResource(multiple)),
+          )
+      }
+  }
+}
+
+fn is_same_canonical_issuer_uri(
+  res: ResourceUri,
+  issuer: mikoshi_kernel.IssuerUri,
+) -> Bool {
+  let raw_res = mikoshi_kernel.resource_uri_to_string(res)
+  let raw_iss = mikoshi_kernel.issuer_uri_to_string(issuer)
+  case uri.parse(raw_res), uri.parse(raw_iss) {
+    Ok(u_res), Ok(u_iss) -> canonical_uri_key(u_res) == canonical_uri_key(u_iss)
+    _, _ -> raw_res == raw_iss
+  }
+}
+
+fn canonical_uri_key(
+  parsed: uri.Uri,
+) -> #(
+  Option(String),
+  Option(String),
+  Option(String),
+  Option(Int),
+  String,
+  Option(String),
+) {
+  let scheme = option.map(parsed.scheme, string.lowercase)
+  let host = option.map(parsed.host, string.lowercase)
+  let port = case scheme, parsed.port {
+    Some("https"), Some(443) -> None
+    Some("http"), Some(80) -> None
+    _, other -> other
+  }
+  let path = case string.ends_with(parsed.path, "/") {
+    True -> string.drop_end(parsed.path, 1)
+    False -> parsed.path
+  }
+  #(scheme, parsed.userinfo, host, port, path, parsed.query)
 }

@@ -21,7 +21,7 @@ import kukuri_session.{type SessionError}
 import mikoshi_contracts.{type ContractError}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
-  type RedirectUri, type ResourceUri, type SessionId, type Subject,
+  type RedirectUri, type ResourceUri, type Scope, type SessionId, type Subject,
   type Timestamp, type TokenHash,
 }
 import mikoshi_kernel/credential.{
@@ -374,7 +374,19 @@ pub type UsecaseError {
   Claim(ClaimError)
   Flow(FlowError)
   Credential(CredentialError)
+  ClientCredentials(ClientCredentialsError)
   LogoutCsrfRejected
+}
+
+/// Errors specific to stateless OAuth 2.0 `client_credentials` scope and
+/// external audience resolution (kept separate from stateful `kukuri_grant`
+/// user-delegation errors).
+pub type ClientCredentialsError {
+  NonApiScopeNotAllowed(Scope)
+  NoAllowedApiScopes
+  SelfIssuerAudienceNotAllowed(ResourceUri)
+  NoAllowedExternalResource
+  AmbiguousExternalResource(List(ResourceUri))
 }
 
 /// Proof constructed only after verifying that a logout request used HTTP `POST`
@@ -580,6 +592,18 @@ pub type TokenResponse {
     token_type: String,
     expires_in: Int,
     aud: ResourceUri,
+  )
+}
+
+/// Dedicated OAuth 2.0 `client_credentials` response (RFC 6749 §4.4.3 / RFC 9068).
+/// Structurally excludes `id_token` and `refresh_token`.
+pub type ClientCredentialsTokenResponse {
+  ClientCredentialsTokenResponse(
+    access_token: String,
+    token_type: String,
+    expires_in: Int,
+    aud: ResourceUri,
+    scopes: List(Scope),
   )
 }
 

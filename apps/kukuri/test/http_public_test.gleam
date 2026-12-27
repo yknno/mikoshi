@@ -1345,7 +1345,7 @@ pub fn http_public_security_and_wire_hardening_test() {
 
   let unsupported_gt =
     req_post_form("/oauth/token", [
-      #("grant_type", "client_credentials"),
+      #("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
       #("client_id", "pub-sec"),
     ])
   let unsupported_gt_resp = http_public.handle(deps, cfg, unsupported_gt)
@@ -2391,7 +2391,9 @@ pub fn http_public_status_matrix_503_500_and_wire_edge_cases_test() {
       "content-type",
       "application/x-www-form-urlencoded; charset=\"UTF-8\"",
     )
-    |> request.set_body("client_id=pub-503&grant_type=client_credentials")
+    |> request.set_body(
+      "client_id=pub-503&grant_type=urn:ietf:params:oauth:grant-type:device_code",
+    )
   let ct_utf8_resp = http_public.handle(ok_deps, ok_cfg, ct_utf8)
   assert decode_json_string_field(ct_utf8_resp.body, "error")
     == "unsupported_grant_type"
@@ -2701,4 +2703,659 @@ pub fn http_public_canonical_client_secret_wire_and_dummy_spy_test() {
   assert bad_basic_resp.status == 401
   assert process.receive(hmac_hit, within: 0) == Ok(Nil)
   assert process.receive(eq_hit, within: 0) == Ok(Nil)
+}
+
+pub fn http_public_client_credentials_e2e_and_anti_oracle_test() {
+  let #(deps, _clock, cfg) = make_env("https://id.example.com")
+  let multi_secret =
+    register_conf_client(deps, "cc-multi", ["https://cc.example.com/cb"])
+  let _ = register_pub_client(deps, "cc-pub", ["https://pub.example.com/cb"])
+  let assert Ok(#(_, single_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("cc-single"),
+      redirect_uris: [cb_uri("https://single.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("items:read"),
+        scope("items:write"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [res_uri("https://api-only.example.com")],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let jwks_resp =
+    http_public.handle(deps, cfg, req_get("/.well-known/jwks.json", None))
+  assert jwks_resp.status == 200
+
+  let assert_cc_json_and_claims = fn(
+    resp: Response(String),
+    expected_sub: String,
+    expected_aud: String,
+    expected_scope: String,
+  ) {
+    assert resp.status == 200
+    assert_no_store_security_headers(resp)
+    let assert Ok(obj) =
+      json.parse(resp.body, decode.dict(decode.string, decode.dynamic))
+    assert list.sort(dict.keys(obj), string.compare)
+      == ["access_token", "expires_in", "scope", "token_type"]
+    assert decode_json_string_field(resp.body, "token_type") == "Bearer"
+    let assert Ok(expires_in) =
+      json.parse(resp.body, decode.at(["expires_in"], decode.int))
+    assert expires_in == deps.config.access_token_ttl_seconds
+    assert decode_json_string_field(resp.body, "scope") == expected_scope
+    let tok = decode_json_string_field(resp.body, "access_token")
+    assert adapter.extract_jws_typ(tok) == Ok("at+jwt")
+    let payload_str =
+      verify_jwt_with_jwks_json(jwks_resp.body, tok, claims.AccessTokenJwt)
+    let assert Ok(claim_dict) =
+      json.parse(payload_str, decode.dict(decode.string, decode.dynamic))
+    assert list.sort(dict.keys(claim_dict), string.compare)
+      == ["aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub"]
+    assert json.parse(payload_str, decode.at(["iss"], decode.string))
+      == Ok("https://id.example.com")
+    assert json.parse(payload_str, decode.at(["sub"], decode.string))
+      == Ok(expected_sub)
+    assert json.parse(payload_str, decode.at(["client_id"], decode.string))
+      == Ok(expected_sub)
+    assert json.parse(payload_str, decode.at(["aud"], decode.string))
+      == Ok(expected_aud)
+    assert json.parse(payload_str, decode.at(["scope"], decode.string))
+      == Ok(expected_scope)
+    assert json.parse(payload_str, decode.at(["iat"], decode.int))
+      == Ok(1_700_000_000)
+    assert json.parse(payload_str, decode.at(["exp"], decode.int))
+      == Ok(1_700_000_000 + deps.config.access_token_ttl_seconds)
+    let assert Ok(jti_val) =
+      json.parse(payload_str, decode.at(["jti"], decode.string))
+    assert jti_val != ""
+  }
+
+  // 1. Discovery (OIDC & RFC 8414) advertises client_credentials.
+  let oidc =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get("/.well-known/openid-configuration", None),
+    )
+  assert oidc.status == 200
+  let assert Ok(oidc_grants) =
+    json.parse(
+      oidc.body,
+      decode.at(["grant_types_supported"], decode.list(decode.string)),
+    )
+  assert list.contains(oidc_grants, "client_credentials")
+
+  let rfc8414 =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get("/.well-known/oauth-authorization-server", None),
+    )
+  assert rfc8414.status == 200
+  let assert Ok(rfc_grants) =
+    json.parse(
+      rfc8414.body,
+      decode.at(["grant_types_supported"], decode.list(decode.string)),
+    )
+  assert list.contains(rfc_grants, "client_credentials")
+
+  // 2. client_secret_basic succeeds on multi-resource client with explicit resource & omitted scope.
+  let basic_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("resource", "https://api-b.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert_cc_json_and_claims(
+    basic_resp,
+    "cc-multi",
+    "https://api-b.example.com",
+    "items:read",
+  )
+
+  // 2b. Basic auth + matching body client_id succeeds; mismatched body client_id or Basic + body secret fails 400.
+  let basic_match_id =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-multi"),
+        #("resource", "https://api-a.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert_cc_json_and_claims(
+    basic_match_id,
+    "cc-multi",
+    "https://api-a.example.com",
+    "items:read",
+  )
+  list.each(
+    [
+      [
+        #("grant_type", "client_credentials"),
+        #("client_secret", multi_secret),
+      ],
+      [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-single"),
+      ],
+    ],
+    fn(dual_params) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_post_form("/oauth/token", dual_params)
+            |> request.set_header(
+              "authorization",
+              basic_auth_header("cc-multi", multi_secret),
+            ),
+        )
+      assert r.status == 400
+      assert decode_json_string_field(r.body, "error") == "invalid_request"
+    },
+  )
+
+  // 3. client_secret_post succeeds on single-resource client omitting both scope & resource.
+  let post_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-single"),
+        #("client_secret", single_issued.raw_secret),
+      ]),
+    )
+  assert_cc_json_and_claims(
+    post_resp,
+    "cc-single",
+    "https://api-only.example.com",
+    "items:read items:write",
+  )
+
+  // 3b. Unsorted/duplicate scope tokens inside a single parameter normalize cleanly.
+  let norm_scope_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("scope", "items:write items:read items:write"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", single_issued.raw_secret),
+        ),
+    )
+  assert_cc_json_and_claims(
+    norm_scope_resp,
+    "cc-single",
+    "https://api-only.example.com",
+    "items:read items:write",
+  )
+
+  // 4. Multi-resource omit, multiple resource params, self-issuer resource -> 400 invalid_target.
+  let omit_res =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "client_credentials")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert omit_res.status == 400
+  assert decode_json_string_field(omit_res.body, "error") == "invalid_target"
+
+  let multi_res =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("resource", "https://api-a.example.com"),
+        #("resource", "https://api-b.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert multi_res.status == 400
+  assert decode_json_string_field(multi_res.body, "error") == "invalid_target"
+
+  let self_res =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("resource", "https://id.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert self_res.status == 400
+  assert decode_json_string_field(self_res.body, "error") == "invalid_target"
+
+  // 5. Identity/offline, empty, whitespace, and double-space scopes -> 400 invalid_scope.
+  list.each(
+    [
+      "openid items:read",
+      "",
+      " ",
+      "items:read  items:write",
+    ],
+    fn(bad_s) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_post_form("/oauth/token", [
+            #("grant_type", "client_credentials"),
+            #("scope", bad_s),
+          ])
+            |> request.set_header(
+              "authorization",
+              basic_auth_header("cc-single", single_issued.raw_secret),
+            ),
+        )
+      assert r.status == 400
+      assert decode_json_string_field(r.body, "error") == "invalid_scope"
+    },
+  )
+
+  // 6. RFC 6749 §3.2: unknown extension param ignored (200 OK); cross-grant params & dup scope -> 400.
+  let ext_param_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("resource", "https://api-a.example.com"),
+        #("foo", "bar"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert_cc_json_and_claims(
+    ext_param_resp,
+    "cc-multi",
+    "https://api-a.example.com",
+    "items:read",
+  )
+  list.each(
+    [
+      #("code", "kac1.f.s"),
+      #("refresh_token", "krt1.g.r.s"),
+      #("redirect_uri", "https://cc.example.com/cb"),
+      #("code_verifier", "v"),
+      #("request", "jwt"),
+      #("request_uri", "urn:example:1"),
+      #("response_type", "code"),
+    ],
+    fn(extra) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_post_form("/oauth/token", [
+            #("grant_type", "client_credentials"),
+            #("resource", "https://api-a.example.com"),
+            extra,
+          ])
+            |> request.set_header(
+              "authorization",
+              basic_auth_header("cc-multi", multi_secret),
+            ),
+        )
+      assert r.status == 400
+      assert decode_json_string_field(r.body, "error") == "invalid_request"
+    },
+  )
+  let dup_scope =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("scope", "items:read"),
+        #("scope", "items:read"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", single_issued.raw_secret),
+        ),
+    )
+  assert dup_scope.status == 400
+  assert decode_json_string_field(dup_scope.body, "error") == "invalid_request"
+
+  // 6b. POST query parameters rejected (preventing silent full-scope grant on ?scope=...).
+  let query_token_ok_auth =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "client_credentials")])
+        |> fn(r) { request.Request(..r, query: Some("scope=items:read")) }
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", single_issued.raw_secret),
+        ),
+    )
+  assert query_token_ok_auth.status == 400
+  assert decode_json_string_field(query_token_ok_auth.body, "error")
+    == "invalid_request"
+  let query_token_bad_auth =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "client_credentials")])
+        |> fn(r) { request.Request(..r, query: Some("scope=items:read")) }
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", "wrong-secret"),
+        ),
+    )
+  assert query_token_bad_auth.status == 401
+  assert decode_json_string_field(query_token_bad_auth.body, "error")
+    == "invalid_client"
+  assert option.is_some(
+    response.get_header(query_token_bad_auth, "www-authenticate")
+    |> option.from_result,
+  )
+  let query_revoke_bad_auth =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [#("token", "abc")])
+        |> fn(r) { request.Request(..r, query: Some("x=1")) }
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", "wrong-secret"),
+        ),
+    )
+  assert query_revoke_bad_auth.status == 401
+  let query_logout =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [])
+        |> fn(r) { request.Request(..r, query: Some("x=1")) }
+        |> request.set_header("origin", "https://id.example.com"),
+    )
+  assert query_logout.status == 400
+  assert decode_json_string_field(query_logout.body, "error")
+    == "invalid_request"
+
+  // 6c. Empty grant_type="" returns 400 invalid_request with valid auth and 401 with wrong secret.
+  let empty_gt_ok =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", single_issued.raw_secret),
+        ),
+    )
+  assert empty_gt_ok.status == 400
+  assert decode_json_string_field(empty_gt_ok.body, "error")
+    == "invalid_request"
+  let empty_gt_bad =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("grant_type", "")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-single", "wrong-secret"),
+        ),
+    )
+  assert empty_gt_bad.status == 401
+  assert decode_json_string_field(empty_gt_bad.body, "error")
+    == "invalid_client"
+
+  // 7. Anti-Oracle: wrong secret MUST return 401 invalid_client + WWW-Authenticate even on bad/duplicate params.
+  list.each(
+    [
+      [#("grant_type", "client_credentials"), #("scope", "")],
+      [
+        #("grant_type", "client_credentials"),
+        #("scope", "items:read"),
+        #("scope", "items:read"),
+      ],
+      [#("grant_type", "client_credentials"), #("resource", "http://bad")],
+      [#("grant_type", "client_credentials"), #("code", "abc")],
+    ],
+    fn(bad_params) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_post_form("/oauth/token", bad_params)
+            |> request.set_header(
+              "authorization",
+              basic_auth_header("cc-multi", "wrong-secret"),
+            ),
+        )
+      assert r.status == 401
+      assert decode_json_string_field(r.body, "error") == "invalid_client"
+      assert option.is_some(
+        response.get_header(r, "www-authenticate") |> option.from_result,
+      )
+    },
+  )
+
+  // 8. Public client (no secret) -> 400 unauthorized_client; public w/ secret (empty/body/Basic),
+  //    unknown client (no secret), and confidential (no secret) -> 401 invalid_client + WWW-Authenticate.
+  list.each(
+    [
+      [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("scope", "items:read"),
+        #("resource", "https://api-a.example.com"),
+      ],
+      [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("scope", ""),
+      ],
+      [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("resource", "http://bad"),
+      ],
+      [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("code", "abc"),
+      ],
+    ],
+    fn(pub_params) {
+      let r =
+        http_public.handle(deps, cfg, req_post_form("/oauth/token", pub_params))
+      assert r.status == 400
+      assert decode_json_string_field(r.body, "error") == "unauthorized_client"
+    },
+  )
+  list.each(
+    [
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("client_secret", "bogus"),
+      ]),
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-pub"),
+        #("client_secret", ""),
+      ]),
+      req_post_form("/oauth/token", [#("grant_type", "client_credentials")])
+        |> request.set_header("authorization", basic_auth_header("cc-pub", "x")),
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-unknown"),
+      ]),
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("client_id", "cc-multi"),
+      ]),
+    ],
+    fn(req) {
+      let r = http_public.handle(deps, cfg, req)
+      assert r.status == 401
+      assert decode_json_string_field(r.body, "error") == "invalid_client"
+      assert option.is_some(
+        response.get_header(r, "www-authenticate") |> option.from_result,
+      )
+    },
+  )
+
+  // 9. Regression check: authorization_code exchange after admin narrows allowed_scopes returns 400 unauthorized_client.
+  let pkce_ver = "cc-reg-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+  let par_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("response_type", "code"),
+        #("redirect_uri", "https://cc.example.com/cb"),
+        #("scope", "openid items:read"),
+        #("resource", "https://api-a.example.com"),
+        #("code_challenge", pkce_challenge(pkce_ver)),
+        #("code_challenge_method", "S256"),
+        #("state", "st-narrow"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert par_resp.status == 201
+  let req_uri_str = decode_json_string_field(par_resp.body, "request_uri")
+  let auth_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("client_id", "cc-multi"),
+            #("request_uri", req_uri_str),
+          ]),
+        ),
+      ),
+    )
+  let login_loc = parse_location_uri(auth_resp)
+  let flow_id_str = query_param(login_loc, "flow_id")
+  let assert Ok(flow_cookie_name) =
+    credential.flow_browser_cookie_name(fid(flow_id_str))
+  let flow_cookie_pair = extract_cookie_pair(auth_resp, flow_cookie_name)
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login_done) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(flow_id_str),
+      authn.TrustedDirectLogin(
+        subject: sub("user-narrow-1"),
+        authenticated_at: ts(1_700_000_000),
+        amr: ["pwd"],
+        acr: Some("urn:mikoshi:aal1"),
+        claim_material: empty_mat,
+      ),
+    )
+  let cb_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #(
+              "verifier",
+              credential.login_verifier_to_string(login_done.verifier),
+            ),
+          ]),
+        ),
+      )
+        |> request.set_header("cookie", flow_cookie_pair),
+    )
+  let consent_loc = parse_location_uri(cb_resp)
+  let csrf_str = fragment_param(consent_loc, "csrf_token")
+  let sess_cookie_pair =
+    extract_cookie_pair(cb_resp, credential.session_cookie_name)
+  let approve_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/consent/approve",
+        json.object([
+          #("flow_id", json.string(flow_id_str)),
+          #("csrf_token", json.string(csrf_str)),
+        ]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header(
+          "cookie",
+          flow_cookie_pair <> "; " <> sess_cookie_pair,
+        ),
+    )
+  assert approve_resp.status == 200
+  let assert Ok(cb_u) =
+    uri.parse(decode_json_string_field(approve_resp.body, "redirect_to"))
+  let auth_code = query_param(cb_u, "code")
+
+  let assert Ok(_) =
+    admin_service.update_client_metadata(
+      deps: deps,
+      id: cid("cc-multi"),
+      redirect_uris: [cb_uri("https://cc.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [res_uri("https://api-a.example.com")],
+      backchannel_logout_uri: None,
+    )
+  let narrowed_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("code", auth_code),
+        #("redirect_uri", "https://cc.example.com/cb"),
+        #("code_verifier", pkce_ver),
+        #("resource", "https://api-a.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("cc-multi", multi_secret),
+        ),
+    )
+  assert narrowed_resp.status == 400
+  assert decode_json_string_field(narrowed_resp.body, "error")
+    == "unauthorized_client"
 }

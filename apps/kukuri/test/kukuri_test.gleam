@@ -11249,3 +11249,459 @@ pub fn store_receipt_tamper_checks_and_scoped_tx_attempt_fencing_test() {
     })
     == Error(store.StorageFailure("transaction missing callback outcome"))
 }
+
+pub fn client_credentials_grant_and_error_mapping_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let api_a = uri("https://api-a.example.com")
+  let api_b = uri("https://api-b.example.com")
+  let issuer_res = uri("https://id.example.com")
+
+  // Register specialized confidential clients for single-resource, identity-only, and self-issuer checks.
+  let assert Ok(#(_, single_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("m2m-single"),
+      redirect_uris: [cb_uri("https://m2m.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("items:read"),
+        scope("items:write"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [issuer_res, api_a],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let assert Ok(#(_, id_only_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("m2m-id-only"),
+      redirect_uris: [cb_uri("https://m2m.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api_a],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let assert Ok(#(_, self_only_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("m2m-self-only"),
+      redirect_uris: [cb_uri("https://m2m.example.com/cb")],
+      allowed_scopes: [scope("items:read")],
+      allowed_resources: [issuer_res],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let assert Ok(#(_, self_alias_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("m2m-self-alias"),
+      redirect_uris: [cb_uri("https://m2m.example.com/cb")],
+      allowed_scopes: [scope("items:read")],
+      allowed_resources: [
+        uri("https://ID.EXAMPLE.COM"),
+        uri("https://id.example.com:443"),
+        uri("https://id.example.com/"),
+      ],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+  let assert Ok(_) =
+    admin_service.register_public_client(
+      deps: deps,
+      id: cid("pub-m2m"),
+      redirect_uris: [cb_uri("https://pub.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("items:read")],
+      allowed_resources: [api_a],
+      backchannel_logout_uri: None,
+    )
+
+  // 1. Happy path: explicit scope & resource on multi-resource client.
+  let assert Ok(tok1) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(api_b),
+    )
+  assert tok1.token_type == "Bearer"
+  assert tok1.expires_in == deps.config.access_token_ttl_seconds
+  assert tok1.aud == api_b
+  assert tok1.scopes == [scope("items:read")]
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tok1.access_token,
+    claims.AccessTokenJwt,
+  )
+  assert !verify_typed_jwt_with_jwks(deps, tok1.access_token, claims.IdTokenJwt)
+  assert decode_jws_string_claim(tok1.access_token, "iss")
+    == Ok(Some("https://id.example.com"))
+  assert decode_jws_string_claim(tok1.access_token, "sub")
+    == Ok(Some("conf-app"))
+  assert decode_jws_string_claim(tok1.access_token, "client_id")
+    == Ok(Some("conf-app"))
+  assert decode_jws_string_claim(tok1.access_token, "aud")
+    == Ok(Some("https://api-b.example.com"))
+  assert decode_jws_string_claim(tok1.access_token, "scope")
+    == Ok(Some("items:read"))
+  assert decode_jws_int_claim(tok1.access_token, "iat")
+    == Ok(Some(1_700_000_000))
+  assert decode_jws_int_claim(tok1.access_token, "exp")
+    == Ok(Some(1_700_000_000 + deps.config.access_token_ttl_seconds))
+  let assert Ok(Some(jti1)) = decode_jws_string_claim(tok1.access_token, "jti")
+  assert jti1 != ""
+  assert decode_jws_claim_keys(tok1.access_token)
+    == ["aud", "client_id", "exp", "iat", "iss", "jti", "scope", "sub"]
+  assert adapter.extract_jws_kid(tok1.access_token) == Ok("key-1")
+
+  // 2. Omitted scope & resource auto-selects API-only scopes and sole external API (ignoring issuer_res).
+  let assert Ok(tok2) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(single_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+  assert tok2.aud == api_a
+  assert tok2.scopes == [scope("items:read"), scope("items:write")]
+  assert decode_jws_string_claim(tok2.access_token, "scope")
+    == Ok(Some("items:read items:write"))
+  assert decode_jws_string_claim(tok2.access_token, "aud")
+    == Ok(Some("https://api-a.example.com"))
+  let assert Ok(Some(jti2)) = decode_jws_string_claim(tok2.access_token, "jti")
+  assert jti2 != ""
+  assert jti1 != jti2
+
+  // 3. 2-generation secret rotation: current and unexpired previous both work; expired previous fails.
+  let assert Ok(rot_issued) =
+    admin_service.start_client_secret_rotation(deps, cid("m2m-single"), "s2")
+  let assert Ok(_) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(rot_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+  let assert Ok(_) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(single_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+  let _ =
+    fake_clock.advance_seconds(
+      clock,
+      deps.config.client_secret_rotation_ttl_seconds,
+    )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(single_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+    == Error(types.InvalidClientSecret(cid("m2m-single")))
+  let assert Ok(_) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(rot_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+
+  // 4. Auth failures and PublicClient rejection.
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("unknown-m2m"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: None,
+      requested_resource: Some(api_a),
+    )
+    == Error(types.NotFound("client"))
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: None,
+      requested_scopes: None,
+      requested_resource: Some(api_a),
+    )
+    == Error(types.ClientSecretRequired(cid("conf-app")))
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some("bad-secret"),
+      requested_scopes: None,
+      requested_resource: Some(api_a),
+    )
+    == Error(types.InvalidClientSecret(cid("conf-app")))
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("pub-m2m"),
+      raw_client_secret: None,
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(api_a),
+    )
+    == Error(
+      types.ClientPolicy(kukuri_client.ClientIsNotConfidential(cid("pub-m2m"))),
+    )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("pub-m2m"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(api_a),
+    )
+    == Error(types.InvalidClientSecret(cid("pub-m2m")))
+
+  // 5. Identity & offline scopes rejected even when present in allowed_scopes; empty/identity-only fail.
+  list.each(
+    ["openid", "profile", "email", "address", "phone", "offline_access"],
+    fn(s_name) {
+      assert token_service.issue_client_credentials_token(
+          deps: deps,
+          client_id: cid("conf-app"),
+          raw_client_secret: Some(raw_secret),
+          requested_scopes: Some([scope("items:read"), scope(s_name)]),
+          requested_resource: Some(api_a),
+        )
+        == Error(
+          types.ClientCredentials(types.NonApiScopeNotAllowed(scope(s_name))),
+        )
+    },
+  )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([]),
+      requested_resource: Some(api_a),
+    )
+    == Error(types.ClientCredentials(types.NoAllowedApiScopes))
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("items:write")]),
+      requested_resource: Some(api_a),
+    )
+    == Error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:write"))),
+    )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-id-only"),
+      raw_client_secret: Some(id_only_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: Some(api_a),
+    )
+    == Error(types.ClientCredentials(types.NoAllowedApiScopes))
+
+  // 6. Audience validation: self-issuer (incl. canonical URI aliases) forbidden, unallowed rejected, 0 or 2+ fail.
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(rot_issued.raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(issuer_res),
+    )
+    == Error(
+      types.ClientCredentials(types.SelfIssuerAudienceNotAllowed(issuer_res)),
+    )
+  list.each(
+    [
+      "https://ID.EXAMPLE.COM",
+      "https://id.example.com:443",
+      "https://id.example.com/",
+    ],
+    fn(alias_str) {
+      let alias_uri = uri(alias_str)
+      assert token_service.issue_client_credentials_token(
+          deps: deps,
+          client_id: cid("m2m-self-alias"),
+          raw_client_secret: Some(self_alias_issued.raw_secret),
+          requested_scopes: Some([scope("items:read")]),
+          requested_resource: Some(alias_uri),
+        )
+        == Error(
+          types.ClientCredentials(types.SelfIssuerAudienceNotAllowed(alias_uri)),
+        )
+    },
+  )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-self-alias"),
+      raw_client_secret: Some(self_alias_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+    == Error(types.ClientCredentials(types.NoAllowedExternalResource))
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(rot_issued.raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(uri("https://other.example.com")),
+    )
+    == Error(
+      types.ClientPolicy(
+        kukuri_client.ResourceNotAllowed(uri("https://other.example.com")),
+      ),
+    )
+  assert token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-self-only"),
+      raw_client_secret: Some(self_only_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+    == Error(types.ClientCredentials(types.NoAllowedExternalResource))
+  let assert Error(types.ClientCredentials(types.AmbiguousExternalResource(_))) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: None,
+    )
+
+  // 7. Keyring rotation: promoted key-2 is selected for signing while retired key-1 remains verifiable.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("key-2"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("key-2"))
+  let now_ret = fake_clock.as_clock(clock).now()
+  let assert Ok(retain_until) =
+    mikoshi_kernel.timestamp_add_seconds(
+      now_ret,
+      deps.config.min_key_retain_seconds,
+    )
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("key-1"), retain_until)
+  let assert Ok(tok_k2) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("m2m-single"),
+      raw_client_secret: Some(rot_issued.raw_secret),
+      requested_scopes: None,
+      requested_resource: None,
+    )
+  assert adapter.extract_jws_kid(tok_k2.access_token) == Ok("key-2")
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tok_k2.access_token,
+    claims.AccessTokenJwt,
+  )
+  assert verify_typed_jwt_with_jwks(
+    deps,
+    tok1.access_token,
+    claims.AccessTokenJwt,
+  )
+
+  // 8. error_mapping refinements for ClientPolicy, ClientCredentials, and Kernel invariants.
+  let scope_tok =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:write"))),
+      error_mapping.TokenEndpoint,
+    )
+  assert scope_tok.http_status == 400
+  assert scope_tok.oauth_code == error_mapping.InvalidScope
+  let scope_adm =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("items:write"))),
+      error_mapping.AdminEndpoint,
+    )
+  assert scope_adm.http_status == 400
+  assert scope_adm.oauth_code == error_mapping.InvalidRequest
+
+  let offline_tok =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("offline_access"))),
+      error_mapping.TokenEndpoint,
+    )
+  assert offline_tok.http_status == 400
+  assert offline_tok.oauth_code == error_mapping.UnauthorizedClient
+  let offline_auth =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ScopeNotAllowed(scope("offline_access"))),
+      error_mapping.AuthorizeEndpoint,
+    )
+  assert offline_auth.http_status == 400
+  assert offline_auth.oauth_code == error_mapping.InvalidScope
+
+  let res_tok =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ResourceNotAllowed(api_a)),
+      error_mapping.TokenEndpoint,
+    )
+  assert res_tok.http_status == 400
+  assert res_tok.oauth_code == error_mapping.InvalidTarget
+  let res_adm =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ResourceNotAllowed(api_a)),
+      error_mapping.AdminEndpoint,
+    )
+  assert res_adm.http_status == 400
+  assert res_adm.oauth_code == error_mapping.InvalidRequest
+
+  let pub_tok =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ClientIsNotConfidential(cid("pub-m2m"))),
+      error_mapping.TokenEndpoint,
+    )
+  assert pub_tok.http_status == 400
+  assert pub_tok.oauth_code == error_mapping.UnauthorizedClient
+  let pub_adm =
+    error_mapping.map_usecase_error(
+      types.ClientPolicy(kukuri_client.ClientIsNotConfidential(cid("pub-m2m"))),
+      error_mapping.AdminEndpoint,
+    )
+  assert pub_adm.http_status == 409
+  assert pub_adm.oauth_code == error_mapping.InvalidRequest
+
+  list.each(
+    [
+      types.ClientCredentials(types.NonApiScopeNotAllowed(scope("openid"))),
+      types.ClientCredentials(types.NoAllowedApiScopes),
+    ],
+    fn(err) {
+      let m = error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
+      assert m.http_status == 400
+      assert m.oauth_code == error_mapping.InvalidScope
+    },
+  )
+  list.each(
+    [
+      types.ClientCredentials(types.SelfIssuerAudienceNotAllowed(issuer_res)),
+      types.ClientCredentials(types.NoAllowedExternalResource),
+      types.ClientCredentials(types.AmbiguousExternalResource([api_a, api_b])),
+    ],
+    fn(err) {
+      let m = error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
+      assert m.http_status == 400
+      assert m.oauth_code == error_mapping.InvalidTarget
+    },
+  )
+  list.each(
+    [
+      types.ClientPolicy(kukuri_client.InvalidRotationWindow),
+      types.ClientPolicy(kukuri_client.InvalidSecretCount(3)),
+      types.Kernel(mikoshi_kernel.NegativeTimestamp(-1)),
+    ],
+    fn(err) {
+      let m = error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
+      assert m.http_status == 500
+      assert m.oauth_code == error_mapping.ServerError
+      assert m.category == error_mapping.InternalError
+    },
+  )
+}
