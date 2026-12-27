@@ -633,13 +633,39 @@ fn map_oauth_usecase_error(
               )
           }
         _ ->
-          mapped(
-            UnauthorizedClient,
-            400,
-            ClientError,
-            False,
-            "client policy rejected the request",
-          )
+          case err {
+            kukuri_client.ScopeNotAllowed(_)
+            | kukuri_client.OfflineAccessNotAllowedForPublicClient ->
+              mapped(InvalidScope, 400, ClientError, False, "invalid scope")
+            kukuri_client.ResourceNotAllowed(_) ->
+              mapped(
+                InvalidTarget,
+                400,
+                ClientError,
+                False,
+                "invalid target resource",
+              )
+            kukuri_client.ClientIsNotConfidential(_)
+            | kukuri_client.EmptyRedirectUris
+            | kukuri_client.EmptyAllowedScopes
+            | kukuri_client.EmptySecretId
+            | kukuri_client.InvalidSecretId
+            | kukuri_client.DuplicateSecretId(_)
+            | kukuri_client.DuplicateSecretHash
+            | kukuri_client.InvalidRotationWindow
+            | kukuri_client.PreviousSecretExpired
+            | kukuri_client.SecretRotationAlreadyInProgress
+            | kukuri_client.SecretRotationNotInProgress
+            | kukuri_client.CannotRemoveLastSecret
+            | kukuri_client.InvalidSecretCount(_) ->
+              mapped(
+                UnauthorizedClient,
+                400,
+                ClientError,
+                False,
+                "client policy rejected the request",
+              )
+          }
       }
 
     Session(err) ->

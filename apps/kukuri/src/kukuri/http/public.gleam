@@ -310,7 +310,10 @@ fn handle_discovery(deps: Deps) -> Response(String) {
           #("response_modes_supported", json.array(["query"], json.string)),
           #(
             "grant_types_supported",
-            json.array(["authorization_code", "refresh_token"], json.string),
+            json.array(
+              ["authorization_code", "refresh_token", "client_credentials"],
+              json.string,
+            ),
           ),
           #("subject_types_supported", json.array(["public"], json.string)),
           #(
@@ -1727,6 +1730,8 @@ fn handle_token(
               handle_token_authorization_code(deps, params, auth)
             Ok(Some("refresh_token")) ->
               handle_token_refresh_token(deps, params, auth)
+            Ok(Some("client_credentials")) ->
+              handle_token_client_credentials(deps, params, auth)
             Ok(Some(_)) ->
               authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
                 wire.oauth_error_json(
@@ -1957,6 +1962,117 @@ fn token_json_response(tok: types.TokenResponse) -> Response(String) {
     None -> with_id
   }
   wire.json_response(200, json.object(with_rt)) |> wire.with_no_store
+}
+
+fn authenticate_confidential_then_respond(
+  deps: Deps,
+  auth: client_auth.ExtractedClientAuth,
+  fallback: fn() -> Response(String),
+) -> Response(String) {
+  case
+    token_service.authenticate_confidential_client_only(
+      deps,
+      auth.client_id,
+      auth.raw_client_secret,
+    )
+  {
+    Error(err) -> mapped_error_response(err, TokenEndpoint, True)
+    Ok(Nil) -> fallback()
+  }
+}
+
+fn handle_token_client_credentials(
+  deps: Deps,
+  params: ParsedParams,
+  auth: client_auth.ExtractedClientAuth,
+) -> Response(String) {
+  let has_unsupported_param =
+    list.any(params, fn(pair) {
+      case pair.0 {
+        "grant_type" | "scope" | "resource" | "client_id" | "client_secret" ->
+          False
+        _ -> True
+      }
+    })
+  case has_unsupported_param {
+    True ->
+      authenticate_confidential_then_respond(deps, auth, fn() {
+        wire.oauth_error_json(
+          400,
+          "invalid_request",
+          "unsupported parameter for client_credentials grant",
+          False,
+        )
+      })
+    False -> {
+      let scopes_res = case unwrap_unique(params, "scope") {
+        None -> Ok(None)
+        Some(raw_scope) -> parse_scopes(raw_scope) |> result.map(Some)
+      }
+      let resource_res = case wire.get_multi_param(params, "resource") {
+        [] -> Ok(Ok(None))
+        [raw_res] ->
+          mikoshi_kernel.new_resource_uri(raw_res)
+          |> result.map(Some)
+          |> Ok
+        [_, _, ..] -> Error(Nil)
+      }
+      case scopes_res, resource_res {
+        Error(_), _ ->
+          authenticate_confidential_then_respond(deps, auth, fn() {
+            wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
+          })
+        _, Error(Nil) ->
+          authenticate_confidential_then_respond(deps, auth, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_target",
+              "multiple resource parameters are not supported for client_credentials",
+              False,
+            )
+          })
+        _, Ok(Error(_)) ->
+          authenticate_confidential_then_respond(deps, auth, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_target",
+              "invalid target resource",
+              False,
+            )
+          })
+        Ok(requested_scopes), Ok(Ok(requested_resource)) ->
+          case
+            token_service.issue_client_credentials_token(
+              deps: deps,
+              client_id: auth.client_id,
+              raw_client_secret: auth.raw_client_secret,
+              requested_scopes: requested_scopes,
+              requested_resource: requested_resource,
+            )
+          {
+            Ok(tok) -> client_credentials_json_response(tok)
+            Error(err) -> mapped_error_response(err, TokenEndpoint, True)
+          }
+      }
+    }
+  }
+}
+
+fn client_credentials_json_response(
+  tok: types.ClientCredentialsTokenResponse,
+) -> Response(String) {
+  let scope_str =
+    tok.scopes
+    |> list.map(mikoshi_kernel.scope_to_string)
+    |> string.join(" ")
+  json.object([
+    #("access_token", json.string(tok.access_token)),
+    #("token_type", json.string(tok.token_type)),
+    #("expires_in", json.int(tok.expires_in)),
+    #("scope", json.string(scope_str)),
+  ])
+  |> wire.json_response(200, _)
+  |> wire.with_no_store
 }
 
 // ---------------------------------------------------------------------------
