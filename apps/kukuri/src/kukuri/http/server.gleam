@@ -1,3 +1,4 @@
+import exception
 import gleam/bit_array
 import gleam/bytes_tree
 import gleam/http
@@ -164,9 +165,46 @@ fn is_ascii_digits(bytes: BitArray) -> Bool {
   }
 }
 
+/// Trims strictly RFC 9110 HTTP OWS (`SP` 0x20 and `HTAB` 0x09) from both ends.
+/// Leaves CR, LF, VT, FF, and non-ASCII whitespace intact so callers reject them.
+fn trim_http_ows(raw: String) -> String {
+  let bytes = trim_leading_ows(<<raw:utf8>>)
+  let reversed = reverse_bytes(bytes, <<>>)
+  let trimmed_rev = trim_leading_ows(reversed)
+  let trimmed = reverse_bytes(trimmed_rev, <<>>)
+  case bit_array.to_string(trimmed) {
+    Ok(s) -> s
+    Error(_) -> raw
+  }
+}
+
+fn trim_leading_ows(bytes: BitArray) -> BitArray {
+  case bytes {
+    <<0x20, rest:bits>> | <<0x09, rest:bits>> -> trim_leading_ows(rest)
+    _ -> bytes
+  }
+}
+
+fn reverse_bytes(bytes: BitArray, acc: BitArray) -> BitArray {
+  case bytes {
+    <<>> -> acc
+    <<b, rest:bits>> -> reverse_bytes(rest, <<b, acc:bits>>)
+    _ -> acc
+  }
+}
+
 /// Adapts a pure `Request(String) -> Response(String)` handler into a
 /// streaming, chunk-safe `mist` handler enforcing `max_body_bytes`, rejecting
-/// duplicate/invalid `Content-Length` headers, and requiring valid UTF-8 bodies.
+/// duplicate/invalid framing headers, normalizing `Content-Length` / `Transfer-Encoding`
+/// OWS before streaming, rescuing chunk-parser panics, attaching `Connection: close`
+/// on framing/payload errors, and requiring valid UTF-8 bodies.
+///
+/// Production deployment note: upstream `mist` parses socket headers into a
+/// `Dict(String, String)` (last-header-wins on duplicate wire headers) prior to
+/// invoking this handler, and buffers individual HTTP/1.1 chunks before returning
+/// them. Internet-facing deployments should sit behind an RFC 9112-normalizing
+/// TLS reverse proxy / load balancer that rejects duplicate framing headers and
+/// enforces chunk/header size limits.
 pub fn adapt_handler(
   max_body_bytes: Int,
   handler: fn(Request(String)) -> Response(String),
@@ -191,11 +229,11 @@ pub fn adapt_handler(
           False,
         ))
       Ok(None), Ok(Some(raw_te)) ->
-        case string.lowercase(string.trim(raw_te)) {
+        case string.lowercase(trim_http_ows(raw_te)) {
           "chunked" -> {
             let normalized_req =
               request.set_header(req, "transfer-encoding", "chunked")
-            read_stream_bounded(normalized_req, max_body_bytes)
+            read_stream_bounded(normalized_req, max_body_bytes, None)
           }
           _ ->
             Error(wire.oauth_error_json(
@@ -206,7 +244,7 @@ pub fn adapt_handler(
             ))
         }
       Ok(Some(raw_len)), Ok(None) -> {
-        let trimmed = string.trim(raw_len)
+        let trimmed = trim_http_ows(raw_len)
         case trimmed != "" && is_ascii_digits(<<trimmed:utf8>>) {
           False ->
             Error(wire.oauth_error_json(
@@ -219,7 +257,14 @@ pub fn adapt_handler(
             case int.parse(trimmed) {
               Ok(len) if len > max_body_bytes ->
                 Error(wire.payload_too_large_json())
-              Ok(_) -> read_stream_bounded(req, max_body_bytes)
+              Ok(0) -> Ok("")
+              Ok(len) -> {
+                // Normalize Content-Length so mist.stream parses the exact integer
+                // even when the raw header carried trailing HTTP OWS (RFC 9110 §5.5).
+                let normalized_req =
+                  request.set_header(req, "content-length", int.to_string(len))
+                read_stream_bounded(normalized_req, max_body_bytes, Some(len))
+              }
               Error(Nil) ->
                 Error(wire.oauth_error_json(
                   400,
@@ -230,66 +275,72 @@ pub fn adapt_handler(
             }
         }
       }
-      Ok(None), Ok(None) -> read_stream_bounded(req, max_body_bytes)
+      // RFC 9112 §6.3: requests without Content-Length or Transfer-Encoding have no body.
+      Ok(None), Ok(None) -> Ok("")
     }
     let resp = case body_result {
-      Error(err_resp) -> err_resp
+      Error(err_resp) -> response.set_header(err_resp, "connection", "close")
       Ok(body_str) -> handler(request.set_body(req, body_str))
     }
     response.map(resp, fn(body) { mist.Bytes(bytes_tree.from_string(body)) })
   }
 }
 
+fn malformed_body_error() -> Response(String) {
+  wire.oauth_error_json(400, "invalid_request", "malformed request body", False)
+}
+
 fn read_stream_bounded(
   req: Request(mist.Connection),
   max_body_bytes: Int,
+  expected_len: Option(Int),
 ) -> Result(String, Response(String)) {
-  case mist.stream(req) {
-    Error(_) ->
-      Error(wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "malformed request body",
-        False,
-      ))
-    Ok(consume) -> read_chunks_loop(consume, max_body_bytes, 0, [])
+  case exception.rescue(fn() { mist.stream(req) }) {
+    Error(_) -> Error(malformed_body_error())
+    Ok(Error(_)) -> Error(malformed_body_error())
+    Ok(Ok(consume)) ->
+      read_chunks_loop(consume, max_body_bytes, expected_len, 0, [])
   }
 }
 
 fn read_chunks_loop(
   consume: fn(Int) -> Result(mist.Chunk, mist.ReadError),
   max_body_bytes: Int,
+  expected_len: Option(Int),
   accumulated: Int,
   chunks_rev: List(BitArray),
 ) -> Result(String, Response(String)) {
-  case consume(stream_chunk_bytes) {
-    Error(mist.ExcessBody) -> Error(wire.payload_too_large_json())
-    Error(mist.MalformedBody) ->
-      Error(wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "malformed request body",
-        False,
-      ))
-    Ok(mist.Done) -> {
+  case exception.rescue(fn() { consume(stream_chunk_bytes) }) {
+    Error(_) -> Error(malformed_body_error())
+    Ok(Error(mist.ExcessBody)) -> Error(wire.payload_too_large_json())
+    Ok(Error(mist.MalformedBody)) -> Error(malformed_body_error())
+    Ok(Ok(mist.Done)) -> {
       let full = bit_array.concat(list.reverse(chunks_rev))
-      bit_array.to_string(full)
-      |> result.replace_error(wire.oauth_error_json(
-        400,
-        "invalid_request",
-        "request body must be valid utf-8",
-        False,
-      ))
+      let actual_len = bit_array.byte_size(full)
+      case expected_len {
+        Some(len) if len != actual_len -> Error(malformed_body_error())
+        _ ->
+          bit_array.to_string(full)
+          |> result.replace_error(wire.oauth_error_json(
+            400,
+            "invalid_request",
+            "request body must be valid utf-8",
+            False,
+          ))
+      }
     }
-    Ok(mist.Chunk(data, next_consume)) -> {
+    Ok(Ok(mist.Chunk(data, next_consume))) -> {
       let next_total = accumulated + bit_array.byte_size(data)
       case next_total > max_body_bytes {
         True -> Error(wire.payload_too_large_json())
         False ->
-          read_chunks_loop(next_consume, max_body_bytes, next_total, [
-            data,
-            ..chunks_rev
-          ])
+          read_chunks_loop(
+            next_consume,
+            max_body_bytes,
+            expected_len,
+            next_total,
+            [data, ..chunks_rev],
+          )
       }
     }
   }
@@ -306,6 +357,9 @@ fn build_mist(
   |> mist.after_start(config.on_listen)
 }
 
+/// Starts the `mist` HTTP listener. See `adapt_handler` for upstream `mist`
+/// header/chunk framing notes; terminate TLS and normalize HTTP/1.1 at a
+/// reverse proxy in production.
 pub fn start(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
@@ -313,6 +367,9 @@ pub fn start(
   build_mist(config, handler) |> mist.start
 }
 
+/// Returns a supervisor child spec for the `mist` HTTP listener. See
+/// `adapt_handler` for upstream `mist` header/chunk framing notes; terminate
+/// TLS and normalize HTTP/1.1 at a reverse proxy in production.
 pub fn supervised(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),

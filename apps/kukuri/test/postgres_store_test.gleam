@@ -3941,3 +3941,109 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
   let assert store.BclFailed(..) = after_fail.state
   assert after_fail.last_error == Some("ok_fail")
 }
+
+pub fn pg_bcl_outbox_migration_upgrade_and_delivered_fencing_test() {
+  let conn = start_pg_pool("bcl_mig_fence", 2)
+  let s = pg_store.new_store(conn)
+  let c = adapter.default_crypto()
+  let di_claims = id_token_claims.default_oidc_id_token_claims()
+  let #(deps, _clock, _crypto) = make_pg_deps(conn, 1_700_000_000, di_claims)
+
+  // 1. Simulate a legacy pre-PR-#17 bcl_outbox constraint (only 3 states, no 'failed')
+  let exec = fn(sql: String) {
+    let assert Ok(_) = pog.query(sql) |> pog.execute(conn)
+    Nil
+  }
+  exec("ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS bcl_outbox_state_chk")
+  exec(
+    "ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_legacy_state_chk CHECK (state IN ('pending', 'leased', 'delivered'))",
+  )
+
+  // 2. Run migrate() to upgrade legacy constraint -> single canonical bcl_outbox_state_chk
+  assert pg_schema.migrate(conn) == Ok(Nil)
+
+  // Count state check constraints (must be exactly 1: bcl_outbox_state_chk)
+  let count_decoder = {
+    use n <- decode.field(0, decode.int)
+    decode.success(n)
+  }
+  let count_state_checks = fn() {
+    let assert Ok(pog.Returned(rows: [n], ..)) =
+      pog.query(
+        "SELECT count(*)::integer FROM pg_constraint WHERE conrelid = 'bcl_outbox'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%state%'",
+      )
+      |> pog.returning(count_decoder)
+      |> pog.execute(conn)
+    n
+  }
+  assert count_state_checks() == 1
+
+  // Running migrate() a second time is a safe idempotent no-op
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  assert count_state_checks() == 1
+
+  // 3. Verify 'failed' requires non-empty last_error at DB constraint level
+  let ok_uri = bcl_uri("https://rp-mig.example.com/bcl")
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("oidc-pg-mig-1")
+  let now = deps.clock.now()
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "pg-mig-client",
+    "pg-mig-s1",
+    "pg-mig-user",
+    1_700_000_000,
+    [
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("pg-mig-client"),
+        logout_uri: ok_uri,
+      ),
+    ],
+  )
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("pg-mig-s1"),
+      oidc_sid: osid,
+      subject: sub("pg-mig-user"),
+      client_id: cid("pg-mig-client"),
+      logout_uri: ok_uri,
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([job])
+    })
+
+  // Raw SQL setting state='failed' with last_error='' must be rejected by bcl_outbox_state_chk
+  let empty_err_res =
+    pog.query(
+      "UPDATE bcl_outbox SET state = 'failed', failed_at = 1700000001, last_error = '', next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL WHERE session_id = 'pg-mig-s1' AND client_id = 'pg-mig-client'",
+    )
+    |> pog.execute(conn)
+  assert result.is_error(empty_err_res)
+
+  // 4. Verify leased complete_bcl_job on BclDelivered returns Conflict("bcl_job_already_delivered")
+  //    while unleased complete_bcl_job remains idempotent Ok(Nil).
+  let assert Ok([claimed]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
+  assert admin_service.complete_leased_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+      claimed.lease_token,
+    )
+    == Ok(Nil)
+  assert admin_service.complete_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+    )
+    == Ok(Nil)
+  assert admin_service.complete_leased_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+      claimed.lease_token,
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
+}

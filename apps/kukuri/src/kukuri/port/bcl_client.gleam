@@ -295,14 +295,23 @@ pub fn deliver(
     Error(InvalidLimits) -> BclDeliveryPermanentFailure("invalid_bcl_limits")
     Error(EmptyLogoutToken) -> BclDeliveryPermanentFailure("empty_logout_token")
     Error(DnsResolutionFailed(msg)) ->
-      BclDeliveryRetryable("dns_resolution_failed: " <> msg, None)
+      BclDeliveryRetryable(
+        "dns_resolution_failed: " <> sanitize_reason_detail(msg),
+        None,
+      )
     Error(EmptyDnsResult) -> BclDeliveryRetryable("dns_empty_result", None)
     Error(TooManyDnsAddresses(n)) ->
       BclDeliveryRetryable("dns_too_many_addresses_" <> int.to_string(n), None)
     Error(ResolvedInvalidIp(raw)) ->
-      BclDeliveryRetryable("dns_invalid_ip: " <> raw, None)
+      BclDeliveryRetryable(
+        "dns_invalid_ip: " <> sanitize_reason_detail(raw),
+        None,
+      )
     Error(ResolvedNonPublicIp(raw)) ->
-      BclDeliveryRetryable("ssrf_blocked_non_public_ip: " <> raw, None)
+      BclDeliveryRetryable(
+        "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw),
+        None,
+      )
     Ok(requests) -> attempt_pinned_requests(requests, transport)
   }
 }
@@ -324,7 +333,11 @@ fn attempt_pinned_requests(
           BclDeliveryRetryable("response_too_large", None)
         Error(ConnectionFailed(msg)) ->
           case rest {
-            [] -> BclDeliveryRetryable("connection_failed: " <> msg, None)
+            [] ->
+              BclDeliveryRetryable(
+                "connection_failed: " <> sanitize_reason_detail(msg),
+                None,
+              )
             _ -> attempt_pinned_requests(rest, transport)
           }
         Error(TransportTimeout) ->
@@ -333,9 +346,15 @@ fn attempt_pinned_requests(
             _ -> attempt_pinned_requests(rest, transport)
           }
         Error(TlsVerificationFailed(msg)) ->
-          BclDeliveryRetryable("tls_verification_failed: " <> msg, None)
+          BclDeliveryRetryable(
+            "tls_verification_failed: " <> sanitize_reason_detail(msg),
+            None,
+          )
         Error(ProtocolError(msg)) ->
-          BclDeliveryRetryable("protocol_error: " <> msg, None)
+          BclDeliveryRetryable(
+            "protocol_error: " <> sanitize_reason_detail(msg),
+            None,
+          )
       }
   }
 }
@@ -353,7 +372,7 @@ fn classify_response(
           BclDeliveryPermanentFailure(
             "redirect_not_allowed_http_" <> int.to_string(s),
           )
-        408 | 429 ->
+        408 | 429 | 503 ->
           BclDeliveryRetryable(
             "http_" <> int.to_string(resp.status),
             parse_retry_after_seconds(resp.headers),
@@ -372,9 +391,10 @@ fn classify_response(
 }
 
 fn parse_retry_after_seconds(headers: List(#(String, String))) -> Option(Int) {
-  case list.find(headers, fn(h) { string.lowercase(h.0) == "retry-after" }) {
-    Error(Nil) -> None
-    Ok(#(_, raw)) -> {
+  let matches =
+    list.filter(headers, fn(h) { string.lowercase(h.0) == "retry-after" })
+  case matches {
+    [#(_, raw)] -> {
       let trimmed = string.trim(raw)
       case trimmed != "" && is_ascii_digits(<<trimmed:utf8>>) {
         False -> None
@@ -384,6 +404,55 @@ fn parse_retry_after_seconds(headers: List(#(String, String))) -> Option(Int) {
               Some(int.min(seconds, max_retry_after_seconds))
             _ -> None
           }
+      }
+    }
+    [] | [_, _, ..] -> None
+  }
+}
+
+const max_reason_detail_bytes = 256
+
+fn sanitize_reason_detail(raw: String) -> String {
+  let cleaned =
+    string.to_utf_codepoints(raw)
+    |> list.filter_map(fn(cp) {
+      let code = string.utf_codepoint_to_int(cp)
+      case code {
+        0x09 | 0x0A | 0x0D -> Ok(" ")
+        c if c <= 0x1F || c == 0x7F || { c >= 0x80 && c <= 0x9F } -> Error(Nil)
+        _ -> Ok(string.from_utf_codepoints([cp]))
+      }
+    })
+    |> string.join("")
+    |> string.trim
+  let truncated =
+    string.to_graphemes(cleaned)
+    |> take_graphemes_within_bytes(max_reason_detail_bytes, 0, [])
+    |> list.reverse
+    |> string.join("")
+  case truncated {
+    "" -> "unknown"
+    other -> other
+  }
+}
+
+fn take_graphemes_within_bytes(
+  graphemes: List(String),
+  max_bytes: Int,
+  used: Int,
+  acc: List(String),
+) -> List(String) {
+  case graphemes {
+    [] -> acc
+    [g, ..rest] -> {
+      let g_bytes = bit_array.byte_size(<<g:utf8>>)
+      case used + g_bytes <= max_bytes {
+        True ->
+          take_graphemes_within_bytes(rest, max_bytes, used + g_bytes, [
+            g,
+            ..acc
+          ])
+        False -> acc
       }
     }
   }
@@ -402,11 +471,13 @@ pub fn prepare_error_to_string(err: BclPrepareError) -> String {
     InvalidLogoutUri -> "invalid_logout_uri"
     InvalidLimits -> "invalid_bcl_limits"
     EmptyLogoutToken -> "empty_logout_token"
-    DnsResolutionFailed(msg) -> "dns_resolution_failed: " <> msg
+    DnsResolutionFailed(msg) ->
+      "dns_resolution_failed: " <> sanitize_reason_detail(msg)
     EmptyDnsResult -> "dns_empty_result"
     TooManyDnsAddresses(n) -> "dns_too_many_addresses_" <> int.to_string(n)
-    ResolvedInvalidIp(raw) -> "dns_invalid_ip: " <> raw
-    ResolvedNonPublicIp(raw) -> "ssrf_blocked_non_public_ip: " <> raw
+    ResolvedInvalidIp(raw) -> "dns_invalid_ip: " <> sanitize_reason_detail(raw)
+    ResolvedNonPublicIp(raw) ->
+      "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw)
   }
 }
 

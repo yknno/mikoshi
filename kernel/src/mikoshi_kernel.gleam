@@ -991,6 +991,8 @@ fn is_non_public_ipv6(
     && g5 == 0xffff
     && ipv4_from_hextets_is_non_public(g6, g7)
   }
+  // ::ffff:0:0:0/96 (RFC 2765 / RFC 6890 SIIT IPv4-translated, not globally reachable)
+  || { g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0xffff && g5 == 0 }
   // 64:ff9b::/96 (NAT64 Well-Known Prefix) targeting non-public IPv4
   || {
     g0 == 0x0064
@@ -1013,6 +1015,8 @@ fn is_non_public_ipv6(
   || { g0 == 0x2001 && g1 == 0x0db8 }
   // 2002::/16 (6to4, RFC 3056) targeting non-public IPv4
   || { g0 == 0x2002 && ipv4_from_hextets_is_non_public(g1, g2) }
+  // 3fff::/20 (documentation, RFC 9637)
+  || { g0 == 0x3fff && int.bitwise_and(g1, 0xf000) == 0 }
   // fc00::/7 (ULA, including cloud metadata fd00:ec2::254)
   || int.bitwise_and(g0, 0xfe00) == 0xfc00
   // fe80::/10 (link-local)

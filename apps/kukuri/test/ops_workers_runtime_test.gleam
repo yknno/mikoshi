@@ -754,8 +754,6 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
   let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
   let transport_never_called =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       panic as "must not deliver when attempts >= max_attempts"
@@ -770,6 +768,11 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       failed: 1,
       lease_conflicts: 0,
     )
+  let assert Ok(records_crash) = admin_service.list_bcl_outbox(deps)
+  let assert Ok(crash_done) =
+    list.find(records_crash, fn(r) { r.job.client_id == cid("c-crash") })
+  let assert store.BclFailed(..) = crash_done.state
+  assert crash_done.attempts == 3
 
   // Stale lease conflict during completion is counted cleanly without aborting batch
   let _ =
@@ -1386,4 +1389,485 @@ pub fn mist_server_live_e2e_and_payload_limit_test() {
   assert decode_jwt_payload_field(logout_jwt, "aud") == "mist-rp"
   assert decode_jwt_payload_field(logout_jwt, "sub") == "user-mist"
   assert decode_jwt_has_bcl_event(logout_jwt)
+}
+
+// ---------------------------------------------------------------------------
+// 7. PR #17 Review Hardening Tests
+// ---------------------------------------------------------------------------
+
+pub fn http_server_connection_close_ows_and_chunked_test() {
+  let echo_handler = fn(req: Request(String)) {
+    response.new(200)
+    |> response.set_header("content-type", "text/plain")
+    |> response.set_body(req.body)
+  }
+
+  let small_port = start_ephemeral_mist_server(16, echo_handler)
+
+  // 413 oversized Content-Length must carry Connection: close
+  let too_large =
+    httpc_post(small_port, "/echo", "text/plain", string.repeat("x", 32), [])
+  assert too_large.status == 413
+  assert response.get_header(too_large, "connection") == Ok("close")
+
+  // 400 conflicting Content-Length + Transfer-Encoding must carry Connection: close
+  let cl_te =
+    httpc_post(small_port, "/echo", "text/plain", "hi", [
+      #("content-length", "2"),
+      #("transfer-encoding", "chunked"),
+    ])
+  assert cl_te.status == 400
+  assert response.get_header(cl_te, "connection") == Ok("close")
+
+  // 400 unsupported Transfer-Encoding must carry Connection: close
+  let bad_te =
+    httpc_post(small_port, "/echo", "text/plain", "hi", [
+      #("transfer-encoding", "gzip"),
+    ])
+  assert bad_te.status == 400
+  assert response.get_header(bad_te, "connection") == Ok("close")
+
+  // Content-Length with trailing HTTP OWS ("5 ") preserves full 5-byte body
+  let ows_resp =
+    httpc_post(small_port, "/echo", "text/plain", "hello", [
+      #("content-length", "5 "),
+    ])
+  assert ows_resp.status == 200
+  assert ows_resp.body == "hello"
+
+  // Content-Length: 0 returns empty body cleanly without invoking mist.stream
+  let zero_resp =
+    httpc_post(small_port, "/echo", "text/plain", "", [
+      #("content-length", "0"),
+    ])
+  assert zero_resp.status == 200
+  assert zero_resp.body == ""
+
+  // GET without Content-Length or Transfer-Encoding returns empty body (RFC 9112 §6.3)
+  let get_resp = httpc_get(small_port, "/echo")
+  assert get_resp.status == 200
+  assert get_resp.body == ""
+
+  // Note: Erlang's httpc overwrites outgoing Content-Length headers with the actual
+  // body length, so malformed Content-Length / raw chunked wire framing are
+  // verified directly over raw TCP outside gleam_httpc.
+  let post_ok = httpc_post(small_port, "/echo", "text/plain", "hello", [])
+  assert post_ok.status == 200
+  assert post_ok.body == "hello"
+}
+
+pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
+  let panic_dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      panic as "DNS must not be called for IP literal logout_uri"
+    })
+  // Direct public IPv4 literal skips DNS
+  let assert Ok([v4_req]) =
+    bcl_client.prepare_pinned_requests(
+      logout_uri: bcl_uri("https://93.184.216.34/bcl"),
+      logout_token: "tok-v4",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: panic_dns,
+    )
+  assert !bcl_client.tls_server_is_dns_name(v4_req)
+  assert bcl_client.request_host_header(v4_req) == "93.184.216.34"
+
+  // Direct public IPv6 literal with non-default port skips DNS and brackets Host header
+  let assert Ok([v6_req]) =
+    bcl_client.prepare_pinned_requests(
+      logout_uri: bcl_uri(
+        "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/bcl",
+      ),
+      logout_token: "tok-v6",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: panic_dns,
+    )
+  assert !bcl_client.tls_server_is_dns_name(v6_req)
+  assert bcl_client.request_port(v6_req) == 8443
+  assert bcl_client.request_host_header(v6_req)
+    == "[2606:2800:220:1:248:1893:25c8:1946]:8443"
+
+  let ok_dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+
+  // 503 respects single Retry-After header
+  let t_503 =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(
+        status: 503,
+        headers: [#("Retry-After", "42")],
+        body_bytes: 0,
+      ))
+    })
+  assert bcl_client.deliver(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: ok_dns,
+      transport: t_503,
+    )
+    == bcl_client.BclDeliveryRetryable("http_503", Some(42))
+
+  // Duplicate Retry-After headers are rejected (None)
+  let t_dup_ra =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(
+        status: 429,
+        headers: [#("retry-after", "10"), #("Retry-After", "99")],
+        body_bytes: 0,
+      ))
+    })
+  assert bcl_client.deliver(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: ok_dns,
+      transport: t_dup_ra,
+    )
+    == bcl_client.BclDeliveryRetryable("http_429", None)
+
+  // 501 is a permanent failure
+  let t_501 =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status: 501, headers: [], body_bytes: 0))
+    })
+  assert bcl_client.deliver(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: ok_dns,
+      transport: t_501,
+    )
+    == bcl_client.BclDeliveryPermanentFailure("http_501")
+
+  // Negative body_bytes is treated as response_too_large
+  let t_neg =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: -1))
+    })
+  assert bcl_client.deliver(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: ok_dns,
+      transport: t_neg,
+    )
+    == bcl_client.BclDeliveryRetryable("response_too_large", None)
+
+  // Control chars stripped from bcl_client error details
+  let t_crlf =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Error(bcl_client.ConnectionFailed("boom\r\ninjected\u{0007}\u{0085}end"))
+    })
+  assert bcl_client.deliver(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok",
+      timeout_ms: 2000,
+      max_response_bytes: 4096,
+      dns: ok_dns,
+      transport: t_crlf,
+    )
+    == bcl_client.BclDeliveryRetryable(
+      "connection_failed: boom  injectedend",
+      None,
+    )
+
+  // admin_service.fail_bcl_job sanitizes CRLF/control chars, truncates UTF-8 <= 512 bytes,
+  // and falls back to "bcl_delivery_failed" on control-only input.
+  let #(deps, _clock, _pub, _int, _ops) = make_env("https://id.example.com")
+  let now = deps.clock.now()
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-san-1"),
+      cid("c-san-1"),
+      bcl_uri("https://rp1.example.com/bcl"),
+      now,
+    )
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-san-2"),
+      cid("c-san-2"),
+      bcl_uri("https://rp2.example.com/bcl"),
+      now,
+    )
+  let assert Ok(Nil) =
+    admin_service.fail_bcl_job(
+      deps,
+      sid("s-san-1"),
+      cid("c-san-1"),
+      "line1\r\nline2\t\u{0000}\u{007f}\u{008f}" <> string.repeat("あ", 200),
+    )
+  let assert Ok(Nil) =
+    admin_service.fail_bcl_job(
+      deps,
+      sid("s-san-2"),
+      cid("c-san-2"),
+      "\r\n\t\u{0000}\u{001b}\u{007f}\u{0090}",
+    )
+  let assert Ok(outbox) = admin_service.list_bcl_outbox(deps)
+  let assert Ok(r1) =
+    list.find(outbox, fn(r) { r.job.client_id == cid("c-san-1") })
+  let assert Some(err1) = r1.last_error
+  assert !string.contains(err1, "\r")
+  assert !string.contains(err1, "\n")
+  assert !string.contains(err1, "\t")
+  assert !string.contains(err1, "\u{0000}")
+  assert !string.contains(err1, "\u{007f}")
+  assert !string.contains(err1, "\u{008f}")
+  assert bit_array.byte_size(<<err1:utf8>>) <= 512
+  let assert Ok(r2) =
+    list.find(outbox, fn(r) { r.job.client_id == cid("c-san-2") })
+  assert r2.last_error == Some("bcl_delivery_failed")
+}
+
+pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test() {
+  // bcl_worker.new_config strictly enforces request_timeout_ms < lease_seconds * 1000
+  let assert Error(bcl_worker.InvalidRequestTimeoutMs(5000, 4999)) =
+    bcl_worker.new_config(
+      poll_interval_ms: 50,
+      batch_size: 5,
+      lease_seconds: 5,
+      max_attempts: 3,
+      base_backoff_seconds: 5,
+      max_backoff_seconds: 60,
+      request_timeout_ms: 5000,
+      max_response_bytes: 4096,
+    )
+  let assert Ok(worker_cfg) =
+    bcl_worker.new_config(
+      poll_interval_ms: 50,
+      batch_size: 5,
+      lease_seconds: 5,
+      max_attempts: 3,
+      base_backoff_seconds: 5,
+      max_backoff_seconds: 60,
+      request_timeout_ms: 4999,
+      max_response_bytes: 4096,
+    )
+  let assert Error(bcl_worker.InvalidPollIntervalMs(9)) =
+    bcl_worker.new_config(
+      poll_interval_ms: 9,
+      batch_size: 5,
+      lease_seconds: 5,
+      max_attempts: 3,
+      base_backoff_seconds: 5,
+      max_backoff_seconds: 60,
+      request_timeout_ms: 1000,
+      max_response_bytes: 4096,
+    )
+  let assert Error(maintenance_worker.InvalidPollIntervalMs(9)) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 9,
+      session_sweep_limit: 10,
+      purge_retention_seconds: 0,
+    )
+  let assert Error(maintenance_worker.InvalidSessionSweepLimit(0)) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 10,
+      session_sweep_limit: 0,
+      purge_retention_seconds: 0,
+    )
+  let assert Error(maintenance_worker.InvalidPurgeRetentionSeconds(-1)) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 10,
+      session_sweep_limit: 10,
+      purge_retention_seconds: -1,
+    )
+
+  // Permanent mint error (no keyring initialized) dead-letters immediately without burning retries
+  let #(deps_nokey, _clock_nk, _pub_nk, _int_nk, _ops_nk) =
+    make_env("https://id.example.com")
+  let _ =
+    seed_session_for_bcl(
+      deps_nokey,
+      sid("s-mint-perm"),
+      cid("c-mint-perm"),
+      bcl_uri("https://rp.example.com/bcl"),
+      deps_nokey.clock.now(),
+    )
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let ok_transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+  let assert Ok(mint_perm_stats) =
+    bcl_worker.run_once(deps_nokey, worker_cfg, dns, ok_transport)
+  assert mint_perm_stats
+    == bcl_worker.BclTickStats(
+      claimed: 1,
+      delivered: 0,
+      retried: 0,
+      failed: 1,
+      lease_conflicts: 0,
+    )
+  let assert Ok([perm_rec]) = admin_service.list_bcl_outbox(deps_nokey)
+  let assert store.BclFailed(..) = perm_rec.state
+  assert perm_rec.attempts == 1
+  assert perm_rec.last_error == Some("mint_logout_token_missing_dependency")
+
+  // Transient DB error during mint on item 1 must NOT strand healthy sibling item 2
+  let #(deps_sib, _clock_sib, _pub_sib, _int_sib, _ops_sib) =
+    make_env("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps_sib, kid("sib-k1"))
+  let now_sib = deps_sib.clock.now()
+  let _ =
+    seed_session_for_bcl(
+      deps_sib,
+      sid("s-sib-1"),
+      cid("c-sib-1"),
+      bcl_uri("https://rp1.example.com/bcl"),
+      now_sib,
+    )
+  let _ =
+    seed_session_for_bcl(
+      deps_sib,
+      sid("s-sib-2"),
+      cid("c-sib-2"),
+      bcl_uri("https://rp2.example.com/bcl"),
+      now_sib,
+    )
+  let read_count_box = process.new_subject()
+  process.send(read_count_box, 0)
+  let flaky_store =
+    store.Store(
+      run_transaction: deps_sib.store.run_transaction,
+      run_read_transaction: fn(body) {
+        let assert Ok(n) = process.receive(read_count_box, within: 100)
+        process.send(read_count_box, n + 1)
+        case n == 0 {
+          True ->
+            Error(store.TransactionStoreError(store.Retryable("transient_db")))
+          False -> deps_sib.store.run_read_transaction(body)
+        }
+      },
+    )
+  let flaky_deps = types.Deps(..deps_sib, store: flaky_store)
+  assert bcl_worker.run_once(flaky_deps, worker_cfg, dns, ok_transport)
+    == Error(types.Storage(store.Retryable("transient_db")))
+  let assert Ok(sib_outbox) = admin_service.list_bcl_outbox(deps_sib)
+  let assert Ok(sib1) =
+    list.find(sib_outbox, fn(r) { r.job.client_id == cid("c-sib-1") })
+  let assert Ok(sib2) =
+    list.find(sib_outbox, fn(r) { r.job.client_id == cid("c-sib-2") })
+  let assert store.BclLeased(..) = sib1.state
+  assert sib1.attempts == 0
+  let assert store.BclDelivered(..) = sib2.state
+
+  // Leased complete_bcl_job on already-BclDelivered counts lease_conflicts instead of delivered
+  let #(deps_dup, clock_dup, _pub_dup, _int_dup, _ops_dup) =
+    make_env("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps_dup, kid("dup-k1"))
+  let _ =
+    seed_session_for_bcl(
+      deps_dup,
+      sid("s-dup-del"),
+      cid("c-dup-del"),
+      bcl_uri("https://rp.example.com/bcl"),
+      deps_dup.clock.now(),
+    )
+  let race_deliver_transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      let _ = fake_clock.advance_seconds(clock_dup, 10)
+      let assert Ok([reclaimed]) =
+        admin_service.claim_due_bcl_jobs(deps_dup, 5, 5)
+      let assert Ok(Nil) =
+        admin_service.complete_leased_bcl_job(
+          deps_dup,
+          reclaimed.job.session_id,
+          reclaimed.job.client_id,
+          reclaimed.lease_token,
+        )
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+  let assert Ok(dup_stats) =
+    bcl_worker.run_once(deps_dup, worker_cfg, dns, race_deliver_transport)
+  assert dup_stats
+    == bcl_worker.BclTickStats(
+      claimed: 1,
+      delivered: 0,
+      retried: 0,
+      failed: 0,
+      lease_conflicts: 1,
+    )
+
+  // Non-blocking stop(): bcl_worker.stop returns promptly even while transport blocks
+  let #(deps_nb, _clock_nb, _pub_nb, _int_nb, _ops_nb) =
+    make_env("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps_nb, kid("nb-k1"))
+  let _ =
+    seed_session_for_bcl(
+      deps_nb,
+      sid("s-nb"),
+      cid("c-nb"),
+      bcl_uri("https://rp.example.com/bcl"),
+      deps_nb.clock.now(),
+    )
+  let entered_box = process.new_subject()
+  let blocking_transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      let my_release = process.new_subject()
+      process.send(entered_box, my_release)
+      let _ = process.receive(my_release, within: 5000)
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+  let assert Ok(nb_started) =
+    bcl_worker.start(deps_nb, worker_cfg, dns, blocking_transport)
+  let nb_worker = nb_started.data
+  let assert Ok(release_box) = process.receive(entered_box, within: 2000)
+  bcl_worker.stop(nb_worker, 200)
+  process.send(release_box, Nil)
+}
+
+pub fn runtime_validate_roles_overlap_and_prefixed_internal_isolation_test() {
+  let issuer = iss_uri("https://id.example.com/tenant1")
+  let #(deps, _clock, pub_cfg, _int_cfg, ops_cfg) =
+    make_env("https://id.example.com/tenant1")
+  let bind = fn(iface: String, port: Int) {
+    let assert Ok(b) =
+      http_server.new_bind_config(
+        interface: iface,
+        port: port,
+        max_body_bytes: 4096,
+        on_listen: None,
+      )
+    b
+  }
+  let assert_overlap = fn(i1: String, i2: String) {
+    let res =
+      runtime.validate_roles(runtime.RuntimeRoles(
+        public_listener: Some(#(bind(i1, 8080), pub_cfg)),
+        internal_listener: None,
+        ops_listener: Some(#(bind(i2, 8080), ops_cfg)),
+        bcl_worker: None,
+        maintenance_worker: None,
+      ))
+    let assert Error(runtime.DuplicateListenerBinding(_, 8080)) = res
+    Nil
+  }
+  assert_overlap("0.0.0.0", "127.0.0.1")
+  assert_overlap("localhost", "127.0.0.1")
+  assert_overlap("::", "::1")
+  assert_overlap("::1", "0:0:0:0:0:0:0:1")
+
+  // Path-prefixed /tenant1/internal/... never leaks to public handler when internal_config is None
+  let _ = issuer
+  let handler =
+    runtime.combine_http_handlers(
+      deps: deps,
+      public_config: Some(pub_cfg),
+      internal_config: None,
+      ops_config: Some(ops_cfg),
+    )
+  assert handler(req_get("/tenant1/internal/keyring", None)).status == 404
+  assert handler(req_get("/tenant1/healthz", None)).status == 404
+  assert handler(req_get("/healthz", None)).status == 200
 }

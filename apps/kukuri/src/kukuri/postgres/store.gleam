@@ -1238,6 +1238,7 @@ fn build_repos(
       expected_lease_token,
       failed_at,
       error_message,
+      count_attempt,
     ) {
       use _ <- result.try(ensure_writable(is_read_only))
       fail_bcl_job_sql(
@@ -1247,6 +1248,7 @@ fn build_repos(
         expected_lease_token,
         failed_at,
         error_message,
+        count_attempt,
         transient_box,
       )
     },
@@ -2211,7 +2213,8 @@ fn complete_bcl_job_sql(
 ) -> Result(Nil, StoreError) {
   use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
   let should_update = case rec.state, expected_lease_token {
-    BclDelivered(..), _ -> Ok(False)
+    BclDelivered(..), None -> Ok(False)
+    BclDelivered(..), Some(_) -> Error(Conflict("bcl_job_already_delivered"))
     BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
     BclPending(..), None -> Ok(True)
     BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
@@ -2283,6 +2286,7 @@ fn fail_bcl_job_sql(
   expected_lease_token: Option(Int),
   failed_at: Timestamp,
   error_message: String,
+  count_attempt: Bool,
   transient_box: Subject(String),
 ) -> Result(Nil, StoreError) {
   use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
@@ -2299,10 +2303,14 @@ fn fail_bcl_job_sql(
     "" -> "bcl_delivery_failed"
     other -> other
   }
+  let sql = case count_attempt {
+    True ->
+      "UPDATE bcl_outbox SET state = 'failed', attempts = attempts + 1, last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2"
+    False ->
+      "UPDATE bcl_outbox SET state = 'failed', last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2"
+  }
   case
-    pog.query(
-      "UPDATE bcl_outbox SET state = 'failed', attempts = attempts + 1, last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2",
-    )
+    pog.query(sql)
     |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
     |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
     |> pog.parameter(pog.int(codec.ts_to_int(failed_at)))

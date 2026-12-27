@@ -403,7 +403,7 @@ pub fn ddl_statements() -> List(String) {
       attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
       lease_token BIGINT NOT NULL DEFAULT 0 CHECK (lease_token >= 0),
       last_error TEXT,
-      state TEXT NOT NULL CHECK (state IN ('pending', 'leased', 'delivered', 'failed')),
+      state TEXT NOT NULL,
       next_attempt_at BIGINT CHECK (next_attempt_at IS NULL OR next_attempt_at >= 0),
       lease_until BIGINT CHECK (lease_until IS NULL OR lease_until >= 0),
       delivered_at BIGINT CHECK (delivered_at IS NULL OR delivered_at >= 0),
@@ -413,7 +413,7 @@ pub fn ddl_statements() -> List(String) {
         (state = 'pending' AND next_attempt_at IS NOT NULL AND lease_until IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
         OR (state = 'leased' AND lease_until IS NOT NULL AND lease_token >= 1 AND next_attempt_at IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
         OR (state = 'delivered' AND delivered_at IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND failed_at IS NULL)
-        OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
+        OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND length(last_error) > 0 AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
       )
     )",
     "ALTER TABLE bcl_outbox ADD COLUMN IF NOT EXISTS failed_at BIGINT CHECK (failed_at IS NULL OR failed_at >= 0)",
@@ -421,27 +421,41 @@ pub fn ddl_statements() -> List(String) {
     DECLARE
       c RECORD;
     BEGIN
-      FOR c IN
-        SELECT conname
+      IF NOT EXISTS (
+        SELECT 1
         FROM pg_constraint
         WHERE conrelid = 'bcl_outbox'::regclass
           AND contype = 'c'
-          AND (
-            conname = 'bcl_outbox_state_chk'
-            OR (
-              pg_get_constraintdef(oid) LIKE '%state%'
-              AND pg_get_constraintdef(oid) NOT LIKE '%failed%'
+          AND conname = 'bcl_outbox_state_chk'
+          AND pg_get_constraintdef(oid) LIKE '%failed%'
+          AND pg_get_constraintdef(oid) LIKE '%length(last_error)%'
+      ) OR EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'bcl_outbox'::regclass
+          AND contype = 'c'
+          AND conname <> 'bcl_outbox_state_chk'
+          AND pg_get_constraintdef(oid) LIKE '%state%'
+      ) THEN
+        FOR c IN
+          SELECT conname
+          FROM pg_constraint
+          WHERE conrelid = 'bcl_outbox'::regclass
+            AND contype = 'c'
+            AND (
+              conname = 'bcl_outbox_state_chk'
+              OR pg_get_constraintdef(oid) LIKE '%state%'
             )
-          )
-      LOOP
-        EXECUTE format('ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS %I', c.conname);
-      END LOOP;
-      ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_state_chk CHECK (
-        (state = 'pending' AND next_attempt_at IS NOT NULL AND lease_until IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-        OR (state = 'leased' AND lease_until IS NOT NULL AND lease_token >= 1 AND next_attempt_at IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-        OR (state = 'delivered' AND delivered_at IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND failed_at IS NULL)
-        OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
-      );
+        LOOP
+          EXECUTE format('ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS %I', c.conname);
+        END LOOP;
+        ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_state_chk CHECK (
+          (state = 'pending' AND next_attempt_at IS NOT NULL AND lease_until IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
+          OR (state = 'leased' AND lease_until IS NOT NULL AND lease_token >= 1 AND next_attempt_at IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
+          OR (state = 'delivered' AND delivered_at IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND failed_at IS NULL)
+          OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND length(last_error) > 0 AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
+        );
+      END IF;
     END $$",
     "CREATE INDEX IF NOT EXISTS bcl_outbox_client_id_idx ON bcl_outbox (client_id)",
     "CREATE INDEX IF NOT EXISTS bcl_outbox_due_idx ON bcl_outbox (COALESCE(next_attempt_at, lease_until), triggered_at, session_id, client_id) WHERE state IN ('pending', 'leased')",

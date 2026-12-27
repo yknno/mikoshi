@@ -1250,32 +1250,53 @@ fn build_repos(
       })
     },
     enqueue_bcl_jobs: fn(jobs) {
-      use _ <- result.try(lock_rank(rank_bcl_outbox))
-      try_write(fn(db) {
-        list.try_fold(jobs, db, fn(acc, job) {
-          let key = #(job.session_id, job.client_id)
-          case dict.has_key(acc.bcl_outbox, key) {
-            True -> Error(Conflict("duplicate_bcl_job"))
-            False -> {
-              let rec =
-                BclOutboxRecord(
-                  job: job,
-                  attempts: 0,
-                  lease_token: 0,
-                  last_error: None,
-                  state: BclPending(next_attempt_at: job.triggered_at),
+      case jobs {
+        [] -> Ok(Nil)
+        _ -> {
+          use _ <- result.try(lock_rank(rank_bcl_outbox))
+          let sorted_jobs =
+            list.sort(jobs, fn(a, b) {
+              case
+                string.compare(
+                  mikoshi_kernel.session_id_to_string(a.session_id),
+                  mikoshi_kernel.session_id_to_string(b.session_id),
                 )
-              Ok(
-                MemoryDb(
-                  ..acc,
-                  bcl_outbox: dict.insert(acc.bcl_outbox, key, rec),
-                  bcl_order: list.append(acc.bcl_order, [key]),
-                ),
-              )
-            }
-          }
-        })
-      })
+              {
+                order.Eq ->
+                  string.compare(
+                    mikoshi_kernel.client_id_to_string(a.client_id),
+                    mikoshi_kernel.client_id_to_string(b.client_id),
+                  )
+                other -> other
+              }
+            })
+          try_write(fn(db) {
+            list.try_fold(sorted_jobs, db, fn(acc, job) {
+              let key = #(job.session_id, job.client_id)
+              case dict.has_key(acc.bcl_outbox, key) {
+                True -> Error(Conflict("duplicate_bcl_job"))
+                False -> {
+                  let rec =
+                    BclOutboxRecord(
+                      job: job,
+                      attempts: 0,
+                      lease_token: 0,
+                      last_error: None,
+                      state: BclPending(next_attempt_at: job.triggered_at),
+                    )
+                  Ok(
+                    MemoryDb(
+                      ..acc,
+                      bcl_outbox: dict.insert(acc.bcl_outbox, key, rec),
+                      bcl_order: list.append(acc.bcl_order, [key]),
+                    ),
+                  )
+                }
+              }
+            })
+          })
+        }
+      }
     },
     list_bcl_jobs: fn() { Ok(ordered_bcl_records(read())) },
     list_due_bcl_jobs: fn(now, limit) {
@@ -1344,48 +1365,56 @@ fn build_repos(
       delivered_at,
     ) {
       use _ <- result.try(lock_rank(rank_bcl_outbox))
-      try_write(fn(db) {
-        let key = #(session_id, client_id)
-        case dict.get(db.bcl_outbox, key) {
-          Error(_) -> Error(NotFound("bcl_job_not_found"))
-          Ok(rec) ->
-            case rec.state, expected_lease_token {
-              BclDelivered(..), _ -> Ok(db)
-              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-              BclPending(..), None -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    state: BclDelivered(delivered_at: delivered_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-              BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
-              BclLeased(lease_token: current_tok, ..), Some(tok)
-                if tok == current_tok
-              -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    state: BclDelivered(delivered_at: delivered_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclLeased(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+      let key = #(session_id, client_id)
+      case dict.get(read().bcl_outbox, key), expected_lease_token {
+        Ok(BclOutboxRecord(state: BclDelivered(..), ..)), None -> Ok(Nil)
+        _, _ ->
+          try_write(fn(db) {
+            case dict.get(db.bcl_outbox, key) {
+              Error(_) -> Error(NotFound("bcl_job_not_found"))
+              Ok(rec) ->
+                case rec.state, expected_lease_token {
+                  BclDelivered(..), None -> Ok(db)
+                  BclDelivered(..), Some(_) ->
+                    Error(Conflict("bcl_job_already_delivered"))
+                  BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
+                  BclPending(..), None -> {
+                    let updated =
+                      BclOutboxRecord(
+                        ..rec,
+                        state: BclDelivered(delivered_at: delivered_at),
+                      )
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                      ),
+                    )
+                  }
+                  BclPending(..), Some(_) ->
+                    Error(Conflict("bcl_lease_mismatch"))
+                  BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
+                  BclLeased(lease_token: current_tok, ..), Some(tok)
+                    if tok == current_tok
+                  -> {
+                    let updated =
+                      BclOutboxRecord(
+                        ..rec,
+                        state: BclDelivered(delivered_at: delivered_at),
+                      )
+                    Ok(
+                      MemoryDb(
+                        ..db,
+                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                      ),
+                    )
+                  }
+                  BclLeased(..), Some(_) ->
+                    Error(Conflict("bcl_lease_mismatch"))
+                }
             }
-        }
-      })
+          })
+      }
     },
     retry_bcl_job: fn(
       session_id,
@@ -1449,6 +1478,7 @@ fn build_repos(
       expected_lease_token,
       failed_at,
       error_message,
+      count_attempt,
     ) {
       use _ <- result.try(lock_rank(rank_bcl_outbox))
       let non_empty_error = case error_message {
@@ -1459,7 +1489,11 @@ fn build_repos(
         let key = #(session_id, client_id)
         case dict.get(db.bcl_outbox, key) {
           Error(_) -> Error(NotFound("bcl_job_not_found"))
-          Ok(rec) ->
+          Ok(rec) -> {
+            let next_attempts = case count_attempt {
+              True -> rec.attempts + 1
+              False -> rec.attempts
+            }
             case rec.state, expected_lease_token {
               BclDelivered(..), _ ->
                 Error(Conflict("bcl_job_already_delivered"))
@@ -1468,7 +1502,7 @@ fn build_repos(
                 let updated =
                   BclOutboxRecord(
                     ..rec,
-                    attempts: rec.attempts + 1,
+                    attempts: next_attempts,
                     last_error: Some(non_empty_error),
                     state: BclFailed(failed_at: failed_at),
                   )
@@ -1486,7 +1520,7 @@ fn build_repos(
                 let updated =
                   BclOutboxRecord(
                     ..rec,
-                    attempts: rec.attempts + 1,
+                    attempts: next_attempts,
                     last_error: Some(non_empty_error),
                     state: BclFailed(failed_at: failed_at),
                   )
@@ -1500,6 +1534,7 @@ fn build_repos(
               BclLeased(..), None | BclLeased(..), Some(_) ->
                 Error(Conflict("bcl_lease_mismatch"))
             }
+          }
         }
       })
     },

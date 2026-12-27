@@ -4241,7 +4241,7 @@ fn dummy_repositories() -> store.Repositories {
     claim_due_bcl_jobs: fn(_, _, _) { Error(err) },
     complete_bcl_job: fn(_, _, _, _) { Error(err) },
     retry_bcl_job: fn(_, _, _, _, _) { Error(err) },
-    fail_bcl_job: fn(_, _, _, _, _) { Error(err) },
+    fail_bcl_job: fn(_, _, _, _, _, _) { Error(err) },
     purge_expired: fn(_) { Error(err) },
   )
 }

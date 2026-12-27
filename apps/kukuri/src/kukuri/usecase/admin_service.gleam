@@ -740,12 +740,21 @@ const max_bcl_error_bytes = 512
 
 fn sanitize_bcl_error(raw: String) -> String {
   let cleaned =
-    raw
-    |> string.replace(each: "\u{0000}", with: "")
+    string.to_utf_codepoints(raw)
+    |> list.filter_map(fn(cp) {
+      let code = string.utf_codepoint_to_int(cp)
+      case code {
+        0x09 | 0x0A | 0x0D -> Ok(" ")
+        c if c <= 0x1F || c == 0x7F || { c >= 0x80 && c <= 0x9F } -> Error(Nil)
+        _ -> Ok(string.from_utf_codepoints([cp]))
+      }
+    })
+    |> string.join("")
     |> string.trim
-  case cleaned {
+  let truncated = truncate_utf8_bytes(cleaned, max_bcl_error_bytes)
+  case truncated {
     "" -> "bcl_delivery_failed"
-    _ -> truncate_utf8_bytes(cleaned, max_bcl_error_bytes)
+    other -> other
   }
 }
 
@@ -819,11 +828,11 @@ pub fn fail_bcl_job(
   client_id: ClientId,
   error_message: String,
 ) -> Result(Nil, UsecaseError) {
-  do_fail_bcl_job(deps, session_id, client_id, None, error_message)
+  do_fail_bcl_job(deps, session_id, client_id, None, error_message, True)
 }
 
 /// Marks a leased Back-Channel Logout job as terminally failed using its
-/// monotonic fencing `lease_token`.
+/// monotonic fencing `lease_token`, incrementing `attempts` for the failed try.
 pub fn fail_leased_bcl_job(
   deps: Deps,
   session_id: SessionId,
@@ -831,7 +840,33 @@ pub fn fail_leased_bcl_job(
   lease_token: Int,
   error_message: String,
 ) -> Result(Nil, UsecaseError) {
-  do_fail_bcl_job(deps, session_id, client_id, Some(lease_token), error_message)
+  do_fail_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    Some(lease_token),
+    error_message,
+    True,
+  )
+}
+
+/// Dead-letters an already-exhausted leased Back-Channel Logout job without
+/// incrementing `attempts` (used after a crashed lease was already counted on reclaim).
+pub fn abandon_leased_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  lease_token: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_fail_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    Some(lease_token),
+    error_message,
+    False,
+  )
 }
 
 fn do_fail_bcl_job(
@@ -840,6 +875,7 @@ fn do_fail_bcl_job(
   client_id: ClientId,
   expected_lease_token: Option(Int),
   error_message: String,
+  count_attempt: Bool,
 ) -> Result(Nil, UsecaseError) {
   let safe_error = sanitize_bcl_error(error_message)
   types.with_tx(deps, fn(repos) {
@@ -850,6 +886,7 @@ fn do_fail_bcl_job(
       expected_lease_token,
       now,
       safe_error,
+      count_attempt,
     )
     |> result.map_error(types.Storage)
   })

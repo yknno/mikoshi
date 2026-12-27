@@ -39,8 +39,8 @@ pub type BclWorkerConfigError {
 pub fn default_config() -> BclWorkerConfig {
   BclWorkerConfig(
     poll_interval_ms: 1000,
-    batch_size: 20,
-    lease_seconds: 30,
+    batch_size: 10,
+    lease_seconds: 60,
     max_attempts: 5,
     base_backoff_seconds: 5,
     max_backoff_seconds: 300,
@@ -87,7 +87,8 @@ pub fn new_config(
         ))
     },
   )
-  let max_timeout_ms = lease_seconds * 1000
+  // Require strict headroom so a single request timeout cannot equal the full lease.
+  let max_timeout_ms = lease_seconds * 1000 - 1
   use _ <- result.try(
     case request_timeout_ms >= 100 && request_timeout_ms <= max_timeout_ms {
       True -> Ok(Nil)
@@ -162,7 +163,8 @@ fn double_clamped(current: Int, cap: Int, remaining_steps: Int) -> Int {
 /// Claims up to `config.batch_size` due Back-Channel Logout jobs, mints each
 /// `logout+jwt` outside DB transactions, delivers over the SSRF-safe pinned
 /// HTTPS transport port, and completes, retries, or dead-letters each row
-/// using monotonic lease-token fencing.
+/// using monotonic lease-token fencing. All claimed jobs in the batch are
+/// attempted even if an individual item encounters a transient storage error.
 pub fn run_once(
   deps: Deps,
   config: BclWorkerConfig,
@@ -182,9 +184,22 @@ pub fn run_once(
       failed: 0,
       lease_conflicts: 0,
     )
-  list.try_fold(claimed, initial, fn(stats, rec) {
-    process_claimed_job(deps, config, dns, transport, rec, stats)
-  })
+  let #(final_stats, first_err) =
+    list.fold(claimed, #(initial, None), fn(acc, rec) {
+      let #(stats, err_opt) = acc
+      case process_claimed_job(deps, config, dns, transport, rec, stats) {
+        Ok(next_stats) -> #(next_stats, err_opt)
+        Error(err) ->
+          case err_opt {
+            None -> #(stats, Some(err))
+            Some(_) -> #(stats, err_opt)
+          }
+      }
+    })
+  case first_err {
+    None -> Ok(final_stats)
+    Some(err) -> Error(err)
+  }
 }
 
 fn process_claimed_job(
@@ -201,7 +216,7 @@ fn process_claimed_job(
   case rec.attempts >= config.max_attempts {
     True ->
       record_terminal_outcome(
-        admin_service.fail_leased_bcl_job(
+        admin_service.abandon_leased_bcl_job(
           deps,
           sid,
           cid,
@@ -213,14 +228,21 @@ fn process_claimed_job(
       )
     False ->
       case admin_service.mint_backchannel_logout_token(deps, rec.job) {
-        Error(_) ->
-          handle_retryable(
-            deps,
-            config,
-            rec,
-            "mint_logout_token_failed",
-            None,
+        Error(types.Storage(store.Retryable(_) as store_err)) ->
+          Error(types.Storage(store_err))
+        Error(types.Storage(store.StorageFailure(_) as store_err)) ->
+          Error(types.Storage(store_err))
+        Error(permanent_err) ->
+          record_terminal_outcome(
+            admin_service.fail_leased_bcl_job(
+              deps,
+              sid,
+              cid,
+              tok,
+              classify_mint_error_reason(permanent_err),
+            ),
             stats,
+            fn(s) { BclTickStats(..s, failed: s.failed + 1) },
           )
         Ok(jwt) ->
           case
@@ -249,6 +271,21 @@ fn process_claimed_job(
               handle_retryable(deps, config, rec, reason, retry_after, stats)
           }
       }
+  }
+}
+
+fn classify_mint_error_reason(err: UsecaseError) -> String {
+  case err {
+    types.InvalidConfig(_) -> "mint_logout_token_invalid_config"
+    types.Keyring(_) -> "mint_logout_token_keyring_error"
+    types.CryptoFailure(_) -> "mint_logout_token_crypto_error"
+    types.Claim(_) -> "mint_logout_token_claim_error"
+    types.Kernel(_) -> "mint_logout_token_kernel_error"
+    types.Contract(_) -> "mint_logout_token_contract_error"
+    types.NotFound(_) -> "mint_logout_token_missing_dependency"
+    types.Storage(store.NotFound(_)) -> "mint_logout_token_missing_dependency"
+    types.Storage(store.Conflict(_)) -> "mint_logout_token_storage_conflict"
+    _ -> "mint_logout_token_permanent_failure"
   }
 }
 
@@ -297,7 +334,7 @@ fn record_terminal_outcome(
 }
 
 // ---------------------------------------------------------------------------
-// Supervised OTP periodic actor
+// Supervised OTP periodic actor (non-blocking tick runner)
 // ---------------------------------------------------------------------------
 
 pub opaque type BclWorker {
@@ -307,6 +344,7 @@ pub opaque type BclWorker {
 type Message {
   ScheduledTick
   TriggerSync(reply: Subject(Result(BclTickStats, UsecaseError)))
+  TickFinished(task_id: Int, result: Result(BclTickStats, UsecaseError))
   Shutdown(reply: Subject(Nil))
 }
 
@@ -318,6 +356,10 @@ type WorkerState {
     dns: DnsResolverPort,
     transport: BclTransportPort,
     timer: Option(Timer),
+    next_task_id: Int,
+    in_flight_task_id: Option(Int),
+    active_waiters: List(Subject(Result(BclTickStats, UsecaseError))),
+    queued_waiters: List(Subject(Result(BclTickStats, UsecaseError))),
   )
 }
 
@@ -338,6 +380,10 @@ pub fn start(
         dns: dns,
         transport: transport,
         timer: Some(timer),
+        next_task_id: 1,
+        in_flight_task_id: None,
+        active_waiters: [],
+        queued_waiters: [],
       )
     actor.initialised(state)
     |> actor.returning(BclWorker(subject: subject))
@@ -368,34 +414,97 @@ pub fn stop(worker: BclWorker, timeout_ms: Int) -> Nil {
   process.call(worker.subject, waiting: timeout_ms, sending: Shutdown)
 }
 
+fn spawn_tick(
+  state: WorkerState,
+  waiters: List(Subject(Result(BclTickStats, UsecaseError))),
+) -> WorkerState {
+  cancel_timer_if_any(state.timer)
+  let task_id = state.next_task_id
+  let subject = state.subject
+  let deps = state.deps
+  let config = state.config
+  let dns = state.dns
+  let transport = state.transport
+  let _ =
+    process.spawn_unlinked(fn() {
+      let res = run_once(deps, config, dns, transport)
+      process.send(subject, TickFinished(task_id, res))
+    })
+  WorkerState(
+    ..state,
+    timer: None,
+    next_task_id: task_id + 1,
+    in_flight_task_id: Some(task_id),
+    active_waiters: waiters,
+    queued_waiters: [],
+  )
+}
+
+fn cancel_timer_if_any(timer: Option(Timer)) -> Nil {
+  case timer {
+    Some(t) -> {
+      let _ = process.cancel_timer(t)
+      Nil
+    }
+    None -> Nil
+  }
+}
+
 fn handle_message(
   state: WorkerState,
   msg: Message,
 ) -> actor.Next(WorkerState, Message) {
   case msg {
-    ScheduledTick -> {
-      let _ = run_once(state.deps, state.config, state.dns, state.transport)
-      let next_timer =
-        process.send_after(
-          state.subject,
-          state.config.poll_interval_ms,
-          ScheduledTick,
-        )
-      actor.continue(WorkerState(..state, timer: Some(next_timer)))
-    }
-    TriggerSync(reply) -> {
-      let res = run_once(state.deps, state.config, state.dns, state.transport)
-      process.send(reply, res)
-      actor.continue(state)
-    }
-    Shutdown(reply) -> {
-      case state.timer {
-        Some(t) -> {
-          let _ = process.cancel_timer(t)
-          Nil
-        }
-        None -> Nil
+    ScheduledTick ->
+      case state.in_flight_task_id {
+        Some(_) -> actor.continue(WorkerState(..state, timer: None))
+        None -> actor.continue(spawn_tick(state, []))
       }
+    TriggerSync(reply) ->
+      case state.in_flight_task_id {
+        None -> actor.continue(spawn_tick(state, [reply]))
+        Some(_) ->
+          actor.continue(
+            WorkerState(..state, queued_waiters: [reply, ..state.queued_waiters]),
+          )
+      }
+    TickFinished(task_id, res) ->
+      case state.in_flight_task_id == Some(task_id) {
+        False -> actor.continue(state)
+        True -> {
+          list.each(list.reverse(state.active_waiters), fn(reply) {
+            process.send(reply, res)
+          })
+          case state.queued_waiters {
+            [] -> {
+              let next_timer =
+                process.send_after(
+                  state.subject,
+                  state.config.poll_interval_ms,
+                  ScheduledTick,
+                )
+              actor.continue(
+                WorkerState(
+                  ..state,
+                  timer: Some(next_timer),
+                  in_flight_task_id: None,
+                  active_waiters: [],
+                ),
+              )
+            }
+            queued -> actor.continue(spawn_tick(state, queued))
+          }
+        }
+      }
+    Shutdown(reply) -> {
+      cancel_timer_if_any(state.timer)
+      let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
+      list.each(state.active_waiters, fn(waiter) {
+        process.send(waiter, stopped_err)
+      })
+      list.each(state.queued_waiters, fn(waiter) {
+        process.send(waiter, stopped_err)
+      })
       process.send(reply, Nil)
       actor.stop()
     }

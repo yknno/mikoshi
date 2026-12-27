@@ -1,11 +1,13 @@
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
+import gleam/string
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
@@ -193,21 +195,140 @@ fn add_binding(
 
 fn check_unique_nonzero_bindings(
   bindings: List(#(String, Int)),
-  seen: List(#(String, Int)),
+  seen: List(#(String, CanonicalBind, Int)),
 ) -> Result(Nil, RuntimeTopologyError) {
   case bindings {
     [] -> Ok(Nil)
     [#(iface, port), ..rest] ->
       case port == 0 {
         True -> check_unique_nonzero_bindings(rest, seen)
-        False ->
-          case list.contains(seen, #(iface, port)) {
+        False -> {
+          let canon = canonicalize_bind(iface)
+          case
+            list.any(seen, fn(prev) {
+              prev.2 == port && binds_overlap(prev.1, canon)
+            })
+          {
             True ->
               Error(DuplicateListenerBinding(interface: iface, port: port))
             False ->
-              check_unique_nonzero_bindings(rest, [#(iface, port), ..seen])
+              check_unique_nonzero_bindings(rest, [
+                #(iface, canon, port),
+                ..seen
+              ])
+          }
+        }
+      }
+  }
+}
+
+type CanonicalBind {
+  Ipv4Wildcard
+  Ipv4Specific(#(Int, Int, Int, Int))
+  Ipv6Wildcard
+  Ipv6Specific(#(Int, Int, Int, Int, Int, Int, Int, Int))
+  OtherBind(String)
+}
+
+fn binds_overlap(a: CanonicalBind, b: CanonicalBind) -> Bool {
+  case a, b {
+    Ipv4Wildcard, Ipv4Wildcard
+    | Ipv4Wildcard, Ipv4Specific(_)
+    | Ipv4Specific(_), Ipv4Wildcard
+    -> True
+    Ipv4Specific(x), Ipv4Specific(y) -> x == y
+    Ipv6Wildcard, Ipv6Wildcard
+    | Ipv6Wildcard, Ipv6Specific(_)
+    | Ipv6Specific(_), Ipv6Wildcard
+    -> True
+    Ipv6Specific(x), Ipv6Specific(y) -> x == y
+    OtherBind(x), OtherBind(y) -> x == y
+    _, _ -> False
+  }
+}
+
+fn canonicalize_bind(raw: String) -> CanonicalBind {
+  let lower = string.lowercase(raw)
+  case lower {
+    "localhost" | "127.0.0.1" -> Ipv4Specific(#(127, 0, 0, 1))
+    "0.0.0.0" -> Ipv4Wildcard
+    "::" -> Ipv6Wildcard
+    _ ->
+      case parse_ipv4(lower) {
+        Ok(v4) -> Ipv4Specific(v4)
+        Error(Nil) ->
+          case parse_ipv6(lower) {
+            Ok(#(0, 0, 0, 0, 0, 0, 0, 0)) -> Ipv6Wildcard
+            Ok(v6) -> Ipv6Specific(v6)
+            Error(Nil) -> OtherBind(lower)
           }
       }
+  }
+}
+
+fn parse_ipv4(raw: String) -> Result(#(Int, Int, Int, Int), Nil) {
+  case string.split(raw, ".") {
+    [a, b, c, d] -> {
+      use o1 <- result.try(int.parse(a))
+      use o2 <- result.try(int.parse(b))
+      use o3 <- result.try(int.parse(c))
+      use o4 <- result.try(int.parse(d))
+      case
+        o1 >= 0
+        && o1 <= 255
+        && o2 >= 0
+        && o2 <= 255
+        && o3 >= 0
+        && o3 <= 255
+        && o4 >= 0
+        && o4 <= 255
+      {
+        True -> Ok(#(o1, o2, o3, o4))
+        False -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn parse_ipv6(
+  raw: String,
+) -> Result(#(Int, Int, Int, Int, Int, Int, Int, Int), Nil) {
+  use groups <- result.try(case string.split(raw, "::") {
+    [only] -> {
+      use gs <- result.try(list.try_map(string.split(only, ":"), parse_hextet))
+      case list.length(gs) == 8 {
+        True -> Ok(gs)
+        False -> Error(Nil)
+      }
+    }
+    [left, right] -> {
+      use lgs <- result.try(case left {
+        "" -> Ok([])
+        _ -> list.try_map(string.split(left, ":"), parse_hextet)
+      })
+      use rgs <- result.try(case right {
+        "" -> Ok([])
+        _ -> list.try_map(string.split(right, ":"), parse_hextet)
+      })
+      let total = list.length(lgs) + list.length(rgs)
+      case total <= 7 {
+        False -> Error(Nil)
+        True -> Ok(list.flatten([lgs, list.repeat(0, 8 - total), rgs]))
+      }
+    }
+    _ -> Error(Nil)
+  })
+  case groups {
+    [g0, g1, g2, g3, g4, g5, g6, g7] -> Ok(#(g0, g1, g2, g3, g4, g5, g6, g7))
+    _ -> Error(Nil)
+  }
+}
+
+fn parse_hextet(part: String) -> Result(Int, Nil) {
+  case int.base_parse(part, 16) {
+    Ok(n) if n >= 0 && n <= 0xffff -> Ok(n)
+    _ -> Error(Nil)
   }
 }
 
