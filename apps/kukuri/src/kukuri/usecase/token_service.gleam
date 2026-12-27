@@ -70,11 +70,6 @@ type SignedCodeExchange {
   )
 }
 
-type CodeExchangeTxOutcome {
-  CodeExchangeIssued(TokenResponse)
-  CommittedCodeReuseRevocation(grant_id: GrantId)
-}
-
 type PrecomputedNextRefresh {
   PrecomputedNextRefresh(
     rotation_salt: BitArray,
@@ -136,7 +131,7 @@ type RefreshPlan {
   )
 }
 
-type RefreshTxOutcome {
+type RefreshTxSuccess {
   IssuedTokens(TokenResponse)
   ReplayNeedsPostTxDerivation(
     access_token: String,
@@ -147,7 +142,6 @@ type RefreshTxOutcome {
     succ_id: RefreshTokenId,
     succ_expected_hash: TokenHash,
   )
-  CommittedReplayRevocation(grant_id: GrantId, reason: String)
 }
 
 fn retry_once_on_signing_key_change(
@@ -320,58 +314,53 @@ fn exchange_authorization_code_once(
 
   use pre <- result.try(pre_res)
   case snapshot {
-    CodeSnapReuse -> {
-      let tx_result =
-        types.with_tx(deps, fn(repos) {
-          let now = deps.clock.now()
-          use client <- result.try(types.require_client_with_dummy(
-            deps.crypto,
-            repos,
-            client_id,
-            client_secret_hash,
-            dummy_hash,
-          ))
-          use _ <- result.try(types.verify_client_authentication_with_hash(
-            deps.crypto,
-            client,
-            client_secret_hash,
-            now,
-          ))
-          use flow <- result.try(read_code_flow_for_exchange(
-            deps,
-            repos,
-            pre.flow_id,
-            pre.code_hash,
-            dummy_hash,
-          ))
-          use outcome <- result.try(
-            kukuri_flow.consume_authorization_code(
-              flow: flow,
-              presented_code_hash: pre.code_hash,
-              pkce_verifier: pkce_verifier,
-              session: None,
-              client_id: client_id,
-              redirect_uri: redirect_uri,
-              grant_id: pre.grant_id,
-              now: now,
-              hash_equal: deps.crypto.hash_equal,
-              pkce_verify: fn(_, _) { False },
-            )
-            |> result.map_error(map_code_flow_error),
+    CodeSnapReuse ->
+      types.with_verdict_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use client <- result.try(types.require_client_with_dummy(
+          deps.crypto,
+          repos,
+          client_id,
+          client_secret_hash,
+          dummy_hash,
+        ))
+        use _ <- result.try(types.verify_client_authentication_with_hash(
+          deps.crypto,
+          client,
+          client_secret_hash,
+          now,
+        ))
+        use flow <- result.try(read_code_flow_for_exchange(
+          deps,
+          repos,
+          pre.flow_id,
+          pre.code_hash,
+          dummy_hash,
+        ))
+        use outcome <- result.try(
+          kukuri_flow.consume_authorization_code(
+            flow: flow,
+            presented_code_hash: pre.code_hash,
+            pkce_verifier: pkce_verifier,
+            session: None,
+            client_id: client_id,
+            redirect_uri: redirect_uri,
+            grant_id: pre.grant_id,
+            now: now,
+            hash_equal: deps.crypto.hash_equal,
+            pkce_verify: fn(_, _) { False },
           )
-          case outcome {
-            kukuri_flow.AuthorizationCodeReused(grant_id: reused_gid) ->
-              commit_code_reuse_revocation(repos, reused_gid, now)
-            kukuri_flow.CodeConsumedAccepted(_) ->
-              Error(
-                types.Storage(store.Retryable(
-                  "authorization_code_state_changed",
-                )),
-              )
-          }
-        })
-      finalize_code_exchange_tx(tx_result)
-    }
+          |> result.map_error(map_code_flow_error),
+        )
+        case outcome {
+          kukuri_flow.AuthorizationCodeReused(grant_id: reused_gid) ->
+            types.commit_code_reuse_revocation_penalty(repos, reused_gid, now)
+          kukuri_flow.CodeConsumedAccepted(_) ->
+            Error(
+              types.Storage(store.Retryable("authorization_code_state_changed")),
+            )
+        }
+      })
     CodeSnapReady(now: snap_now, client:, flow:, session_opt:, consent_opt:) -> {
       // Phase 2a: PKCE SHA-256 and pure policy/consent/audience checks outside ANY transaction.
       let verified_challenge = kukuri_flow.flow_request(flow).pkce_challenge
@@ -492,290 +481,246 @@ fn exchange_authorization_code_once(
             )
 
           // Phase 3: Short atomic commit tx (zero crypto, strict 9-node DAG order).
-          let tx_result =
-            types.with_tx(deps, fn(repos) {
-              let now = deps.clock.now()
-              use tx_client <- result.try(types.require_client_with_dummy(
-                deps.crypto,
-                repos,
-                client_id,
-                client_secret_hash,
-                dummy_hash,
-              ))
-              use _ <- result.try(types.verify_client_authentication_with_hash(
-                deps.crypto,
-                tx_client,
-                client_secret_hash,
-                now,
-              ))
-              use tx_flow <- result.try(read_code_flow_for_exchange(
-                deps,
-                repos,
-                pre.flow_id,
-                pre.code_hash,
-                dummy_hash,
-              ))
-              use tx_session_opt <- result.try(
-                case kukuri_flow.flow_state(tx_flow) {
-                  kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
-                    case
-                      kukuri_flow.flow_request(tx_flow).client_id == client_id
-                    {
-                      True ->
-                        repos.get_session(session_id)
-                        |> result.map_error(types.Storage)
-                      False -> Ok(None)
-                    }
-                  _ -> Ok(None)
+          types.with_verdict_tx(deps, fn(repos) {
+            let now = deps.clock.now()
+            use tx_client <- result.try(types.require_client_with_dummy(
+              deps.crypto,
+              repos,
+              client_id,
+              client_secret_hash,
+              dummy_hash,
+            ))
+            use _ <- result.try(types.verify_client_authentication_with_hash(
+              deps.crypto,
+              tx_client,
+              client_secret_hash,
+              now,
+            ))
+            use tx_flow <- result.try(read_code_flow_for_exchange(
+              deps,
+              repos,
+              pre.flow_id,
+              pre.code_hash,
+              dummy_hash,
+            ))
+            use tx_session_opt <- result.try(
+              case kukuri_flow.flow_state(tx_flow) {
+                kukuri_flow.AuthorizationCodeIssued(session_id:, ..) ->
+                  case
+                    kukuri_flow.flow_request(tx_flow).client_id == client_id
+                  {
+                    True ->
+                      repos.get_session(session_id)
+                      |> result.map_error(types.Storage)
+                    False -> Ok(None)
+                  }
+                _ -> Ok(None)
+              },
+            )
+            use tx_outcome <- result.try(
+              kukuri_flow.consume_authorization_code(
+                flow: tx_flow,
+                presented_code_hash: pre.code_hash,
+                pkce_verifier: pkce_verifier,
+                session: tx_session_opt,
+                client_id: client_id,
+                redirect_uri: redirect_uri,
+                grant_id: pre.grant_id,
+                now: now,
+                hash_equal: deps.crypto.hash_equal,
+                pkce_verify: fn(_, ch) {
+                  ch == signed.verified_challenge && signed.pkce_matched
                 },
               )
-              use tx_outcome <- result.try(
-                kukuri_flow.consume_authorization_code(
-                  flow: tx_flow,
-                  presented_code_hash: pre.code_hash,
-                  pkce_verifier: pkce_verifier,
-                  session: tx_session_opt,
-                  client_id: client_id,
-                  redirect_uri: redirect_uri,
-                  grant_id: pre.grant_id,
-                  now: now,
-                  hash_equal: deps.crypto.hash_equal,
-                  pkce_verify: fn(_, ch) {
-                    ch == signed.verified_challenge && signed.pkce_matched
+              |> result.map_error(map_code_flow_error),
+            )
+            case tx_outcome {
+              kukuri_flow.AuthorizationCodeReused(grant_id: reused_gid) ->
+                types.commit_code_reuse_revocation_penalty(
+                  repos,
+                  reused_gid,
+                  now,
+                )
+              kukuri_flow.CodeConsumedAccepted(tx_consumed) -> {
+                use _ <- result.try(validate_code_exchange_client_policy(
+                  tx_client,
+                  tx_consumed.request,
+                ))
+                use tx_session <- result.try(case tx_session_opt {
+                  Some(s) -> Ok(s)
+                  None -> Error(types.NotFound("session"))
+                })
+                let tx_oidc_sid = kukuri_session.session_oidc_sid(tx_session)
+                use _ <- result.try(case tx_oidc_sid == signed.signed_oidc_sid {
+                  True -> Ok(Nil)
+                  False ->
+                    Error(
+                      types.Storage(store.Retryable(
+                        "session_changed_during_exchange",
+                      )),
+                    )
+                })
+                let subject =
+                  kukuri_flow.flow_auth_subject(tx_consumed.auth_context)
+                use tx_consent_opt <- result.try(
+                  repos.get_consent(subject, client_id)
+                  |> result.map_error(types.Storage),
+                )
+                use _ <- result.try(verify_consent_coverage(
+                  tx_consent_opt,
+                  tx_consumed.request,
+                  now,
+                ))
+                let tx_auth_time =
+                  mikoshi_kernel.timestamp_min(
+                    kukuri_flow.flow_auth_authenticated_at(
+                      tx_consumed.auth_context,
+                    ),
+                    signed.snap_now,
+                  )
+                use _ <- result.try(
+                  case tx_auth_time == signed.clamped_auth_time {
+                    True -> Ok(Nil)
+                    False ->
+                      Error(
+                        types.Storage(store.Retryable(
+                          "auth_context_changed_during_exchange",
+                        )),
+                      )
                   },
                 )
-                |> result.map_error(map_code_flow_error),
-              )
-              case tx_outcome {
-                kukuri_flow.AuthorizationCodeReused(grant_id: reused_gid) ->
-                  commit_code_reuse_revocation(repos, reused_gid, now)
-                kukuri_flow.CodeConsumedAccepted(tx_consumed) -> {
-                  use _ <- result.try(validate_code_exchange_client_policy(
-                    tx_client,
-                    tx_consumed.request,
-                  ))
-                  use tx_session <- result.try(case tx_session_opt {
-                    Some(s) -> Ok(s)
-                    None -> Error(types.NotFound("session"))
-                  })
-                  let tx_oidc_sid = kukuri_session.session_oidc_sid(tx_session)
-                  use _ <- result.try(
-                    case tx_oidc_sid == signed.signed_oidc_sid {
-                      True -> Ok(Nil)
-                      False ->
-                        Error(
-                          types.Storage(store.Retryable(
-                            "session_changed_during_exchange",
-                          )),
-                        )
-                    },
+                let effective_now =
+                  mikoshi_kernel.timestamp_max(now, signed.snap_now)
+                use new_grant <- result.try(build_exchange_grant(
+                  deps,
+                  pre.grant_id,
+                  client_id,
+                  tx_consumed,
+                  tx_oidc_sid,
+                  tx_auth_time,
+                  effective_now,
+                ))
+                use tx_aud <- result.try(
+                  grant.resolve_audience(new_grant, requested_resource)
+                  |> result.map_error(types.Grant),
+                )
+                let tx_access_scopes =
+                  grant.scopes_for_audience(
+                    new_grant,
+                    grant.granted_scopes(new_grant),
+                    tx_aud,
                   )
-                  let subject =
-                    kukuri_flow.flow_auth_subject(tx_consumed.auth_context)
-                  use tx_consent_opt <- result.try(
-                    repos.get_consent(subject, client_id)
-                    |> result.map_error(types.Storage),
-                  )
-                  use _ <- result.try(verify_consent_coverage(
-                    tx_consent_opt,
-                    tx_consumed.request,
-                    now,
-                  ))
-                  let tx_auth_time =
-                    mikoshi_kernel.timestamp_min(
-                      kukuri_flow.flow_auth_authenticated_at(
-                        tx_consumed.auth_context,
-                      ),
-                      signed.snap_now,
-                    )
-                  use _ <- result.try(
-                    case tx_auth_time == signed.clamped_auth_time {
-                      True -> Ok(Nil)
-                      False ->
-                        Error(
-                          types.Storage(store.Retryable(
-                            "auth_context_changed_during_exchange",
-                          )),
-                        )
-                    },
-                  )
-                  let effective_now =
-                    mikoshi_kernel.timestamp_max(now, signed.snap_now)
-                  use new_grant <- result.try(build_exchange_grant(
-                    deps,
-                    pre.grant_id,
-                    client_id,
-                    tx_consumed,
-                    tx_oidc_sid,
-                    tx_auth_time,
-                    effective_now,
-                  ))
-                  use tx_aud <- result.try(
-                    grant.resolve_audience(new_grant, requested_resource)
-                    |> result.map_error(types.Grant),
-                  )
-                  let tx_access_scopes =
-                    grant.scopes_for_audience(
-                      new_grant,
-                      grant.granted_scopes(new_grant),
-                      tx_aud,
-                    )
-                  use _ <- result.try(
-                    case
-                      tx_aud == signed.signed_aud
-                      && tx_access_scopes == signed.signed_access_scopes
-                    {
-                      True -> Ok(Nil)
-                      False ->
-                        Error(
-                          types.Storage(store.Retryable(
-                            "grant_audience_changed_during_exchange",
-                          )),
-                        )
-                    },
-                  )
-
-                  // Strict DAG & FK write order:
-                  // Session (rank 3, already locked) -> insert Grant (new row, rank 5)
-                  // -> Flow (rank 2, already locked, FK -> new_grant)
-                  // -> insert RefreshToken (new row, rank 6) -> verify Keyring (rank 8).
-                  use _ <- result.try(
-                    case
-                      kukuri_client.client_backchannel_logout_uri(tx_client)
-                    {
-                      None -> Ok(Nil)
-                      Some(bcl_uri) -> {
-                        use updated_sess <- result.try(
-                          kukuri_session.register_bcl_target(
-                            tx_session,
-                            kukuri_session.BackChannelLogoutTarget(
-                              client_id: client_id,
-                              logout_uri: bcl_uri,
-                            ),
-                            now,
-                          )
-                          |> result.map_error(types.Session),
-                        )
-                        repos.update_session(updated_sess)
-                        |> result.map_error(types.Storage)
-                      }
-                    },
-                  )
-                  use _ <- result.try(
-                    repos.insert_grant(new_grant)
-                    |> result.map_error(types.Storage),
-                  )
-                  use _ <- result.try(
-                    repos.update_flow(tx_consumed.flow)
-                    |> result.map_error(types.Storage),
-                  )
-                  use refresh_token <- result.try(
-                    case
-                      list.any(
-                        tx_consumed.request.scopes,
-                        mikoshi_kernel.is_offline_access_scope,
+                use _ <- result.try(
+                  case
+                    tx_aud == signed.signed_aud
+                    && tx_access_scopes == signed.signed_access_scopes
+                  {
+                    True -> Ok(Nil)
+                    False ->
+                      Error(
+                        types.Storage(store.Retryable(
+                          "grant_audience_changed_during_exchange",
+                        )),
                       )
-                    {
-                      False -> Ok(None)
-                      True -> {
-                        use rt_cred <- result.try(
-                          credential.new_refresh_token(
-                            pre.grant_id,
-                            pre.rt_id,
-                            pre.rt_secret,
-                          )
-                          |> result.map_error(types.Credential),
+                  },
+                )
+
+                // Strict DAG & FK write order:
+                // Session (rank 3, already locked) -> insert Grant (new row, rank 5)
+                // -> Flow (rank 2, already locked, FK -> new_grant)
+                // -> insert RefreshToken (new row, rank 6) -> verify Keyring (rank 8).
+                use _ <- result.try(
+                  case kukuri_client.client_backchannel_logout_uri(tx_client) {
+                    None -> Ok(Nil)
+                    Some(bcl_uri) -> {
+                      use updated_sess <- result.try(
+                        kukuri_session.register_bcl_target(
+                          tx_session,
+                          kukuri_session.BackChannelLogoutTarget(
+                            client_id: client_id,
+                            logout_uri: bcl_uri,
+                          ),
+                          now,
                         )
-                        use abs_exp <- result.try(
-                          mikoshi_kernel.timestamp_add_seconds(
-                            effective_now,
-                            deps.config.refresh_absolute_ttl_seconds,
-                          )
-                          |> result.map_error(types.Kernel),
+                        |> result.map_error(types.Session),
+                      )
+                      repos.update_session(updated_sess)
+                      |> result.map_error(types.Storage)
+                    }
+                  },
+                )
+                use _ <- result.try(
+                  repos.insert_grant(new_grant)
+                  |> result.map_error(types.Storage),
+                )
+                use _ <- result.try(
+                  repos.update_flow(tx_consumed.flow)
+                  |> result.map_error(types.Storage),
+                )
+                use refresh_token <- result.try(
+                  case
+                    list.any(
+                      tx_consumed.request.scopes,
+                      mikoshi_kernel.is_offline_access_scope,
+                    )
+                  {
+                    False -> Ok(None)
+                    True -> {
+                      use rt_cred <- result.try(
+                        credential.new_refresh_token(
+                          pre.grant_id,
+                          pre.rt_id,
+                          pre.rt_secret,
                         )
-                        use rt_record <- result.try(
-                          refresh.new(
-                            id: pre.rt_id,
-                            grant_id: pre.grant_id,
-                            token_hash: pre.rt_hash,
-                            issued_at: effective_now,
-                            idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
-                            absolute_expires_at: abs_exp,
-                          )
-                          |> result.map_error(types.Refresh),
+                        |> result.map_error(types.Credential),
+                      )
+                      use abs_exp <- result.try(
+                        mikoshi_kernel.timestamp_add_seconds(
+                          effective_now,
+                          deps.config.refresh_absolute_ttl_seconds,
                         )
-                        use _ <- result.try(
-                          repos.insert_refresh_token(rt_record)
-                          |> result.map_error(types.Storage),
+                        |> result.map_error(types.Kernel),
+                      )
+                      use rt_record <- result.try(
+                        refresh.new(
+                          id: pre.rt_id,
+                          grant_id: pre.grant_id,
+                          token_hash: pre.rt_hash,
+                          issued_at: effective_now,
+                          idle_ttl_seconds: deps.config.refresh_idle_ttl_seconds,
+                          absolute_expires_at: abs_exp,
                         )
-                        Ok(Some(rt_cred))
-                      }
-                    },
-                  )
-                  use _ <- result.try(verify_active_signing_key_unchanged(
-                    repos,
-                    signed.signed_kid,
-                  ))
-                  Ok(
-                    CodeExchangeIssued(TokenResponse(
-                      access_token: signed.access_token,
-                      id_token: signed.id_token,
-                      refresh_token: refresh_token,
-                      token_type: "Bearer",
-                      expires_in: deps.config.access_token_ttl_seconds,
-                      aud: signed.signed_aud,
-                    )),
-                  )
-                }
+                        |> result.map_error(types.Refresh),
+                      )
+                      use _ <- result.try(
+                        repos.insert_refresh_token(rt_record)
+                        |> result.map_error(types.Storage),
+                      )
+                      Ok(Some(rt_cred))
+                    }
+                  },
+                )
+                use _ <- result.try(verify_active_signing_key_unchanged(
+                  repos,
+                  signed.signed_kid,
+                ))
+                Ok(
+                  types.CommitOk(TokenResponse(
+                    access_token: signed.access_token,
+                    id_token: signed.id_token,
+                    refresh_token: refresh_token,
+                    token_type: "Bearer",
+                    expires_in: deps.config.access_token_ttl_seconds,
+                    aud: signed.signed_aud,
+                  )),
+                )
               }
-            })
-          finalize_code_exchange_tx(tx_result)
+            }
+          })
         }
       }
     }
   }
-}
-
-fn finalize_code_exchange_tx(
-  tx_result: Result(CodeExchangeTxOutcome, UsecaseError),
-) -> Result(TokenResponse, UsecaseError) {
-  case tx_result {
-    Ok(CodeExchangeIssued(resp)) -> Ok(resp)
-    Ok(CommittedCodeReuseRevocation(grant_id:)) ->
-      Error(types.AuthorizationCodeReused(grant_id: grant_id))
-    Error(err) -> Error(err)
-  }
-}
-
-fn commit_code_reuse_revocation(
-  repos: Repositories,
-  reused_gid: GrantId,
-  now: Timestamp,
-) -> Result(CodeExchangeTxOutcome, UsecaseError) {
-  use grant_opt <- result.try(
-    repos.get_grant(reused_gid) |> result.map_error(types.Storage),
-  )
-  use _ <- result.try(case grant_opt {
-    Some(g) ->
-      case grant.is_active(g) {
-        True -> {
-          use revoked <- result.try(
-            grant.revoke(g, now, grant.CodeReuseDetected)
-            |> result.map_error(types.Grant),
-          )
-          repos.update_grant(revoked) |> result.map_error(types.Storage)
-        }
-        False -> Ok(Nil)
-      }
-    None -> Ok(Nil)
-  })
-  use _ <- result.try(types.revoke_grant_refresh_tokens(
-    repos,
-    reused_gid,
-    now,
-    refresh.RevokedByGrantRevocation,
-  ))
-  Ok(CommittedCodeReuseRevocation(grant_id: reused_gid))
 }
 
 fn read_code_flow_for_exchange(
@@ -1055,40 +1000,34 @@ fn exchange_refresh_token_once(
     parsed_rt_res,
   )
   case snapshot {
-    RefreshSnapCompromised -> {
-      let tx_result =
-        types.with_tx(deps, fn(repos) {
-          let now = deps.clock.now()
-          use eval <- result.try(load_and_evaluate_refresh(
-            deps,
-            repos,
-            client_id,
-            client_secret_hash,
-            dummy_hash,
-            Ok(#(gid, rt_id, presented_hash)),
-            requested_scopes,
-            requested_resources,
-            requested_aud,
-            now,
-          ))
-          case eval.outcome {
-            refresh.CompromisedReplayDetected(grant_id:, reason:) ->
-              commit_replay_revocation(
-                repos,
-                eval.grant,
-                eval.grant_tokens,
-                grant_id,
-                reason,
-                now,
-              )
-            _ ->
-              Error(
-                types.Storage(store.Retryable("refresh_token_state_changed")),
-              )
-          }
-        })
-      finalize_refresh_tx(deps, rt_secret, tx_result)
-    }
+    RefreshSnapCompromised ->
+      types.with_verdict_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use eval <- result.try(load_and_evaluate_refresh(
+          deps,
+          repos,
+          client_id,
+          client_secret_hash,
+          dummy_hash,
+          Ok(#(gid, rt_id, presented_hash)),
+          requested_scopes,
+          requested_resources,
+          requested_aud,
+          now,
+        ))
+        case eval.outcome {
+          refresh.CompromisedReplayDetected(reason:, ..) ->
+            types.commit_replay_revocation_penalty(
+              repos,
+              eval.grant,
+              eval.grant_tokens,
+              reason,
+              now,
+            )
+          _ ->
+            Error(types.Storage(store.Retryable("refresh_token_state_changed")))
+        }
+      })
     RefreshSnapGrace(
       now: snap_now,
       grant: snap_grant,
@@ -1336,7 +1275,7 @@ fn commit_refresh_tx(
   requested_aud: Option(ResourceUri),
   new_rotation_salt: BitArray,
   plan: RefreshPlan,
-) -> Result(RefreshTxOutcome, UsecaseError) {
+) -> Result(RefreshTxSuccess, UsecaseError) {
   let #(signed_kid, signed_aud, signed_access_scopes, access_token) = case
     plan
   {
@@ -1356,7 +1295,7 @@ fn commit_refresh_tx(
       ) -> #(signed_kid, signed_aud, signed_access_scopes, access_token)
   }
   // Phase 3: Short atomic commit tx (zero crypto, strict DAG order Client -> Grant -> RefreshToken -> Keyring).
-  types.with_tx(deps, fn(repos) {
+  types.with_verdict_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use eval <- result.try(load_and_evaluate_refresh(
       deps,
@@ -1371,12 +1310,11 @@ fn commit_refresh_tx(
       now,
     ))
     case eval.outcome {
-      refresh.CompromisedReplayDetected(grant_id:, reason:) ->
-        commit_replay_revocation(
+      refresh.CompromisedReplayDetected(reason:, ..) ->
+        types.commit_replay_revocation_penalty(
           repos,
           eval.grant,
           eval.grant_tokens,
-          grant_id,
           reason,
           now,
         )
@@ -1417,25 +1355,29 @@ fn commit_refresh_tx(
             if derived_succ_id == succ_id
           ->
             Ok(
-              IssuedTokens(TokenResponse(
-                access_token: access_token,
-                id_token: None,
-                refresh_token: Some(derived_succ_rt),
-                token_type: "Bearer",
-                expires_in: deps.config.access_token_ttl_seconds,
-                aud: aud,
-              )),
+              types.CommitOk(
+                IssuedTokens(TokenResponse(
+                  access_token: access_token,
+                  id_token: None,
+                  refresh_token: Some(derived_succ_rt),
+                  token_type: "Bearer",
+                  expires_in: deps.config.access_token_ttl_seconds,
+                  aud: aud,
+                )),
+              ),
             )
           _ ->
-            Ok(ReplayNeedsPostTxDerivation(
-              access_token: access_token,
-              aud: aud,
-              gid: gid,
-              rt_id: rt_id,
-              rotation_salt: rotation_salt,
-              succ_id: succ_id,
-              succ_expected_hash: refresh.refresh_token_hash(succ),
-            ))
+            Ok(
+              types.CommitOk(ReplayNeedsPostTxDerivation(
+                access_token: access_token,
+                aud: aud,
+                gid: gid,
+                rt_id: rt_id,
+                rotation_salt: rotation_salt,
+                succ_id: succ_id,
+                succ_expected_hash: refresh.refresh_token_hash(succ),
+              )),
+            )
         }
       }
       refresh.RotateNew(resolved_aud: aud) ->
@@ -1523,14 +1465,16 @@ fn commit_refresh_tx(
               signed_kid,
             ))
             Ok(
-              IssuedTokens(TokenResponse(
-                access_token: access_token,
-                id_token: None,
-                refresh_token: Some(next_rt_cred),
-                token_type: "Bearer",
-                expires_in: deps.config.access_token_ttl_seconds,
-                aud: aud,
-              )),
+              types.CommitOk(
+                IssuedTokens(TokenResponse(
+                  access_token: access_token,
+                  id_token: None,
+                  refresh_token: Some(next_rt_cred),
+                  token_type: "Bearer",
+                  expires_in: deps.config.access_token_ttl_seconds,
+                  aud: aud,
+                )),
+              ),
             )
           }
           RefreshPlanGrace(..) ->
@@ -1549,7 +1493,7 @@ fn commit_refresh_tx(
 fn finalize_refresh_tx(
   deps: Deps,
   rt_secret: String,
-  tx_result: Result(RefreshTxOutcome, UsecaseError),
+  tx_result: Result(RefreshTxSuccess, UsecaseError),
 ) -> Result(TokenResponse, UsecaseError) {
   case tx_result {
     Ok(IssuedTokens(resp)) -> Ok(resp)
@@ -1580,8 +1524,6 @@ fn finalize_refresh_tx(
         aud: aud,
       ))
     }
-    Ok(CommittedReplayRevocation(grant_id:, reason:)) ->
-      Error(types.ReplayDetected(grant_id: grant_id, reason: reason))
     Error(err) -> Error(err)
   }
 }
@@ -1670,38 +1612,6 @@ fn read_and_verify_refresh_target(
     False -> Error(types.GrantRevoked(gid))
   })
   Ok(#(g, grant_tokens, record))
-}
-
-fn commit_replay_revocation(
-  repos: Repositories,
-  g: Grant,
-  grant_tokens: List(RefreshTokenRecord),
-  grant_id: GrantId,
-  reason: String,
-  now: Timestamp,
-) -> Result(RefreshTxOutcome, UsecaseError) {
-  use revoked_grant <- result.try(
-    grant.revoke(g, now, grant.ReplayDetected)
-    |> result.map_error(types.Grant),
-  )
-  use _ <- result.try(
-    repos.update_grant(revoked_grant) |> result.map_error(types.Storage),
-  )
-  use _ <- result.try(
-    list.try_each(grant_tokens, fn(rt) {
-      case refresh.refresh_token_state(rt) {
-        refresh.Revoked(..) -> Ok(Nil)
-        refresh.Unused | refresh.Rotated(..) ->
-          repos.update_refresh_token(refresh.mark_revoked(
-            rt,
-            now,
-            refresh.RevokedByReplayDetection,
-          ))
-          |> result.map_error(types.Storage)
-      }
-    }),
-  )
-  Ok(CommittedReplayRevocation(grant_id: grant_id, reason: reason))
 }
 
 fn normalize_refresh_request(
@@ -2140,7 +2050,7 @@ pub fn revoke_token(
   case pending_target {
     None -> Ok(Nil)
     Some(#(gid, rt_id, presented_hash)) ->
-      types.with_tx(deps, fn(repos) {
+      types.with_optional_grant_revocation_tx(deps, fn(repos) {
         let now = deps.clock.now()
         use client_opt <- result.try(
           repos.get_client(client_id) |> result.map_error(types.Storage),
@@ -2166,10 +2076,10 @@ pub fn revoke_token(
           repos.get_grant(gid) |> result.map_error(types.Storage),
         )
         case grant_opt {
-          None -> Ok(Nil)
+          None -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
           Some(g) ->
             case grant.grant_client_id(g) != client_id {
-              True -> Ok(Nil)
+              True -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
               False -> {
                 use grant_tokens <- result.try(
                   repos.list_refresh_tokens_by_grant(gid)
@@ -2180,7 +2090,7 @@ pub fn revoke_token(
                     refresh.refresh_token_id(rt) == rt_id
                   })
                 {
-                  Error(Nil) -> Ok(Nil)
+                  Error(Nil) -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
                   Ok(rec) ->
                     case
                       deps.crypto.hash_equal(
@@ -2188,31 +2098,18 @@ pub fn revoke_token(
                         refresh.refresh_token_hash(rec),
                       )
                     {
-                      False -> Ok(Nil)
+                      False -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
                       True -> {
-                        use _ <- result.try(case grant.is_active(g) {
-                          False -> Ok(Nil)
-                          True -> {
-                            use revoked_g <- result.try(
-                              grant.revoke(g, now, grant.UserRevoked)
-                              |> result.map_error(types.Grant),
-                            )
-                            repos.update_grant(revoked_g)
-                            |> result.map_error(types.Storage)
-                          }
-                        })
-                        list.try_each(grant_tokens, fn(rt) {
-                          case refresh.refresh_token_state(rt) {
-                            refresh.Revoked(..) -> Ok(Nil)
-                            refresh.Unused | refresh.Rotated(..) ->
-                              repos.update_refresh_token(refresh.mark_revoked(
-                                rt,
-                                now,
-                                refresh.RevokedByUser,
-                              ))
-                              |> result.map_error(types.Storage)
-                          }
-                        })
+                        use receipt <- result.try(
+                          types.persist_revoked_grant_with_loaded_tokens(
+                            repos,
+                            g,
+                            grant_tokens,
+                            now,
+                            grant.UserRevoked,
+                          ),
+                        )
+                        Ok(types.GrantRevokedTx(receipt: receipt, value: Nil))
                       }
                     }
                 }
@@ -2302,8 +2199,8 @@ pub fn guard_refresh_before_param_error(
                   resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
                 )
               {
-                Ok(refresh.CompromisedReplayDetected(reason:, ..)) ->
-                  Ok(Some(#(gid, rt_id, presented_hash, reason)))
+                Ok(refresh.CompromisedReplayDetected(..)) ->
+                  Ok(Some(#(gid, rt_id, presented_hash)))
                 _ -> Ok(None)
               }
             }
@@ -2313,65 +2210,65 @@ pub fn guard_refresh_before_param_error(
   )
   case replay_target {
     None -> Ok(Nil)
-    Some(#(gid, rt_id, presented_hash, reason)) -> {
-      let tx_res =
-        types.with_tx(deps, fn(repos) {
-          let now = deps.clock.now()
-          use client <- result.try(types.require_client_with_dummy(
-            deps.crypto,
+    Some(#(gid, rt_id, presented_hash)) ->
+      types.with_verdict_tx(deps, fn(repos) {
+        let now = deps.clock.now()
+        use client <- result.try(types.require_client_with_dummy(
+          deps.crypto,
+          repos,
+          client_id,
+          client_secret_hash,
+          dummy_hash,
+        ))
+        use _ <- result.try(types.verify_client_authentication_with_hash(
+          deps.crypto,
+          client,
+          client_secret_hash,
+          now,
+        ))
+        use #(g, grant_tokens, record) <- result.try(
+          read_and_verify_refresh_target(
+            deps,
             repos,
-            client_id,
-            client_secret_hash,
+            gid,
+            rt_id,
+            presented_hash,
             dummy_hash,
-          ))
-          use _ <- result.try(types.verify_client_authentication_with_hash(
-            deps.crypto,
-            client,
-            client_secret_hash,
-            now,
-          ))
-          use #(g, grant_tokens, record) <- result.try(
-            read_and_verify_refresh_target(
-              deps,
-              repos,
-              gid,
-              rt_id,
-              presented_hash,
-              dummy_hash,
-              client_id,
-            ),
+            client_id,
+          ),
+        )
+        let #(successor_status, _succ_opt) =
+          check_successor_status_in_list(grant_tokens, record)
+        use outcome <- result.try(
+          refresh.evaluate_presentation_with_grace(
+            record: record,
+            now: now,
+            successor_status: successor_status,
+            requested_scopes: grant.granted_scopes(g),
+            requested_resources: grant.granted_resources(g),
+            grace_seconds: deps.config.refresh_grace_seconds,
+            resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
           )
-          let #(successor_status, _succ_opt) =
-            check_successor_status_in_list(grant_tokens, record)
-          case
-            refresh.evaluate_presentation_with_grace(
-              record: record,
-              now: now,
-              successor_status: successor_status,
-              requested_scopes: grant.granted_scopes(g),
-              requested_resources: grant.granted_resources(g),
-              grace_seconds: deps.config.refresh_grace_seconds,
-              resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
+          |> result.map_error(types.Refresh),
+        )
+        case outcome {
+          refresh.CompromisedReplayDetected(reason: latest_reason, ..) ->
+            types.commit_replay_revocation_penalty(
+              repos,
+              g,
+              grant_tokens,
+              latest_reason,
+              now,
             )
-          {
-            Ok(refresh.CompromisedReplayDetected(reason: latest_reason, ..)) ->
-              commit_replay_revocation(
-                repos,
-                g,
-                grant_tokens,
-                gid,
-                latest_reason,
-                now,
-              )
-            _ -> Ok(CommittedReplayRevocation(grant_id: gid, reason: reason))
-          }
-        })
-      case tx_res {
-        Ok(CommittedReplayRevocation(grant_id:, reason: r)) ->
-          Error(types.ReplayDetected(grant_id: grant_id, reason: r))
-        Ok(_) -> Ok(Nil)
-        Error(err) -> Error(err)
-      }
-    }
+          refresh.GraceClockSkew -> Error(types.GraceClockSkew)
+          refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
+          refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
+          refresh.RejectedSuccessorMissing ->
+            Error(types.NotFound("refresh_token_successor"))
+          refresh.ReplayWithinGrace(..)
+          | refresh.RotateNew(..)
+          | refresh.GraceParameterMismatch(..) -> Ok(types.CommitOk(Nil))
+        }
+      })
   }
 }

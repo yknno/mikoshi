@@ -190,15 +190,41 @@ pub fn promote(
   }
 }
 
+/// Sealed post-state of `retire` / `revoke_compromised`: callers cannot persist
+/// or inspect the updated `Keyring` without also scrubbing `scrub_key_id`'s
+/// private key material via `fulfill_deactivation`.
+pub opaque type PendingKeyDeactivation {
+  PendingKeyDeactivation(keyring: Keyring, scrub_key_id: KeyId)
+}
+
+pub fn pending_deactivation_key_id(pending: PendingKeyDeactivation) -> KeyId {
+  pending.scrub_key_id
+}
+
+/// Discharges a `PendingKeyDeactivation` in strict DAG order:
+/// 1. `persist_keyring` (Rank 8 `Keyring`),
+/// 2. `scrub_private_key` (Rank 9 `PrivateKey`).
+pub fn fulfill_deactivation(
+  pending: PendingKeyDeactivation,
+  persist_keyring persist_keyring: fn(Keyring) -> Result(Nil, e),
+  scrub_private_key scrub_private_key: fn(KeyId) -> Result(Nil, e),
+) -> Result(Keyring, e) {
+  let PendingKeyDeactivation(keyring:, scrub_key_id:) = pending
+  use _ <- result.try(persist_keyring(keyring))
+  use _ <- result.try(scrub_private_key(scrub_key_id))
+  Ok(keyring)
+}
+
 /// Retires an `ActiveSigning` key after enforcing `min_retain_seconds` of JWKS
 /// verification retention and verifying another active signing key remains.
+/// Returns a sealed `PendingKeyDeactivation` requiring private key scrubbing.
 pub fn retire(
   keyring: Keyring,
   id: KeyId,
   retired_at: Timestamp,
   retain_until: Timestamp,
   min_retain_seconds: Int,
-) -> Result(Keyring, KeyringError) {
+) -> Result(PendingKeyDeactivation, KeyringError) {
   use _ <- result.try(validate_positive_policy_seconds(min_retain_seconds))
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
@@ -238,18 +264,20 @@ pub fn retire(
         },
       )
       use _ <- result.try(ensure_not_last_active(keyring, id))
-      Ok(replace_key(
-        keyring,
-        KeyRecord(
-          ..record,
-          status: Retired(
-            published_at: published_at,
-            activated_at: activated_at,
-            retired_at: effective_retired_at,
-            retain_until: retain_until,
+      let updated =
+        replace_key(
+          keyring,
+          KeyRecord(
+            ..record,
+            status: Retired(
+              published_at: published_at,
+              activated_at: activated_at,
+              retired_at: effective_retired_at,
+              retain_until: retain_until,
+            ),
           ),
-        ),
-      ))
+        )
+      Ok(PendingKeyDeactivation(keyring: updated, scrub_key_id: id))
     }
     status ->
       Error(InvalidKeyTransition(
@@ -262,12 +290,13 @@ pub fn retire(
 
 /// Immediately revokes a compromised key while preserving prior lifecycle timestamps.
 /// If it is the last `ActiveSigning` key, callers must promote a replacement before revoking.
+/// Returns a sealed `PendingKeyDeactivation` requiring private key scrubbing.
 pub fn revoke_compromised(
   keyring: Keyring,
   id: KeyId,
   revoked_at: Timestamp,
   reason: String,
-) -> Result(Keyring, KeyringError) {
+) -> Result(PendingKeyDeactivation, KeyringError) {
   use _ <- result.try(validate_reason(reason))
   use record <- result.try(find_key(keyring.keys, id))
   case record.status {
@@ -281,56 +310,62 @@ pub fn revoke_compromised(
       use _ <- result.try(ensure_not_last_active(keyring, id))
       let effective_revoked_at =
         mikoshi_kernel.timestamp_max(revoked_at, activated_at)
-      Ok(replace_key(
-        keyring,
-        KeyRecord(
-          ..record,
-          status: RevokedCompromised(
-            published_at: published_at,
-            activated_at: Some(activated_at),
-            retired_at: None,
-            retain_until: None,
-            revoked_at: effective_revoked_at,
-            reason: reason,
+      let updated =
+        replace_key(
+          keyring,
+          KeyRecord(
+            ..record,
+            status: RevokedCompromised(
+              published_at: published_at,
+              activated_at: Some(activated_at),
+              retired_at: None,
+              retain_until: None,
+              revoked_at: effective_revoked_at,
+              reason: reason,
+            ),
           ),
-        ),
-      ))
+        )
+      Ok(PendingKeyDeactivation(keyring: updated, scrub_key_id: id))
     }
     PublishOnly(published_at:) -> {
       let effective_revoked_at =
         mikoshi_kernel.timestamp_max(revoked_at, published_at)
-      Ok(replace_key(
-        keyring,
-        KeyRecord(
-          ..record,
-          status: RevokedCompromised(
-            published_at: published_at,
-            activated_at: None,
-            retired_at: None,
-            retain_until: None,
-            revoked_at: effective_revoked_at,
-            reason: reason,
+      let updated =
+        replace_key(
+          keyring,
+          KeyRecord(
+            ..record,
+            status: RevokedCompromised(
+              published_at: published_at,
+              activated_at: None,
+              retired_at: None,
+              retain_until: None,
+              revoked_at: effective_revoked_at,
+              reason: reason,
+            ),
           ),
-        ),
-      ))
+        )
+      Ok(PendingKeyDeactivation(keyring: updated, scrub_key_id: id))
     }
     Retired(published_at:, activated_at:, retired_at:, retain_until:) -> {
       let effective_revoked_at =
         mikoshi_kernel.timestamp_max(revoked_at, retired_at)
-      Ok(replace_key(
-        keyring,
-        KeyRecord(
-          ..record,
-          status: RevokedCompromised(
-            published_at: published_at,
-            activated_at: Some(activated_at),
-            retired_at: Some(retired_at),
-            retain_until: Some(retain_until),
-            revoked_at: effective_revoked_at,
-            reason: reason,
+      let updated =
+        replace_key(
+          keyring,
+          KeyRecord(
+            ..record,
+            status: RevokedCompromised(
+              published_at: published_at,
+              activated_at: Some(activated_at),
+              retired_at: Some(retired_at),
+              retain_until: Some(retain_until),
+              revoked_at: effective_revoked_at,
+              reason: reason,
+            ),
           ),
-        ),
-      ))
+        )
+      Ok(PendingKeyDeactivation(keyring: updated, scrub_key_id: id))
     }
   }
 }

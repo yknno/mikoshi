@@ -881,6 +881,188 @@ pub fn require_client_for_update(
   require_present(repos.get_client_for_update(client_id), "client")
 }
 
+/// Unforgeable proof that a security penalty (terminated login-return flow,
+/// code-reuse grant revocation, or refresh-replay grant revocation) has been
+/// persisted inside the active write transaction before committing an error verdict.
+pub opaque type PenaltyCommitted {
+  PenaltyCommitted
+}
+
+/// Explicit commit-vs-rollback verdict for transactions that may persist a
+/// security penalty while still returning `Error(UsecaseError)` to callers.
+pub type TxVerdict(a) {
+  CommitOk(a)
+  CommitPenalty(proof: PenaltyCommitted, error: UsecaseError)
+  RollbackErr(UsecaseError)
+}
+
+pub fn with_verdict_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(TxVerdict(a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  case
+    store.with_transaction(deps.store, Storage, fn(repos) {
+      case body(repos) {
+        Ok(CommitOk(value)) -> Ok(CommitOk(value))
+        Ok(CommitPenalty(proof:, error:)) -> Ok(CommitPenalty(proof:, error:))
+        Ok(RollbackErr(err)) | Error(err) -> Error(err)
+      }
+    })
+  {
+    Ok(CommitOk(value)) -> Ok(value)
+    Ok(CommitPenalty(proof: _, error: err)) -> Error(err)
+    Ok(RollbackErr(err)) -> Error(err)
+    Error(err) -> Error(err)
+  }
+}
+
+/// Outcome wrapper proving a transaction discharged a `SessionTerminationReceipt`
+/// when an active session existed to terminate.
+pub type OptionalSessionTermination(a) {
+  SessionTerminatedTx(receipt: store.SessionTerminationReceipt, value: a)
+  NoActiveSessionToTerminateTx(value: a)
+}
+
+/// Outcome wrapper proving a transaction discharged a `GrantRevocationReceipt`
+/// when a matching grant existed to revoke or sweep.
+pub type OptionalGrantRevocation(a) {
+  GrantRevokedTx(receipt: store.GrantRevocationReceipt, value: a)
+  NoMatchingGrantToRevokeTx(value: a)
+}
+
+pub fn with_session_termination_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.SessionTerminationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_optional_session_termination_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(OptionalSessionTermination(a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use outcome <- result.try(with_tx(deps, body))
+  case outcome {
+    SessionTerminatedTx(receipt: _, value:) -> Ok(value)
+    NoActiveSessionToTerminateTx(value:) -> Ok(value)
+  }
+}
+
+pub fn with_key_deactivation_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.KeyDeactivationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_grant_revocation_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_optional_grant_revocation_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(OptionalGrantRevocation(a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use outcome <- result.try(with_tx(deps, body))
+  case outcome {
+    GrantRevokedTx(receipt: _, value:) -> Ok(value)
+    NoMatchingGrantToRevokeTx(value:) -> Ok(value)
+  }
+}
+
+pub fn with_terminated_session(
+  repos: Repositories,
+  pending: kukuri_session.PendingSessionTermination,
+  between_ranks: fn() ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
+) -> Result(
+  #(
+    store.SessionTerminationReceipt,
+    List(kukuri_session.BackChannelLogoutJob),
+    a,
+  ),
+  UsecaseError,
+) {
+  store.with_terminated_session(repos, pending, Storage, between_ranks)
+}
+
+pub fn with_terminated_sessions(
+  repos: Repositories,
+  pendings: List(kukuri_session.PendingSessionTermination),
+  between_ranks: fn() ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
+) -> Result(
+  #(
+    store.SessionTerminationReceipt,
+    List(kukuri_session.BackChannelLogoutJob),
+    a,
+  ),
+  UsecaseError,
+) {
+  store.with_terminated_sessions(repos, pendings, Storage, between_ranks)
+}
+
+pub fn persist_deactivated_keyring(
+  repos: Repositories,
+  pending: kukuri_keyring.PendingKeyDeactivation,
+) -> Result(store.KeyDeactivationReceipt, UsecaseError) {
+  store.persist_deactivated_keyring(repos, pending) |> result.map_error(Storage)
+}
+
+pub fn refresh_revocation_reason_for_grant(
+  reason: grant.GrantRevocationReason,
+) -> refresh.RefreshRevocationReason {
+  store.refresh_revocation_reason_for_grant(reason)
+}
+
+/// Revokes all active grants in `grants` and cascades revocation to all
+/// non-revoked refresh tokens across `grants` in two monotonic DAG passes
+/// (Rank 5 `Grant` -> Rank 6 `RefreshToken`). Returns the unforgeable receipt
+/// and the number of newly revoked grants.
+pub fn revoke_grants_and_tokens(
+  repos: Repositories,
+  grants: List(grant.Grant),
+  now: Timestamp,
+  reason: grant.GrantRevocationReason,
+) -> Result(#(store.GrantRevocationReceipt, Int), UsecaseError) {
+  use #(already_revoked_rev, pendings_rev) <- result.try(
+    list.try_fold(grants, #([], []), fn(acc, g) {
+      let #(already_acc, pending_acc) = acc
+      case grant.is_active(g) {
+        False -> Ok(#([g, ..already_acc], pending_acc))
+        True -> {
+          use pending <- result.try(
+            grant.revoke(g, now, reason) |> result.map_error(Grant),
+          )
+          Ok(#(already_acc, [pending, ..pending_acc]))
+        }
+      }
+    }),
+  )
+  let already_revoked = list.reverse(already_revoked_rev)
+  let pendings = list.reverse(pendings_rev)
+  use receipt <- result.try(
+    store.persist_revoked_grants_and_cascade(
+      repos,
+      already_revoked,
+      pendings,
+      reason,
+      now,
+    )
+    |> result.map_error(Storage),
+  )
+  Ok(#(receipt, list.length(pendings)))
+}
+
 /// Revokes all active grants bound to `session_id` and all non-revoked refresh
 /// tokens belonging to those grants (R-21) in two monotonic DAG passes:
 /// Pass 1 updates all `Grant` rows (rank 5), Pass 2 updates all `RefreshToken` rows (rank 6).
@@ -888,58 +1070,140 @@ pub fn revoke_session_grants_and_tokens(
   repos: Repositories,
   session_id: SessionId,
   now: Timestamp,
-) -> Result(Nil, UsecaseError) {
+) -> Result(store.GrantRevocationReceipt, UsecaseError) {
   use grants <- result.try(
     repos.list_grants_by_session(session_id) |> result.map_error(Storage),
   )
-  use _ <- result.try(
-    list.try_each(grants, fn(g) {
-      case grant.is_active(g) {
-        False -> Ok(Nil)
-        True -> {
-          use revoked <- result.try(
-            grant.revoke(g, now, grant.SessionTerminated)
-            |> result.map_error(Grant),
-          )
-          repos.update_grant(revoked) |> result.map_error(Storage)
-        }
-      }
-    }),
-  )
-  let grant_ids = list.map(grants, grant.grant_id)
-  use tokens <- result.try(
-    repos.list_refresh_tokens_by_grants(grant_ids) |> result.map_error(Storage),
-  )
-  list.try_each(tokens, fn(rt) {
-    case refresh.refresh_token_state(rt) {
-      refresh.Revoked(..) -> Ok(Nil)
-      refresh.Unused | refresh.Rotated(..) ->
-        repos.update_refresh_token(refresh.mark_revoked(
-          rt,
-          now,
-          refresh.RevokedBySessionTermination,
-        ))
-        |> result.map_error(Storage)
-    }
-  })
+  use #(receipt, _count) <- result.try(revoke_grants_and_tokens(
+    repos,
+    grants,
+    now,
+    grant.SessionTerminated,
+  ))
+  Ok(receipt)
 }
 
-/// Revokes all non-revoked refresh tokens belonging to `grant_id`.
-pub fn revoke_grant_refresh_tokens(
+/// Revokes `grant_record` (if still active) and sweeps all non-revoked refresh
+/// tokens in `loaded_grant_tokens` in strict Rank 5 -> Rank 6 order.
+pub fn persist_revoked_grant_with_loaded_tokens(
   repos: Repositories,
-  grant_id: GrantId,
+  grant_record: grant.Grant,
+  loaded_grant_tokens: List(refresh.RefreshTokenRecord),
   now: Timestamp,
-  reason: refresh.RefreshRevocationReason,
-) -> Result(Nil, UsecaseError) {
-  use tokens <- result.try(
-    repos.list_refresh_tokens_by_grant(grant_id) |> result.map_error(Storage),
-  )
-  list.try_each(tokens, fn(rt) {
-    case refresh.refresh_token_state(rt) {
-      refresh.Revoked(..) -> Ok(Nil)
-      refresh.Unused | refresh.Rotated(..) ->
-        repos.update_refresh_token(refresh.mark_revoked(rt, now, reason))
-        |> result.map_error(Storage)
-    }
+  reason: grant.GrantRevocationReason,
+) -> Result(store.GrantRevocationReceipt, UsecaseError) {
+  use target <- result.try(case grant.is_active(grant_record) {
+    False ->
+      Ok(store.SweepAlreadyRevokedGrant(
+        already_revoked_grant: grant_record,
+        reason: reason,
+      ))
+    True ->
+      grant.revoke(grant_record, now, reason)
+      |> result.map(store.RevokeActiveGrant)
+      |> result.map_error(Grant)
   })
+  store.persist_revoked_grant_with_loaded_tokens(
+    repos,
+    target,
+    loaded_grant_tokens,
+    now,
+  )
+  |> result.map_error(Storage)
+}
+
+/// Persists a `FlowTerminated` state produced by `verify_login_return` and
+/// returns a `CommitPenalty` verdict carrying the rejection error.
+pub fn commit_flow_termination_penalty(
+  repos: Repositories,
+  pending: kukuri_flow.PendingFlowTermination,
+) -> Result(TxVerdict(a), UsecaseError) {
+  use #(_flow, err) <- result.try(
+    kukuri_flow.fulfill_flow_termination(pending, persist_flow: fn(f) {
+      repos.update_flow(f) |> result.map_error(Storage)
+    }),
+  )
+  Ok(CommitPenalty(proof: PenaltyCommitted, error: Flow(err)))
+}
+
+/// Revokes `reused_gid` (if still present and active) and sweeps all refresh
+/// tokens belonging to `reused_gid` (even on repeated reuse after the grant is
+/// already revoked or purged), returning a `CommitPenalty` verdict.
+pub fn commit_code_reuse_revocation_penalty(
+  repos: Repositories,
+  reused_gid: GrantId,
+  now: Timestamp,
+) -> Result(TxVerdict(a), UsecaseError) {
+  use grant_opt <- result.try(
+    repos.get_grant(reused_gid) |> result.map_error(Storage),
+  )
+  use _receipt <- result.try(case grant_opt {
+    Some(g) ->
+      case grant.is_active(g) {
+        True -> {
+          use pending <- result.try(
+            grant.revoke(g, now, grant.CodeReuseDetected)
+            |> result.map_error(Grant),
+          )
+          store.persist_revoked_grants_and_cascade(
+            repos,
+            [],
+            [pending],
+            grant.CodeReuseDetected,
+            now,
+          )
+          |> result.map_error(Storage)
+        }
+        False ->
+          store.persist_revoked_grants_and_cascade(
+            repos,
+            [g],
+            [],
+            grant.CodeReuseDetected,
+            now,
+          )
+          |> result.map_error(Storage)
+      }
+    None ->
+      store.sweep_absent_grant_refresh_tokens(
+        repos,
+        reused_gid,
+        grant.CodeReuseDetected,
+        now,
+      )
+      |> result.map_error(Storage)
+  })
+  Ok(CommitPenalty(
+    proof: PenaltyCommitted,
+    error: AuthorizationCodeReused(grant_id: reused_gid),
+  ))
+}
+
+/// Revokes an active grant and its pre-loaded refresh tokens on compromised
+/// replay detection, returning a `CommitPenalty` verdict.
+pub fn commit_replay_revocation_penalty(
+  repos: Repositories,
+  active_grant: grant.Grant,
+  loaded_grant_tokens: List(refresh.RefreshTokenRecord),
+  reason: String,
+  now: Timestamp,
+) -> Result(TxVerdict(a), UsecaseError) {
+  let grant_id = grant.grant_id(active_grant)
+  use pending <- result.try(
+    grant.revoke(active_grant, now, grant.ReplayDetected)
+    |> result.map_error(Grant),
+  )
+  use _receipt <- result.try(
+    store.persist_revoked_grant_with_loaded_tokens(
+      repos,
+      store.RevokeActiveGrant(pending),
+      loaded_grant_tokens,
+      now,
+    )
+    |> result.map_error(Storage),
+  )
+  Ok(CommitPenalty(
+    proof: PenaltyCommitted,
+    error: ReplayDetected(grant_id: grant_id, reason: reason),
+  ))
 }

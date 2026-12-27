@@ -10,7 +10,6 @@ import kukuri/usecase/types.{
 import kukuri_client.{type Client}
 import kukuri_grant/claims
 import kukuri_grant/grant
-import kukuri_grant/refresh
 import kukuri_keyring.{type JwkEntry}
 import kukuri_session.{type BackChannelLogoutJob, type TerminationReason}
 import mikoshi_kernel.{
@@ -108,32 +107,38 @@ pub fn promote_key(deps: Deps, key_id: KeyId) -> Result(Nil, UsecaseError) {
   })
 }
 
-pub fn retire_key(
+fn with_keyring_deactivation_tx(
   deps: Deps,
-  key_id: KeyId,
-  retain_until: Timestamp,
+  op: fn(kukuri_keyring.Keyring, Timestamp) ->
+    Result(kukuri_keyring.PendingKeyDeactivation, UsecaseError),
 ) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_tx(deps, fn(repos) {
+  types.with_key_deactivation_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(
       repos.get_keyring_for_update(),
       "keyring",
     ))
-    use next <- result.try(
-      kukuri_keyring.retire(
-        ring,
-        key_id,
-        now,
-        retain_until,
-        deps.config.min_key_retain_seconds,
-      )
-      |> result.map_error(types.Keyring),
+    use pending <- result.try(op(ring, now))
+    use receipt <- result.try(types.persist_deactivated_keyring(repos, pending))
+    Ok(#(receipt, Nil))
+  })
+}
+
+pub fn retire_key(
+  deps: Deps,
+  key_id: KeyId,
+  retain_until: Timestamp,
+) -> Result(Nil, UsecaseError) {
+  with_keyring_deactivation_tx(deps, fn(ring, now) {
+    kukuri_keyring.retire(
+      ring,
+      key_id,
+      now,
+      retain_until,
+      deps.config.min_key_retain_seconds,
     )
-    use _ <- result.try(
-      repos.update_keyring(next) |> result.map_error(types.Storage),
-    )
-    repos.delete_private_key(key_id) |> result.map_error(types.Storage)
+    |> result.map_error(types.Keyring)
   })
 }
 
@@ -142,21 +147,9 @@ pub fn revoke_key_compromised(
   key_id: KeyId,
   reason: String,
 ) -> Result(Nil, UsecaseError) {
-  use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use ring <- result.try(types.require_present(
-      repos.get_keyring_for_update(),
-      "keyring",
-    ))
-    use next <- result.try(
-      kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
-      |> result.map_error(types.Keyring),
-    )
-    use _ <- result.try(
-      repos.update_keyring(next) |> result.map_error(types.Storage),
-    )
-    repos.delete_private_key(key_id) |> result.map_error(types.Storage)
+  with_keyring_deactivation_tx(deps, fn(ring, now) {
+    kukuri_keyring.revoke_compromised(ring, key_id, now, reason)
+    |> result.map_error(types.Keyring)
   })
 }
 
@@ -445,28 +438,26 @@ pub fn force_terminate_session(
   session_id: SessionId,
   reason: TerminationReason,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_session_termination_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use session <- result.try(types.require_present(
       repos.get_session(session_id),
       "session",
     ))
-    use #(terminated, jobs) <- result.try(
+    use pending <- result.try(
       kukuri_session.terminate(session, now, reason)
       |> result.map_error(types.Session),
     )
-    use _ <- result.try(
-      repos.update_session(terminated) |> result.map_error(types.Storage),
-    )
-    use _ <- result.try(types.revoke_session_grants_and_tokens(
-      repos,
-      session_id,
-      now,
-    ))
-    use _ <- result.try(
-      repos.enqueue_bcl_jobs(jobs) |> result.map_error(types.Storage),
-    )
-    Ok(jobs)
+    use #(term_receipt, jobs, Nil) <- result.try({
+      use <- types.with_terminated_session(repos, pending)
+      use grant_receipt <- result.try(types.revoke_session_grants_and_tokens(
+        repos,
+        session_id,
+        now,
+      ))
+      Ok(#(grant_receipt, Nil))
+    })
+    Ok(#(term_receipt, jobs))
   })
 }
 
@@ -504,38 +495,37 @@ fn sweep_expired_sessions_loop(
       ))
     False -> {
       use step <- result.try(
-        types.with_tx(deps, fn(repos) {
+        types.with_optional_session_termination_tx(deps, fn(repos) {
           let now = deps.clock.now()
           use candidates <- result.try(
             repos.list_expired_active_sessions(now, 1)
             |> result.map_error(types.Storage),
           )
           case candidates {
-            [] -> Ok(None)
+            [] -> Ok(types.NoActiveSessionToTerminateTx(None))
             [sess, ..] ->
               case kukuri_session.expire_if_due(sess, now) {
-                None -> Ok(None)
-                Some(#(terminated, _reason, jobs)) -> {
-                  use _ <- result.try(
-                    repos.update_session(terminated)
-                    |> result.map_error(types.Storage),
-                  )
-                  let sid = kukuri_session.session_id(sess)
-                  use grants <- result.try(
-                    repos.list_grants_by_session(sid)
-                    |> result.map_error(types.Storage),
-                  )
-                  use grants_revoked <- result.try(revoke_grants_and_tokens(
-                    repos,
-                    grants,
-                    now,
-                    grant.SessionTerminated,
+                None -> Ok(types.NoActiveSessionToTerminateTx(None))
+                Some(pending) -> {
+                  let sid =
+                    kukuri_session.pending_termination_session_id(pending)
+                  use #(term_receipt, jobs, grants_revoked) <- result.try({
+                    use <- types.with_terminated_session(repos, pending)
+                    use grants <- result.try(
+                      repos.list_grants_by_session(sid)
+                      |> result.map_error(types.Storage),
+                    )
+                    types.revoke_grants_and_tokens(
+                      repos,
+                      grants,
+                      now,
+                      grant.SessionTerminated,
+                    )
+                  })
+                  Ok(types.SessionTerminatedTx(
+                    receipt: term_receipt,
+                    value: Some(#(grants_revoked, list.length(jobs))),
                   ))
-                  use _ <- result.try(
-                    repos.enqueue_bcl_jobs(jobs)
-                    |> result.map_error(types.Storage),
-                  )
-                  Ok(Some(#(grants_revoked, list.length(jobs))))
                 }
               }
           }
@@ -818,7 +808,7 @@ pub fn revoke_consent(
   client_id: ClientId,
   reason: grant.GrantRevocationReason,
 ) -> Result(Int, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_grant_revocation_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use _ <- result.try(
       repos.delete_consent(subject, client_id)
@@ -828,113 +818,65 @@ pub fn revoke_consent(
       repos.list_grants_by_subject_and_client(subject, client_id)
       |> result.map_error(types.Storage),
     )
-    revoke_grants_and_tokens(repos, grants, now, reason)
+    types.revoke_grants_and_tokens(repos, grants, now, reason)
   })
 }
 
 /// Withdraws a subject by terminating all active sessions, deleting all stored
 /// consents, revoking all active grants and refresh tokens, and enqueueing BCL
 /// jobs atomically (R-22).
-/// DAG order: `Session -> Consent -> Grant -> RefreshToken`.
+/// DAG order: `Session -> Consent -> Grant -> RefreshToken -> BclOutbox`.
 pub fn withdraw_subject(
   deps: Deps,
   subject: Subject,
   session_reason: TerminationReason,
   grant_reason: grant.GrantRevocationReason,
 ) -> Result(SubjectWithdrawalStats, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_session_termination_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use sessions <- result.try(
       repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
     )
-    use #(terminated_count, jobs_rev) <- result.try(
-      list.try_fold(sessions, #(0, []), fn(acc, sess) {
-        let #(count, jobs_acc) = acc
+    use pendings_rev <- result.try(
+      list.try_fold(sessions, [], fn(acc, sess) {
         case kukuri_session.session_status(sess) {
           kukuri_session.Terminated(..) -> Ok(acc)
           kukuri_session.Active -> {
-            use #(terminated, jobs) <- result.try(
+            use pending <- result.try(
               kukuri_session.terminate(sess, now, session_reason)
               |> result.map_error(types.Session),
             )
-            use _ <- result.try(
-              repos.update_session(terminated)
-              |> result.map_error(types.Storage),
-            )
-            Ok(#(count + 1, list.append(list.reverse(jobs), jobs_acc)))
+            Ok([pending, ..acc])
           }
         }
       }),
     )
-    let all_jobs = list.reverse(jobs_rev)
-    use consents_deleted <- result.try(
-      repos.delete_consents_by_subject(subject)
-      |> result.map_error(types.Storage),
+    let pendings = list.reverse(pendings_rev)
+    use #(term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
+      {
+        use <- types.with_terminated_sessions(repos, pendings)
+        use consents_deleted <- result.try(
+          repos.delete_consents_by_subject(subject)
+          |> result.map_error(types.Storage),
+        )
+        use grants <- result.try(
+          repos.list_grants_by_subject(subject)
+          |> result.map_error(types.Storage),
+        )
+        use #(grant_receipt, grants_revoked) <- result.try(
+          types.revoke_grants_and_tokens(repos, grants, now, grant_reason),
+        )
+        Ok(#(grant_receipt, #(consents_deleted, grants_revoked)))
+      },
     )
-    use grants <- result.try(
-      repos.list_grants_by_subject(subject) |> result.map_error(types.Storage),
-    )
-    use grants_revoked <- result.try(revoke_grants_and_tokens(
-      repos,
-      grants,
-      now,
-      grant_reason,
-    ))
-    use _ <- result.try(
-      repos.enqueue_bcl_jobs(all_jobs) |> result.map_error(types.Storage),
-    )
-    Ok(SubjectWithdrawalStats(
-      consents_deleted: consents_deleted,
-      grants_revoked: grants_revoked,
-      sessions_terminated: terminated_count,
-      bcl_jobs_enqueued: list.length(all_jobs),
+    Ok(#(
+      term_receipt,
+      SubjectWithdrawalStats(
+        consents_deleted: consents_deleted,
+        grants_revoked: grants_revoked,
+        sessions_terminated: list.length(pendings),
+        bcl_jobs_enqueued: list.length(all_jobs),
+      ),
     ))
   })
-}
-
-fn revoke_grants_and_tokens(
-  repos: store.Repositories,
-  grants: List(grant.Grant),
-  now: Timestamp,
-  reason: grant.GrantRevocationReason,
-) -> Result(Int, UsecaseError) {
-  let rt_reason = case reason {
-    grant.UserRevoked -> refresh.RevokedByUser
-    grant.AdminRevoked -> refresh.RevokedByAdmin
-    grant.SessionTerminated -> refresh.RevokedBySessionTermination
-    grant.ReplayDetected | grant.CodeReuseDetected ->
-      refresh.RevokedByGrantRevocation
-  }
-  use revoked_count <- result.try(
-    list.try_fold(grants, 0, fn(count, g) {
-      case grant.is_active(g) {
-        False -> Ok(count)
-        True -> {
-          use revoked <- result.try(
-            grant.revoke(g, now, reason) |> result.map_error(types.Grant),
-          )
-          use _ <- result.try(
-            repos.update_grant(revoked) |> result.map_error(types.Storage),
-          )
-          Ok(count + 1)
-        }
-      }
-    }),
-  )
-  let grant_ids = list.map(grants, grant.grant_id)
-  use tokens <- result.try(
-    repos.list_refresh_tokens_by_grants(grant_ids)
-    |> result.map_error(types.Storage),
-  )
-  use _ <- result.try(
-    list.try_each(tokens, fn(rt) {
-      case refresh.refresh_token_state(rt) {
-        refresh.Revoked(..) -> Ok(Nil)
-        refresh.Unused | refresh.Rotated(..) ->
-          repos.update_refresh_token(refresh.mark_revoked(rt, now, rt_reason))
-          |> result.map_error(types.Storage)
-      }
-    }),
-  )
-  Ok(revoked_count)
 }

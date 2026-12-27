@@ -9,6 +9,23 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
+fn unseal_termination(
+  pending: kukuri_session.PendingSessionTermination,
+) -> #(
+  kukuri_session.Session,
+  kukuri_session.TerminationReason,
+  List(kukuri_session.BackChannelLogoutJob),
+) {
+  let assert Ok(#(terminated, jobs, _)) =
+    kukuri_session.fulfill_termination(
+      pending,
+      persist_session: fn(_) { Ok(Nil) },
+      between_ranks: fn() { Ok(Nil) },
+      enqueue_bcl: fn(_) { Ok(Nil) },
+    )
+  #(terminated, kukuri_session.pending_termination_reason(pending), jobs)
+}
+
 fn sid(raw: String) -> mikoshi_kernel.SessionId {
   let assert Ok(id) = mikoshi_kernel.new_session_id(raw)
   id
@@ -96,16 +113,19 @@ pub fn idle_and_absolute_expiration_and_touch_test() {
   assert kukuri_session.expire_if_due(session, ts(1599)) == None
   assert kukuri_session.expiration_reason_at(session, ts(1600))
     == Some(kukuri_session.IdleExpired)
-  let assert Some(#(idle_term, kukuri_session.IdleExpired, [])) =
+  let assert Some(idle_pending) =
     kukuri_session.expire_if_due(session, ts(1600))
+  let assert #(idle_term, kukuri_session.IdleExpired, []) =
+    unseal_termination(idle_pending)
   assert kukuri_session.expiration_reason_at(idle_term, ts(2500)) == None
   assert kukuri_session.expire_if_due(idle_term, ts(2500)) == None
 
   assert kukuri_session.expiration_reason_at(touched, ts(1999)) == None
   assert kukuri_session.expiration_reason_at(touched, ts(2000))
     == Some(kukuri_session.AbsoluteExpired)
-  let assert Some(#(abs_term, kukuri_session.AbsoluteExpired, [])) =
-    kukuri_session.expire_if_due(touched, ts(2000))
+  let assert Some(abs_pending) = kukuri_session.expire_if_due(touched, ts(2000))
+  let assert #(abs_term, kukuri_session.AbsoluteExpired, []) =
+    unseal_termination(abs_pending)
   assert kukuri_session.session_status(abs_term)
     == kukuri_session.Terminated(
       terminated_at: ts(2000),
@@ -346,8 +366,10 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
   assert kukuri_session.session_bcl_targets(hydrated) == expected_targets
 
   // R-32: Clock-skewed terminate (now < created_at) clamps terminated_at & triggered_at to created_at.
-  let assert Ok(#(skew_terminated, skew_jobs)) =
+  let assert Ok(skew_pending) =
     kukuri_session.terminate(session, ts(995), kukuri_session.UserLogout)
+  let assert #(skew_terminated, kukuri_session.UserLogout, skew_jobs) =
+    unseal_termination(skew_pending)
   assert kukuri_session.session_status(skew_terminated)
     == kukuri_session.Terminated(
       terminated_at: ts(1000),
@@ -376,8 +398,10 @@ pub fn terminate_emits_deduplicated_backchannel_logout_jobs_test() {
     )
   assert skew_hydrated == skew_terminated
 
-  let assert Ok(#(terminated, jobs)) =
+  let assert Ok(term_pending) =
     kukuri_session.terminate(session, ts(1100), kukuri_session.SwitchedAccount)
+  let assert #(terminated, kukuri_session.SwitchedAccount, jobs) =
+    unseal_termination(term_pending)
 
   assert kukuri_session.session_status(terminated)
     == kukuri_session.Terminated(
@@ -591,8 +615,9 @@ pub fn record_reauthentication_test() {
   // Backward clock skew (now=1280 < last_seen_at=1300) preserves last_seen_at.
   assert kukuri_session.session_last_seen_at(same_sec) == ts(1300)
 
-  let assert Ok(#(terminated, _)) =
+  let assert Ok(term_pending) =
     kukuri_session.terminate(session, ts(1100), kukuri_session.UserLogout)
+  let #(terminated, _, _) = unseal_termination(term_pending)
   assert kukuri_session.record_reauthentication(
       terminated,
       authenticated_at: ts(1150),
@@ -601,4 +626,100 @@ pub fn record_reauthentication_test() {
       now: ts(1150),
     )
     == Error(kukuri_session.SessionAlreadyTerminated(sid("sess-reauth")))
+}
+
+pub fn fulfill_terminations_enforces_three_step_order_and_aborts_on_failure_test() {
+  let assert Ok(s1) =
+    kukuri_session.new(
+      id: sid("sess-ord-1"),
+      oidc_sid: oidc_sid("oidc-ord-1"),
+      subject: sub("user-ord"),
+      cookie_hash: hash(81),
+      authenticated_at: ts(950),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+    )
+  let assert Ok(s1) =
+    kukuri_session.register_bcl_target(
+      s1,
+      kukuri_session.BackChannelLogoutTarget(
+        cid("c-1"),
+        uri("https://c1.example.com/bcl"),
+      ),
+      ts(1001),
+    )
+  let assert Ok(s2) =
+    kukuri_session.new(
+      id: sid("sess-ord-2"),
+      oidc_sid: oidc_sid("oidc-ord-2"),
+      subject: sub("user-ord"),
+      cookie_hash: hash(82),
+      authenticated_at: ts(950),
+      amr: ["pwd"],
+      acr: None,
+      created_at: ts(1000),
+      idle_timeout_seconds: 600,
+      absolute_timeout_seconds: 3600,
+    )
+  let assert Ok(s2) =
+    kukuri_session.register_bcl_target(
+      s2,
+      kukuri_session.BackChannelLogoutTarget(
+        cid("c-2"),
+        uri("https://c2.example.com/bcl"),
+      ),
+      ts(1001),
+    )
+
+  let assert Ok(p1) =
+    kukuri_session.terminate(s1, ts(1100), kukuri_session.AdminRevoked)
+  let assert Ok(p2) =
+    kukuri_session.terminate(s2, ts(1100), kukuri_session.AdminRevoked)
+
+  // Step 1 failure short-circuits Steps 2 and 3.
+  assert kukuri_session.fulfill_termination(
+      p1,
+      persist_session: fn(_) { Error("persist") },
+      between_ranks: fn() { Error("between") },
+      enqueue_bcl: fn(_) { Error("bcl") },
+    )
+    == Error("persist")
+
+  // Step 2 failure short-circuits Step 3.
+  assert kukuri_session.fulfill_termination(
+      p1,
+      persist_session: fn(_) { Ok(Nil) },
+      between_ranks: fn() { Error("between") },
+      enqueue_bcl: fn(_) { Error("bcl") },
+    )
+    == Error("between")
+
+  // Step 3 failure surfaces after Steps 1 and 2 succeed.
+  assert kukuri_session.fulfill_termination(
+      p1,
+      persist_session: fn(_) { Ok(Nil) },
+      between_ranks: fn() { Ok(Nil) },
+      enqueue_bcl: fn(_) { Error("bcl") },
+    )
+    == Error("bcl")
+
+  // Batch discharge preserves order of all sessions and BCL jobs.
+  let assert Ok(#(sessions, all_jobs, middle)) =
+    kukuri_session.fulfill_terminations(
+      [p1, p2],
+      persist_session: fn(_) { Ok(Nil) },
+      between_ranks: fn() { Ok("ranks-4-to-6") },
+      enqueue_bcl: fn(jobs) {
+        assert list.map(jobs, fn(j) { j.client_id }) == [cid("c-1"), cid("c-2")]
+        Ok(Nil)
+      },
+    )
+  assert list.map(sessions, kukuri_session.session_id)
+    == [sid("sess-ord-1"), sid("sess-ord-2")]
+  assert list.map(all_jobs, fn(j) { j.session_id })
+    == [sid("sess-ord-1"), sid("sess-ord-2")]
+  assert middle == "ranks-4-to-6"
 }

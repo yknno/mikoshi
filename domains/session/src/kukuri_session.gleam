@@ -291,13 +291,79 @@ pub fn register_bcl_target(
   )
 }
 
+/// Sealed post-state of `terminate` / `expire_if_due`: callers cannot persist or
+/// inspect the terminated `Session` or its `BackChannelLogoutJob`s without
+/// discharging both the Rank-3 session write and Rank-7 BCL outbox enqueue via
+/// `fulfill_termination` / `fulfill_terminations`.
+pub opaque type PendingSessionTermination {
+  PendingSessionTermination(
+    session: Session,
+    reason: TerminationReason,
+    bcl_jobs: List(BackChannelLogoutJob),
+  )
+}
+
+pub fn pending_termination_session_id(
+  pending: PendingSessionTermination,
+) -> SessionId {
+  pending.session.id
+}
+
+pub fn pending_termination_reason(
+  pending: PendingSessionTermination,
+) -> TerminationReason {
+  pending.reason
+}
+
+/// Discharges a single `PendingSessionTermination` across intermediate DAG ranks:
+/// 1. `persist_session` (Rank 3 `Session`),
+/// 2. `between_ranks` (Ranks 4..6 `Consent -> Grant -> RefreshToken`),
+/// 3. `enqueue_bcl` (Rank 7 `BclOutbox`).
+pub fn fulfill_termination(
+  pending: PendingSessionTermination,
+  persist_session persist_session: fn(Session) -> Result(Nil, e),
+  between_ranks between_ranks: fn() -> Result(a, e),
+  enqueue_bcl enqueue_bcl: fn(List(BackChannelLogoutJob)) -> Result(Nil, e),
+) -> Result(#(Session, List(BackChannelLogoutJob), a), e) {
+  let PendingSessionTermination(session:, reason: _, bcl_jobs:) = pending
+  use _ <- result.try(persist_session(session))
+  use middle <- result.try(between_ranks())
+  use _ <- result.try(enqueue_bcl(bcl_jobs))
+  Ok(#(session, bcl_jobs, middle))
+}
+
+/// Batch form of `fulfill_termination` (e.g. `withdraw_subject`):
+/// persists all terminated sessions in order at Rank 3, runs `between_ranks`
+/// at Ranks 4..6, then enqueues all collected `BackChannelLogoutJob`s in one
+/// batch at Rank 7.
+pub fn fulfill_terminations(
+  pendings: List(PendingSessionTermination),
+  persist_session persist_session: fn(Session) -> Result(Nil, e),
+  between_ranks between_ranks: fn() -> Result(a, e),
+  enqueue_bcl enqueue_bcl: fn(List(BackChannelLogoutJob)) -> Result(Nil, e),
+) -> Result(#(List(Session), List(BackChannelLogoutJob), a), e) {
+  use #(sessions_rev, jobs_rev) <- result.try(
+    list.try_fold(pendings, #([], []), fn(acc, pending) {
+      let #(s_acc, j_acc) = acc
+      let PendingSessionTermination(session:, reason: _, bcl_jobs:) = pending
+      use _ <- result.try(persist_session(session))
+      Ok(#([session, ..s_acc], list.append(list.reverse(bcl_jobs), j_acc)))
+    }),
+  )
+  let sessions = list.reverse(sessions_rev)
+  let all_jobs = list.reverse(jobs_rev)
+  use middle <- result.try(between_ranks())
+  use _ <- result.try(enqueue_bcl(all_jobs))
+  Ok(#(sessions, all_jobs, middle))
+}
+
 /// Explicitly terminates the session and emits `BackChannelLogoutJob` entries
-/// for every registered BCL target.
+/// for every registered BCL target, sealed inside `PendingSessionTermination`.
 pub fn terminate(
   session: Session,
   now: Timestamp,
   reason: TerminationReason,
-) -> Result(#(Session, List(BackChannelLogoutJob)), SessionError) {
+) -> Result(PendingSessionTermination, SessionError) {
   case session.status {
     Terminated(..) -> Error(SessionAlreadyTerminated(session.id))
     Active -> {
@@ -323,7 +389,11 @@ pub fn terminate(
             reason: reason,
           )
         })
-      Ok(#(terminated, jobs))
+      Ok(PendingSessionTermination(
+        session: terminated,
+        reason: reason,
+        bcl_jobs: jobs,
+      ))
     }
   }
 }
@@ -359,16 +429,16 @@ pub fn expiration_reason_at(
 }
 
 /// Terminates an expired `Active` session with the appropriate expiration reason
-/// and produces its Back-Channel Logout jobs; returns `None` otherwise.
+/// and produces its sealed `PendingSessionTermination`; returns `None` otherwise.
 pub fn expire_if_due(
   session: Session,
   now: Timestamp,
-) -> Option(#(Session, TerminationReason, List(BackChannelLogoutJob))) {
+) -> Option(PendingSessionTermination) {
   case expiration_reason_at(session, now) {
     None -> None
     Some(reason) ->
       case terminate(session, now, reason) {
-        Ok(#(terminated, jobs)) -> Some(#(terminated, reason, jobs))
+        Ok(pending) -> Some(pending)
         Error(_) -> None
       }
   }

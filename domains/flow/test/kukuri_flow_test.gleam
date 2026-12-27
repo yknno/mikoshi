@@ -14,6 +14,32 @@ pub fn main() -> Nil {
   gleeunit.main()
 }
 
+fn terminate_for_test(
+  session: kukuri_session.Session,
+  now: mikoshi_kernel.Timestamp,
+  reason: kukuri_session.TerminationReason,
+) -> kukuri_session.Session {
+  let assert Ok(pending) = kukuri_session.terminate(session, now, reason)
+  let assert Ok(#(terminated, _jobs, _)) =
+    kukuri_session.fulfill_termination(
+      pending,
+      persist_session: fn(_) { Ok(Nil) },
+      between_ranks: fn() { Ok(Nil) },
+      enqueue_bcl: fn(_) { Ok(Nil) },
+    )
+  terminated
+}
+
+fn unseal_flow_termination(
+  pending: kukuri_flow.PendingFlowTermination,
+) -> #(kukuri_flow.AuthFlow, kukuri_flow.FlowError) {
+  let assert Ok(#(terminated, err)) =
+    kukuri_flow.fulfill_flow_termination(pending, persist_flow: fn(_) {
+      Ok(Nil)
+    })
+  #(terminated, err)
+}
+
 fn eq_hash(a: mikoshi_kernel.TokenHash, b: mikoshi_kernel.TokenHash) -> Bool {
   a == b
 }
@@ -863,10 +889,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
     == kukuri_flow.LoginCompletedPendingReturnState
 
   // Expired verifier at +60s returns a terminated flow.
-  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
-    flow: exp_term,
-    error: kukuri_flow.VerifierExpired,
-  )) =
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(exp_pending)) =
     kukuri_flow.verify_login_return(
       flow,
       hash(2),
@@ -879,6 +902,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       300,
       eq_hash,
     )
+  let assert #(exp_term, kukuri_flow.VerifierExpired) =
+    unseal_flow_termination(exp_pending)
   assert kukuri_flow.flow_state(exp_term)
     == kukuri_flow.FlowTerminated(
       terminated_at: ts(1080),
@@ -886,10 +911,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
     )
 
   // Verifier hash check runs before verifier expiry (anti-oracle).
-  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
-    flow: inv_exp_term,
-    error: kukuri_flow.InvalidVerifier,
-  )) =
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(inv_exp_pending)) =
     kukuri_flow.verify_login_return(
       flow,
       hash(2),
@@ -902,6 +924,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       300,
       eq_hash,
     )
+  let assert #(inv_exp_term, kukuri_flow.InvalidVerifier) =
+    unseal_flow_termination(inv_exp_pending)
   assert kukuri_flow.flow_state(inv_exp_term)
     == kukuri_flow.FlowTerminated(
       terminated_at: ts(1080),
@@ -909,10 +933,7 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
     )
 
   // Invalid verifier inside window returns a terminated flow.
-  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(
-    flow: inv_term,
-    error: kukuri_flow.InvalidVerifier,
-  )) =
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(inv_pending)) =
     kukuri_flow.verify_login_return(
       flow,
       hash(2),
@@ -925,6 +946,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
       300,
       eq_hash,
     )
+  let assert #(inv_term, kukuri_flow.InvalidVerifier) =
+    unseal_flow_termination(inv_pending)
   assert kukuri_flow.flow_state(inv_term)
     == kukuri_flow.FlowTerminated(
       terminated_at: ts(1030),
@@ -1029,8 +1052,8 @@ pub fn csrf_mismatch_and_verifier_expiry_terminate_and_reauth_branching_test() {
     )
 
   // Already-terminated session does not trigger termination again.
-  let assert Ok(#(already_term, _)) =
-    kukuri_session.terminate(idle_sess, ts(700), kukuri_session.UserLogout)
+  let already_term =
+    terminate_for_test(idle_sess, ts(700), kukuri_session.UserLogout)
   let assert Ok(kukuri_flow.LoginReturnAccepted(term_decision)) =
     kukuri_flow.verify_login_return(
       flow,
@@ -1099,8 +1122,8 @@ pub fn logout_rejects_unused_authorization_code_exchange_test() {
     )
 
   let session = make_session(sid("sess-1"), sub("user-1"), ts(1030))
-  let assert Ok(#(logged_out, _jobs)) =
-    kukuri_session.terminate(session, ts(1035), kukuri_session.UserLogout)
+  let logged_out =
+    terminate_for_test(session, ts(1035), kukuri_session.UserLogout)
 
   assert kukuri_flow.consume_authorization_code(
       issued,
@@ -1815,8 +1838,8 @@ pub fn start_authorization_with_session_sso_test() {
     ])
   let pub_req = make_request(cid("pub-1"), pub_cb, [scope("openid")], [])
   let active_sess = make_session(sid("sess-sso"), sub("user-sso"), ts(1000))
-  let assert Ok(#(terminated_sess, _)) =
-    kukuri_session.terminate(active_sess, ts(1010), kukuri_session.UserLogout)
+  let terminated_sess =
+    terminate_for_test(active_sess, ts(1010), kukuri_session.UserLogout)
 
   // PAR SSO with consent covered -> SkipConsentReadyToIssueCode and preserves session auth metadata
   let assert Ok(staged) =
@@ -2919,4 +2942,49 @@ pub fn verify_login_return_clamps_future_auth_time_test() {
   ) = kukuri_flow.flow_state(decision_reuse_inner.flow)
   assert mikoshi_contracts.external_login_authenticated_at(clamped_reuse_login)
     == ts(1005)
+}
+
+pub fn fulfill_flow_termination_propagates_persist_error_and_exposes_id_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let flow_id = fid("flow-term-err")
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(pending)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(9),
+      hash(5),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert kukuri_flow.pending_flow_termination_id(pending) == flow_id
+  assert kukuri_flow.fulfill_flow_termination(pending, persist_flow: fn(_) {
+      Error("persist_flow_failed")
+    })
+    == Error("persist_flow_failed")
 }

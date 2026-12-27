@@ -483,7 +483,7 @@ pub fn ddl_statements() -> List(String) {
 /// Applies all schema DDL statements idempotently against `conn`.
 pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
   list.try_each(ddl_statements(), fn(sql) {
-    case pog.query(sql) |> pog.execute(conn) {
+    case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
       Ok(_) -> Ok(Nil)
       Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
     }
@@ -494,7 +494,7 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   let sql =
     "TRUNCATE TABLE bcl_outbox, refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
-  case pog.query(sql) |> pog.execute(conn) {
+  case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
     Ok(_) -> Ok(Nil)
     Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
   }
