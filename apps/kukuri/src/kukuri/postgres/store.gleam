@@ -409,7 +409,9 @@ pub fn new_store_with_retry_limit(
           let res =
             pog.transaction(conn, fn(tx_conn) {
               case
-                pog.query("SET TRANSACTION READ ONLY")
+                pog.query(
+                  "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                )
                 |> pog.execute(tx_conn)
               {
                 Error(err) -> Error(map_tx_setup_error(err))

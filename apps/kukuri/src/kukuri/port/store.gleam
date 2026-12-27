@@ -61,9 +61,11 @@ pub type PurgeStats {
 
 /// Repository operations scoped to a single transaction boundary.
 /// In Phase 1 PostgreSQL, `run_transaction` maps to a read-write `pog.transaction`
-/// and `run_read_transaction` maps to `SET TRANSACTION READ ONLY` (no `FOR UPDATE`
-/// locks; used for `public_jwks`, `get_consent_prompt`, `mint_backchannel_logout_token`,
-/// and outbox inspection).
+/// and `run_read_transaction` maps to
+/// `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY` (no `FOR UPDATE`
+/// locks; provides a single transaction-wide MVCC snapshot for `public_jwks`,
+/// `get_consent_prompt`, `issue_client_credentials_token`,
+/// `mint_backchannel_logout_token`, and outbox inspection).
 ///
 /// PostgreSQL locking & FK contract:
 /// - Live write transactions lock existing rows strictly along the 9-node DAG:

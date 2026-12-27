@@ -6,12 +6,12 @@ import kukuri/port/store.{
 import kukuri/usecase/types.{
   type AuthorizationRedirectErrorCode, type CookieDirectives, type UsecaseError,
   Authn, AuthorizationCodeReused, Claim, ClearFlowBrowserCookie,
-  ClearSessionCookie, ClientPolicy, ClientSecretRequired, Consent,
-  ConsentNotCovered, Contract, CookieDirectives, Credential, CryptoFailure, Flow,
-  GraceClockSkew, GraceParameterMismatch, Grant, GrantClientMismatch,
-  GrantRevoked, InvalidClientSecret, InvalidConfig, KeepFlowBrowserCookie,
-  KeepSessionCookie, Kernel, Keyring, LogoutCsrfRejected, NotFound,
-  RedirectAccessDenied, RedirectInvalidRequest, RedirectInvalidScope,
+  ClearSessionCookie, ClientCredentials, ClientPolicy, ClientSecretRequired,
+  Consent, ConsentNotCovered, Contract, CookieDirectives, Credential,
+  CryptoFailure, Flow, GraceClockSkew, GraceParameterMismatch, Grant,
+  GrantClientMismatch, GrantRevoked, InvalidClientSecret, InvalidConfig,
+  KeepFlowBrowserCookie, KeepSessionCookie, Kernel, Keyring, LogoutCsrfRejected,
+  NotFound, RedirectAccessDenied, RedirectInvalidRequest, RedirectInvalidScope,
   RedirectLoginRequired, RedirectServerError, RedirectTemporarilyUnavailable,
   Refresh, RefreshTokenExpired, RefreshTokenRevoked, ReplayDetected, Session,
   Storage, redirect_error_code_to_string,
@@ -177,6 +177,7 @@ fn map_revoke_error(error: UsecaseError) -> MappedError {
     | Refresh(_)
     | Claim(_)
     | Flow(_)
+    | ClientCredentials(_)
     | LogoutCsrfRejected ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -255,6 +256,7 @@ fn map_logout_error(error: UsecaseError) -> MappedError {
     | Refresh(_)
     | Claim(_)
     | Flow(_)
+    | ClientCredentials(_)
     | Credential(_) ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -484,6 +486,9 @@ fn map_oauth_usecase_error(
           )
       }
 
+    Kernel(mikoshi_kernel.NegativeTimestamp(_)) ->
+      mapped(ServerError, 500, InternalError, False, "internal server error")
+
     Kernel(_) ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
@@ -634,8 +639,23 @@ fn map_oauth_usecase_error(
           }
         _ ->
           case err {
-            kukuri_client.ScopeNotAllowed(_)
-            | kukuri_client.OfflineAccessNotAllowedForPublicClient ->
+            kukuri_client.ScopeNotAllowed(s) ->
+              case
+                endpoint,
+                mikoshi_kernel.scope_to_string(s) == "offline_access"
+              {
+                TokenEndpoint, True ->
+                  mapped(
+                    UnauthorizedClient,
+                    400,
+                    ClientError,
+                    False,
+                    "client policy rejected the request",
+                  )
+                _, _ ->
+                  mapped(InvalidScope, 400, ClientError, False, "invalid scope")
+              }
+            kukuri_client.OfflineAccessNotAllowedForPublicClient ->
               mapped(InvalidScope, 400, ClientError, False, "invalid scope")
             kukuri_client.ResourceNotAllowed(_) ->
               mapped(
@@ -645,6 +665,15 @@ fn map_oauth_usecase_error(
                 False,
                 "invalid target resource",
               )
+            kukuri_client.InvalidRotationWindow
+            | kukuri_client.InvalidSecretCount(_) ->
+              mapped(
+                ServerError,
+                500,
+                InternalError,
+                False,
+                "internal server error",
+              )
             kukuri_client.ClientIsNotConfidential(_)
             | kukuri_client.EmptyRedirectUris
             | kukuri_client.EmptyAllowedScopes
@@ -652,12 +681,10 @@ fn map_oauth_usecase_error(
             | kukuri_client.InvalidSecretId
             | kukuri_client.DuplicateSecretId(_)
             | kukuri_client.DuplicateSecretHash
-            | kukuri_client.InvalidRotationWindow
             | kukuri_client.PreviousSecretExpired
             | kukuri_client.SecretRotationAlreadyInProgress
             | kukuri_client.SecretRotationNotInProgress
-            | kukuri_client.CannotRemoveLastSecret
-            | kukuri_client.InvalidSecretCount(_) ->
+            | kukuri_client.CannotRemoveLastSecret ->
               mapped(
                 UnauthorizedClient,
                 400,
@@ -666,6 +693,22 @@ fn map_oauth_usecase_error(
                 "client policy rejected the request",
               )
           }
+      }
+
+    ClientCredentials(err) ->
+      case err {
+        types.NonApiScopeNotAllowed(_) | types.NoAllowedApiScopes ->
+          mapped(InvalidScope, 400, ClientError, False, "invalid scope")
+        types.SelfIssuerAudienceNotAllowed(_)
+        | types.NoAllowedExternalResource
+        | types.AmbiguousExternalResource(_) ->
+          mapped(
+            InvalidTarget,
+            400,
+            ClientError,
+            False,
+            "invalid target resource",
+          )
       }
 
     Session(err) ->
@@ -1201,6 +1244,7 @@ fn browser_redirect_error_for(
     | ReplayDetected(_, _)
     | AuthorizationCodeReused(_)
     | ClientPolicy(_)
+    | ClientCredentials(_)
     | Refresh(_)
     | Grant(grant.GrantAlreadyRevoked(_))
     | Grant(grant.GrantIsRevoked(_))

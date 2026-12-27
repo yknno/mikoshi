@@ -3,6 +3,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type ClientCredentialsTokenResponse, type Deps, type TokenResponse,
@@ -2440,12 +2441,18 @@ fn resolve_client_credentials_scopes(
   case requested_scopes {
     Some(raw_scopes) -> {
       use clean_scopes <- result.try(
-        grant.normalize_scopes(raw_scopes) |> result.map_error(types.Grant),
+        grant.normalize_scopes(raw_scopes)
+        |> result.replace_error(types.ClientCredentials(
+          types.NoAllowedApiScopes,
+        )),
       )
       use _ <- result.try(
-        case list.all(clean_scopes, mikoshi_kernel.is_api_scope) {
-          True -> Ok(Nil)
-          False -> Error(types.Grant(grant.InvalidScopeResourceBinding))
+        case
+          list.find(clean_scopes, fn(s) { !mikoshi_kernel.is_api_scope(s) })
+        {
+          Ok(non_api) ->
+            Error(types.ClientCredentials(types.NonApiScopeNotAllowed(non_api)))
+          Error(Nil) -> Ok(Nil)
         },
       )
       use _ <- result.try(
@@ -2459,7 +2466,7 @@ fn resolve_client_credentials_scopes(
         kukuri_client.client_allowed_scopes(client)
         |> list.filter(mikoshi_kernel.is_api_scope)
       case api_scopes {
-        [] -> Error(types.Grant(grant.EmptyScope))
+        [] -> Error(types.ClientCredentials(types.NoAllowedApiScopes))
         _ -> Ok(api_scopes)
       }
     }
@@ -2471,22 +2478,67 @@ fn resolve_client_credentials_audience(
   client: kukuri_client.Client,
   requested_resource: Option(ResourceUri),
 ) -> Result(ResourceUri, UsecaseError) {
-  let issuer_resource = mikoshi_kernel.issuer_uri_to_resource_uri(issuer)
   let external_allowed =
     kukuri_client.client_allowed_resources(client)
-    |> list.filter(fn(r) { r != issuer_resource })
+    |> list.filter(fn(r) { !is_same_canonical_issuer_uri(r, issuer) })
   case requested_resource {
     Some(res) ->
-      case res != issuer_resource && list.contains(external_allowed, res) {
-        True -> Ok(res)
+      case is_same_canonical_issuer_uri(res, issuer) {
+        True ->
+          Error(
+            types.ClientCredentials(types.SelfIssuerAudienceNotAllowed(res)),
+          )
         False ->
-          Error(types.ClientPolicy(kukuri_client.ResourceNotAllowed(res)))
+          case list.contains(external_allowed, res) {
+            True -> Ok(res)
+            False ->
+              Error(types.ClientPolicy(kukuri_client.ResourceNotAllowed(res)))
+          }
       }
     None ->
       case external_allowed {
         [only] -> Ok(only)
-        [] -> Error(types.Grant(grant.ResourceRequiresApiScope))
-        multiple -> Error(types.Grant(grant.AmbiguousAudience(multiple)))
+        [] -> Error(types.ClientCredentials(types.NoAllowedExternalResource))
+        multiple ->
+          Error(
+            types.ClientCredentials(types.AmbiguousExternalResource(multiple)),
+          )
       }
   }
+}
+
+fn is_same_canonical_issuer_uri(
+  res: ResourceUri,
+  issuer: mikoshi_kernel.IssuerUri,
+) -> Bool {
+  let raw_res = mikoshi_kernel.resource_uri_to_string(res)
+  let raw_iss = mikoshi_kernel.issuer_uri_to_string(issuer)
+  case uri.parse(raw_res), uri.parse(raw_iss) {
+    Ok(u_res), Ok(u_iss) -> canonical_uri_key(u_res) == canonical_uri_key(u_iss)
+    _, _ -> raw_res == raw_iss
+  }
+}
+
+fn canonical_uri_key(
+  parsed: uri.Uri,
+) -> #(
+  Option(String),
+  Option(String),
+  Option(String),
+  Option(Int),
+  String,
+  Option(String),
+) {
+  let scheme = option.map(parsed.scheme, string.lowercase)
+  let host = option.map(parsed.host, string.lowercase)
+  let port = case scheme, parsed.port {
+    Some("https"), Some(443) -> None
+    Some("http"), Some(80) -> None
+    _, other -> other
+  }
+  let path = case string.ends_with(parsed.path, "/") {
+    True -> string.drop_end(parsed.path, 1)
+    False -> parsed.path
+  }
+  #(scheme, parsed.userinfo, host, port, path, parsed.query)
 }

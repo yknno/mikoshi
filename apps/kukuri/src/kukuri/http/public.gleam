@@ -25,6 +25,7 @@ import kukuri/usecase/types.{
   type CookieDirectives, type Deps, type UsecaseError, ClearSessionCookie,
   CookieDirectives, KeepFlowBrowserCookie, KeepSessionCookie,
 }
+import kukuri_client
 import kukuri_flow.{type AuthorizationRequest}
 import kukuri_grant/scope.{type ScopeGrant}
 import kukuri_keyring.{type JwkEntry}
@@ -437,12 +438,21 @@ fn handle_par(
   http_config: PublicConfig,
   req: Request(String),
 ) -> Response(String) {
-  case parse_form_body(req, http_config.max_body_bytes, ["resource"]) {
+  case parse_raw_form_body(req, http_config.max_body_bytes) {
     Error(resp) -> resp
     Ok(params) ->
       case client_auth.extract(req, params) {
         Error(auth_err) -> client_auth_error_response(deps, auth_err)
-        Ok(auth) ->
+        Ok(auth) -> {
+          let auth_guard = fn(fallback) {
+            authenticate_then_respond(deps, auth, ParEndpoint, fallback)
+          }
+          use <- reject_post_query_or_duplicates(
+            req,
+            params,
+            ["resource"],
+            auth_guard,
+          )
           case
             wire.has_param(params, "request_uri")
             || wire.has_param(params, "request")
@@ -503,6 +513,7 @@ fn handle_par(
                   }
               }
           }
+        }
       }
   }
 }
@@ -1710,14 +1721,29 @@ fn handle_token(
   http_config: PublicConfig,
   req: Request(String),
 ) -> Response(String) {
-  case parse_form_body(req, http_config.max_body_bytes, ["resource"]) {
+  case parse_raw_form_body(req, http_config.max_body_bytes) {
     Error(resp) -> resp
     Ok(params) ->
       case client_auth.extract(req, params) {
         Error(auth_err) -> client_auth_error_response(deps, auth_err)
-        Ok(auth) ->
-          case wire.get_unique_param(params, "grant_type") {
-            Error(Nil) | Ok(None) ->
+        Ok(auth) -> {
+          let grant_type_param = wire.get_unique_param(params, "grant_type")
+          let auth_guard = case grant_type_param {
+            Ok(Some("client_credentials")) -> fn(fallback) {
+              authenticate_confidential_then_respond(deps, auth, fallback)
+            }
+            _ -> fn(fallback) {
+              authenticate_then_respond(deps, auth, TokenEndpoint, fallback)
+            }
+          }
+          use <- reject_post_query_or_duplicates(
+            req,
+            params,
+            ["resource"],
+            auth_guard,
+          )
+          case grant_type_param {
+            Error(Nil) | Ok(None) | Ok(Some("")) ->
               authenticate_then_respond(deps, auth, TokenEndpoint, fn() {
                 wire.oauth_error_json(
                   400,
@@ -1742,6 +1768,7 @@ fn handle_token(
                 )
               })
           }
+        }
       }
   }
 }
@@ -1859,6 +1886,13 @@ fn call_exchange_code(
     )
   {
     Ok(tok) -> token_json_response(tok)
+    Error(types.ClientPolicy(kukuri_client.ScopeNotAllowed(_))) ->
+      wire.oauth_error_json(
+        400,
+        "unauthorized_client",
+        "client policy rejected the request",
+        False,
+      )
     Error(err) -> mapped_error_response(err, TokenEndpoint, True)
   }
 }
@@ -1879,9 +1913,13 @@ fn handle_token_refresh_token(
         )
       })
     Some(raw_rt) -> {
-      let scopes_res = case unwrap_unique(params, "scope") {
-        None -> Ok(None)
-        Some(raw_scope) -> parse_scopes(raw_scope) |> result.map(Some)
+      let scopes_res = case wire.get_unique_param(params, "scope") {
+        Error(Nil) -> Error(True)
+        Ok(None) -> Ok(None)
+        Ok(Some(raw_scope)) ->
+          parse_scopes(raw_scope)
+          |> result.map(Some)
+          |> result.replace_error(False)
       }
       let resources_res = case wire.get_multi_param(params, "resource") {
         [] -> Ok(None)
@@ -1890,7 +1928,16 @@ fn handle_token_refresh_token(
           |> result.map(Some)
       }
       case scopes_res, resources_res {
-        Error(_), _ ->
+        Error(True), _ ->
+          guard_refresh_then_respond(deps, raw_rt, auth, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_request",
+              "duplicate form parameter",
+              False,
+            )
+          })
+        Error(False), _ ->
           guard_refresh_then_respond(deps, raw_rt, auth, fn() {
             wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
           })
@@ -1986,15 +2033,24 @@ fn handle_token_client_credentials(
   params: ParsedParams,
   auth: client_auth.ExtractedClientAuth,
 ) -> Response(String) {
-  let has_unsupported_param =
+  let has_cross_grant_param =
     list.any(params, fn(pair) {
       case pair.0 {
-        "grant_type" | "scope" | "resource" | "client_id" | "client_secret" ->
-          False
-        _ -> True
+        "code"
+        | "redirect_uri"
+        | "code_verifier"
+        | "refresh_token"
+        | "username"
+        | "password"
+        | "assertion"
+        | "device_code"
+        | "request"
+        | "request_uri"
+        | "response_type" -> True
+        _ -> False
       }
     })
-  case has_unsupported_param {
+  case has_cross_grant_param {
     True ->
       authenticate_confidential_then_respond(deps, auth, fn() {
         wire.oauth_error_json(
@@ -2005,9 +2061,13 @@ fn handle_token_client_credentials(
         )
       })
     False -> {
-      let scopes_res = case unwrap_unique(params, "scope") {
-        None -> Ok(None)
-        Some(raw_scope) -> parse_scopes(raw_scope) |> result.map(Some)
+      let scopes_res = case wire.get_unique_param(params, "scope") {
+        Error(Nil) -> Error(True)
+        Ok(None) -> Ok(None)
+        Ok(Some(raw_scope)) ->
+          parse_scopes(raw_scope)
+          |> result.map(Some)
+          |> result.replace_error(False)
       }
       let resource_res = case wire.get_multi_param(params, "resource") {
         [] -> Ok(Ok(None))
@@ -2018,7 +2078,16 @@ fn handle_token_client_credentials(
         [_, _, ..] -> Error(Nil)
       }
       case scopes_res, resource_res {
-        Error(_), _ ->
+        Error(True), _ ->
+          authenticate_confidential_then_respond(deps, auth, fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_request",
+              "duplicate form parameter",
+              False,
+            )
+          })
+        Error(False), _ ->
           authenticate_confidential_then_respond(deps, auth, fn() {
             wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
           })
@@ -2084,12 +2153,16 @@ fn handle_revoke(
   http_config: PublicConfig,
   req: Request(String),
 ) -> Response(String) {
-  case parse_form_body(req, http_config.max_body_bytes, []) {
+  case parse_raw_form_body(req, http_config.max_body_bytes) {
     Error(resp) -> resp
     Ok(params) ->
       case client_auth.extract(req, params) {
         Error(auth_err) -> client_auth_error_response(deps, auth_err)
         Ok(auth) -> {
+          let auth_guard = fn(fallback) {
+            authenticate_then_respond(deps, auth, RevokeEndpoint, fallback)
+          }
+          use <- reject_post_query_or_duplicates(req, params, [], auth_guard)
           // Always pass through revoke_token even when `token` is omitted so
           // unauthenticated callers receive 401 invalid_client first (RFC 7009 §2.1).
           let raw_token = option.unwrap(unwrap_unique(params, "token"), "")
@@ -2135,46 +2208,56 @@ fn handle_logout(
                 types.verify_same_origin_logout_post(deps, "POST", origin_opt)
               {
                 Error(err) -> mapped_error_response(err, LogoutEndpoint, False)
-                Ok(origin_proof) -> {
-                  let raw_session_cookie = case wire.parse_cookies(req) {
-                    Error(Nil) -> None
-                    Ok(cookies) ->
+                Ok(origin_proof) ->
+                  case has_non_empty_query(req) {
+                    True ->
+                      wire.oauth_error_json(
+                        400,
+                        "invalid_request",
+                        "POST request must not include query parameters",
+                        False,
+                      )
+                    False -> {
+                      let raw_session_cookie = case wire.parse_cookies(req) {
+                        Error(Nil) -> None
+                        Ok(cookies) ->
+                          case
+                            wire.lookup_single_cookie(
+                              cookies,
+                              credential.session_cookie_name,
+                            )
+                          {
+                            wire.CookiePresent(raw) -> Some(raw)
+                            wire.CookieAbsent | wire.CookieDuplicate -> None
+                          }
+                      }
                       case
-                        wire.lookup_single_cookie(
-                          cookies,
-                          credential.session_cookie_name,
+                        authorize_service.logout_session(
+                          deps,
+                          origin_proof,
+                          raw_session_cookie,
                         )
                       {
-                        wire.CookiePresent(raw) -> Some(raw)
-                        wire.CookieAbsent | wire.CookieDuplicate -> None
+                        Ok(logout_res) ->
+                          wire.json_response(
+                            200,
+                            json.object([#("status", json.string("logged_out"))]),
+                          )
+                          |> wire.with_no_store
+                          |> wire.apply_cookie_directives(
+                            CookieDirectives(
+                              flow_cookie: KeepFlowBrowserCookie,
+                              session_cookie: logout_res.session_cookie,
+                            ),
+                            deps.config,
+                            None,
+                            True,
+                          )
+                        Error(err) ->
+                          mapped_error_response(err, LogoutEndpoint, False)
                       }
+                    }
                   }
-                  case
-                    authorize_service.logout_session(
-                      deps,
-                      origin_proof,
-                      raw_session_cookie,
-                    )
-                  {
-                    Ok(logout_res) ->
-                      wire.json_response(
-                        200,
-                        json.object([#("status", json.string("logged_out"))]),
-                      )
-                      |> wire.with_no_store
-                      |> wire.apply_cookie_directives(
-                        CookieDirectives(
-                          flow_cookie: KeepFlowBrowserCookie,
-                          session_cookie: logout_res.session_cookie,
-                        ),
-                        deps.config,
-                        None,
-                        True,
-                      )
-                    Error(err) ->
-                      mapped_error_response(err, LogoutEndpoint, False)
-                  }
-                }
               }
           }
       }
@@ -2197,85 +2280,95 @@ fn parse_action_body(
   case bit_array.byte_size(<<req.body:utf8>>) > max_body_bytes {
     True -> Error(wire.payload_too_large_json())
     False ->
-      case wire.get_single_header(req, "content-type") {
-        Error(Nil) | Ok(None) ->
+      case has_non_empty_query(req) {
+        True ->
           Error(wire.oauth_error_json(
             400,
             "invalid_request",
-            "content-type header is required",
+            "POST request must not include query parameters",
             False,
           ))
-        Ok(Some(ct)) ->
-          case wire.parse_media_type(ct) {
-            Ok("application/x-www-form-urlencoded") ->
-              case wire.parse_params(req.body, max_body_bytes) {
-                Error(Nil) ->
-                  Error(wire.oauth_error_json(
-                    400,
-                    "invalid_request",
-                    "invalid form body",
-                    False,
-                  ))
-                Ok(params) ->
-                  case wire.reject_duplicate_params_except(params, []) {
+        False ->
+          case wire.get_single_header(req, "content-type") {
+            Error(Nil) | Ok(None) ->
+              Error(wire.oauth_error_json(
+                400,
+                "invalid_request",
+                "content-type header is required",
+                False,
+              ))
+            Ok(Some(ct)) ->
+              case wire.parse_media_type(ct) {
+                Ok("application/x-www-form-urlencoded") ->
+                  case wire.parse_params(req.body, max_body_bytes) {
                     Error(Nil) ->
                       Error(wire.oauth_error_json(
                         400,
                         "invalid_request",
-                        "duplicate form parameter",
+                        "invalid form body",
                         False,
                       ))
-                    Ok(Nil) ->
-                      Ok(
-                        ActionBody(
-                          is_json: False,
-                          flow_id: unwrap_unique(params, "flow_id"),
-                          csrf_token: case allow_csrf_field {
-                            True -> unwrap_unique(params, "csrf_token")
-                            False -> None
-                          },
-                        ),
-                      )
+                    Ok(params) ->
+                      case wire.reject_duplicate_params_except(params, []) {
+                        Error(Nil) ->
+                          Error(wire.oauth_error_json(
+                            400,
+                            "invalid_request",
+                            "duplicate form parameter",
+                            False,
+                          ))
+                        Ok(Nil) ->
+                          Ok(
+                            ActionBody(
+                              is_json: False,
+                              flow_id: unwrap_unique(params, "flow_id"),
+                              csrf_token: case allow_csrf_field {
+                                True -> unwrap_unique(params, "csrf_token")
+                                False -> None
+                              },
+                            ),
+                          )
+                      }
                   }
+                Ok("application/json") -> {
+                  let decoder = {
+                    use flow_id <- decode.optional_field(
+                      "flow_id",
+                      None,
+                      decode.optional(decode.string),
+                    )
+                    use csrf_token <- decode.optional_field(
+                      "csrf_token",
+                      None,
+                      decode.optional(decode.string),
+                    )
+                    decode.success(
+                      ActionBody(
+                        is_json: True,
+                        flow_id: flow_id,
+                        csrf_token: case allow_csrf_field {
+                          True -> csrf_token
+                          False -> None
+                        },
+                      ),
+                    )
+                  }
+                  json.parse(req.body, decoder)
+                  |> result.replace_error(wire.oauth_error_json(
+                    400,
+                    "invalid_request",
+                    "invalid JSON body",
+                    False,
+                  ))
+                }
+                _ ->
+                  Error(wire.oauth_error_json(
+                    400,
+                    "invalid_request",
+                    "unsupported content-type",
+                    False,
+                  ))
               }
-            Ok("application/json") -> {
-              let decoder = {
-                use flow_id <- decode.optional_field(
-                  "flow_id",
-                  None,
-                  decode.optional(decode.string),
-                )
-                use csrf_token <- decode.optional_field(
-                  "csrf_token",
-                  None,
-                  decode.optional(decode.string),
-                )
-                decode.success(
-                  ActionBody(
-                    is_json: True,
-                    flow_id: flow_id,
-                    csrf_token: case allow_csrf_field {
-                      True -> csrf_token
-                      False -> None
-                    },
-                  ),
-                )
-              }
-              json.parse(req.body, decoder)
-              |> result.replace_error(wire.oauth_error_json(
-                400,
-                "invalid_request",
-                "invalid JSON body",
-                False,
-              ))
-            }
-            _ ->
-              Error(wire.oauth_error_json(
-                400,
-                "invalid_request",
-                "unsupported content-type",
-                False,
-              ))
           }
       }
   }
@@ -2409,10 +2502,49 @@ fn verify_same_origin_post(
   }
 }
 
-fn parse_form_body(
+fn has_non_empty_query(req: Request(String)) -> Bool {
+  case req.query {
+    Some(q) if q != "" -> True
+    _ -> False
+  }
+}
+
+fn reject_post_query_or_duplicates(
+  req: Request(String),
+  params: ParsedParams,
+  multi_allowed_keys: List(String),
+  auth_guard: fn(fn() -> Response(String)) -> Response(String),
+  next: fn() -> Response(String),
+) -> Response(String) {
+  case has_non_empty_query(req) {
+    True ->
+      auth_guard(fn() {
+        wire.oauth_error_json(
+          400,
+          "invalid_request",
+          "POST request must not include query parameters",
+          False,
+        )
+      })
+    False ->
+      case wire.reject_duplicate_params_except(params, multi_allowed_keys) {
+        Ok(Nil) -> next()
+        Error(Nil) ->
+          auth_guard(fn() {
+            wire.oauth_error_json(
+              400,
+              "invalid_request",
+              "duplicate form parameter",
+              False,
+            )
+          })
+      }
+  }
+}
+
+fn parse_raw_form_body(
   req: Request(String),
   max_body_bytes: Int,
-  multi_allowed_keys: List(String),
 ) -> Result(ParsedParams, Response(String)) {
   case bit_array.byte_size(<<req.body:utf8>>) > max_body_bytes {
     True -> Error(wire.payload_too_large_json())
@@ -2429,22 +2561,7 @@ fn parse_form_body(
                     "invalid form body",
                     False,
                   ))
-                Ok(params) ->
-                  case
-                    wire.reject_duplicate_params_except(
-                      params,
-                      multi_allowed_keys,
-                    )
-                  {
-                    Ok(Nil) -> Ok(params)
-                    Error(Nil) ->
-                      Error(wire.oauth_error_json(
-                        400,
-                        "invalid_request",
-                        "duplicate form parameter",
-                        False,
-                      ))
-                  }
+                Ok(params) -> Ok(params)
               }
             _ ->
               Error(wire.oauth_error_json(

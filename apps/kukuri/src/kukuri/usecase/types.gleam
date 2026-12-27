@@ -374,7 +374,19 @@ pub type UsecaseError {
   Claim(ClaimError)
   Flow(FlowError)
   Credential(CredentialError)
+  ClientCredentials(ClientCredentialsError)
   LogoutCsrfRejected
+}
+
+/// Errors specific to stateless OAuth 2.0 `client_credentials` scope and
+/// external audience resolution (kept separate from stateful `kukuri_grant`
+/// user-delegation errors).
+pub type ClientCredentialsError {
+  NonApiScopeNotAllowed(Scope)
+  NoAllowedApiScopes
+  SelfIssuerAudienceNotAllowed(ResourceUri)
+  NoAllowedExternalResource
+  AmbiguousExternalResource(List(ResourceUri))
 }
 
 /// Proof constructed only after verifying that a logout request used HTTP `POST`
