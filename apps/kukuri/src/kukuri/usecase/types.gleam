@@ -369,6 +369,14 @@ pub fn new_deps_with_userinfo_claims(
   ))
 }
 
+/// Returns a copy of `deps` with `userinfo_claims` replaced.
+pub fn with_userinfo_claims(
+  deps: Deps,
+  userinfo_claims: UserInfoClaimsPort,
+) -> Deps {
+  Deps(..deps, userinfo_claims: userinfo_claims)
+}
+
 pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {
   validate_config(deps.config)
   |> result.replace(Nil)
@@ -412,6 +420,8 @@ pub type UsecaseError {
 pub type UserInfoError {
   InvalidAccessToken
   InsufficientUserInfoScope
+  InactiveUserInfoSubject
+  UserInfoSourceUnavailable(String)
 }
 
 /// Verified OIDC UserInfo response with authoritative `subject` and claim map

@@ -2,6 +2,7 @@ import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -11981,7 +11982,7 @@ pub fn userinfo_service_claims_port_and_security_test() {
     )
     == Error(types.UserInfo(types.InvalidAccessToken))
 
-  // Header with `crit` rejected.
+  // Header with `b64: false` (RFC 7797 unencoded payload) rejected.
   let assert Ok(#(_pub_k1, wrapped_k1)) =
     types.with_read_tx(deps, fn(repos) {
       let assert Ok(Some(ring)) = repos.get_keyring()
@@ -12002,20 +12003,28 @@ pub fn userinfo_service_claims_port_and_security_test() {
   assert userinfo_service.get_userinfo(deps, unencoded_tok)
     == Error(types.UserInfo(types.InvalidAccessToken))
 
-  // Header with `crit` rejected.
-  let crit_hdr =
-    adapter.base64url_encode(<<
-      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\",\"crit\":[\"exp\"]}":utf8,
-    >>)
+  // Header with `crit`, `b64: true`, wrong `alg`, unknown `kid`, or duplicate keys rejected.
   let assert [_, ok_p_b64, ok_s_b64] =
     string.split(tok_openid_only.access_token, ".")
-  assert userinfo_service.get_userinfo(
-      deps,
-      crit_hdr <> "." <> ok_p_b64 <> "." <> ok_s_b64,
-    )
-    == Error(types.UserInfo(types.InvalidAccessToken))
+  list.each(
+    [
+      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\",\"crit\":[\"exp\"]}",
+      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\",\"b64\":true}",
+      "{\"alg\":\"HS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\"}",
+      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"unknown-kid\"}",
+      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\",\"kid\":\"key-2\"}",
+    ],
+    fn(raw_hdr) {
+      let encoded_hdr = adapter.base64url_encode(<<raw_hdr:utf8>>)
+      assert userinfo_service.get_userinfo(
+          deps,
+          encoded_hdr <> "." <> ok_p_b64 <> "." <> ok_s_b64,
+        )
+        == Error(types.UserInfo(types.InvalidAccessToken))
+    },
+  )
 
-  // Non-canonical base64url padding & tampered payload rejected.
+  // Non-canonical base64url padding, trailing-bit flip without `=`, short sig (<256B), and tampered payload rejected.
   let assert [h_b64, p_b64, s_b64] =
     string.split(tok_openid_only.access_token, ".")
   assert userinfo_service.get_userinfo(
@@ -12023,6 +12032,74 @@ pub fn userinfo_service_claims_port_and_security_test() {
       h_b64 <> "." <> p_b64 <> "." <> s_b64 <> "=",
     )
     == Error(types.UserInfo(types.InvalidAccessToken))
+  let short_sig = adapter.base64url_encode(<<"short-sig":utf8>>)
+  assert userinfo_service.get_userinfo(
+      deps,
+      h_b64 <> "." <> p_b64 <> "." <> short_sig,
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  // 256-byte RSA sig encodes to 342 base64url chars (4 unused trailing bits).
+  let sig_len = string.length(s_b64)
+  let sig_prefix = string.slice(s_b64, 0, sig_len - 1)
+  let sig_last = string.slice(s_b64, sig_len - 1, 1)
+  let flipped_last = case sig_last {
+    "A" -> "B"
+    "B" -> "A"
+    _ ->
+      case string.contains("AEIMQUYcgkosw048", sig_last) {
+        True -> "B"
+        False -> "A"
+      }
+  }
+  let non_canonical_sig = case
+    bit_array.base64_url_decode(sig_prefix <> flipped_last)
+    == bit_array.base64_url_decode(s_b64)
+  {
+    True -> sig_prefix <> flipped_last
+    False -> {
+      // Find a char that decodes to the same 256-byte signature with non-zero trailing bits.
+      let assert Ok(orig_sig_bytes) = bit_array.base64_url_decode(s_b64)
+      let assert Ok(found) =
+        string.to_graphemes(
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+        )
+        |> list.find(fn(ch) {
+          ch != sig_last
+          && bit_array.base64_url_decode(sig_prefix <> ch) == Ok(orig_sig_bytes)
+        })
+      sig_prefix <> found
+    }
+  }
+  assert userinfo_service.get_userinfo(
+      deps,
+      h_b64 <> "." <> p_b64 <> "." <> non_canonical_sig,
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // Duplicate JSON keys in signed payload (including \u0073ub escape) rejected (RFC 8725 §3.12).
+  let sign_raw_payload = fn(raw_payload_json: String) {
+    let assert Ok(signed) =
+      gose_jws.new(gose.DigitalSignature(gose.RsaPkcs1(gose.RsaPkcs1Sha256)))
+      |> gose_jws.with_kid("key-1")
+      |> gose_jws.with_typ("at+jwt")
+      |> gose_jws.sign(key: gkey_k1, payload: <<raw_payload_json:utf8>>)
+    let assert Ok(compact) = gose_jws.serialize_compact(signed)
+    compact
+  }
+  let iss_str = mikoshi_kernel.issuer_uri_to_string(issuer)
+  let dup_payload =
+    "{\"iss\":\""
+    <> iss_str
+    <> "\",\"aud\":\""
+    <> iss_str
+    <> "\",\"sub\":\"good\",\"\\u0073ub\":\"evil\",\"client_id\":\"ui-app\",\"scope\":\"openid\",\"jti\":\"j-dup\",\"iat\":"
+    <> int.to_string(now_s)
+    <> ",\"exp\":"
+    <> int.to_string(now_s + 300)
+    <> "}"
+  assert userinfo_service.get_userinfo(deps, sign_raw_payload(dup_payload))
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
   let tampered_payload =
     adapter.base64url_encode(<<
       "{\"iss\":\"https://id.example.com\",\"aud\":\"https://id.example.com\",\"sub\":\"evil\",\"client_id\":\"ui-app\",\"scope\":\"openid\",\"jti\":\"j\",\"iat\":1700000000,\"exp\":1700009999}":utf8,
@@ -12033,8 +12110,273 @@ pub fn userinfo_service_claims_port_and_security_test() {
     )
     == Error(types.UserInfo(types.InvalidAccessToken))
 
-  // 8. Key lifecycle: PublishOnly rejected, Retired accepted until retain_until then rejected,
-  //    RevokedCompromised rejected immediately.
+  // 7b. Clock skew leeway (5s), nbf/exp boundaries, iss mismatch, sub/jti bounds, scope edge cases, invalid config.
+  let assert Ok(_) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("iat", mikoshi_contracts.IntClaim(now_s + 5)),
+        #("exp", mikoshi_contracts.IntClaim(now_s + 60)),
+      ]),
+    )
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("iat", mikoshi_contracts.IntClaim(now_s + 6)),
+        #("exp", mikoshi_contracts.IntClaim(now_s + 60)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("iat", mikoshi_contracts.IntClaim(0)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  let assert Ok(_) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.IntClaim(now_s - 1)),
+      ]),
+    )
+  let assert Ok(_) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.IntClaim(now_s)),
+      ]),
+    )
+  let assert Ok(_) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.IntClaim(now_s + 5)),
+      ]),
+    )
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.IntClaim(now_s + 6)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  let assert Ok(_) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("exp", mikoshi_contracts.IntClaim(now_s + 1)),
+      ]),
+    )
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("exp", mikoshi_contracts.IntClaim(now_s)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("iss", mikoshi_contracts.StringClaim("https://evil.example.com")),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // sub/jti byte-length and control/NUL validation run BEFORE UserInfoClaimsPort is invoked.
+  let sub_256 = string.repeat("u", 256)
+  let sub_257 = string.repeat("u", 257)
+  let assert Ok(ok_256) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("sub", mikoshi_contracts.StringClaim(sub_256)),
+      ]),
+    )
+  assert dict.get(ok_256.claims, "sub")
+    == Ok(mikoshi_contracts.StringClaim(sub_256))
+  let guard_calls = process.new_subject()
+  let guard_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(ctx) {
+        process.send(guard_calls, ctx.subject)
+        Ok(dict.new())
+      }),
+    )
+  list.each(
+    [
+      #("sub", mikoshi_contracts.StringClaim("user\u{0000}id")),
+      #("sub", mikoshi_contracts.StringClaim("user\nid")),
+      #("sub", mikoshi_contracts.StringClaim(sub_257)),
+      #("jti", mikoshi_contracts.StringClaim("jti\u{0000}1")),
+      #("jti", mikoshi_contracts.StringClaim(string.repeat("j", 257))),
+    ],
+    fn(bad_claim) {
+      assert userinfo_service.get_userinfo(
+          guard_deps,
+          sign_with_key(kid("key-1"), claims.AccessTokenJwt, [bad_claim]),
+        )
+        == Error(types.UserInfo(types.InvalidAccessToken))
+      assert process.receive(guard_calls, within: 0) == Error(Nil)
+    },
+  )
+
+  // Scope edge cases.
+  list.each(["", " openid", "openid ", "openid  profile"], fn(bad_scope) {
+    assert userinfo_service.get_userinfo(
+        deps,
+        sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+          #("scope", mikoshi_contracts.StringClaim(bad_scope)),
+        ]),
+      )
+      == Error(types.UserInfo(types.InvalidAccessToken))
+  })
+  let assert Ok(dedup_resp) =
+    userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("scope", mikoshi_contracts.StringClaim("openid openid")),
+      ]),
+    )
+  assert dict.keys(dedup_resp.claims) == ["sub"]
+
+  // 7c. Standalone `address` and `phone` trigger loader; invalid ClaimMaterial rejected.
+  let address_tok =
+    sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+      #("scope", mikoshi_contracts.StringClaim("openid address")),
+    ])
+  let assert Ok(addr_resp) = userinfo_service.get_userinfo(deps, address_tok)
+  assert process.receive(loader_calls, within: 0) == Ok(sub("user-ui-craft"))
+  assert list.sort(dict.keys(addr_resp.claims), string.compare)
+    == ["address", "sub"]
+  let phone_tok =
+    sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+      #("scope", mikoshi_contracts.StringClaim("openid phone")),
+    ])
+  let assert Ok(phone_resp) = userinfo_service.get_userinfo(deps, phone_tok)
+  assert process.receive(loader_calls, within: 0) == Ok(sub("user-ui-craft"))
+  assert list.sort(dict.keys(phone_resp.claims), string.compare)
+    == ["phone_number", "phone_number_verified", "sub"]
+
+  let assert Ok(bad_email_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("email_verified", mikoshi_contracts.StringClaim("true")),
+      ]),
+    )
+  let bad_mat_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.oidc_userinfo_claims_with_user_loader(fn(_s) {
+        Ok(bad_email_mat)
+      }),
+    )
+  let assert Error(types.Claim(claims.InvalidUserClaimValue("email_verified", _))) =
+    userinfo_service.get_userinfo(bad_mat_deps, tok_self.access_token)
+  let assert Ok(extra_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([#("foo", mikoshi_contracts.StringClaim("bar"))]),
+    )
+  let extra_mat_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.oidc_userinfo_claims_with_user_loader(fn(_s) {
+        Ok(extra_mat)
+      }),
+    )
+  assert userinfo_service.get_userinfo(extra_mat_deps, tok_self.access_token)
+    == Error(types.Claim(claims.UnsupportedUserClaims(["foo"])))
+
+  // 7d. UserInfoClaimsError variants & oidc_userinfo_claims_with_active_user_loader.
+  let inactive_active_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(_s) {
+        Error(userinfo_claims.SubjectInactive)
+      }),
+    )
+  assert userinfo_service.get_userinfo(
+      inactive_active_deps,
+      tok_openid_only.access_token,
+    )
+    == Error(types.UserInfo(types.InactiveUserInfoSubject))
+  let unavail_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(_s) {
+        Error(userinfo_claims.TemporarilyUnavailable("timeout"))
+      }),
+    )
+  assert userinfo_service.get_userinfo(
+      unavail_deps,
+      tok_openid_only.access_token,
+    )
+    == Error(types.UserInfo(types.UserInfoSourceUnavailable("timeout")))
+  let invalid_claims_port_deps =
+    types.with_userinfo_claims(
+      base_deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Error(userinfo_claims.InvalidClaims(claims.EmptyJti))
+      }),
+    )
+  assert userinfo_service.get_userinfo(
+      invalid_claims_port_deps,
+      tok_openid_only.access_token,
+    )
+    == Error(types.Claim(claims.EmptyJti))
+
+  // 7e. Custom UserInfoClaimsPort rejects NullClaim (top-level/nested) and bad keys.
+  list.each(
+    [
+      #("nullable", mikoshi_contracts.NullClaim),
+      #(
+        "nested_obj",
+        mikoshi_contracts.ObjectClaim(
+          dict.from_list([#("a", mikoshi_contracts.NullClaim)]),
+        ),
+      ),
+      #(
+        "nested_list",
+        mikoshi_contracts.ListClaim([
+          mikoshi_contracts.StringClaim("ok"),
+          mikoshi_contracts.NullClaim,
+        ]),
+      ),
+      #("", mikoshi_contracts.StringClaim("x")),
+      #(" untrimmed", mikoshi_contracts.StringClaim("x")),
+      #("bad\u{0000}key", mikoshi_contracts.StringClaim("x")),
+    ],
+    fn(pair) {
+      let bad_custom_deps =
+        types.with_userinfo_claims(
+          base_deps,
+          userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+            Ok(dict.from_list([pair]))
+          }),
+        )
+      let assert Error(types.Claim(claims.InvalidUserClaimValue(_, _))) =
+        userinfo_service.get_userinfo(
+          bad_custom_deps,
+          tok_openid_only.access_token,
+        )
+    },
+  )
+
+  // Invalid config rejected before header parsing.
+  let bad_cfg_deps =
+    types.Deps(
+      ..deps,
+      config: types.Config(..deps.config, login_ttl_seconds: 0),
+    )
+  assert userinfo_service.get_userinfo(bad_cfg_deps, "not-a-jwt")
+    == Error(types.InvalidConfig(types.NonPositiveTtl("login_ttl_seconds", 0)))
+
+  // 8. Key lifecycle: PublishOnly rejected, Retired accepted until retain_until (even with exp > retain_until!)
+  //    then rejected at retain_until, RevokedCompromised rejected immediately.
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("ui-k2"))
   let pub_only_tok = sign_with_key(kid("ui-k2"), claims.AccessTokenJwt, [])
   assert userinfo_service.get_userinfo(deps, pub_only_tok)
@@ -12046,18 +12388,27 @@ pub fn userinfo_service_claims_port_and_security_test() {
   let assert Ok(_) = userinfo_service.get_userinfo(deps, valid_k2_tok)
 
   let now_ret = fake_clock.as_clock(clock).now()
+  let now_ret_s = mikoshi_kernel.timestamp_to_unix_seconds(now_ret)
   let assert Ok(retain_until) =
     mikoshi_kernel.timestamp_add_seconds(
       now_ret,
       deps.config.min_key_retain_seconds,
     )
-  let valid_retired_tok = sign_with_key(kid("key-1"), claims.AccessTokenJwt, [])
+  // Sign with exp = now_ret + 600 (> retain_until = now_ret + 300) to kill retain_until mutations.
+  let long_retired_tok =
+    sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+      #("exp", mikoshi_contracts.IntClaim(now_ret_s + 600)),
+    ])
   let assert Ok(Nil) =
     admin_service.retire_key(deps, kid("key-1"), retain_until)
-  let assert Ok(_) = userinfo_service.get_userinfo(deps, valid_retired_tok)
+  let assert Ok(_) = userinfo_service.get_userinfo(deps, long_retired_tok)
 
-  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds)
-  assert userinfo_service.get_userinfo(deps, valid_retired_tok)
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds - 1)
+  let assert Ok(_) = userinfo_service.get_userinfo(deps, long_retired_tok)
+
+  let _ = fake_clock.advance_seconds(clock, 1)
+  assert userinfo_service.get_userinfo(deps, long_retired_tok)
     == Error(types.UserInfo(types.InvalidAccessToken))
   assert userinfo_service.get_userinfo(deps, valid_k2_tok)
     == Error(types.UserInfo(types.InvalidAccessToken))
@@ -12072,11 +12423,13 @@ pub fn userinfo_service_claims_port_and_security_test() {
   assert userinfo_service.get_userinfo(deps, fresh_k2_tok)
     == Error(types.UserInfo(types.InvalidAccessToken))
 
-  // 9. Exhaustive error_mapping invariants for UserInfoEndpoint.
+  // 9. Exhaustive error_mapping invariants for UserInfoEndpoint and stray UserInfo(_) -> 500 on TokenEndpoint.
   let assert Ok(gid) = mikoshi_kernel.new_grant_id("g-ui-map")
   let ui_errors = [
     types.UserInfo(types.InvalidAccessToken),
+    types.UserInfo(types.InactiveUserInfoSubject),
     types.UserInfo(types.InsufficientUserInfoScope),
+    types.UserInfo(types.UserInfoSourceUnavailable("db")),
     types.InvalidConfig(types.NonPositiveTtl("login_ttl_seconds", 0)),
     types.Storage(store.StorageFailure("db")),
     types.Storage(store.Retryable("40001")),
@@ -12098,4 +12451,18 @@ pub fn userinfo_service_claims_port_and_security_test() {
       _, _ -> False
     }
   })
+  list.each(
+    [
+      types.UserInfo(types.InvalidAccessToken),
+      types.UserInfo(types.InactiveUserInfoSubject),
+      types.UserInfo(types.InsufficientUserInfoScope),
+      types.UserInfo(types.UserInfoSourceUnavailable("db")),
+    ],
+    fn(err) {
+      let m = error_mapping.map_usecase_error(err, error_mapping.TokenEndpoint)
+      assert m.http_status == 500
+      assert m.oauth_code == error_mapping.ServerError
+      assert m.category == error_mapping.InternalError
+    },
+  )
 }

@@ -114,7 +114,8 @@ pub fn map_usecase_error(
 /// RFC 6750 / OIDC Core 1.0 §5.3.3 error mapping for `GET`/`POST /oauth/userinfo`.
 fn map_userinfo_error(error: UsecaseError) -> MappedError {
   case error {
-    UserInfo(types.InvalidAccessToken) ->
+    UserInfo(types.InvalidAccessToken)
+    | UserInfo(types.InactiveUserInfoSubject) ->
       mapped(
         InvalidToken,
         401,
@@ -129,6 +130,14 @@ fn map_userinfo_error(error: UsecaseError) -> MappedError {
         ClientError,
         False,
         "openid scope is required",
+      )
+    UserInfo(types.UserInfoSourceUnavailable(_)) ->
+      mapped(
+        TemporarilyUnavailable,
+        503,
+        Retryable,
+        True,
+        "service temporarily unavailable",
       )
     InvalidConfig(_) ->
       mapped(
@@ -831,7 +840,8 @@ fn map_oauth_usecase_error(
           )
       }
 
-    UserInfo(err) -> map_userinfo_error(UserInfo(err))
+    UserInfo(_) ->
+      mapped(ServerError, 500, InternalError, False, "internal server error")
 
     Session(err) ->
       case endpoint {

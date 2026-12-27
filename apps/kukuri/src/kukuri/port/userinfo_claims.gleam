@@ -10,14 +10,28 @@ pub type UserInfoContext {
   UserInfoContext(subject: Subject, client_id: ClientId, scopes: List(Scope))
 }
 
+/// Domain error returned by `UserInfoClaimsPort` when resolving live user claims:
+/// - `SubjectInactive`: subject was withdrawn, deleted, or suspended after the
+///   stateless `at+jwt` was issued -> mapped to RFC 6750 `401 invalid_token`.
+/// - `TemporarilyUnavailable(String)`: transient user-store timeout or outage ->
+///   mapped to `503 temporarily_unavailable` (`Retryable`, no `WWW-Authenticate`).
+/// - `InvalidClaims(ClaimError)`: claim schema or collision error ->
+///   mapped to `500 server_error` (`InternalError`, no `WWW-Authenticate`).
+pub type UserInfoClaimsError {
+  SubjectInactive
+  TemporarilyUnavailable(String)
+  InvalidClaims(ClaimError)
+}
+
 /// DI port resolving non-reserved OIDC UserInfo response claims after the
 /// Bearer `at+jwt` Access Token has been verified and `"openid"` scope checked.
 /// `userinfo_service` validates that no returned key collides with reserved
-/// claim names and authoritatively sets `"sub"` from the verified token.
+/// claim names, rejects empty/control keys and `NullClaim` values, and
+/// authoritatively sets `"sub"` from the verified token.
 pub type UserInfoClaimsPort {
   UserInfoClaimsPort(
     resolve_claims: fn(UserInfoContext) ->
-      Result(Dict(String, ClaimValue), ClaimError),
+      Result(Dict(String, ClaimValue), UserInfoClaimsError),
   )
 }
 
@@ -52,8 +66,14 @@ pub fn project_oidc_userinfo_claims(
 /// projects OIDC standard claims filtered by `ctx.scopes`. Skips invoking
 /// `load_user_claims` when no user-claim scope (`profile`, `email`, `address`,
 /// `phone`) is present in the verified token.
+///
+/// Note: when invoked, the returned `ClaimMaterial` is validated in full by
+/// `claims.validate_oidc_claim_material` before scope filtering (so unrequested
+/// non-standard claims cause `InvalidClaims(UnsupportedUserClaims(_))` -> 500).
+/// Use `oidc_userinfo_claims_with_active_user_loader` when immediate
+/// post-withdrawal `401` enforcement is also required on `openid`-only tokens.
 pub fn oidc_userinfo_claims_with_user_loader(
-  load_user_claims: fn(Subject) -> Result(ClaimMaterial, ClaimError),
+  load_user_claims: fn(Subject) -> Result(ClaimMaterial, UserInfoClaimsError),
 ) -> UserInfoClaimsPort {
   UserInfoClaimsPort(resolve_claims: fn(ctx) {
     case has_user_claim_scope(ctx.scopes) {
@@ -61,8 +81,26 @@ pub fn oidc_userinfo_claims_with_user_loader(
       True -> {
         use loaded <- result.try(load_user_claims(ctx.subject))
         project_oidc_userinfo_claims(ctx.scopes, loaded)
+        |> result.map_error(InvalidClaims)
       }
     }
+  })
+}
+
+/// Builds a `UserInfoClaimsPort` that always invokes `load_user_claims(subject)`
+/// even when `ctx.scopes` contains only `"openid"`, allowing immediate
+/// `SubjectInactive` (`401`) or `TemporarilyUnavailable` (`503`) enforcement
+/// during the stateless Access Token TTL window.
+///
+/// Note: the returned `ClaimMaterial` is validated in full by
+/// `claims.validate_oidc_claim_material` before scope filtering.
+pub fn oidc_userinfo_claims_with_active_user_loader(
+  load_user_claims: fn(Subject) -> Result(ClaimMaterial, UserInfoClaimsError),
+) -> UserInfoClaimsPort {
+  UserInfoClaimsPort(resolve_claims: fn(ctx) {
+    use loaded <- result.try(load_user_claims(ctx.subject))
+    project_oidc_userinfo_claims(ctx.scopes, loaded)
+    |> result.map_error(InvalidClaims)
   })
 }
 

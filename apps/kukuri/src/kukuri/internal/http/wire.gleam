@@ -8,6 +8,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import gleam/uri
+import kukuri/internal/claim_json
 import kukuri/usecase/types.{
   type Config, type CookieDirectives, type FlowCookieDirective,
   type SessionCookieDirective, ClearFlowBrowserCookie, ClearSessionCookie,
@@ -290,8 +291,8 @@ fn parse_cookie_pair(raw_pair: String) -> Result(#(String, String), Nil) {
   case string.split_once(raw_pair, "=") {
     Error(Nil) -> Error(Nil)
     Ok(#(raw_name, raw_value)) -> {
-      let name = trim_ows(raw_name)
-      let value = trim_ows(raw_value)
+      let name = trim_http_ows(raw_name)
+      let value = trim_http_ows(raw_value)
       case
         name != ""
         && is_tchar_str(name)
@@ -304,7 +305,9 @@ fn parse_cookie_pair(raw_pair: String) -> Result(#(String, String), Nil) {
   }
 }
 
-fn trim_ows(value: String) -> String {
+/// Trims strictly RFC 9110 HTTP OWS (`SP` 0x20 and `HTAB` 0x09) from both ends.
+/// Leaves CR, LF, VT, FF, and non-ASCII whitespace intact so callers reject them.
+pub fn trim_http_ows(value: String) -> String {
   value
   |> trim_leading_ows
   |> trim_trailing_ows
@@ -619,20 +622,11 @@ pub fn bearer_error_json(
 }
 
 pub fn claims_to_json(claims_map: Dict(String, ClaimValue)) -> Json {
-  json.dict(claims_map, fn(k) { k }, claim_value_to_json)
+  claim_json.claims_to_json(claims_map)
 }
 
 pub fn claim_value_to_json(value: ClaimValue) -> Json {
-  case value {
-    mikoshi_contracts.StringClaim(s) -> json.string(s)
-    mikoshi_contracts.IntClaim(i) -> json.int(i)
-    mikoshi_contracts.FloatClaim(f) -> json.float(f)
-    mikoshi_contracts.BoolClaim(b) -> json.bool(b)
-    mikoshi_contracts.ListClaim(items) -> json.array(items, claim_value_to_json)
-    mikoshi_contracts.ObjectClaim(obj) ->
-      json.dict(obj, fn(k) { k }, claim_value_to_json)
-    mikoshi_contracts.NullClaim -> json.null()
-  }
+  claim_json.claim_value_to_json(value)
 }
 
 pub fn method_not_allowed(allowed_method: String) -> Response(String) {
@@ -687,10 +681,49 @@ fn is_vschar_bytes(bytes: BitArray) -> Bool {
   }
 }
 
+/// Validates that every byte in `bytes` is a non-whitespace printable ASCII
+/// character (`0x21..0x7E`).
+pub fn is_non_ws_vchar_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<byte, rest:bits>> if byte >= 0x21 && byte <= 0x7E ->
+      is_non_ws_vchar_bytes(rest)
+    _ -> False
+  }
+}
+
+/// Validates that `value` is non-empty, at most `max_bytes` UTF-8 bytes, and
+/// contains no C0 (`0x00..0x1F`), DEL (`0x7F`), or C1 (`U+0080..U+009F`)
+/// control characters.
+pub fn is_valid_non_control_utf8_bounded(
+  value: String,
+  max_bytes: Int,
+) -> Bool {
+  let bytes = <<value:utf8>>
+  let size = bit_array.byte_size(bytes)
+  size > 0 && size <= max_bytes && has_no_control_bytes(bytes)
+}
+
+fn has_no_control_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<0xC2, b, _:bits>> if b >= 0x80 && b <= 0x9F -> False
+    <<byte, rest:bits>> if byte >= 0x20 && byte != 0x7F ->
+      has_no_control_bytes(rest)
+    _ -> False
+  }
+}
+
 /// Marks a response as varying on the `Cookie` request header so shared
 /// intermediaries never mix cookie-dependent browser responses.
 pub fn with_vary_cookie(resp: Response(String)) -> Response(String) {
   response.set_header(resp, "vary", "Cookie")
+}
+
+/// Marks a response as varying on the `Authorization` request header so
+/// shared intermediaries never coalesce Bearer-authenticated responses.
+pub fn with_vary_authorization(resp: Response(String)) -> Response(String) {
+  response.set_header(resp, "vary", "Authorization")
 }
 
 /// Validates the Fetch Metadata `Sec-Fetch-Site` header when present.

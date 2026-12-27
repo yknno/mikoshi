@@ -165,34 +165,6 @@ fn is_ascii_digits(bytes: BitArray) -> Bool {
   }
 }
 
-/// Trims strictly RFC 9110 HTTP OWS (`SP` 0x20 and `HTAB` 0x09) from both ends.
-/// Leaves CR, LF, VT, FF, and non-ASCII whitespace intact so callers reject them.
-fn trim_http_ows(raw: String) -> String {
-  let bytes = trim_leading_ows(<<raw:utf8>>)
-  let reversed = reverse_bytes(bytes, <<>>)
-  let trimmed_rev = trim_leading_ows(reversed)
-  let trimmed = reverse_bytes(trimmed_rev, <<>>)
-  case bit_array.to_string(trimmed) {
-    Ok(s) -> s
-    Error(_) -> raw
-  }
-}
-
-fn trim_leading_ows(bytes: BitArray) -> BitArray {
-  case bytes {
-    <<0x20, rest:bits>> | <<0x09, rest:bits>> -> trim_leading_ows(rest)
-    _ -> bytes
-  }
-}
-
-fn reverse_bytes(bytes: BitArray, acc: BitArray) -> BitArray {
-  case bytes {
-    <<>> -> acc
-    <<b, rest:bits>> -> reverse_bytes(rest, <<b, acc:bits>>)
-    _ -> acc
-  }
-}
-
 /// Adapts a pure `Request(String) -> Response(String)` handler into a
 /// streaming, chunk-safe `mist` handler enforcing `max_body_bytes`, rejecting
 /// duplicate/invalid framing headers, normalizing `Content-Length` / `Transfer-Encoding`
@@ -229,7 +201,7 @@ pub fn adapt_handler(
           False,
         ))
       Ok(None), Ok(Some(raw_te)) ->
-        case string.lowercase(trim_http_ows(raw_te)) {
+        case string.lowercase(wire.trim_http_ows(raw_te)) {
           "chunked" -> {
             let normalized_req =
               request.set_header(req, "transfer-encoding", "chunked")
@@ -244,7 +216,7 @@ pub fn adapt_handler(
             ))
         }
       Ok(Some(raw_len)), Ok(None) -> {
-        let trimmed = trim_http_ows(raw_len)
+        let trimmed = wire.trim_http_ows(raw_len)
         case trimmed != "" && is_ascii_digits(<<trimmed:utf8>>) {
           False ->
             Error(wire.oauth_error_json(

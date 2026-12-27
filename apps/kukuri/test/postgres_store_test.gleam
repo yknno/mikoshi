@@ -4400,27 +4400,103 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
   assert count_table("consents") == consents_before
   assert count_table("bcl_outbox") == bcl_before
 
-  // Key rotation lifecycle: Retired within retain_until succeeds; past retain_until fails 401;
-  // RevokedCompromised fails immediately with 401.
+  // Key rotation lifecycle: Retired within retain_until succeeds (even when exp > retain_until!);
+  // at retain_until fails 401; RevokedCompromised fails immediately with 401.
+  let assert Ok(#(pg_k1_pub, pg_k1_wrapped)) =
+    types.with_read_tx(deps, fn(repos) {
+      let assert Ok(Some(ring)) = repos.get_keyring()
+      let assert Ok(rec) = kukuri_keyring.get_key(ring, kid("pg-ui-k1"))
+      let assert Ok(Some(w)) = repos.get_private_key(kid("pg-ui-k1"))
+      Ok(#(rec.public_key, w))
+    })
+  let assert Ok(pg_k1_priv) =
+    deps.key_protector.unwrap_private_key(kid("pg-ui-k1"), pg_k1_wrapped)
+  let now_ret = fake_clock.as_clock(clock).now()
+  let now_ret_s = mikoshi_kernel.timestamp_to_unix_seconds(now_ret)
+  let assert Ok(long_pg_k1_tok) =
+    deps.crypto.sign_rs256_jws(
+      kid("pg-ui-k1"),
+      pg_k1_pub,
+      claims.AccessTokenJwt,
+      pg_k1_priv,
+      dict.from_list([
+        #("iss", mikoshi_contracts.StringClaim("https://id.example.com")),
+        #("aud", mikoshi_contracts.StringClaim("https://id.example.com")),
+        #("sub", mikoshi_contracts.StringClaim("user-pg-ui")),
+        #("client_id", mikoshi_contracts.StringClaim("pg-ui-app")),
+        #("scope", mikoshi_contracts.StringClaim("openid profile")),
+        #("jti", mikoshi_contracts.StringClaim("jti-pg-long-1")),
+        #("iat", mikoshi_contracts.IntClaim(now_ret_s)),
+        #("exp", mikoshi_contracts.IntClaim(now_ret_s + 600)),
+      ]),
+    )
+
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-ui-k2"))
   let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
   let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-ui-k2"))
-  let now_ret = fake_clock.as_clock(clock).now()
+  let now_after_promote = fake_clock.as_clock(clock).now()
   let assert Ok(retain_until) =
     mikoshi_kernel.timestamp_add_seconds(
-      now_ret,
+      now_after_promote,
       deps.config.min_key_retain_seconds,
     )
   let assert Ok(Nil) =
     admin_service.retire_key(deps, kid("pg-ui-k1"), retain_until)
   assert call_userinfo(http.Get, tok.access_token).status == 200
+  assert call_userinfo(http.Get, long_pg_k1_tok).status == 200
 
-  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds)
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds - 1)
+  assert call_userinfo(http.Get, long_pg_k1_tok).status == 200
+
+  let _ = fake_clock.advance_seconds(clock, 1)
+  assert call_userinfo(http.Get, long_pg_k1_tok).status == 401
   assert call_userinfo(http.Get, tok.access_token).status == 401
 
-  // Issue a fresh token signed by pg-ui-k2, promote pg-ui-k3, compromise-revoke pg-ui-k2 -> immediate 401.
+  // Issue a fresh token signed by pg-ui-k2, verify SubjectInactive (401) & TemporarilyUnavailable (503, no WWW-Auth)
+  // with zero DB writes, then promote pg-ui-k3 and compromise-revoke pg-ui-k2 -> immediate 401.
   let tok2 = issue_pg_token("st-pg-ui-2", "user-pg-ui-2")
   assert call_userinfo(http.Get, tok2.access_token).status == 200
+  let grants_mid = count_table("grants")
+  let sessions_mid = count_table("sessions")
+  let call_with_deps = fn(d: types.Deps, token: String) {
+    let req =
+      request.new()
+      |> request.set_method(http.Get)
+      |> request.set_scheme(http.Https)
+      |> request.set_host("id.example.com")
+      |> request.set_path("/oauth/userinfo")
+      |> request.set_header("authorization", "Bearer " <> token)
+    http_public.handle(d, pub_cfg, req)
+  }
+  let r_inactive =
+    call_with_deps(
+      types.with_userinfo_claims(
+        deps,
+        userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(_s) {
+          Error(userinfo_claims.SubjectInactive)
+        }),
+      ),
+      tok2.access_token,
+    )
+  assert r_inactive.status == 401
+  assert response.get_header(r_inactive, "www-authenticate")
+    == Ok("Bearer realm=\"kukuri\", error=\"invalid_token\"")
+  let r_unavail =
+    call_with_deps(
+      types.with_userinfo_claims(
+        deps,
+        userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(_s) {
+          Error(userinfo_claims.TemporarilyUnavailable("user db timeout"))
+        }),
+      ),
+      tok2.access_token,
+    )
+  assert r_unavail.status == 503
+  assert response.get_header(r_unavail, "www-authenticate") == Error(Nil)
+  assert count_table("grants") == grants_mid
+  assert count_table("sessions") == sessions_mid
+
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-ui-k3"))
   let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
   let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-ui-k3"))

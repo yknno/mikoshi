@@ -1950,8 +1950,64 @@ pub fn runtime_userinfo_claims_di_and_combined_handler_test() {
       |> request.set_header("authorization", "Bearer " <> at),
     )
   assert resp.status == 200
+  assert response.get_header(resp, "vary") == Ok("Authorization")
   assert json.parse(resp.body, decode.at(["sub"], decode.string))
     == Ok("user-rt-1")
   assert json.parse(resp.body, decode.at(["name"], decode.string))
     == Ok("Runtime User")
+
+  // Live Mist TCP socket verification (GET, POST without CL, POST CL:0, GET+body, HEAD).
+  let port = start_ephemeral_mist_server(16_384, handler)
+  let base_req = fn(method: http.Method) {
+    request.new()
+    |> request.set_method(method)
+    |> request.set_scheme(http.Http)
+    |> request.set_host("127.0.0.1")
+    |> request.set_port(port)
+    |> request.set_path("/oauth/userinfo")
+    |> request.set_header("authorization", "Bearer " <> at)
+  }
+  let assert Ok(tcp_get) = httpc.send(base_req(Get))
+  assert tcp_get.status == 200
+  assert response.get_header(tcp_get, "vary") == Ok("Authorization")
+  assert json.parse(tcp_get.body, decode.at(["sub"], decode.string))
+    == Ok("user-rt-1")
+  assert json.parse(tcp_get.body, decode.at(["name"], decode.string))
+    == Ok("Runtime User")
+
+  let assert Ok(tcp_post_no_cl) = httpc.send(base_req(Post))
+  assert tcp_post_no_cl.status == 200
+  assert json.parse(tcp_post_no_cl.body, decode.at(["sub"], decode.string))
+    == Ok("user-rt-1")
+
+  let assert Ok(tcp_post_cl0) =
+    httpc.send(
+      base_req(Post)
+      |> request.set_header("content-length", "0")
+      |> request.set_body(""),
+    )
+  assert tcp_post_cl0.status == 200
+  assert json.parse(tcp_post_cl0.body, decode.at(["sub"], decode.string))
+    == Ok("user-rt-1")
+
+  let assert Ok(tcp_post_body) =
+    httpc.send(
+      base_req(Post)
+      |> request.set_header("content-type", "application/x-www-form-urlencoded")
+      |> request.set_body("x=1"),
+    )
+  assert tcp_post_body.status == 400
+  assert decode_json_string_field(tcp_post_body.body, "error")
+    == "invalid_request"
+
+  // Note: gleam_httpc drops request bodies for GET (erl_request_no_body), so
+  // GET with non-empty body is tested directly via http_public.handle in http_public_test.gleam.
+  let assert Ok(tcp_followup) = httpc.send(base_req(Get))
+  assert tcp_followup.status == 200
+
+  let assert Ok(tcp_head) = httpc.send(base_req(http.Head))
+  assert tcp_head.status == 405
+  assert response.get_header(tcp_head, "allow") == Ok("GET, POST")
+  assert response.get_header(tcp_head, "vary") == Ok("Authorization")
+  assert tcp_head.body == ""
 }

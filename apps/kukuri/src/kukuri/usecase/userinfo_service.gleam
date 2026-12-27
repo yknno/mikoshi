@@ -1,5 +1,6 @@
 import gleam/bit_array
-import gleam/dict
+import gleam/dict.{type Dict}
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
@@ -12,12 +13,19 @@ import kukuri/usecase/types.{
 import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_keyring
-import mikoshi_contracts
+import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type ClientId, type KeyId, type Scope, type Subject}
 
 const max_access_token_bytes = 8192
 
 const max_identifier_bytes = 256
+
+const min_rsa_signature_bytes = 256
+
+const max_rsa_signature_bytes = 2048
+
+/// Bounded NTP clock-skew leeway matching `kukuri_flow` and `kukuri_grant/refresh`.
+pub const max_clock_skew_seconds = 5
 
 /// Verifies an RFC 9068 `at+jwt` Bearer Access Token targeting the issuer
 /// (`aud == issuer`), checks `"openid"` scope presence, and projects OIDC
@@ -28,7 +36,7 @@ pub fn get_userinfo(
   raw_access_token: String,
 ) -> Result(UserInfoResponse, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  // Phase 0: Pre-transaction structural and JWS header validation.
+  // Phase 0: Pre-transaction structural, signature-length, and JWS header validation.
   use #(header_kid, payload_bytes) <- result.try(parse_and_validate_jws_header(
     raw_access_token,
   ))
@@ -92,12 +100,13 @@ pub fn get_userinfo(
       client_id: client_id,
       scopes: scopes,
     ))
-    |> result.map_error(types.Claim),
+    |> result.map_error(map_claims_port_error),
   )
   use _ <- result.try(
     claims.validate_no_reserved_claims(resolved)
     |> result.map_error(types.Claim),
   )
+  use _ <- result.try(validate_resolved_custom_claims(resolved))
   let final_claims =
     dict.insert(
       resolved,
@@ -105,6 +114,68 @@ pub fn get_userinfo(
       mikoshi_contracts.StringClaim(mikoshi_kernel.subject_to_string(subject)),
     )
   Ok(UserInfoResponse(subject: subject, claims: final_claims))
+}
+
+fn map_claims_port_error(
+  err: userinfo_claims.UserInfoClaimsError,
+) -> UsecaseError {
+  case err {
+    userinfo_claims.SubjectInactive ->
+      types.UserInfo(types.InactiveUserInfoSubject)
+    userinfo_claims.TemporarilyUnavailable(reason) ->
+      types.UserInfo(types.UserInfoSourceUnavailable(reason))
+    userinfo_claims.InvalidClaims(claim_err) -> types.Claim(claim_err)
+  }
+}
+
+fn validate_resolved_custom_claims(
+  resolved: Dict(String, ClaimValue),
+) -> Result(Nil, UsecaseError) {
+  dict.keys(resolved)
+  |> list.sort(string.compare)
+  |> list.try_each(fn(key) {
+    case
+      key != ""
+      && string.trim(key) == key
+      && is_valid_non_control_utf8_bounded(key, max_identifier_bytes)
+    {
+      False ->
+        Error(
+          types.Claim(claims.InvalidUserClaimValue(
+            key: key,
+            expected: "non-empty non-control claim key",
+          )),
+        )
+      True ->
+        case dict.get(resolved, key) {
+          Ok(value) ->
+            case contains_null_claim(value) {
+              True ->
+                Error(
+                  types.Claim(claims.InvalidUserClaimValue(
+                    key: key,
+                    expected: "non-null claim value",
+                  )),
+                )
+              False -> Ok(Nil)
+            }
+          Error(Nil) -> Ok(Nil)
+        }
+    }
+  })
+}
+
+fn contains_null_claim(value: ClaimValue) -> Bool {
+  case value {
+    mikoshi_contracts.NullClaim -> True
+    mikoshi_contracts.ListClaim(items) -> list.any(items, contains_null_claim)
+    mikoshi_contracts.ObjectClaim(obj) ->
+      dict.values(obj) |> list.any(contains_null_claim)
+    mikoshi_contracts.StringClaim(_)
+    | mikoshi_contracts.IntClaim(_)
+    | mikoshi_contracts.FloatClaim(_)
+    | mikoshi_contracts.BoolClaim(_) -> False
+  }
 }
 
 fn parse_and_validate_jws_header(
@@ -130,9 +201,19 @@ fn parse_and_validate_jws_header(
   )
   use header_bytes <- result.try(decode_canonical_b64url(header_b64))
   use payload_bytes <- result.try(decode_canonical_b64url(payload_b64))
-  use _sig_bytes <- result.try(decode_canonical_b64url(sig_b64))
+  use sig_bytes <- result.try(decode_canonical_b64url(sig_b64))
+  let sig_size = bit_array.byte_size(sig_bytes)
+  use _ <- result.try(
+    case
+      sig_size >= min_rsa_signature_bytes && sig_size <= max_rsa_signature_bytes
+    {
+      True -> Ok(Nil)
+      False -> Error(types.UserInfo(types.InvalidAccessToken))
+    },
+  )
+  use header_dyn <- result.try(parse_strict_json_object(header_bytes))
   use header_dict <- result.try(
-    json.parse_bits(header_bytes, decode.dict(decode.string, decode.dynamic))
+    decode.run(header_dyn, decode.dict(decode.string, decode.dynamic))
     |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
   )
   use _ <- result.try(
@@ -148,7 +229,7 @@ fn parse_and_validate_jws_header(
     decode.success(#(alg, typ, raw_kid))
   }
   use #(alg, typ, raw_kid) <- result.try(
-    json.parse_bits(header_bytes, header_decoder)
+    decode.run(header_dyn, header_decoder)
     |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
   )
   use _ <- result.try(
@@ -176,8 +257,9 @@ fn validate_access_token_claims(
   payload_bytes: BitArray,
 ) -> Result(#(Subject, ClientId, List(Scope)), UsecaseError) {
   let invalid = Error(types.UserInfo(types.InvalidAccessToken))
+  use payload_dyn <- result.try(parse_strict_json_object(payload_bytes))
   use payload_dict <- result.try(
-    json.parse_bits(payload_bytes, decode.dict(decode.string, decode.dynamic))
+    decode.run(payload_dyn, decode.dict(decode.string, decode.dynamic))
     |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
   )
   use _ <- result.try(case dict.has_key(payload_dict, "cnf") {
@@ -185,11 +267,12 @@ fn validate_access_token_claims(
     False -> Ok(Nil)
   })
   let now_sec = mikoshi_kernel.timestamp_to_unix_seconds(now)
+  let max_future_sec = now_sec + max_clock_skew_seconds
   use _ <- result.try(case dict.has_key(payload_dict, "nbf") {
     False -> Ok(Nil)
     True ->
-      case json.parse_bits(payload_bytes, decode.at(["nbf"], decode.int)) {
-        Ok(nbf_val) if now_sec >= nbf_val -> Ok(Nil)
+      case decode.run(payload_dyn, decode.at(["nbf"], decode.int)) {
+        Ok(nbf_val) if nbf_val <= max_future_sec -> Ok(Nil)
         _ -> invalid
       }
   })
@@ -205,7 +288,7 @@ fn validate_access_token_claims(
     decode.success(#(iss, aud, iat, exp, jti, sub, client_id, scope_str))
   }
   use #(iss, aud, iat, exp, raw_jti, raw_sub, raw_cid, raw_scope) <- result.try(
-    json.parse_bits(payload_bytes, claims_decoder)
+    decode.run(payload_dyn, claims_decoder)
     |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
   )
   let issuer_str = mikoshi_kernel.issuer_uri_to_string(issuer)
@@ -215,11 +298,13 @@ fn validate_access_token_claims(
       && aud == issuer_str
       && iat > 0
       && exp > iat
-      && iat <= now_sec
+      && iat <= max_future_sec
       && now_sec < exp
-      && raw_jti != ""
+      && is_valid_vschar_bounded(raw_jti, max_identifier_bytes)
       && string.trim(raw_jti) == raw_jti
       && is_valid_vschar_bounded(raw_cid, max_identifier_bytes)
+      && is_valid_non_control_utf8_bounded(raw_sub, max_identifier_bytes)
+      && string.trim(raw_sub) == raw_sub
     {
       True -> Ok(Nil)
       False -> invalid
@@ -247,6 +332,147 @@ fn validate_access_token_claims(
     }
   })
   Ok(#(subject, client_id, scopes))
+}
+
+fn parse_strict_json_object(bytes: BitArray) -> Result(Dynamic, UsecaseError) {
+  use parsed <- result.try(
+    json.parse_bits(bytes, decode.dynamic)
+    |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
+  )
+  case has_duplicate_json_object_keys(bytes) {
+    True -> Error(types.UserInfo(types.InvalidAccessToken))
+    False -> Ok(parsed)
+  }
+}
+
+type JsonContainer {
+  JsonObject(expecting_key: Bool, seen: List(String))
+  JsonArray
+}
+
+/// Scans an already-validated RFC 8259 JSON byte array and returns `True` if
+/// any JSON object (top-level or nested) declares duplicate keys, normalizing
+/// escape sequences (such as `\u0073ub` vs `sub`) via `gleam_json` (RFC 8725 §3.12).
+fn has_duplicate_json_object_keys(bytes: BitArray) -> Bool {
+  scan_json_dup_keys(bytes, bytes, 0, [])
+}
+
+fn scan_json_dup_keys(
+  full: BitArray,
+  rest: BitArray,
+  offset: Int,
+  stack: List(JsonContainer),
+) -> Bool {
+  case rest {
+    <<>> -> False
+    <<byte, tail:bits>> ->
+      case byte {
+        0x20 | 0x09 | 0x0A | 0x0D ->
+          scan_json_dup_keys(full, tail, offset + 1, stack)
+        0x7B ->
+          scan_json_dup_keys(full, tail, offset + 1, [
+            JsonObject(expecting_key: True, seen: []),
+            ..stack
+          ])
+        0x7D | 0x5D ->
+          case stack {
+            [_, ..outer] -> scan_json_dup_keys(full, tail, offset + 1, outer)
+            [] -> True
+          }
+        0x5B -> scan_json_dup_keys(full, tail, offset + 1, [JsonArray, ..stack])
+        0x3A ->
+          case stack {
+            [JsonObject(_, seen), ..outer] ->
+              scan_json_dup_keys(full, tail, offset + 1, [
+                JsonObject(expecting_key: False, seen: seen),
+                ..outer
+              ])
+            _ -> scan_json_dup_keys(full, tail, offset + 1, stack)
+          }
+        0x2C ->
+          case stack {
+            [JsonObject(_, seen), ..outer] ->
+              scan_json_dup_keys(full, tail, offset + 1, [
+                JsonObject(expecting_key: True, seen: seen),
+                ..outer
+              ])
+            _ -> scan_json_dup_keys(full, tail, offset + 1, stack)
+          }
+        0x22 ->
+          case find_json_string_end(tail, offset + 1) {
+            Error(Nil) -> True
+            Ok(#(after_quote, next_offset)) ->
+              case stack {
+                [JsonObject(expecting_key: True, seen: seen), ..outer] -> {
+                  let len = next_offset - offset
+                  case bit_array.slice(full, offset, len) {
+                    Error(Nil) -> True
+                    Ok(quoted_slice) ->
+                      case json.parse_bits(quoted_slice, decode.string) {
+                        Error(_) -> True
+                        Ok(decoded_key) ->
+                          case list.contains(seen, decoded_key) {
+                            True -> True
+                            False ->
+                              scan_json_dup_keys(
+                                full,
+                                after_quote,
+                                next_offset,
+                                [
+                                  JsonObject(expecting_key: False, seen: [
+                                    decoded_key,
+                                    ..seen
+                                  ]),
+                                  ..outer
+                                ],
+                              )
+                          }
+                      }
+                  }
+                }
+                _ -> scan_json_dup_keys(full, after_quote, next_offset, stack)
+              }
+          }
+        _ -> {
+          let #(after_atom, next_offset) = skip_json_atom(tail, offset + 1)
+          scan_json_dup_keys(full, after_atom, next_offset, stack)
+        }
+      }
+    _ -> True
+  }
+}
+
+fn find_json_string_end(
+  rest: BitArray,
+  offset: Int,
+) -> Result(#(BitArray, Int), Nil) {
+  case rest {
+    <<0x5C, _, tail:bits>> -> find_json_string_end(tail, offset + 2)
+    <<0x22, tail:bits>> -> Ok(#(tail, offset + 1))
+    <<_, tail:bits>> -> find_json_string_end(tail, offset + 1)
+    _ -> Error(Nil)
+  }
+}
+
+fn skip_json_atom(rest: BitArray, offset: Int) -> #(BitArray, Int) {
+  case rest {
+    <<byte, tail:bits>> ->
+      case byte {
+        0x20
+        | 0x09
+        | 0x0A
+        | 0x0D
+        | 0x7B
+        | 0x7D
+        | 0x5B
+        | 0x5D
+        | 0x3A
+        | 0x2C
+        | 0x22 -> #(rest, offset)
+        _ -> skip_json_atom(tail, offset + 1)
+      }
+    _ -> #(rest, offset)
+  }
 }
 
 fn decode_canonical_b64url(segment: String) -> Result(BitArray, UsecaseError) {
@@ -286,6 +512,22 @@ fn is_vschar_bytes(bytes: BitArray) -> Bool {
   case bytes {
     <<>> -> True
     <<byte, rest:bits>> if byte >= 0x20 && byte <= 0x7E -> is_vschar_bytes(rest)
+    _ -> False
+  }
+}
+
+fn is_valid_non_control_utf8_bounded(value: String, max_bytes: Int) -> Bool {
+  let bytes = <<value:utf8>>
+  let size = bit_array.byte_size(bytes)
+  size > 0 && size <= max_bytes && has_no_control_bytes(bytes)
+}
+
+fn has_no_control_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<0xC2, b, _:bits>> if b >= 0x80 && b <= 0x9F -> False
+    <<byte, rest:bits>> if byte >= 0x20 && byte != 0x7F ->
+      has_no_control_bytes(rest)
     _ -> False
   }
 }

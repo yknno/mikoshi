@@ -3605,11 +3605,12 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
   let self_at = decode_json_string_field(tok_body, "access_token")
   let self_idt = decode_json_string_field(tok_body, "id_token")
 
-  // 2. GET & POST /oauth/userinfo with valid Bearer (case-insensitive, multiple SP, trailing OWS).
+  // 2. GET & POST /oauth/userinfo with valid Bearer (leading/trailing OWS, case-insensitive, multiple SP, ambient cookie, cross-site).
   let assert_ok_userinfo = fn(req: Request(String)) {
     let r = http_public.handle(deps, cfg, req)
     assert r.status == 200
     assert_no_store_security_headers(r)
+    assert response.get_header(r, "vary") == Ok("Authorization")
     assert decode_json_string_field(r.body, "sub") == "user-grace"
     assert decode_json_string_field(r.body, "name") == "Grace Hopper"
     assert decode_json_string_field(r.body, "email") == "grace@example.com"
@@ -3625,7 +3626,17 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
   )
   assert_ok_userinfo(
     req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", " \tBearer " <> self_at),
+  )
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
     |> request.set_header("authorization", "bearer   " <> self_at <> " \t"),
+  )
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", "Bearer " <> self_at)
+    |> request.set_header("cookie", "__Host-kukuri-session=bad; broken")
+    |> request.set_header("sec-fetch-site", "cross-site"),
   )
   assert_ok_userinfo(
     request.new()
@@ -3645,18 +3656,49 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
     |> request.set_header("authorization", "Bearer " <> self_at),
   )
 
-  // 3. RFC 6750 §3: missing header and non-Bearer scheme omit error= attribute.
+  // 2b. 405 Method Not Allowed also carries Vary: Authorization.
+  let r_405 =
+    http_public.handle(
+      deps,
+      cfg,
+      request.new()
+        |> request.set_method(http.Delete)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/userinfo"),
+    )
+  assert r_405.status == 405
+  assert response.get_header(r_405, "allow") == Ok("GET, POST")
+  assert response.get_header(r_405, "vary") == Ok("Authorization")
+
+  // 3. RFC 6750 §3.1: missing header, non-Bearer scheme (incl. oversized), and unauthenticated
+  //    non-access_token query/body return empty 401 without error=.
   list.each(
     [
       req_get("/oauth/userinfo", None),
+      req_post_json("/oauth/userinfo", json.object([])),
+      req_get("/oauth/userinfo", Some("foo=1")),
       req_get("/oauth/userinfo", None)
         |> request.set_header("authorization", "Basic dXNlcjpwYXNz"),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header(
+          "authorization",
+          "Basic " <> string.repeat("A", 10_000),
+        ),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", string.repeat(" ", 9000)),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "BearerFoo abc"),
     ],
     fn(req) {
       let r = http_public.handle(deps, cfg, req)
       assert r.status == 401
+      assert r.body == ""
+      assert response.get_header(r, "content-type") == Error(Nil)
       assert response.get_header(r, "www-authenticate")
         == Ok("Bearer realm=\"kukuri\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
+      assert_no_store_security_headers(r)
     },
   )
 
@@ -3692,6 +3734,8 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
       "Bearer a b",
       "Bearer\t" <> self_at,
       "Bearer not-a-jwt",
+      "   Bearer   " <> string.repeat("a", 8192) <> " \t",
+      "Bearer " <> string.repeat("a", 8193),
       "Bearer " <> self_idt,
       "Bearer " <> api_at,
       "Bearer " <> cc_at,
@@ -3708,6 +3752,7 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
       assert decode_json_string_field(r.body, "error") == "invalid_token"
       assert response.get_header(r, "www-authenticate")
         == Ok("Bearer realm=\"kukuri\", error=\"invalid_token\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
     },
   )
 
@@ -3727,14 +3772,17 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
     == Ok(
       "Bearer realm=\"kukuri\", error=\"insufficient_scope\", scope=\"openid\"",
     )
+  assert response.get_header(r_403, "vary") == Ok("Authorization")
 
-  // 6. Query param, non-empty body, and duplicate Authorization header -> 400 invalid_request.
+  // 6. Query access_token, form access_token, Bearer + query/body, and duplicate Authorization header -> 400 invalid_request.
   list.each(
     [
       req_get("/oauth/userinfo", Some("access_token=" <> self_at)),
       req_get("/oauth/userinfo", None)
         |> request.set_header("authorization", "Bearer " <> self_at)
         |> request.set_body("x=1"),
+      req_get("/oauth/userinfo", Some("foo=1"))
+        |> request.set_header("authorization", "Bearer " <> self_at),
       req_post_form("/oauth/userinfo", [#("access_token", self_at)]),
       req_get("/oauth/userinfo", None)
         |> request.prepend_header("authorization", "Bearer " <> self_at)
@@ -3746,6 +3794,7 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
       assert decode_json_string_field(r.body, "error") == "invalid_request"
       assert response.get_header(r, "www-authenticate")
         == Ok("Bearer realm=\"kukuri\", error=\"invalid_request\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
     },
   )
 
@@ -3758,5 +3807,77 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
     |> request.set_host("id.example.com")
     |> request.set_path("/oauth/userinfo")
     |> request.set_body(string.repeat("a", 20_000))
-  assert http_public.handle(deps, big_cfg, big_req).status == 413
+  let r_413 = http_public.handle(deps, big_cfg, big_req)
+  assert r_413.status == 413
+  assert response.get_header(r_413, "vary") == Ok("Authorization")
+
+  // 8. Port errors: SubjectInactive -> 401 invalid_token; TemporarilyUnavailable -> 503 (no WWW-Authenticate);
+  //    ReservedClaimCollision / NullClaim / missing keyring -> 500 (no WWW-Authenticate).
+  let call_with = fn(d: types.Deps) {
+    http_public.handle(
+      d,
+      cfg,
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "Bearer " <> self_at),
+    )
+  }
+  let r_inactive =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Error(userinfo_claims.SubjectInactive)
+      }),
+    ))
+  assert r_inactive.status == 401
+  assert decode_json_string_field(r_inactive.body, "error") == "invalid_token"
+  assert response.get_header(r_inactive, "www-authenticate")
+    == Ok("Bearer realm=\"kukuri\", error=\"invalid_token\"")
+
+  let r_503_port =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Error(userinfo_claims.TemporarilyUnavailable("user db down"))
+      }),
+    ))
+  assert r_503_port.status == 503
+  assert decode_json_string_field(r_503_port.body, "error")
+    == "temporarily_unavailable"
+  assert response.get_header(r_503_port, "www-authenticate") == Error(Nil)
+  assert response.get_header(r_503_port, "vary") == Ok("Authorization")
+
+  let r_500_collision =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Ok(dict.from_list([#("iss", mikoshi_contracts.StringClaim("evil"))]))
+      }),
+    ))
+  assert r_500_collision.status == 500
+  assert decode_json_string_field(r_500_collision.body, "error")
+    == "server_error"
+  assert response.get_header(r_500_collision, "www-authenticate") == Error(Nil)
+
+  let r_500_null =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Ok(dict.from_list([#("org", mikoshi_contracts.NullClaim)]))
+      }),
+    ))
+  assert r_500_null.status == 500
+  assert response.get_header(r_500_null, "www-authenticate") == Error(Nil)
+
+  let empty_store_deps = types.Deps(..deps, store: memory_store.new_store())
+  let r_500_keyring = call_with(empty_store_deps)
+  assert r_500_keyring.status == 500
+  assert response.get_header(r_500_keyring, "www-authenticate") == Error(Nil)
+
+  let failing_store =
+    store.Store(..deps.store, run_read_transaction: fn(_body) {
+      Error(store.TransactionStoreError(store.StorageFailure("pg down")))
+    })
+  let r_503_store = call_with(types.Deps(..deps, store: failing_store))
+  assert r_503_store.status == 503
+  assert response.get_header(r_503_store, "www-authenticate") == Error(Nil)
 }
