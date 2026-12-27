@@ -199,7 +199,7 @@ fn validate_bearer_credential(
     case
       size >= min_bearer_token_bytes
       && size <= max_bearer_token_bytes
-      && is_non_ws_vchar_bytes(bytes)
+      && wire.is_non_ws_vchar_bytes(bytes)
     {
       True -> Ok(Nil)
       False -> Error(InvalidBearerToken)
@@ -259,7 +259,7 @@ fn parse_bearer_header(header: String) -> Result(String, Nil) {
   case bit_array.byte_size(<<header:utf8>>) <= max_auth_header_bytes {
     False -> Error(Nil)
     True -> {
-      let trimmed = trim_http_ows(header)
+      let trimmed = wire.trim_http_ows(header)
       case string.split_once(trimmed, " ") {
         Ok(#(scheme, rest)) ->
           case string.lowercase(scheme) == "bearer" {
@@ -270,7 +270,7 @@ fn parse_bearer_header(header: String) -> Result(String, Nil) {
               case
                 size > 0
                 && size <= max_presented_bearer_bytes
-                && is_non_ws_vchar_bytes(bytes)
+                && wire.is_non_ws_vchar_bytes(bytes)
               {
                 True -> Ok(rest)
                 False -> Error(Nil)
@@ -280,44 +280,6 @@ fn parse_bearer_header(header: String) -> Result(String, Nil) {
         Error(Nil) -> Error(Nil)
       }
     }
-  }
-}
-
-fn trim_http_ows(value: String) -> String {
-  value
-  |> trim_leading_http_ows
-  |> trim_trailing_http_ows
-}
-
-fn trim_leading_http_ows(value: String) -> String {
-  case value {
-    " " <> rest | "\t" <> rest -> trim_leading_http_ows(rest)
-    other -> other
-  }
-}
-
-fn trim_trailing_http_ows(value: String) -> String {
-  let bytes = <<value:utf8>>
-  let total = bit_array.byte_size(bytes)
-  let trimmed_len = find_trimmed_http_ows_len(bytes, total)
-  case trimmed_len == total {
-    True -> value
-    False ->
-      case bit_array.slice(bytes, 0, trimmed_len) {
-        Ok(prefix) -> bit_array.to_string(prefix) |> result.unwrap(value)
-        Error(_) -> value
-      }
-  }
-}
-
-fn find_trimmed_http_ows_len(bytes: BitArray, len: Int) -> Int {
-  case len > 0 {
-    False -> 0
-    True ->
-      case bit_array.slice(bytes, len - 1, 1) {
-        Ok(<<0x20>>) | Ok(<<0x09>>) -> find_trimmed_http_ows_len(bytes, len - 1)
-        _ -> len
-      }
   }
 }
 
@@ -654,7 +616,7 @@ fn parse_amr_field(
     True ->
       list.try_each(raw_items, fn(item) {
         case
-          is_valid_non_control_utf8_bounded(item, max_amr_item_bytes)
+          wire.is_valid_non_control_utf8_bounded(item, max_amr_item_bytes)
           && string.trim(item) == item
         {
           True -> Ok(Nil)
@@ -674,7 +636,7 @@ fn parse_optional_acr_field(
     None -> Ok(None)
     Some(value) ->
       case
-        is_valid_non_control_utf8_bounded(value, max_acr_bytes)
+        wire.is_valid_non_control_utf8_bounded(value, max_acr_bytes)
         && string.trim(value) == value
       {
         True -> Ok(Some(value))
@@ -795,7 +757,7 @@ fn validate_claim_dict(
       |> list.try_fold(remaining_nodes, fn(rem, entry) {
         let #(key, value) = entry
         case
-          is_valid_non_control_utf8_bounded(key, max_claim_key_bytes)
+          wire.is_valid_non_control_utf8_bounded(key, max_claim_key_bytes)
           && string.trim(key) == key
         {
           False -> Error("invalid claim key")
@@ -959,7 +921,7 @@ fn handle_keyring_revoke(
   use key_id <- try_resp(parse_key_id(raw_kid))
   use reason <- try_resp(require_string_field(obj, "reason"))
   case
-    is_valid_non_control_utf8_bounded(reason, max_reason_bytes)
+    wire.is_valid_non_control_utf8_bounded(reason, max_reason_bytes)
     && string.trim(reason) == reason
   {
     False -> error_json(400, "invalid_request", "invalid revocation reason")
@@ -1685,7 +1647,7 @@ fn parse_subject(
   raw: String,
 ) -> Result(mikoshi_kernel.Subject, Response(String)) {
   case
-    is_valid_non_control_utf8_bounded(raw, max_identifier_bytes)
+    wire.is_valid_non_control_utf8_bounded(raw, max_identifier_bytes)
     && string.trim(raw) == raw
   {
     False -> Error(error_json(400, "invalid_request", "invalid subject"))
@@ -1706,7 +1668,9 @@ fn parse_secret_id_field(
   use raw <- result.try(require_string_field(obj, key))
   let bytes = <<raw:utf8>>
   let size = bit_array.byte_size(bytes)
-  case size > 0 && size <= max_secret_id_bytes && is_non_ws_vchar_bytes(bytes) {
+  case
+    size > 0 && size <= max_secret_id_bytes && wire.is_non_ws_vchar_bytes(bytes)
+  {
     True -> Ok(raw)
     False -> Error(error_json(400, "invalid_request", "invalid " <> key))
   }
@@ -1804,31 +1768,6 @@ fn parse_optional_bcl_uri(
 // ---------------------------------------------------------------------------
 // Byte validators & response helpers
 // ---------------------------------------------------------------------------
-
-fn is_non_ws_vchar_bytes(bytes: BitArray) -> Bool {
-  case bytes {
-    <<>> -> True
-    <<byte, rest:bits>> if byte >= 0x21 && byte <= 0x7E ->
-      is_non_ws_vchar_bytes(rest)
-    _ -> False
-  }
-}
-
-fn is_valid_non_control_utf8_bounded(value: String, max_bytes: Int) -> Bool {
-  let bytes = <<value:utf8>>
-  let size = bit_array.byte_size(bytes)
-  size > 0 && size <= max_bytes && has_no_control_bytes(bytes)
-}
-
-fn has_no_control_bytes(bytes: BitArray) -> Bool {
-  case bytes {
-    <<>> -> True
-    <<0xC2, b, _:bits>> if b >= 0x80 && b <= 0x9F -> False
-    <<byte, rest:bits>> if byte >= 0x20 && byte != 0x7F ->
-      has_no_control_bytes(rest)
-    _ -> False
-  }
-}
 
 fn is_valid_claim_string_utf8(bytes: BitArray) -> Bool {
   case bytes {

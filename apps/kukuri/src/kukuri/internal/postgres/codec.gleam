@@ -5,6 +5,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kukuri/internal/claim_json
 import kukuri/port/store.{
   type BclDeliveryState, type BclOutboxRecord, type StoreError, BclDelivered,
   BclFailed, BclLeased, BclOutboxRecord, BclPending, Conflict, StorageFailure,
@@ -139,16 +140,7 @@ fn require_none(opt: Option(a), label: String) -> Result(Nil, StoreError) {
 // ---------------------------------------------------------------------------
 
 pub fn claim_value_to_json(value: ClaimValue) -> json.Json {
-  case value {
-    mikoshi_contracts.StringClaim(s) -> json.string(s)
-    mikoshi_contracts.IntClaim(i) -> json.int(i)
-    mikoshi_contracts.FloatClaim(f) -> json.float(f)
-    mikoshi_contracts.BoolClaim(b) -> json.bool(b)
-    mikoshi_contracts.ListClaim(items) -> json.array(items, claim_value_to_json)
-    mikoshi_contracts.ObjectClaim(obj) ->
-      json.dict(obj, fn(k) { k }, claim_value_to_json)
-    mikoshi_contracts.NullClaim -> json.null()
-  }
+  claim_json.claim_value_to_json(value)
 }
 
 /// Decodes JSON values back to `ClaimValue`, checking `decode.int` before

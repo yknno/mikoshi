@@ -19,6 +19,7 @@ import kukuri/port/bcl_client.{type BclTransportPort, type DnsResolverPort}
 import kukuri/port/clock.{type Clock}
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
 import kukuri/port/store.{type Store}
+import kukuri/port/userinfo_claims.{type UserInfoClaimsPort}
 import kukuri/usecase/types.{type Config, type Deps, type UsecaseError}
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
@@ -48,12 +49,13 @@ pub fn new_production_deps(
   id_token_claims id_token_claims: IdTokenClaimsPort,
   authn authn: AuthnPort,
 ) -> Result(Deps, RuntimeDepsError) {
-  new_production_deps_with_clock(
+  new_production_deps_with_userinfo_claims_and_clock(
     config: config,
     store: store,
     clock: clock.system_clock(),
     secrets: secrets,
     id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
     authn: authn,
   )
 }
@@ -68,6 +70,47 @@ pub fn new_production_deps_with_clock(
   id_token_claims id_token_claims: IdTokenClaimsPort,
   authn authn: AuthnPort,
 ) -> Result(Deps, RuntimeDepsError) {
+  new_production_deps_with_userinfo_claims_and_clock(
+    config: config,
+    store: store,
+    clock: clock,
+    secrets: secrets,
+    id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
+    authn: authn,
+  )
+}
+
+/// Builds production `Deps` with an explicit `UserInfoClaimsPort` and real wall-clock.
+pub fn new_production_deps_with_userinfo_claims(
+  config config: Config,
+  store store: Store,
+  secrets secrets: PepperedSecrets,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  userinfo_claims userinfo_claims: UserInfoClaimsPort,
+  authn authn: AuthnPort,
+) -> Result(Deps, RuntimeDepsError) {
+  new_production_deps_with_userinfo_claims_and_clock(
+    config: config,
+    store: store,
+    clock: clock.system_clock(),
+    secrets: secrets,
+    id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims,
+    authn: authn,
+  )
+}
+
+/// Builds production `Deps` with explicit `UserInfoClaimsPort` and `Clock`.
+pub fn new_production_deps_with_userinfo_claims_and_clock(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  secrets secrets: PepperedSecrets,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  userinfo_claims userinfo_claims: UserInfoClaimsPort,
+  authn authn: AuthnPort,
+) -> Result(Deps, RuntimeDepsError) {
   use crypto <- result.try(
     adapter.crypto_with_pepper_ring(
       secrets.current_client_secret_pepper,
@@ -79,12 +122,13 @@ pub fn new_production_deps_with_clock(
     adapter.jwe_aes256_gcm_key_protector(secrets.key_encryption_key)
     |> result.map_error(InvalidKeyEncryptionKey),
   )
-  types.new_deps_with_ports(
+  types.new_deps_with_userinfo_claims(
     config: config,
     store: store,
     clock: clock,
     crypto: crypto,
     id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims,
     authn: authn,
     key_protector: key_protector,
   )

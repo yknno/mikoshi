@@ -10,6 +10,7 @@ import gose
 import gose/jose/jwe
 import gose/jose/jwk
 import gose/jose/jws
+import kukuri/internal/claim_json
 import kukuri/port/crypto.{type Crypto, type RsaKeyPair, Crypto, RsaKeyPair} as _
 import kukuri/port/key_protector.{type KeyProtectorPort, KeyProtectorPort}
 import kukuri_flow.{type PkceChallenge}
@@ -376,21 +377,12 @@ fn decode_header_field(
 }
 
 pub fn claims_to_json_string(claims_map: Dict(String, ClaimValue)) -> String {
-  json.dict(claims_map, fn(k) { k }, claim_value_to_json)
+  claim_json.claims_to_json(claims_map)
   |> json.to_string
 }
 
 pub fn claim_value_to_json(value: ClaimValue) -> json.Json {
-  case value {
-    mikoshi_contracts.StringClaim(s) -> json.string(s)
-    mikoshi_contracts.IntClaim(i) -> json.int(i)
-    mikoshi_contracts.FloatClaim(f) -> json.float(f)
-    mikoshi_contracts.BoolClaim(b) -> json.bool(b)
-    mikoshi_contracts.ListClaim(items) -> json.array(items, claim_value_to_json)
-    mikoshi_contracts.ObjectClaim(obj) ->
-      json.dict(obj, fn(k) { k }, claim_value_to_json)
-    mikoshi_contracts.NullClaim -> json.null()
-  }
+  claim_json.claim_value_to_json(value)
 }
 
 /// Pure-Gleam JWE (`dir` + `A256GCM`) envelope key protector binding wrapped

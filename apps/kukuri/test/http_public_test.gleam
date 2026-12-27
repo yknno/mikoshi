@@ -18,7 +18,9 @@ import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
 import kukuri/port/crypto as port_crypto
+import kukuri/port/id_token_claims
 import kukuri/port/store
+import kukuri/port/userinfo_claims
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/types
@@ -2477,6 +2479,8 @@ pub fn http_public_status_matrix_503_500_and_wire_edge_cases_test() {
   expect_405("/oauth/consent/extend", http.Get, "POST")
   expect_405("/oauth/consent/continue", http.Get, "POST")
   expect_405("/oauth/token", http.Get, "POST")
+  expect_405("/oauth/userinfo", http.Put, "GET, POST")
+  expect_405("/oauth/userinfo", http.Delete, "GET, POST")
   expect_405("/oauth/revoke", http.Get, "POST")
   expect_405("/oauth/logout", http.Get, "POST")
 }
@@ -3358,4 +3362,522 @@ pub fn http_public_client_credentials_e2e_and_anti_oracle_test() {
   assert narrowed_resp.status == 400
   assert decode_json_string_field(narrowed_resp.body, "error")
     == "unauthorized_client"
+}
+
+pub fn http_public_userinfo_e2e_and_rfc6750_test() {
+  let issuer_str = "https://id.example.com"
+  let issuer = iss_uri(issuer_str)
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let s = memory_store.new_store()
+  let assert Ok(user_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("name", mikoshi_contracts.StringClaim("Grace Hopper")),
+        #("email", mikoshi_contracts.StringClaim("grace@example.com")),
+        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+        #(
+          "address",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([
+              #("country", mikoshi_contracts.StringClaim("US")),
+            ]),
+          ),
+        ),
+        #("phone_number", mikoshi_contracts.StringClaim("+1-555-0100")),
+      ]),
+    )
+  let assert Ok(deps) =
+    types.new_deps_with_userinfo_claims(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      userinfo_claims: userinfo_claims.oidc_userinfo_claims_with_user_loader(
+        fn(_subj) { Ok(user_mat) },
+      ),
+      authn: authn.default_direct_authn(),
+      key_protector: kp,
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-ui-http"))
+  let cfg = http_cfg_for(issuer)
+
+  let assert Ok(#(_, ui_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("ui-http"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("address"),
+        scope("phone"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [res_uri("https://api-a.example.com")],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+
+  // 1. Discovery (root & path-prefixed issuer) advertises userinfo_endpoint, address, and phone.
+  let oidc =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get("/.well-known/openid-configuration", None),
+    )
+  assert oidc.status == 200
+  assert decode_json_string_field(oidc.body, "userinfo_endpoint")
+    == "https://id.example.com/oauth/userinfo"
+  let assert Ok(scopes_sup) =
+    json.parse(
+      oidc.body,
+      decode.at(["scopes_supported"], decode.list(decode.string)),
+    )
+  assert list.contains(scopes_sup, "address")
+  assert list.contains(scopes_sup, "phone")
+  let assert Ok(claims_sup) =
+    json.parse(
+      oidc.body,
+      decode.at(["claims_supported"], decode.list(decode.string)),
+    )
+  assert list.contains(claims_sup, "address")
+  assert list.contains(claims_sup, "phone_number")
+  assert list.contains(claims_sup, "phone_number_verified")
+
+  let p_issuer = iss_uri("https://id.example.com/tenant1")
+  let assert Ok(p_deps) =
+    types.new_deps(
+      config: types.default_config(p_issuer),
+      store: memory_store.new_store(),
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+    )
+  let p_oidc =
+    http_public.handle(
+      p_deps,
+      http_cfg_for(p_issuer),
+      req_get("/tenant1/.well-known/openid-configuration", None),
+    )
+  assert decode_json_string_field(p_oidc.body, "userinfo_endpoint")
+    == "https://id.example.com/tenant1/oauth/userinfo"
+
+  // Helper to obtain authorization_code tokens through HTTP endpoints.
+  let issue_http_tokens = fn(
+    scopes_str: String,
+    resources: List(String),
+    state_s: String,
+  ) {
+    let pkce_ver = "userinfo-http-pkce-verifier-0123456789abcdefghijkl"
+    let base_par = [
+      #("response_type", "code"),
+      #("redirect_uri", "https://app.example.com/cb"),
+      #("scope", scopes_str),
+      #("code_challenge", pkce_challenge(pkce_ver)),
+      #("code_challenge_method", "S256"),
+      #("state", state_s),
+    ]
+    let par_fields =
+      list.append(base_par, list.map(resources, fn(r) { #("resource", r) }))
+    let par_resp =
+      http_public.handle(
+        deps,
+        cfg,
+        req_post_form("/oauth/par", par_fields)
+          |> request.set_header(
+            "authorization",
+            basic_auth_header("ui-http", ui_issued.raw_secret),
+          ),
+      )
+    assert par_resp.status == 201
+    let req_uri_str = decode_json_string_field(par_resp.body, "request_uri")
+    let auth_resp =
+      http_public.handle(
+        deps,
+        cfg,
+        req_get(
+          "/oauth/authorize",
+          Some(
+            uri.query_to_string([
+              #("client_id", "ui-http"),
+              #("request_uri", req_uri_str),
+            ]),
+          ),
+        ),
+      )
+    let login_loc = parse_location_uri(auth_resp)
+    let flow_id_str = query_param(login_loc, "flow_id")
+    let assert Ok(flow_cookie_name) =
+      credential.flow_browser_cookie_name(fid(flow_id_str))
+    let flow_cookie_pair = extract_cookie_pair(auth_resp, flow_cookie_name)
+    let assert Ok(empty_mat) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(login_done) =
+      authorize_service.complete_external_login(
+        deps,
+        fid(flow_id_str),
+        authn.TrustedDirectLogin(
+          subject: sub("user-grace"),
+          authenticated_at: ts(1_700_000_000),
+          amr: ["pwd"],
+          acr: Some("urn:mikoshi:aal1"),
+          claim_material: empty_mat,
+        ),
+      )
+    let cb_resp =
+      http_public.handle(
+        deps,
+        cfg,
+        req_get(
+          "/oauth/login/callback",
+          Some(
+            uri.query_to_string([
+              #(
+                "verifier",
+                credential.login_verifier_to_string(login_done.verifier),
+              ),
+            ]),
+          ),
+        )
+          |> request.set_header("cookie", flow_cookie_pair),
+      )
+    let consent_loc = parse_location_uri(cb_resp)
+    let auth_code = case consent_loc.fragment {
+      Some(_) -> {
+        let csrf_str = fragment_param(consent_loc, "csrf_token")
+        let sess_cookie_pair =
+          extract_cookie_pair(cb_resp, credential.session_cookie_name)
+        let approve_resp =
+          http_public.handle(
+            deps,
+            cfg,
+            req_post_json(
+              "/oauth/consent/approve",
+              json.object([
+                #("flow_id", json.string(flow_id_str)),
+                #("csrf_token", json.string(csrf_str)),
+              ]),
+            )
+              |> request.set_header("origin", "https://id.example.com")
+              |> request.set_header(
+                "cookie",
+                flow_cookie_pair <> "; " <> sess_cookie_pair,
+              ),
+          )
+        assert approve_resp.status == 200
+        let assert Ok(cb_u) =
+          uri.parse(decode_json_string_field(approve_resp.body, "redirect_to"))
+        query_param(cb_u, "code")
+      }
+      None -> query_param(consent_loc, "code")
+    }
+    let tok_resp =
+      http_public.handle(
+        deps,
+        cfg,
+        req_post_form("/oauth/token", [
+          #("grant_type", "authorization_code"),
+          #("code", auth_code),
+          #("redirect_uri", "https://app.example.com/cb"),
+          #("code_verifier", pkce_ver),
+        ])
+          |> request.set_header(
+            "authorization",
+            basic_auth_header("ui-http", ui_issued.raw_secret),
+          ),
+      )
+    assert tok_resp.status == 200
+    tok_resp.body
+  }
+
+  let tok_body =
+    issue_http_tokens(
+      "openid profile email address phone offline_access",
+      [],
+      "st-ui-1",
+    )
+  let self_at = decode_json_string_field(tok_body, "access_token")
+  let self_idt = decode_json_string_field(tok_body, "id_token")
+
+  // 2. GET & POST /oauth/userinfo with valid Bearer (leading/trailing OWS, case-insensitive, multiple SP, ambient cookie, cross-site).
+  let assert_ok_userinfo = fn(req: Request(String)) {
+    let r = http_public.handle(deps, cfg, req)
+    assert r.status == 200
+    assert_no_store_security_headers(r)
+    assert response.get_header(r, "vary") == Ok("Authorization")
+    assert decode_json_string_field(r.body, "sub") == "user-grace"
+    assert decode_json_string_field(r.body, "name") == "Grace Hopper"
+    assert decode_json_string_field(r.body, "email") == "grace@example.com"
+    assert json.parse(r.body, decode.at(["email_verified"], decode.bool))
+      == Ok(True)
+    assert json.parse(r.body, decode.at(["address", "country"], decode.string))
+      == Ok("US")
+    assert decode_json_string_field(r.body, "phone_number") == "+1-555-0100"
+  }
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", "Bearer " <> self_at),
+  )
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", " \tBearer " <> self_at),
+  )
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", "bearer   " <> self_at <> " \t"),
+  )
+  assert_ok_userinfo(
+    req_get("/oauth/userinfo", None)
+    |> request.set_header("authorization", "Bearer " <> self_at)
+    |> request.set_header("cookie", "__Host-kukuri-session=bad; broken")
+    |> request.set_header("sec-fetch-site", "cross-site"),
+  )
+  assert_ok_userinfo(
+    request.new()
+    |> request.set_method(http.Post)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path("/oauth/userinfo")
+    |> request.set_header("authorization", "Bearer " <> self_at),
+  )
+  assert_ok_userinfo(
+    request.new()
+    |> request.set_method(http.Post)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path("/oauth/userinfo")
+    |> request.set_header("content-type", "application/x-www-form-urlencoded")
+    |> request.set_header("authorization", "Bearer " <> self_at),
+  )
+
+  // 2b. 405 Method Not Allowed also carries Vary: Authorization.
+  let r_405 =
+    http_public.handle(
+      deps,
+      cfg,
+      request.new()
+        |> request.set_method(http.Delete)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/userinfo"),
+    )
+  assert r_405.status == 405
+  assert response.get_header(r_405, "allow") == Ok("GET, POST")
+  assert response.get_header(r_405, "vary") == Ok("Authorization")
+
+  // 3. RFC 6750 §3.1: missing header, non-Bearer scheme (incl. oversized), and unauthenticated
+  //    non-access_token query/body return empty 401 without error=.
+  list.each(
+    [
+      req_get("/oauth/userinfo", None),
+      req_post_json("/oauth/userinfo", json.object([])),
+      req_get("/oauth/userinfo", Some("foo=1")),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "Basic dXNlcjpwYXNz"),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header(
+          "authorization",
+          "Basic " <> string.repeat("A", 10_000),
+        ),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", string.repeat(" ", 9000)),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "BearerFoo abc"),
+    ],
+    fn(req) {
+      let r = http_public.handle(deps, cfg, req)
+      assert r.status == 401
+      assert r.body == ""
+      assert response.get_header(r, "content-type") == Error(Nil)
+      assert response.get_header(r, "www-authenticate")
+        == Ok("Bearer realm=\"kukuri\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
+      assert_no_store_security_headers(r)
+    },
+  )
+
+  // 4. Malformed Bearer, invalid JWT, ID Token, external API AT, and M2M AT -> 401 error="invalid_token".
+  let api_tok_body =
+    issue_http_tokens(
+      "openid items:read",
+      ["https://api-a.example.com"],
+      "st-2",
+    )
+  let api_at = decode_json_string_field(api_tok_body, "access_token")
+  let cc_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "client_credentials"),
+        #("scope", "items:read"),
+        #("resource", "https://api-a.example.com"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("ui-http", ui_issued.raw_secret),
+        ),
+    )
+  assert cc_resp.status == 200
+  let cc_at = decode_json_string_field(cc_resp.body, "access_token")
+
+  list.each(
+    [
+      "Bearer",
+      "Bearer   ",
+      "Bearer a b",
+      "Bearer\t" <> self_at,
+      "Bearer not-a-jwt",
+      "   Bearer   " <> string.repeat("a", 8192) <> " \t",
+      "Bearer " <> string.repeat("a", 8193),
+      "Bearer " <> self_idt,
+      "Bearer " <> api_at,
+      "Bearer " <> cc_at,
+    ],
+    fn(hdr) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_get("/oauth/userinfo", None)
+            |> request.set_header("authorization", hdr),
+        )
+      assert r.status == 401
+      assert decode_json_string_field(r.body, "error") == "invalid_token"
+      assert response.get_header(r, "www-authenticate")
+        == Ok("Bearer realm=\"kukuri\", error=\"invalid_token\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
+    },
+  )
+
+  // 5. Token with aud == issuer but missing openid scope -> 403 insufficient_scope.
+  let no_oid_body = issue_http_tokens("profile", [], "st-no-oid")
+  let no_oid_at = decode_json_string_field(no_oid_body, "access_token")
+  let r_403 =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "Bearer " <> no_oid_at),
+    )
+  assert r_403.status == 403
+  assert decode_json_string_field(r_403.body, "error") == "insufficient_scope"
+  assert response.get_header(r_403, "www-authenticate")
+    == Ok(
+      "Bearer realm=\"kukuri\", error=\"insufficient_scope\", scope=\"openid\"",
+    )
+  assert response.get_header(r_403, "vary") == Ok("Authorization")
+
+  // 6. Query access_token, form access_token, Bearer + query/body, and duplicate Authorization header -> 400 invalid_request.
+  list.each(
+    [
+      req_get("/oauth/userinfo", Some("access_token=" <> self_at)),
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "Bearer " <> self_at)
+        |> request.set_body("x=1"),
+      req_get("/oauth/userinfo", Some("foo=1"))
+        |> request.set_header("authorization", "Bearer " <> self_at),
+      req_post_form("/oauth/userinfo", [#("access_token", self_at)]),
+      req_get("/oauth/userinfo", None)
+        |> request.prepend_header("authorization", "Bearer " <> self_at)
+        |> request.prepend_header("authorization", "Bearer " <> self_at),
+    ],
+    fn(req) {
+      let r = http_public.handle(deps, cfg, req)
+      assert r.status == 400
+      assert decode_json_string_field(r.body, "error") == "invalid_request"
+      assert response.get_header(r, "www-authenticate")
+        == Ok("Bearer realm=\"kukuri\", error=\"invalid_request\"")
+      assert response.get_header(r, "vary") == Ok("Authorization")
+    },
+  )
+
+  // 7. Oversized POST body -> 413.
+  let big_cfg = http_cfg_for(issuer)
+  let big_req =
+    request.new()
+    |> request.set_method(http.Post)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path("/oauth/userinfo")
+    |> request.set_body(string.repeat("a", 20_000))
+  let r_413 = http_public.handle(deps, big_cfg, big_req)
+  assert r_413.status == 413
+  assert response.get_header(r_413, "vary") == Ok("Authorization")
+
+  // 8. Port errors: SubjectInactive -> 401 invalid_token; TemporarilyUnavailable -> 503 (no WWW-Authenticate);
+  //    ReservedClaimCollision / NullClaim / missing keyring -> 500 (no WWW-Authenticate).
+  let call_with = fn(d: types.Deps) {
+    http_public.handle(
+      d,
+      cfg,
+      req_get("/oauth/userinfo", None)
+        |> request.set_header("authorization", "Bearer " <> self_at),
+    )
+  }
+  let r_inactive =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Error(userinfo_claims.SubjectInactive)
+      }),
+    ))
+  assert r_inactive.status == 401
+  assert decode_json_string_field(r_inactive.body, "error") == "invalid_token"
+  assert response.get_header(r_inactive, "www-authenticate")
+    == Ok("Bearer realm=\"kukuri\", error=\"invalid_token\"")
+
+  let r_503_port =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Error(userinfo_claims.TemporarilyUnavailable("user db down"))
+      }),
+    ))
+  assert r_503_port.status == 503
+  assert decode_json_string_field(r_503_port.body, "error")
+    == "temporarily_unavailable"
+  assert response.get_header(r_503_port, "www-authenticate") == Error(Nil)
+  assert response.get_header(r_503_port, "vary") == Ok("Authorization")
+
+  let r_500_collision =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Ok(dict.from_list([#("iss", mikoshi_contracts.StringClaim("evil"))]))
+      }),
+    ))
+  assert r_500_collision.status == 500
+  assert decode_json_string_field(r_500_collision.body, "error")
+    == "server_error"
+  assert response.get_header(r_500_collision, "www-authenticate") == Error(Nil)
+
+  let r_500_null =
+    call_with(types.with_userinfo_claims(
+      deps,
+      userinfo_claims.UserInfoClaimsPort(resolve_claims: fn(_ctx) {
+        Ok(dict.from_list([#("org", mikoshi_contracts.NullClaim)]))
+      }),
+    ))
+  assert r_500_null.status == 500
+  assert response.get_header(r_500_null, "www-authenticate") == Error(Nil)
+
+  let empty_store_deps = types.Deps(..deps, store: memory_store.new_store())
+  let r_500_keyring = call_with(empty_store_deps)
+  assert r_500_keyring.status == 500
+  assert response.get_header(r_500_keyring, "www-authenticate") == Error(Nil)
+
+  let failing_store =
+    store.Store(..deps.store, run_read_transaction: fn(_body) {
+      Error(store.TransactionStoreError(store.StorageFailure("pg down")))
+    })
+  let r_503_store = call_with(types.Deps(..deps, store: failing_store))
+  assert r_503_store.status == 503
+  assert response.get_header(r_503_store, "www-authenticate") == Error(Nil)
 }

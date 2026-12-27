@@ -18,13 +18,14 @@ import kukuri/usecase/error_mapping.{
   type AuthorizationRedirectTarget, type BrowserErrorResponse,
   type EndpointContext, AuthorizeEndpoint, ConsentEndpoint, LogoutEndpoint,
   ParEndpoint, RedirectErrorToClient, RenderDirectError, RevokeEndpoint,
-  TokenEndpoint, UnsupportedGrantType, UnsupportedResponseType,
+  TokenEndpoint, UnsupportedGrantType, UnsupportedResponseType, UserInfoEndpoint,
 }
 import kukuri/usecase/token_service
 import kukuri/usecase/types.{
   type CookieDirectives, type Deps, type UsecaseError, ClearSessionCookie,
   CookieDirectives, KeepFlowBrowserCookie, KeepSessionCookie,
 }
+import kukuri/usecase/userinfo_service
 import kukuri_client
 import kukuri_flow.{type AuthorizationRequest}
 import kukuri_grant/scope.{type ScopeGrant}
@@ -261,6 +262,12 @@ fn dispatch(
       require_method(req, Post, "POST", fn() {
         handle_token(deps, http_config, req)
       })
+    ["oauth", "userinfo"] ->
+      case req.method {
+        Get | Post -> handle_userinfo(deps, http_config, req)
+        _ -> wire.method_not_allowed("GET, POST")
+      }
+      |> wire.with_vary_authorization
     ["oauth", "revoke"] ->
       require_method(req, Post, "POST", fn() {
         handle_revoke(deps, http_config, req)
@@ -301,6 +308,7 @@ fn handle_discovery(deps: Deps) -> Response(String) {
           #("issuer", json.string(issuer_str)),
           #("authorization_endpoint", json.string(base <> "/oauth/authorize")),
           #("token_endpoint", json.string(base <> "/oauth/token")),
+          #("userinfo_endpoint", json.string(base <> "/oauth/userinfo")),
           #("jwks_uri", json.string(base <> "/.well-known/jwks.json")),
           #(
             "pushed_authorization_request_endpoint",
@@ -345,7 +353,14 @@ fn handle_discovery(deps: Deps) -> Response(String) {
           #(
             "scopes_supported",
             json.array(
-              ["openid", "profile", "email", "offline_access"],
+              [
+                "openid",
+                "profile",
+                "email",
+                "address",
+                "phone",
+                "offline_access",
+              ],
               json.string,
             ),
           ),
@@ -380,6 +395,9 @@ fn handle_discovery(deps: Deps) -> Response(String) {
                 "updated_at",
                 "email",
                 "email_verified",
+                "address",
+                "phone_number",
+                "phone_number_verified",
               ],
               json.string,
             ),
@@ -2142,6 +2160,281 @@ fn client_credentials_json_response(
   ])
   |> wire.json_response(200, _)
   |> wire.with_no_store
+}
+
+// ---------------------------------------------------------------------------
+// GET & POST /oauth/userinfo (OIDC Core 1.0 §5.3 / RFC 6750 header-only)
+// ---------------------------------------------------------------------------
+
+const max_userinfo_token_bytes = 8192
+
+const max_userinfo_auth_header_bytes = 8256
+
+const bearer_challenge_no_error = "Bearer realm=\"kukuri\""
+
+const bearer_challenge_invalid_request =
+  "Bearer realm=\"kukuri\", error=\"invalid_request\""
+
+const bearer_challenge_invalid_token =
+  "Bearer realm=\"kukuri\", error=\"invalid_token\""
+
+const bearer_challenge_insufficient_scope =
+  "Bearer realm=\"kukuri\", error=\"insufficient_scope\", scope=\"openid\""
+
+type BearerExtractError {
+  MissingOrNonBearerAuth
+  MalformedBearerToken
+}
+
+fn unauthenticated_bearer_challenge() -> Response(String) {
+  wire.empty_response(401)
+  |> response.set_header("www-authenticate", bearer_challenge_no_error)
+}
+
+fn has_prohibited_access_token_param(
+  req: Request(String),
+  max_body_bytes: Int,
+) -> Bool {
+  let query_has_token = case option.unwrap(req.query, "") {
+    "" -> False
+    raw_query ->
+      case wire.parse_params(raw_query, wire.max_query_bytes) {
+        Ok(qp) -> wire.has_param(qp, "access_token")
+        Error(Nil) -> False
+      }
+  }
+  case query_has_token {
+    True -> True
+    False ->
+      case req.body == "" {
+        True -> False
+        False -> {
+          let is_form_or_absent = case
+            wire.get_single_header(req, "content-type")
+          {
+            Ok(None) -> True
+            Ok(Some(ct)) ->
+              wire.parse_media_type(ct)
+              == Ok("application/x-www-form-urlencoded")
+            Error(Nil) -> False
+          }
+          case is_form_or_absent {
+            False -> False
+            True ->
+              case wire.parse_params(req.body, max_body_bytes) {
+                Ok(bp) -> wire.has_param(bp, "access_token")
+                Error(Nil) -> False
+              }
+          }
+        }
+      }
+  }
+}
+
+fn reject_userinfo_query_or_body(
+  req: Request(String),
+  on_clean: fn() -> Response(String),
+) -> Response(String) {
+  case has_non_empty_query(req) {
+    True ->
+      wire.bearer_error_json(
+        400,
+        "invalid_request",
+        "userinfo request must not include query parameters",
+        Some(bearer_challenge_invalid_request),
+      )
+    False ->
+      case req.body != "" {
+        True ->
+          wire.bearer_error_json(
+            400,
+            "invalid_request",
+            "userinfo request must not include a request body",
+            Some(bearer_challenge_invalid_request),
+          )
+        False -> on_clean()
+      }
+  }
+}
+
+fn handle_userinfo(
+  deps: Deps,
+  http_config: PublicConfig,
+  req: Request(String),
+) -> Response(String) {
+  case bit_array.byte_size(<<req.body:utf8>>) > http_config.max_body_bytes {
+    True -> wire.payload_too_large_json()
+    False ->
+      case wire.get_single_header(req, "authorization") {
+        Error(Nil) ->
+          wire.bearer_error_json(
+            400,
+            "invalid_request",
+            "duplicate authorization header",
+            Some(bearer_challenge_invalid_request),
+          )
+        Ok(None) ->
+          case
+            has_prohibited_access_token_param(req, http_config.max_body_bytes)
+          {
+            True ->
+              wire.bearer_error_json(
+                400,
+                "invalid_request",
+                "access_token must be sent in the Authorization Bearer header",
+                Some(bearer_challenge_invalid_request),
+              )
+            False -> unauthenticated_bearer_challenge()
+          }
+        Ok(Some(raw_header)) ->
+          case parse_userinfo_bearer_header(raw_header) {
+            Error(MissingOrNonBearerAuth) ->
+              case
+                has_prohibited_access_token_param(
+                  req,
+                  http_config.max_body_bytes,
+                )
+              {
+                True ->
+                  wire.bearer_error_json(
+                    400,
+                    "invalid_request",
+                    "access_token must be sent in the Authorization Bearer header",
+                    Some(bearer_challenge_invalid_request),
+                  )
+                False -> unauthenticated_bearer_challenge()
+              }
+            Error(MalformedBearerToken) -> {
+              use <- reject_userinfo_query_or_body(req)
+              wire.bearer_error_json(
+                401,
+                "invalid_token",
+                "invalid or expired access token",
+                Some(bearer_challenge_invalid_token),
+              )
+            }
+            Ok(raw_token) -> {
+              use <- reject_userinfo_query_or_body(req)
+              case userinfo_service.get_userinfo(deps, raw_token) {
+                Ok(res) ->
+                  wire.json_response(200, wire.claims_to_json(res.claims))
+                  |> wire.with_no_store
+                Error(err) -> {
+                  let mapped =
+                    error_mapping.map_usecase_error(err, UserInfoEndpoint)
+                  let challenge = case mapped.oauth_code {
+                    error_mapping.InvalidToken ->
+                      Some(bearer_challenge_invalid_token)
+                    error_mapping.InsufficientScope ->
+                      Some(bearer_challenge_insufficient_scope)
+                    _ -> None
+                  }
+                  wire.bearer_error_json(
+                    mapped.http_status,
+                    mapped.oauth_code_string,
+                    mapped.safe_description,
+                    challenge,
+                  )
+                }
+              }
+            }
+          }
+      }
+  }
+}
+
+fn parse_userinfo_bearer_header(
+  raw_header: String,
+) -> Result(String, BearerExtractError) {
+  let raw_bytes = <<raw_header:utf8>>
+  // Inspect scheme prefix before enforcing the header size cap so oversized
+  // non-Bearer schemes (e.g. Kerberos/Negotiate or Basic) return 401 without error=.
+  case strip_leading_ows_bytes(raw_bytes) {
+    <<>> -> Error(MissingOrNonBearerAuth)
+    after_leading_ows ->
+      case match_bearer_scheme_prefix(after_leading_ows) {
+        Error(Nil) -> Error(MissingOrNonBearerAuth)
+        Ok(after_scheme) ->
+          case
+            bit_array.byte_size(raw_bytes) <= max_userinfo_auth_header_bytes
+          {
+            False -> Error(MalformedBearerToken)
+            True ->
+              case after_scheme {
+                <<0x20, rest:bits>> -> {
+                  let token_bytes =
+                    rest
+                    |> strip_leading_sp_bytes
+                    |> strip_trailing_ows_bytes
+                  let size = bit_array.byte_size(token_bytes)
+                  case
+                    size > 0
+                    && size <= max_userinfo_token_bytes
+                    && wire.is_non_ws_vchar_bytes(token_bytes)
+                  {
+                    True ->
+                      bit_array.to_string(token_bytes)
+                      |> result.replace_error(MalformedBearerToken)
+                    False -> Error(MalformedBearerToken)
+                  }
+                }
+                _ -> Error(MalformedBearerToken)
+              }
+          }
+      }
+  }
+}
+
+fn match_bearer_scheme_prefix(bytes: BitArray) -> Result(BitArray, Nil) {
+  case bytes {
+    <<b, e1, a, r1, e2, r2, rest:bits>>
+      if { b == 0x42 || b == 0x62 }
+      && { e1 == 0x45 || e1 == 0x65 }
+      && { a == 0x41 || a == 0x61 }
+      && { r1 == 0x52 || r1 == 0x72 }
+      && { e2 == 0x45 || e2 == 0x65 }
+      && { r2 == 0x52 || r2 == 0x72 }
+    ->
+      case rest {
+        <<>> | <<0x20, _:bits>> | <<0x09, _:bits>> -> Ok(rest)
+        _ -> Error(Nil)
+      }
+    _ -> Error(Nil)
+  }
+}
+
+fn strip_leading_ows_bytes(bytes: BitArray) -> BitArray {
+  case bytes {
+    <<0x20, rest:bits>> | <<0x09, rest:bits>> -> strip_leading_ows_bytes(rest)
+    other -> other
+  }
+}
+
+fn strip_leading_sp_bytes(bytes: BitArray) -> BitArray {
+  case bytes {
+    <<0x20, rest:bits>> -> strip_leading_sp_bytes(rest)
+    other -> other
+  }
+}
+
+fn strip_trailing_ows_bytes(bytes: BitArray) -> BitArray {
+  let total = bit_array.byte_size(bytes)
+  let trimmed_len = find_trimmed_ows_len(bytes, total)
+  case trimmed_len == total {
+    True -> bytes
+    False -> bit_array.slice(bytes, 0, trimmed_len) |> result.unwrap(bytes)
+  }
+}
+
+fn find_trimmed_ows_len(bytes: BitArray, len: Int) -> Int {
+  case len > 0 {
+    False -> 0
+    True ->
+      case bit_array.slice(bytes, len - 1, 1) {
+        Ok(<<0x20>>) | Ok(<<0x09>>) -> find_trimmed_ows_len(bytes, len - 1)
+        _ -> len
+      }
+  }
 }
 
 // ---------------------------------------------------------------------------
