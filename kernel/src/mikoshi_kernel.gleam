@@ -80,6 +80,18 @@ pub opaque type TokenHash {
   TokenHash(bytes: BitArray)
 }
 
+/// A parsed, verified globally routable (public) IPv4 or IPv6 address used to
+/// pin outbound Back-Channel Logout connections against DNS rebinding (R-15).
+pub opaque type PublicIpAddress {
+  PublicIpv4(Int, Int, Int, Int)
+  PublicIpv6(Int, Int, Int, Int, Int, Int, Int, Int)
+}
+
+pub type PublicIpError {
+  InvalidIpAddress
+  NonPublicIpAddress
+}
+
 pub fn new_subject(value: String) -> Result(Subject, KernelError) {
   validate_identifier("subject", value) |> result.map(Subject)
 }
@@ -866,6 +878,58 @@ fn is_disallowed_bcl_host(host: String) -> Bool {
   }
 }
 
+/// Parses and verifies a globally routable (public) IPv4 or IPv6 literal.
+/// Rejects whitespace-padded, malformed, alternative-radix, and non-public
+/// addresses (loopback, RFC 1918, CGNAT, link-local, metadata, ULA, multicast,
+/// IPv4-mapped/NAT64/6to4 targeting non-public IPv4, Teredo, benchmarking, etc.).
+pub fn parse_public_ip(raw: String) -> Result(PublicIpAddress, PublicIpError) {
+  case raw == "" || string.trim(raw) != raw {
+    True -> Error(InvalidIpAddress)
+    False ->
+      case parse_ipv4(raw) {
+        Ok(#(a, b, c, d)) ->
+          case is_non_public_ipv4(a, b, c, d) {
+            True -> Error(NonPublicIpAddress)
+            False -> Ok(PublicIpv4(a, b, c, d))
+          }
+        Error(_) ->
+          case parse_ipv6(raw) {
+            Ok(#(g0, g1, g2, g3, g4, g5, g6, g7)) ->
+              case is_non_public_ipv6(g0, g1, g2, g3, g4, g5, g6, g7) {
+                True -> Error(NonPublicIpAddress)
+                False -> Ok(PublicIpv6(g0, g1, g2, g3, g4, g5, g6, g7))
+              }
+            Error(_) -> Error(InvalidIpAddress)
+          }
+      }
+  }
+}
+
+pub fn public_ip_to_string(ip: PublicIpAddress) -> String {
+  case ip {
+    PublicIpv4(a, b, c, d) ->
+      [a, b, c, d] |> list.map(int.to_string) |> string.join(".")
+    PublicIpv6(g0, g1, g2, g3, g4, g5, g6, g7) ->
+      [g0, g1, g2, g3, g4, g5, g6, g7]
+      |> list.map(fn(g) { int.to_base16(g) |> string.lowercase })
+      |> string.join(":")
+  }
+}
+
+pub fn public_ip_to_uri_host(ip: PublicIpAddress) -> String {
+  case ip {
+    PublicIpv4(..) -> public_ip_to_string(ip)
+    PublicIpv6(..) -> "[" <> public_ip_to_string(ip) <> "]"
+  }
+}
+
+pub fn public_ip_is_ipv6(ip: PublicIpAddress) -> Bool {
+  case ip {
+    PublicIpv4(..) -> False
+    PublicIpv6(..) -> True
+  }
+}
+
 fn is_non_public_ipv4(a: Int, b: Int, c: Int, _d: Int) -> Bool {
   // 0.0.0.0/8 (this network)
   a == 0
@@ -883,6 +947,8 @@ fn is_non_public_ipv4(a: Int, b: Int, c: Int, _d: Int) -> Bool {
   || { a == 192 && b == 0 && c == 0 }
   // 192.0.2.0/24 (TEST-NET-1)
   || { a == 192 && b == 0 && c == 2 }
+  // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526)
+  || { a == 192 && b == 88 && c == 99 }
   // 192.168.0.0/16 (RFC 1918)
   || { a == 192 && b == 168 }
   // 198.18.0.0/15 (benchmarking)
@@ -925,6 +991,8 @@ fn is_non_public_ipv6(
     && g5 == 0xffff
     && ipv4_from_hextets_is_non_public(g6, g7)
   }
+  // ::ffff:0:0:0/96 (RFC 2765 / RFC 6890 SIIT IPv4-translated, not globally reachable)
+  || { g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0xffff && g5 == 0 }
   // 64:ff9b::/96 (NAT64 Well-Known Prefix) targeting non-public IPv4
   || {
     g0 == 0x0064
@@ -939,8 +1007,16 @@ fn is_non_public_ipv6(
   || { g0 == 0x0064 && g1 == 0xff9b && g2 == 1 }
   // 100::/64 (discard-only)
   || { g0 == 0x0100 && g1 == 0 && g2 == 0 && g3 == 0 }
+  // 2001::/32 (Teredo, RFC 4380)
+  || { g0 == 0x2001 && g1 == 0x0000 }
+  // 2001:2::/48 (benchmarking, RFC 5180)
+  || { g0 == 0x2001 && g1 == 0x0002 && g2 == 0x0000 }
   // 2001:db8::/32 (documentation)
   || { g0 == 0x2001 && g1 == 0x0db8 }
+  // 2002::/16 (6to4, RFC 3056) targeting non-public IPv4
+  || { g0 == 0x2002 && ipv4_from_hextets_is_non_public(g1, g2) }
+  // 3fff::/20 (documentation, RFC 9637)
+  || { g0 == 0x3fff && int.bitwise_and(g1, 0xf000) == 0 }
   // fc00::/7 (ULA, including cloud metadata fd00:ec2::254)
   || int.bitwise_and(g0, 0xfe00) == 0xfc00
   // fe80::/10 (link-local)

@@ -35,6 +35,7 @@ pub type BclDeliveryState {
   BclPending(next_attempt_at: Timestamp)
   BclLeased(lease_until: Timestamp, lease_token: Int)
   BclDelivered(delivered_at: Timestamp)
+  BclFailed(failed_at: Timestamp)
 }
 
 pub type BclOutboxRecord {
@@ -120,12 +121,20 @@ pub type PurgeStats {
 ///   using `FOR UPDATE SKIP LOCKED`, increments `lease_token = lease_token + 1` on every
 ///   claim, increments `attempts = attempts + 1` when reclaiming an expired `BclLeased` row,
 ///   and transitions them to `BclLeased(lease_until, lease_token)`.
-/// - `complete_bcl_job(session_id, client_id, expected_lease_token, delivered_at)` and
-///   `retry_bcl_job(session_id, client_id, expected_lease_token, retry_at, error_message)`
+/// - `complete_bcl_job(session_id, client_id, expected_lease_token, delivered_at)`,
+///   `retry_bcl_job(session_id, client_id, expected_lease_token, retry_at, error_message)`,
+///   and `fail_bcl_job(session_id, client_id, expected_lease_token, failed_at, error_message, count_attempt)`
 ///   enforce `expected_lease_token` fencing (returning `Conflict("bcl_lease_mismatch")` on
 ///   stale, mismatched, or missing lease tokens against an active `BclLeased` row).
+///   Unleased `complete_bcl_job(..., None, ...)` is idempotent on `BclDelivered`,
+///   whereas leased `complete_bcl_job(..., Some(_), ...)` returns
+///   `Conflict("bcl_job_already_delivered")`.
+///   When `count_attempt` is `False`, `fail_bcl_job` transitions to `BclFailed`
+///   without incrementing `attempts` (used when dead-lettering an already-exhausted
+///   reclaimed lease).
 /// - `purge_expired` deletes child-to-parent (using `FOR UPDATE SKIP LOCKED` or
-///   `40P01` deadlock retry in PostgreSQL) and scrubs `Rotated.rotation_salt`
+///   `40P01` deadlock retry in PostgreSQL), removes terminal `BclDelivered` and
+///   `BclFailed` outbox rows at or before `cutoff`, and scrubs `Rotated.rotation_salt`
 ///   to `None` on surviving rotated refresh tokens once `rotated_at + 60s < cutoff`
 ///   (`cutoff - rotated_at > 60`).
 pub type Repositories {
@@ -178,6 +187,8 @@ pub type Repositories {
     complete_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp) ->
       Result(Nil, StoreError),
     retry_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp, String) ->
+      Result(Nil, StoreError),
+    fail_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp, String, Bool) ->
       Result(Nil, StoreError),
     /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
     /// `flows`, `grants`, `sessions`, `consents`) while preserving active grants'

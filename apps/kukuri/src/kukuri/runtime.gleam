@@ -1,0 +1,405 @@
+import gleam/http/request.{type Request}
+import gleam/http/response.{type Response}
+import gleam/int
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/otp/static_supervisor
+import gleam/otp/supervision
+import gleam/result
+import gleam/string
+import kukuri/crypto/adapter
+import kukuri/http/internal as http_internal
+import kukuri/http/ops as http_ops
+import kukuri/http/public as http_public
+import kukuri/http/server as http_server
+import kukuri/internal/http/wire
+import kukuri/port/authn.{type AuthnPort}
+import kukuri/port/bcl_client.{type BclTransportPort, type DnsResolverPort}
+import kukuri/port/clock.{type Clock}
+import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
+import kukuri/port/store.{type Store}
+import kukuri/usecase/types.{type Config, type Deps, type UsecaseError}
+import kukuri/worker/bcl_worker
+import kukuri/worker/maintenance_worker
+
+/// Mandatory 256-bit secrets required to construct production `Deps`.
+/// Prevents falling back to ephemeral unpeppered `adapter.default_crypto()` (L-4).
+pub type PepperedSecrets {
+  PepperedSecrets(
+    current_client_secret_pepper: BitArray,
+    previous_client_secret_peppers: List(BitArray),
+    key_encryption_key: BitArray,
+  )
+}
+
+pub type RuntimeDepsError {
+  InvalidClientSecretPepper(String)
+  InvalidKeyEncryptionKey(String)
+  InvalidUsecaseConfig(UsecaseError)
+}
+
+/// Builds production `Deps` backed by the real wall-clock (`clock.system_clock()`),
+/// a validated 256-bit `HMAC-SHA256` pepper ring, and a 256-bit JWE KEK.
+pub fn new_production_deps(
+  config config: Config,
+  store store: Store,
+  secrets secrets: PepperedSecrets,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  authn authn: AuthnPort,
+) -> Result(Deps, RuntimeDepsError) {
+  new_production_deps_with_clock(
+    config: config,
+    store: store,
+    clock: clock.system_clock(),
+    secrets: secrets,
+    id_token_claims: id_token_claims,
+    authn: authn,
+  )
+}
+
+/// Builds production `Deps` with an explicit `Clock` (for deterministic tests
+/// that still exercise the strict pepper/KEK bootstrap validation).
+pub fn new_production_deps_with_clock(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  secrets secrets: PepperedSecrets,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  authn authn: AuthnPort,
+) -> Result(Deps, RuntimeDepsError) {
+  use crypto <- result.try(
+    adapter.crypto_with_pepper_ring(
+      secrets.current_client_secret_pepper,
+      secrets.previous_client_secret_peppers,
+    )
+    |> result.map_error(InvalidClientSecretPepper),
+  )
+  use key_protector <- result.try(
+    adapter.jwe_aes256_gcm_key_protector(secrets.key_encryption_key)
+    |> result.map_error(InvalidKeyEncryptionKey),
+  )
+  types.new_deps_with_ports(
+    config: config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+    authn: authn,
+    key_protector: key_protector,
+  )
+  |> result.map_error(InvalidUsecaseConfig)
+}
+
+/// Routes requests strictly between enabled `ops`, `internal`, and `public`
+/// handlers. Requests matching `/internal/...` (or `<issuer_prefix>/internal/...`)
+/// never fall through to `public.handle` even when `internal_config` is `None`.
+pub fn combine_http_handlers(
+  deps deps: Deps,
+  public_config public_config: Option(http_public.PublicConfig),
+  internal_config internal_config: Option(http_internal.InternalConfig),
+  ops_config ops_config: Option(http_ops.OpsConfig),
+) -> fn(Request(String)) -> Response(String) {
+  let issuer_prefix = wire.issuer_path_segments(deps.config.issuer)
+  fn(req: Request(String)) {
+    case wire.strict_path_segments(req.path) {
+      Error(Nil) -> wire.not_found_json()
+      Ok(["healthz"]) | Ok(["readyz"]) ->
+        case ops_config {
+          Some(cfg) -> http_ops.handle(deps, cfg, req)
+          None -> wire.not_found_json()
+        }
+      Ok(segments) ->
+        case is_internal_segments(segments, issuer_prefix) {
+          True ->
+            case internal_config {
+              Some(cfg) -> http_internal.handle(deps, cfg, req)
+              None -> wire.not_found_json()
+            }
+          False ->
+            case public_config {
+              Some(cfg) -> http_public.handle(deps, cfg, req)
+              None -> wire.not_found_json()
+            }
+        }
+    }
+  }
+}
+
+fn is_internal_segments(
+  segments: List(String),
+  issuer_prefix: List(String),
+) -> Bool {
+  case segments {
+    ["internal", ..] -> True
+    _ ->
+      case wire.strip_prefix_segments(segments, issuer_prefix) {
+        Ok(["internal", ..]) -> True
+        _ -> False
+      }
+  }
+}
+
+/// Configurable multi-role deployment topology (`public` / `internal` / `ops`
+/// listeners plus BCL delivery and maintenance workers).
+pub type RuntimeRoles {
+  RuntimeRoles(
+    public_listener: Option(#(http_server.BindConfig, http_public.PublicConfig)),
+    internal_listener: Option(
+      #(http_server.BindConfig, http_internal.InternalConfig),
+    ),
+    ops_listener: Option(#(http_server.BindConfig, http_ops.OpsConfig)),
+    bcl_worker: Option(
+      #(bcl_worker.BclWorkerConfig, DnsResolverPort, BclTransportPort),
+    ),
+    maintenance_worker: Option(maintenance_worker.MaintenanceConfig),
+  )
+}
+
+pub type RuntimeTopologyError {
+  EmptyRuntimeTopology
+  DuplicateListenerBinding(interface: String, port: Int)
+}
+
+pub fn validate_roles(
+  roles: RuntimeRoles,
+) -> Result(RuntimeRoles, RuntimeTopologyError) {
+  let listener_bindings =
+    []
+    |> add_binding(roles.public_listener)
+    |> add_binding(roles.internal_listener)
+    |> add_binding(roles.ops_listener)
+  let has_worker =
+    option.is_some(roles.bcl_worker) || option.is_some(roles.maintenance_worker)
+  case listener_bindings, has_worker {
+    [], False -> Error(EmptyRuntimeTopology)
+    _, _ -> {
+      use _ <- result.try(check_unique_nonzero_bindings(listener_bindings, []))
+      Ok(roles)
+    }
+  }
+}
+
+fn add_binding(
+  acc: List(#(String, Int)),
+  listener: Option(#(http_server.BindConfig, a)),
+) -> List(#(String, Int)) {
+  case listener {
+    None -> acc
+    Some(#(bind, _)) -> [
+      #(http_server.bind_interface(bind), http_server.bind_port(bind)),
+      ..acc
+    ]
+  }
+}
+
+fn check_unique_nonzero_bindings(
+  bindings: List(#(String, Int)),
+  seen: List(#(String, CanonicalBind, Int)),
+) -> Result(Nil, RuntimeTopologyError) {
+  case bindings {
+    [] -> Ok(Nil)
+    [#(iface, port), ..rest] ->
+      case port == 0 {
+        True -> check_unique_nonzero_bindings(rest, seen)
+        False -> {
+          let canon = canonicalize_bind(iface)
+          case
+            list.any(seen, fn(prev) {
+              prev.2 == port && binds_overlap(prev.1, canon)
+            })
+          {
+            True ->
+              Error(DuplicateListenerBinding(interface: iface, port: port))
+            False ->
+              check_unique_nonzero_bindings(rest, [
+                #(iface, canon, port),
+                ..seen
+              ])
+          }
+        }
+      }
+  }
+}
+
+type CanonicalBind {
+  Ipv4Wildcard
+  Ipv4Specific(#(Int, Int, Int, Int))
+  Ipv6Wildcard
+  Ipv6Specific(#(Int, Int, Int, Int, Int, Int, Int, Int))
+  OtherBind(String)
+}
+
+fn binds_overlap(a: CanonicalBind, b: CanonicalBind) -> Bool {
+  case a, b {
+    Ipv4Wildcard, Ipv4Wildcard
+    | Ipv4Wildcard, Ipv4Specific(_)
+    | Ipv4Specific(_), Ipv4Wildcard
+    -> True
+    Ipv4Specific(x), Ipv4Specific(y) -> x == y
+    Ipv6Wildcard, Ipv6Wildcard
+    | Ipv6Wildcard, Ipv6Specific(_)
+    | Ipv6Specific(_), Ipv6Wildcard
+    -> True
+    Ipv6Specific(x), Ipv6Specific(y) -> x == y
+    OtherBind(x), OtherBind(y) -> x == y
+    _, _ -> False
+  }
+}
+
+fn canonicalize_bind(raw: String) -> CanonicalBind {
+  let lower = string.lowercase(raw)
+  case lower {
+    "localhost" | "127.0.0.1" -> Ipv4Specific(#(127, 0, 0, 1))
+    "0.0.0.0" -> Ipv4Wildcard
+    "::" -> Ipv6Wildcard
+    _ ->
+      case parse_ipv4(lower) {
+        Ok(v4) -> Ipv4Specific(v4)
+        Error(Nil) ->
+          case parse_ipv6(lower) {
+            Ok(#(0, 0, 0, 0, 0, 0, 0, 0)) -> Ipv6Wildcard
+            Ok(v6) -> Ipv6Specific(v6)
+            Error(Nil) -> OtherBind(lower)
+          }
+      }
+  }
+}
+
+fn parse_ipv4(raw: String) -> Result(#(Int, Int, Int, Int), Nil) {
+  case string.split(raw, ".") {
+    [a, b, c, d] -> {
+      use o1 <- result.try(int.parse(a))
+      use o2 <- result.try(int.parse(b))
+      use o3 <- result.try(int.parse(c))
+      use o4 <- result.try(int.parse(d))
+      case
+        o1 >= 0
+        && o1 <= 255
+        && o2 >= 0
+        && o2 <= 255
+        && o3 >= 0
+        && o3 <= 255
+        && o4 >= 0
+        && o4 <= 255
+      {
+        True -> Ok(#(o1, o2, o3, o4))
+        False -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn parse_ipv6(
+  raw: String,
+) -> Result(#(Int, Int, Int, Int, Int, Int, Int, Int), Nil) {
+  use groups <- result.try(case string.split(raw, "::") {
+    [only] -> {
+      use gs <- result.try(list.try_map(string.split(only, ":"), parse_hextet))
+      case list.length(gs) == 8 {
+        True -> Ok(gs)
+        False -> Error(Nil)
+      }
+    }
+    [left, right] -> {
+      use lgs <- result.try(case left {
+        "" -> Ok([])
+        _ -> list.try_map(string.split(left, ":"), parse_hextet)
+      })
+      use rgs <- result.try(case right {
+        "" -> Ok([])
+        _ -> list.try_map(string.split(right, ":"), parse_hextet)
+      })
+      let total = list.length(lgs) + list.length(rgs)
+      case total <= 7 {
+        False -> Error(Nil)
+        True -> Ok(list.flatten([lgs, list.repeat(0, 8 - total), rgs]))
+      }
+    }
+    _ -> Error(Nil)
+  })
+  case groups {
+    [g0, g1, g2, g3, g4, g5, g6, g7] -> Ok(#(g0, g1, g2, g3, g4, g5, g6, g7))
+    _ -> Error(Nil)
+  }
+}
+
+fn parse_hextet(part: String) -> Result(Int, Nil) {
+  case int.base_parse(part, 16) {
+    Ok(n) if n >= 0 && n <= 0xffff -> Ok(n)
+    _ -> Error(Nil)
+  }
+}
+
+pub fn supervised(
+  deps: Deps,
+  roles: RuntimeRoles,
+) -> Result(
+  supervision.ChildSpecification(static_supervisor.Supervisor),
+  RuntimeTopologyError,
+) {
+  use builder <- result.try(build_supervisor(deps, roles))
+  Ok(static_supervisor.supervised(builder))
+}
+
+pub fn start_supervised(
+  deps: Deps,
+  roles: RuntimeRoles,
+) -> Result(
+  Result(actor.Started(static_supervisor.Supervisor), actor.StartError),
+  RuntimeTopologyError,
+) {
+  use builder <- result.try(build_supervisor(deps, roles))
+  Ok(static_supervisor.start(builder))
+}
+
+fn build_supervisor(
+  deps: Deps,
+  roles: RuntimeRoles,
+) -> Result(static_supervisor.Builder, RuntimeTopologyError) {
+  use valid <- result.try(validate_roles(roles))
+  let sup = static_supervisor.new(static_supervisor.OneForOne)
+  let sup = case valid.public_listener {
+    None -> sup
+    Some(#(bind, cfg)) ->
+      static_supervisor.add(
+        sup,
+        http_server.supervised(bind, fn(req) {
+          http_public.handle(deps, cfg, req)
+        }),
+      )
+  }
+  let sup = case valid.internal_listener {
+    None -> sup
+    Some(#(bind, cfg)) ->
+      static_supervisor.add(
+        sup,
+        http_server.supervised(bind, fn(req) {
+          http_internal.handle(deps, cfg, req)
+        }),
+      )
+  }
+  let sup = case valid.ops_listener {
+    None -> sup
+    Some(#(bind, cfg)) ->
+      static_supervisor.add(
+        sup,
+        http_server.supervised(bind, fn(req) { http_ops.handle(deps, cfg, req) }),
+      )
+  }
+  let sup = case valid.bcl_worker {
+    None -> sup
+    Some(#(cfg, dns, transport)) ->
+      static_supervisor.add(
+        sup,
+        bcl_worker.supervised(deps, cfg, dns, transport),
+      )
+  }
+  let sup = case valid.maintenance_worker {
+    None -> sup
+    Some(cfg) ->
+      static_supervisor.add(sup, maintenance_worker.supervised(deps, cfg))
+  }
+  Ok(sup)
+}

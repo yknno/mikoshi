@@ -2,6 +2,7 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kukuri/port/store.{type BclOutboxRecord, type PurgeStats}
 import kukuri/usecase/types.{
   type Deps, type ExpiredSessionSweepStats, type SubjectWithdrawalStats,
@@ -735,6 +736,61 @@ pub fn retry_leased_bcl_job(
   )
 }
 
+const max_bcl_error_bytes = 512
+
+fn sanitize_bcl_error(raw: String) -> String {
+  let cleaned =
+    string.to_utf_codepoints(raw)
+    |> list.filter_map(fn(cp) {
+      let code = string.utf_codepoint_to_int(cp)
+      case code {
+        0x09 | 0x0A | 0x0D -> Ok(" ")
+        c if c <= 0x1F || c == 0x7F || { c >= 0x80 && c <= 0x9F } -> Error(Nil)
+        _ -> Ok(string.from_utf_codepoints([cp]))
+      }
+    })
+    |> string.join("")
+    |> string.trim
+  let truncated = truncate_utf8_bytes(cleaned, max_bcl_error_bytes)
+  case truncated {
+    "" -> "bcl_delivery_failed"
+    other -> other
+  }
+}
+
+fn truncate_utf8_bytes(value: String, max_bytes: Int) -> String {
+  case bit_array.byte_size(<<value:utf8>>) <= max_bytes {
+    True -> value
+    False ->
+      string.to_graphemes(value)
+      |> take_graphemes_within_bytes(max_bytes, 0, [])
+      |> list.reverse
+      |> string.join("")
+  }
+}
+
+fn take_graphemes_within_bytes(
+  graphemes: List(String),
+  max_bytes: Int,
+  used: Int,
+  acc: List(String),
+) -> List(String) {
+  case graphemes {
+    [] -> acc
+    [g, ..rest] -> {
+      let g_bytes = bit_array.byte_size(<<g:utf8>>)
+      case used + g_bytes <= max_bytes {
+        True ->
+          take_graphemes_within_bytes(rest, max_bytes, used + g_bytes, [
+            g,
+            ..acc
+          ])
+        False -> acc
+      }
+    }
+  }
+}
+
 fn do_retry_bcl_job(
   deps: Deps,
   session_id: SessionId,
@@ -743,6 +799,7 @@ fn do_retry_bcl_job(
   backoff_seconds: Int,
   error_message: String,
 ) -> Result(Nil, UsecaseError) {
+  let safe_error = sanitize_bcl_error(error_message)
   types.with_tx(deps, fn(repos) {
     let now = deps.clock.now()
     let effective_backoff = case backoff_seconds < 0 {
@@ -758,9 +815,98 @@ fn do_retry_bcl_job(
       client_id,
       expected_lease_token,
       retry_at,
-      error_message,
+      safe_error,
     )
     |> result.map_error(types.Storage)
+  })
+}
+
+/// Marks a pending Back-Channel Logout job as terminally failed (dead-letter).
+pub fn fail_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_fail_bcl_job(deps, session_id, client_id, None, error_message, True)
+}
+
+/// Marks a leased Back-Channel Logout job as terminally failed using its
+/// monotonic fencing `lease_token`, incrementing `attempts` for the failed try.
+pub fn fail_leased_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  lease_token: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_fail_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    Some(lease_token),
+    error_message,
+    True,
+  )
+}
+
+/// Dead-letters an already-exhausted leased Back-Channel Logout job without
+/// incrementing `attempts` (used after a crashed lease was already counted on reclaim).
+pub fn abandon_leased_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  lease_token: Int,
+  error_message: String,
+) -> Result(Nil, UsecaseError) {
+  do_fail_bcl_job(
+    deps,
+    session_id,
+    client_id,
+    Some(lease_token),
+    error_message,
+    False,
+  )
+}
+
+fn do_fail_bcl_job(
+  deps: Deps,
+  session_id: SessionId,
+  client_id: ClientId,
+  expected_lease_token: Option(Int),
+  error_message: String,
+  count_attempt: Bool,
+) -> Result(Nil, UsecaseError) {
+  let safe_error = sanitize_bcl_error(error_message)
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    repos.fail_bcl_job(
+      session_id,
+      client_id,
+      expected_lease_token,
+      now,
+      safe_error,
+      count_attempt,
+    )
+    |> result.map_error(types.Storage)
+  })
+}
+
+/// Verifies operational readiness in a single read-only transaction: config is
+/// valid, storage is reachable, keyring has an active signing key, and its
+/// wrapped private key is present.
+pub fn check_readiness(deps: Deps) -> Result(KeyId, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_read_tx(deps, fn(repos) {
+    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
+    use active <- result.try(
+      kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
+    )
+    use _wrapped <- result.try(types.require_present(
+      repos.get_private_key(active.id),
+      "private_key",
+    ))
+    Ok(active.id)
   })
 }
 

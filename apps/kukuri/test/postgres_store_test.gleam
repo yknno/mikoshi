@@ -16,11 +16,13 @@ import gleam/string
 import gleam/uri
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
+import kukuri/http/ops as http_ops
 import kukuri/http/public as http_public
 import kukuri/internal/postgres/codec
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
+import kukuri/port/bcl_client
 import kukuri/port/crypto as port_crypto
 import kukuri/port/id_token_claims
 import kukuri/port/key_protector
@@ -31,6 +33,8 @@ import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/token_service
 import kukuri/usecase/types
+import kukuri/worker/bcl_worker
+import kukuri/worker/maintenance_worker
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/consent as kukuri_grant_consent
@@ -3703,4 +3707,343 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
     admin_service.revoke_key_compromised(deps, kid("pg-cb-k1"), "pg-revoked")
   let assert Ok(jwks) = admin_service.public_jwks(deps)
   assert list.map(jwks, fn(entry) { entry.kid }) == [kid("pg-cb-k2")]
+}
+
+pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
+  let conn = start_pg_pool("ops_workers_e2e", 4)
+  let s = pg_store.new_store(conn)
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+    )
+
+  // /readyz transitions 503 -> 200 after keyring init on PG18
+  let ops_cfg = http_ops.new_config(issuer: issuer)
+  let ready_req =
+    request.new()
+    |> request.set_method(http.Get)
+    |> request.set_scheme(http.Https)
+    |> request.set_host("id.example.com")
+    |> request.set_path("/readyz")
+  assert http_ops.handle(deps, ops_cfg, ready_req).status == 503
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-ops-k1"))
+  assert http_ops.handle(deps, ops_cfg, ready_req).status == 200
+
+  // Register 2 confidential clients with BCL URIs
+  let assert Ok(cb) =
+    mikoshi_kernel.new_redirect_uri("https://rp.example.com/cb")
+  let assert Ok(ok_uri) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://ok.example.com/bcl")
+  let assert Ok(fail_uri) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://fail.example.com/bcl")
+  let assert Ok(_) =
+    admin_service.register_confidential_client(
+      deps,
+      cid("pg-bcl-ok"),
+      [cb],
+      [scope("openid")],
+      [],
+      Some(ok_uri),
+      initial_secret_id: "s1",
+    )
+  let assert Ok(_) =
+    admin_service.register_confidential_client(
+      deps,
+      cid("pg-bcl-fail"),
+      [cb],
+      [scope("openid")],
+      [],
+      Some(fail_uri),
+      initial_secret_id: "s1",
+    )
+
+  // Insert an active session targeting both clients
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-pg-ops-1")
+  let assert Ok(sess) =
+    kukuri_session.new(
+      id: sid("pg-ops-s1"),
+      oidc_sid: osid,
+      subject: sub("pg-ops-user"),
+      cookie_hash: c.sha256_hash(<<"pg-ops-cookie":utf8>>),
+      authenticated_at: now,
+      amr: ["pwd"],
+      acr: None,
+      created_at: now,
+      idle_timeout_seconds: 100,
+      absolute_timeout_seconds: 500,
+    )
+  let assert Ok(sess) =
+    kukuri_session.register_bcl_target(
+      sess,
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("pg-bcl-ok"),
+        logout_uri: ok_uri,
+      ),
+      now,
+    )
+  let assert Ok(sess) =
+    kukuri_session.register_bcl_target(
+      sess,
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("pg-bcl-fail"),
+        logout_uri: fail_uri,
+      ),
+      now,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.insert_session(sess)
+    })
+
+  // Sweep expired session via maintenance_worker -> enqueues 2 BCL jobs
+  let assert Ok(maint_cfg) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 50,
+      session_sweep_limit: 10,
+      purge_retention_seconds: 60,
+    )
+  let _ = fake_clock.advance_seconds(clock, 120)
+  let assert Ok(m1) = maintenance_worker.run_once(deps, maint_cfg)
+  assert m1.sweep.sessions_expired == 1
+  assert m1.sweep.bcl_jobs_enqueued == 2
+  assert m1.purge.bcl_jobs_deleted == 0
+  assert m1.purge.sessions_deleted == 0
+
+  // Deliver ok (200) and permanently fail fail (400) via bcl_worker on PG18
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      case bcl_client.tls_server_name(req) {
+        "ok.example.com" ->
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+        _ ->
+          Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
+      }
+    })
+  let assert Ok(bcl_stats) =
+    bcl_worker.run_once(deps, bcl_worker.default_config(), dns, transport)
+  assert bcl_stats.claimed == 2
+  assert bcl_stats.delivered == 1
+  assert bcl_stats.failed == 1
+
+  // Verify hydration round-trip and terminal conflict guards on BclFailed
+  let assert Ok(records) = admin_service.list_bcl_outbox(deps)
+  let assert Ok(failed_rec) =
+    list.find(records, fn(r) { r.job.client_id == cid("pg-bcl-fail") })
+  let assert store.BclFailed(..) = failed_rec.state
+  assert failed_rec.last_error == Some("http_400")
+
+  assert admin_service.complete_bcl_job(
+      deps,
+      sid("pg-ops-s1"),
+      cid("pg-bcl-fail"),
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
+  assert admin_service.retry_bcl_job(
+      deps,
+      sid("pg-ops-s1"),
+      cid("pg-bcl-fail"),
+      5,
+      "retry",
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
+  assert admin_service.fail_bcl_job(
+      deps,
+      sid("pg-ops-s1"),
+      cid("pg-bcl-fail"),
+      "again",
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
+  assert admin_service.fail_leased_bcl_job(
+      deps,
+      sid("pg-ops-s1"),
+      cid("pg-bcl-ok"),
+      failed_rec.lease_token,
+      "stale",
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
+
+  // Advance past retention: purge_expired removes both BclDelivered & BclFailed and parent session
+  let _ = fake_clock.advance_seconds(clock, 61)
+  let assert Ok(m2) = maintenance_worker.run_once(deps, maint_cfg)
+  assert m2.purge.bcl_jobs_deleted == 2
+  assert m2.purge.sessions_deleted == 1
+
+  // Also verify fail_bcl_job lease mismatch on an active leased row in PG18
+  let now2 = deps.clock.now()
+  let assert Ok(sess2) =
+    kukuri_session.new(
+      id: sid("pg-ops-s2"),
+      oidc_sid: osid,
+      subject: sub("pg-ops-user"),
+      cookie_hash: c.sha256_hash(<<"pg-ops-cookie-2":utf8>>),
+      authenticated_at: now2,
+      amr: ["pwd"],
+      acr: None,
+      created_at: now2,
+      idle_timeout_seconds: 100,
+      absolute_timeout_seconds: 500,
+    )
+  let assert Ok(sess2) =
+    kukuri_session.register_bcl_target(
+      sess2,
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("pg-bcl-fail"),
+        logout_uri: fail_uri,
+      ),
+      now2,
+    )
+  let assert Ok(pending2) =
+    kukuri_session.terminate(sess2, now2, kukuri_session.UserLogout)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_session(sess2)
+      let assert Ok(_) =
+        kukuri_session.fulfill_termination(
+          pending2,
+          persist_session: repos.update_session,
+          between_ranks: fn() { Ok(Nil) },
+          enqueue_bcl: repos.enqueue_bcl_jobs,
+        )
+      Ok(Nil)
+    })
+  let assert Ok([leased]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
+  assert admin_service.fail_leased_bcl_job(
+      deps,
+      sid("pg-ops-s2"),
+      cid("pg-bcl-fail"),
+      leased.lease_token + 99,
+      "bad_lease",
+    )
+    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
+  assert admin_service.fail_leased_bcl_job(
+      deps,
+      sid("pg-ops-s2"),
+      cid("pg-bcl-fail"),
+      leased.lease_token,
+      "ok_fail\u{0000}",
+    )
+    == Ok(Nil)
+  let assert Ok([after_fail]) = admin_service.list_bcl_outbox(deps)
+  let assert store.BclFailed(..) = after_fail.state
+  assert after_fail.last_error == Some("ok_fail")
+}
+
+pub fn pg_bcl_outbox_migration_upgrade_and_delivered_fencing_test() {
+  let conn = start_pg_pool("bcl_mig_fence", 2)
+  let s = pg_store.new_store(conn)
+  let c = adapter.default_crypto()
+  let di_claims = id_token_claims.default_oidc_id_token_claims()
+  let #(deps, _clock, _crypto) = make_pg_deps(conn, 1_700_000_000, di_claims)
+
+  // 1. Simulate a legacy pre-PR-#17 bcl_outbox constraint (only 3 states, no 'failed')
+  let exec = fn(sql: String) {
+    let assert Ok(_) = pog.query(sql) |> pog.execute(conn)
+    Nil
+  }
+  exec("ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS bcl_outbox_state_chk")
+  exec(
+    "ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_legacy_state_chk CHECK (state IN ('pending', 'leased', 'delivered'))",
+  )
+
+  // 2. Run migrate() to upgrade legacy constraint -> single canonical bcl_outbox_state_chk
+  assert pg_schema.migrate(conn) == Ok(Nil)
+
+  // Count state check constraints (must be exactly 1: bcl_outbox_state_chk)
+  let count_decoder = {
+    use n <- decode.field(0, decode.int)
+    decode.success(n)
+  }
+  let count_state_checks = fn() {
+    let assert Ok(pog.Returned(rows: [n], ..)) =
+      pog.query(
+        "SELECT count(*)::integer FROM pg_constraint WHERE conrelid = 'bcl_outbox'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%state%'",
+      )
+      |> pog.returning(count_decoder)
+      |> pog.execute(conn)
+    n
+  }
+  assert count_state_checks() == 1
+
+  // Running migrate() a second time is a safe idempotent no-op
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  assert count_state_checks() == 1
+
+  // 3. Verify 'failed' requires non-empty last_error at DB constraint level
+  let ok_uri = bcl_uri("https://rp-mig.example.com/bcl")
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("oidc-pg-mig-1")
+  let now = deps.clock.now()
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "pg-mig-client",
+    "pg-mig-s1",
+    "pg-mig-user",
+    1_700_000_000,
+    [
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid("pg-mig-client"),
+        logout_uri: ok_uri,
+      ),
+    ],
+  )
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("pg-mig-s1"),
+      oidc_sid: osid,
+      subject: sub("pg-mig-user"),
+      client_id: cid("pg-mig-client"),
+      logout_uri: ok_uri,
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([job])
+    })
+
+  // Raw SQL setting state='failed' with last_error='' must be rejected by bcl_outbox_state_chk
+  let empty_err_res =
+    pog.query(
+      "UPDATE bcl_outbox SET state = 'failed', failed_at = 1700000001, last_error = '', next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL WHERE session_id = 'pg-mig-s1' AND client_id = 'pg-mig-client'",
+    )
+    |> pog.execute(conn)
+  assert result.is_error(empty_err_res)
+
+  // 4. Verify leased complete_bcl_job on BclDelivered returns Conflict("bcl_job_already_delivered")
+  //    while unleased complete_bcl_job remains idempotent Ok(Nil).
+  let assert Ok([claimed]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
+  assert admin_service.complete_leased_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+      claimed.lease_token,
+    )
+    == Ok(Nil)
+  assert admin_service.complete_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+    )
+    == Ok(Nil)
+  assert admin_service.complete_leased_bcl_job(
+      deps,
+      sid("pg-mig-s1"),
+      cid("pg-mig-client"),
+      claimed.lease_token,
+    )
+    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
 }
