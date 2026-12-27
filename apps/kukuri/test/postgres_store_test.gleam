@@ -2933,7 +2933,7 @@ pub fn client_secret_hmac_pepper_and_client_id_binding_pg_test() {
 }
 
 pub fn http_internal_and_public_postgres_e2e_test() {
-  let conn = start_pg_pool("http_internal_e2e", 2)
+  let conn = start_pg_pool("http_internal_e2e", 4)
   let issuer = iss_uri("https://id.example.com")
   let clock = fake_clock.new(ts(1_700_000_000))
   let c = adapter.default_crypto()
@@ -3619,8 +3619,35 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
       raw_client_secret: Some(issued.raw_secret),
     )
   assert guard_gid == credential.refresh_token_grant_id(guard_rt)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: raw_guard_rt,
+      client_id: cid("pg-cb-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(guard_gid))
 
-  // 4. retire_key and revoke_key_compromised atomically update keyring & delete private_keys on PG18.
+  // 3b. RollbackErr genuinely leaves an existing consent row intact in PG18.
+  let assert Ok(Some(_)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_consent(sub("pg-cb-guard"), cid("pg-cb-app"))
+    })
+  assert types.with_verdict_tx(deps, fn(repos) {
+      let assert Ok(Nil) =
+        repos.delete_consent(sub("pg-cb-guard"), cid("pg-cb-app"))
+      Ok(types.RollbackErr(types.NotFound("pg_rb")))
+    })
+    == Error(types.NotFound("pg_rb"))
+  let assert Ok(Some(_)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_consent(sub("pg-cb-guard"), cid("pg-cb-app"))
+    })
+
+  // 4. retire_key and revoke_key_compromised atomically update keyring & delete private_keys on PG18,
+  //    and delete_private_key failure rolls back update_keyring in PG18.
   let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-cb-k2"))
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-cb-k2"))
@@ -3634,6 +3661,44 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
     store.with_read_transaction(s, fn(e) { e }, fn(repos) {
       repos.get_private_key(kid("pg-cb-k2"))
     })
+  let wrap_fail_scrub = fn(
+    runner: fn(fn(store.Repositories) -> Result(Nil, store.TxAbort)) ->
+      Result(Nil, store.TxError),
+  ) {
+    fn(body: fn(store.Repositories) -> Result(Nil, store.TxAbort)) {
+      runner(fn(repos: store.Repositories) {
+        body(
+          store.Repositories(..repos, delete_private_key: fn(_) {
+            Error(store.StorageFailure("pg_scrub_boom"))
+          }),
+        )
+      })
+    }
+  }
+  let failing_pg_store =
+    store.Store(
+      run_transaction: wrap_fail_scrub(s.run_transaction),
+      run_read_transaction: s.run_read_transaction,
+    )
+  let assert Ok(failing_pg_deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: failing_pg_store,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+    )
+  assert admin_service.revoke_key_compromised(
+      failing_pg_deps,
+      kid("pg-cb-k1"),
+      "boom",
+    )
+    == Error(types.Storage(store.StorageFailure("pg_scrub_boom")))
+  let assert Ok(jwks_before) = admin_service.public_jwks(deps)
+  assert list.map(jwks_before, fn(entry) { entry.kid })
+    == [kid("pg-cb-k1"), kid("pg-cb-k2")]
   let assert Ok(Nil) =
     admin_service.revoke_key_compromised(deps, kid("pg-cb-k1"), "pg-revoked")
   let assert Ok(jwks) = admin_service.public_jwks(deps)

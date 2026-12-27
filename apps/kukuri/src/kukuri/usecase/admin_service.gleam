@@ -113,15 +113,15 @@ fn with_keyring_deactivation_tx(
     Result(kukuri_keyring.PendingKeyDeactivation, UsecaseError),
 ) -> Result(Nil, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_tx(deps, fn(repos) {
+  types.with_key_deactivation_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use ring <- result.try(types.require_present(
       repos.get_keyring_for_update(),
       "keyring",
     ))
     use pending <- result.try(op(ring, now))
-    use _receipt <- result.try(types.persist_deactivated_keyring(repos, pending))
-    Ok(Nil)
+    use receipt <- result.try(types.persist_deactivated_keyring(repos, pending))
+    Ok(#(receipt, Nil))
   })
 }
 
@@ -438,7 +438,7 @@ pub fn force_terminate_session(
   session_id: SessionId,
   reason: TerminationReason,
 ) -> Result(List(BackChannelLogoutJob), UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_session_termination_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use session <- result.try(types.require_present(
       repos.get_session(session_id),
@@ -448,11 +448,16 @@ pub fn force_terminate_session(
       kukuri_session.terminate(session, now, reason)
       |> result.map_error(types.Session),
     )
-    use #(_term_receipt, jobs, _grant_receipt) <- result.try({
+    use #(term_receipt, jobs, Nil) <- result.try({
       use <- types.with_terminated_session(repos, pending)
-      types.revoke_session_grants_and_tokens(repos, session_id, now)
+      use grant_receipt <- result.try(types.revoke_session_grants_and_tokens(
+        repos,
+        session_id,
+        now,
+      ))
+      Ok(#(grant_receipt, Nil))
     })
-    Ok(jobs)
+    Ok(#(term_receipt, jobs))
   })
 }
 
@@ -490,36 +495,37 @@ fn sweep_expired_sessions_loop(
       ))
     False -> {
       use step <- result.try(
-        types.with_tx(deps, fn(repos) {
+        types.with_optional_session_termination_tx(deps, fn(repos) {
           let now = deps.clock.now()
           use candidates <- result.try(
             repos.list_expired_active_sessions(now, 1)
             |> result.map_error(types.Storage),
           )
           case candidates {
-            [] -> Ok(None)
+            [] -> Ok(types.NoActiveSessionToTerminateTx(None))
             [sess, ..] ->
               case kukuri_session.expire_if_due(sess, now) {
-                None -> Ok(None)
+                None -> Ok(types.NoActiveSessionToTerminateTx(None))
                 Some(pending) -> {
                   let sid =
                     kukuri_session.pending_termination_session_id(pending)
-                  use #(_term_receipt, jobs, #(_grant_receipt, grants_revoked)) <- result.try(
-                    {
-                      use <- types.with_terminated_session(repos, pending)
-                      use grants <- result.try(
-                        repos.list_grants_by_session(sid)
-                        |> result.map_error(types.Storage),
-                      )
-                      types.revoke_grants_and_tokens(
-                        repos,
-                        grants,
-                        now,
-                        grant.SessionTerminated,
-                      )
-                    },
-                  )
-                  Ok(Some(#(grants_revoked, list.length(jobs))))
+                  use #(term_receipt, jobs, grants_revoked) <- result.try({
+                    use <- types.with_terminated_session(repos, pending)
+                    use grants <- result.try(
+                      repos.list_grants_by_session(sid)
+                      |> result.map_error(types.Storage),
+                    )
+                    types.revoke_grants_and_tokens(
+                      repos,
+                      grants,
+                      now,
+                      grant.SessionTerminated,
+                    )
+                  })
+                  Ok(types.SessionTerminatedTx(
+                    receipt: term_receipt,
+                    value: Some(#(grants_revoked, list.length(jobs))),
+                  ))
                 }
               }
           }
@@ -802,7 +808,7 @@ pub fn revoke_consent(
   client_id: ClientId,
   reason: grant.GrantRevocationReason,
 ) -> Result(Int, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_grant_revocation_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use _ <- result.try(
       repos.delete_consent(subject, client_id)
@@ -812,13 +818,7 @@ pub fn revoke_consent(
       repos.list_grants_by_subject_and_client(subject, client_id)
       |> result.map_error(types.Storage),
     )
-    use #(_receipt, revoked_count) <- result.try(types.revoke_grants_and_tokens(
-      repos,
-      grants,
-      now,
-      reason,
-    ))
-    Ok(revoked_count)
+    types.revoke_grants_and_tokens(repos, grants, now, reason)
   })
 }
 
@@ -832,7 +832,7 @@ pub fn withdraw_subject(
   session_reason: TerminationReason,
   grant_reason: grant.GrantRevocationReason,
 ) -> Result(SubjectWithdrawalStats, UsecaseError) {
-  types.with_tx(deps, fn(repos) {
+  types.with_session_termination_tx(deps, fn(repos) {
     let now = deps.clock.now()
     use sessions <- result.try(
       repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
@@ -852,7 +852,7 @@ pub fn withdraw_subject(
       }),
     )
     let pendings = list.reverse(pendings_rev)
-    use #(_term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
+    use #(term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
       {
         use <- types.with_terminated_sessions(repos, pendings)
         use consents_deleted <- result.try(
@@ -863,17 +863,20 @@ pub fn withdraw_subject(
           repos.list_grants_by_subject(subject)
           |> result.map_error(types.Storage),
         )
-        use #(_grant_receipt, grants_revoked) <- result.try(
+        use #(grant_receipt, grants_revoked) <- result.try(
           types.revoke_grants_and_tokens(repos, grants, now, grant_reason),
         )
-        Ok(#(consents_deleted, grants_revoked))
+        Ok(#(grant_receipt, #(consents_deleted, grants_revoked)))
       },
     )
-    Ok(SubjectWithdrawalStats(
-      consents_deleted: consents_deleted,
-      grants_revoked: grants_revoked,
-      sessions_terminated: list.length(pendings),
-      bcl_jobs_enqueued: list.length(all_jobs),
+    Ok(#(
+      term_receipt,
+      SubjectWithdrawalStats(
+        consents_deleted: consents_deleted,
+        grants_revoked: grants_revoked,
+        sessions_terminated: list.length(pendings),
+        bcl_jobs_enqueued: list.length(all_jobs),
+      ),
     ))
   })
 }

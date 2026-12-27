@@ -1016,12 +1016,11 @@ fn exchange_refresh_token_once(
           now,
         ))
         case eval.outcome {
-          refresh.CompromisedReplayDetected(grant_id:, reason:) ->
+          refresh.CompromisedReplayDetected(reason:, ..) ->
             types.commit_replay_revocation_penalty(
               repos,
               eval.grant,
               eval.grant_tokens,
-              grant_id,
               reason,
               now,
             )
@@ -1311,12 +1310,11 @@ fn commit_refresh_tx(
       now,
     ))
     case eval.outcome {
-      refresh.CompromisedReplayDetected(grant_id:, reason:) ->
+      refresh.CompromisedReplayDetected(reason:, ..) ->
         types.commit_replay_revocation_penalty(
           repos,
           eval.grant,
           eval.grant_tokens,
-          grant_id,
           reason,
           now,
         )
@@ -2052,7 +2050,7 @@ pub fn revoke_token(
   case pending_target {
     None -> Ok(Nil)
     Some(#(gid, rt_id, presented_hash)) ->
-      types.with_tx(deps, fn(repos) {
+      types.with_optional_grant_revocation_tx(deps, fn(repos) {
         let now = deps.clock.now()
         use client_opt <- result.try(
           repos.get_client(client_id) |> result.map_error(types.Storage),
@@ -2078,10 +2076,10 @@ pub fn revoke_token(
           repos.get_grant(gid) |> result.map_error(types.Storage),
         )
         case grant_opt {
-          None -> Ok(Nil)
+          None -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
           Some(g) ->
             case grant.grant_client_id(g) != client_id {
-              True -> Ok(Nil)
+              True -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
               False -> {
                 use grant_tokens <- result.try(
                   repos.list_refresh_tokens_by_grant(gid)
@@ -2092,7 +2090,7 @@ pub fn revoke_token(
                     refresh.refresh_token_id(rt) == rt_id
                   })
                 {
-                  Error(Nil) -> Ok(Nil)
+                  Error(Nil) -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
                   Ok(rec) ->
                     case
                       deps.crypto.hash_equal(
@@ -2100,9 +2098,9 @@ pub fn revoke_token(
                         refresh.refresh_token_hash(rec),
                       )
                     {
-                      False -> Ok(Nil)
+                      False -> Ok(types.NoMatchingGrantToRevokeTx(Nil))
                       True -> {
-                        use _receipt <- result.try(
+                        use receipt <- result.try(
                           types.persist_revoked_grant_with_loaded_tokens(
                             repos,
                             g,
@@ -2111,7 +2109,7 @@ pub fn revoke_token(
                             grant.UserRevoked,
                           ),
                         )
-                        Ok(Nil)
+                        Ok(types.GrantRevokedTx(receipt: receipt, value: Nil))
                       }
                     }
                 }
@@ -2241,7 +2239,7 @@ pub fn guard_refresh_before_param_error(
         )
         let #(successor_status, _succ_opt) =
           check_successor_status_in_list(grant_tokens, record)
-        case
+        use outcome <- result.try(
           refresh.evaluate_presentation_with_grace(
             record: record,
             now: now,
@@ -2251,17 +2249,25 @@ pub fn guard_refresh_before_param_error(
             grace_seconds: deps.config.refresh_grace_seconds,
             resolve_aud: fn() { Ok(grant.grant_issuer_resource(g)) },
           )
-        {
-          Ok(refresh.CompromisedReplayDetected(reason: latest_reason, ..)) ->
+          |> result.map_error(types.Refresh),
+        )
+        case outcome {
+          refresh.CompromisedReplayDetected(reason: latest_reason, ..) ->
             types.commit_replay_revocation_penalty(
               repos,
               g,
               grant_tokens,
-              gid,
               latest_reason,
               now,
             )
-          _ -> Ok(types.CommitOk(Nil))
+          refresh.GraceClockSkew -> Error(types.GraceClockSkew)
+          refresh.RejectedRevoked -> Error(types.RefreshTokenRevoked)
+          refresh.RejectedExpired -> Error(types.RefreshTokenExpired)
+          refresh.RejectedSuccessorMissing ->
+            Error(types.NotFound("refresh_token_successor"))
+          refresh.ReplayWithinGrace(..)
+          | refresh.RotateNew(..)
+          | refresh.GraceParameterMismatch(..) -> Ok(types.CommitOk(Nil))
         }
       })
   }

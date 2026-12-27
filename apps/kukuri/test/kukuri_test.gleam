@@ -10892,22 +10892,47 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
   assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(persisted_flow))
     == kukuri_flow.FlowTerminatedState
 
-  // 4. Contract D: 2nd & 3rd code reuse both return AuthorizationCodeReused;
-  //    with_verdict_tx rolls back on RollbackErr/Error.
-  let assert Error(types.AuthorizationCodeReused(grant_id: reused_gid1)) =
+  // 4. Contract D: 2nd & 3rd code reuse against a FRESH ACTIVE grant (distinct from withdrawn u-dag).
+  let #(_s_reuse, _sc_reuse, code_reuse) =
+    complete_par_to_code_with_cookie(
+      deps,
+      "f-active-reuse",
+      cid("conf-app"),
+      cb,
+      issued.raw_secret,
+      sub("u-active-reuse"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      pkce,
+    )
+  let assert Ok(tok_reuse) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code1,
+      raw_code: code_reuse,
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
       raw_client_secret: Some(issued.raw_secret),
       requested_resource: Some(api),
     )
+  let assert Some(rt_reuse) = tok_reuse.refresh_token
+  let _ = drain_subject(log, [])
+  let assert Error(types.AuthorizationCodeReused(grant_id: reused_gid1)) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code_reuse,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  assert drain_subject(log, []) == ["update_grant", "update_refresh_token"]
+  let _ = drain_subject(log, [])
   let assert Error(types.AuthorizationCodeReused(grant_id: reused_gid2)) =
     token_service.exchange_authorization_code(
       deps: deps,
-      raw_code: code1,
+      raw_code: code_reuse,
       pkce_verifier: pkce,
       client_id: cid("conf-app"),
       redirect_uri: cb,
@@ -10915,6 +10940,17 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
       requested_resource: Some(api),
     )
   assert reused_gid1 == reused_gid2
+  assert drain_subject(log, []) == []
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt_reuse),
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(reused_gid1))
 
   // 5. Contract D: guard_refresh_before_param_error commits replay revocation past grace.
   let #(_s3, _sc3, code3) =
@@ -10976,7 +11012,7 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
       raw_client_secret: Some(issued.raw_secret),
     )
     == Ok(Nil)
-  // Past grace: guard commits replay revocation and returns ReplayDetected.
+  // Past grace: guard commits replay revocation, returns ReplayDetected, and revokes the grant.
   let _ = fake_clock.advance_seconds(clock, 11)
   let assert Error(types.ReplayDetected(grant_id: replay_gid, ..)) =
     token_service.guard_refresh_before_param_error(
@@ -10986,6 +11022,77 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
       raw_client_secret: Some(issued.raw_secret),
     )
   assert replay_gid == credential.refresh_token_grant_id(rt3)
+  assert token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: raw_rt3,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+    == Error(types.GrantRevoked(replay_gid))
+
+  // 7. M-2: backward clock skew between Phase 1 and Phase 2 surfaces GraceClockSkew (not Ok(Nil)).
+  let #(_s4, _sc4, code4) =
+    complete_par_to_code_with_cookie(
+      deps,
+      "f4",
+      cid("conf-app"),
+      cb,
+      issued.raw_secret,
+      sub("u-guard-skew"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [api],
+      pkce,
+    )
+  let assert Ok(tok4) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: code4,
+      pkce_verifier: pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb,
+      raw_client_secret: Some(issued.raw_secret),
+      requested_resource: Some(api),
+    )
+  let assert Some(rt4) = tok4.refresh_token
+  let raw_rt4 = credential.refresh_token_to_string(rt4)
+  let assert Ok(_rotated4) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: raw_rt4,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+      requested_scopes: None,
+      requested_resources: None,
+      requested_aud: Some(api),
+    )
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let skew_store =
+    store.Store(
+      run_transaction: fn(body) {
+        let _ = fake_clock.advance_seconds(clock, -21)
+        base_store.run_transaction(body)
+      },
+      run_read_transaction: base_store.run_read_transaction,
+    )
+  let assert Ok(skew_deps) =
+    types.new_deps(
+      config: types.default_config(issuer),
+      store: skew_store,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: kp,
+    )
+  assert token_service.guard_refresh_before_param_error(
+      deps: skew_deps,
+      raw_refresh_token: raw_rt4,
+      client_id: cid("conf-app"),
+      raw_client_secret: Some(issued.raw_secret),
+    )
+    == Error(types.GraceClockSkew)
+
   // Also confirm tok1's refresh token was already revoked by withdraw_subject.
   let assert Some(rt1) = tok1.refresh_token
   assert token_service.exchange_refresh_token(
@@ -10998,4 +11105,146 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
       requested_aud: Some(api),
     )
     == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt1)))
+}
+
+pub fn store_receipt_tamper_checks_and_scoped_tx_attempt_fencing_test() {
+  let issuer = uri("https://id.example.com")
+  let c = adapter.default_crypto()
+  let base_store = memory_store.new_store()
+  let now = ts(1_700_000_000)
+  let assert Ok(auth_ctx) =
+    grant.new_auth_context(
+      sid: "sid-tamper",
+      auth_time: ts(1_699_999_990),
+      amr: ["pwd"],
+      acr: None,
+    )
+  let assert Ok(s_tamper) = mikoshi_kernel.new_session_id("s-tamper")
+  let assert Ok(g_active) =
+    grant.new(
+      id: gid("g-tamper-active"),
+      subject: sub("u-tamper"),
+      client_id: cid("c-tamper"),
+      session_id: s_tamper,
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      auth_context: auth_ctx,
+      created_at: now,
+    )
+  let assert Ok(g_other) =
+    grant.new(
+      id: gid("g-tamper-other"),
+      subject: sub("u-tamper"),
+      client_id: cid("c-tamper"),
+      session_id: s_tamper,
+      issuer_resource: issuer,
+      scopes: [scope("openid")],
+      resources: [],
+      auth_context: auth_ctx,
+      created_at: now,
+    )
+  let assert Ok(pending_user) = grant.revoke(g_active, now, grant.UserRevoked)
+  let assert Ok(rt_other) =
+    refresh.new(
+      id: rtid("rt-tamper-other"),
+      grant_id: gid("g-tamper-other"),
+      token_hash: c.refresh_token_hash("tamper-other"),
+      issued_at: now,
+      idle_ttl_seconds: 600,
+      absolute_expires_at: ts(1_700_003_600),
+    )
+
+  let assert Ok(Nil) =
+    store.with_transaction(base_store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.insert_grant(g_active)
+      let assert Ok(Nil) = repos.insert_grant(g_other)
+      // M-1: active grant cannot be passed as already_revoked_grants.
+      assert store.persist_revoked_grants_and_cascade(
+          repos,
+          [g_active],
+          [],
+          grant.AdminRevoked,
+          now,
+        )
+        == Error(store.StorageFailure(
+          "active_grant_missing_revocation_obligation",
+        ))
+      // M-1: mismatched PendingGrantRevocation reason is rejected.
+      assert store.persist_revoked_grants_and_cascade(
+          repos,
+          [],
+          [pending_user],
+          grant.AdminRevoked,
+          now,
+        )
+        == Error(store.StorageFailure("inconsistent_grant_revocation_reason"))
+      // M-1: empty loaded_grant_tokens is rejected.
+      assert store.persist_revoked_grant_with_loaded_tokens(
+          repos,
+          store.RevokeActiveGrant(pending_user),
+          [],
+          now,
+        )
+        == Error(store.StorageFailure("empty_loaded_refresh_tokens"))
+      // M-1: active grant in SweepAlreadyRevokedGrant is rejected.
+      assert store.persist_revoked_grant_with_loaded_tokens(
+          repos,
+          store.SweepAlreadyRevokedGrant(
+            already_revoked_grant: g_active,
+            reason: grant.AdminRevoked,
+          ),
+          [rt_other],
+          now,
+        )
+        == Error(store.StorageFailure(
+          "active_grant_missing_revocation_obligation",
+        ))
+      // M-1: mismatched refresh token grant_id is rejected.
+      assert store.persist_revoked_grant_with_loaded_tokens(
+          repos,
+          store.RevokeActiveGrant(pending_user),
+          [rt_other],
+          now,
+        )
+        == Error(store.StorageFailure("loaded_refresh_tokens_grant_mismatch"))
+      // M-1: sweep_absent_grant_refresh_tokens rejects a present grant.
+      assert store.sweep_absent_grant_refresh_tokens(
+          repos,
+          gid("g-tamper-active"),
+          grant.CodeReuseDetected,
+          now,
+        )
+        == Error(store.StorageFailure("expected_absent_grant_found_present"))
+      Ok(Nil)
+    })
+
+  // L-1: retried attempt that starts without finishing never reuses Attempt 1's outcome.
+  let fenced_store =
+    store.new_unified_store(fn(cb) {
+      store.with_transaction(base_store, store.TransactionStoreError, fn(repos) {
+        let assert Ok(Nil) = cb(repos)
+        // Force a second AttemptStarted with no AttemptFinished by spawning and pausing mid-call.
+        let done = process.new_subject()
+        let _ =
+          process.spawn_unlinked(fn() {
+            let _ =
+              cb(
+                store.Repositories(..repos, get_client: fn(_) {
+                  process.send(done, True)
+                  process.sleep_forever()
+                  Ok(None)
+                }),
+              )
+            Nil
+          })
+        let assert Ok(True) = process.receive(done, within: 1000)
+        Ok(Nil)
+      })
+    })
+  assert store.with_transaction(fenced_store, fn(e) { e }, fn(repos) {
+      let _ = repos.get_client(cid("c-attempt"))
+      Ok("attempt-1-value")
+    })
+    == Error(store.StorageFailure("transaction missing callback outcome"))
 }

@@ -2943,3 +2943,48 @@ pub fn verify_login_return_clamps_future_auth_time_test() {
   assert mikoshi_contracts.external_login_authenticated_at(clamped_reuse_login)
     == ts(1005)
 }
+
+pub fn fulfill_flow_termination_propagates_persist_error_and_exposes_id_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let flow_id = fid("flow-term-err")
+  let assert Ok(flow) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(flow) =
+    kukuri_flow.start_authorization_from_par(
+      flow,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+  let assert Ok(flow) =
+    kukuri_flow.complete_external_login(
+      flow,
+      make_login(flow_id, sub("user-1"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnRejectedAndTerminated(pending)) =
+    kukuri_flow.verify_login_return(
+      flow,
+      hash(2),
+      hash(9),
+      hash(5),
+      None,
+      sid("sess-new"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  assert kukuri_flow.pending_flow_termination_id(pending) == flow_id
+  assert kukuri_flow.fulfill_flow_termination(pending, persist_flow: fn(_) {
+      Error("persist_flow_failed")
+    })
+    == Error("persist_flow_failed")
+}

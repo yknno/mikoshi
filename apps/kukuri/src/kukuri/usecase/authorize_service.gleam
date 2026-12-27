@@ -1636,21 +1636,40 @@ fn expire_session_if_due(
   repos: Repositories,
   session: kukuri_session.Session,
   now: Timestamp,
-) -> Result(Nil, UsecaseError) {
+) -> Result(types.OptionalSessionTermination(Nil), UsecaseError) {
   case kukuri_session.expire_if_due(session, now) {
-    None -> Ok(Nil)
+    None -> Ok(types.NoActiveSessionToTerminateTx(Nil))
     Some(pending) -> {
-      use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
+      use #(term_receipt, _jobs, Nil) <- result.try({
         use <- types.with_terminated_session(repos, pending)
-        types.revoke_session_grants_and_tokens(
+        use grant_receipt <- result.try(types.revoke_session_grants_and_tokens(
           repos,
           kukuri_session.pending_termination_session_id(pending),
           now,
-        )
+        ))
+        Ok(#(grant_receipt, Nil))
       })
-      Ok(Nil)
+      Ok(types.SessionTerminatedTx(receipt: term_receipt, value: Nil))
     }
   }
+}
+
+fn terminate_switched_account_session(
+  repos: Repositories,
+  pending: kukuri_session.PendingSessionTermination,
+  old_session_id: SessionId,
+  now: Timestamp,
+) -> Result(store.SessionTerminationReceipt, UsecaseError) {
+  use #(term_receipt, _jobs, Nil) <- result.try({
+    use <- types.with_terminated_session(repos, pending)
+    use grant_receipt <- result.try(types.revoke_session_grants_and_tokens(
+      repos,
+      old_session_id,
+      now,
+    ))
+    Ok(#(grant_receipt, Nil))
+  })
+  Ok(term_receipt)
 }
 
 fn is_consent_covered(
@@ -1781,10 +1800,12 @@ fn apply_session_action(
       use _ <- result.try(
         repos.update_flow(updated_flow) |> result.map_error(types.Storage),
       )
-      use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
-        use <- types.with_terminated_session(repos, pending)
-        types.revoke_session_grants_and_tokens(repos, old_session_id, now)
-      })
+      use _term_receipt <- result.try(terminate_switched_account_session(
+        repos,
+        pending,
+        old_session_id,
+        now,
+      ))
       Ok(#(new_sid, new_session_cookie, SetSessionCookie(new_session_cookie)))
     }
   }
@@ -1859,7 +1880,7 @@ pub fn logout_session(
   case parsed {
     None -> Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
     Some(#(sid, secret_hash)) ->
-      types.with_tx(deps, fn(repos) {
+      types.with_optional_session_termination_tx(deps, fn(repos) {
         let now = deps.clock.now()
         use sess_opt <- result.try(
           repos.get_session(sid) |> result.map_error(types.Storage),
@@ -1867,7 +1888,11 @@ pub fn logout_session(
         case sess_opt {
           None -> {
             types.dummy_compare_with(deps.crypto, secret_hash, dummy_hash)
-            Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+            Ok(
+              types.NoActiveSessionToTerminateTx(types.LogoutResult(
+                session_cookie: ClearSessionCookie,
+              )),
+            )
           }
           Some(sess) ->
             case
@@ -1877,11 +1902,19 @@ pub fn logout_session(
               )
             {
               False ->
-                Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+                Ok(
+                  types.NoActiveSessionToTerminateTx(types.LogoutResult(
+                    session_cookie: ClearSessionCookie,
+                  )),
+                )
               True ->
                 case kukuri_session.session_status(sess) {
                   kukuri_session.Terminated(..) ->
-                    Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+                    Ok(
+                      types.NoActiveSessionToTerminateTx(types.LogoutResult(
+                        session_cookie: ClearSessionCookie,
+                      )),
+                    )
                   kukuri_session.Active -> {
                     let reason =
                       option.unwrap(
@@ -1892,11 +1925,19 @@ pub fn logout_session(
                       kukuri_session.terminate(sess, now, reason)
                       |> result.map_error(types.Session),
                     )
-                    use #(_term_receipt, _jobs, _grant_receipt) <- result.try({
+                    use #(term_receipt, _jobs, Nil) <- result.try({
                       use <- types.with_terminated_session(repos, pending)
-                      types.revoke_session_grants_and_tokens(repos, sid, now)
+                      use grant_receipt <- result.try(
+                        types.revoke_session_grants_and_tokens(repos, sid, now),
+                      )
+                      Ok(#(grant_receipt, Nil))
                     })
-                    Ok(types.LogoutResult(session_cookie: ClearSessionCookie))
+                    Ok(types.SessionTerminatedTx(
+                      receipt: term_receipt,
+                      value: types.LogoutResult(
+                        session_cookie: ClearSessionCookie,
+                      ),
+                    ))
                   }
                 }
             }

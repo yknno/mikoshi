@@ -916,10 +916,74 @@ pub fn with_verdict_tx(
   }
 }
 
+/// Outcome wrapper proving a transaction discharged a `SessionTerminationReceipt`
+/// when an active session existed to terminate.
+pub type OptionalSessionTermination(a) {
+  SessionTerminatedTx(receipt: store.SessionTerminationReceipt, value: a)
+  NoActiveSessionToTerminateTx(value: a)
+}
+
+/// Outcome wrapper proving a transaction discharged a `GrantRevocationReceipt`
+/// when a matching grant existed to revoke or sweep.
+pub type OptionalGrantRevocation(a) {
+  GrantRevokedTx(receipt: store.GrantRevocationReceipt, value: a)
+  NoMatchingGrantToRevokeTx(value: a)
+}
+
+pub fn with_session_termination_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.SessionTerminationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_optional_session_termination_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(OptionalSessionTermination(a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use outcome <- result.try(with_tx(deps, body))
+  case outcome {
+    SessionTerminatedTx(receipt: _, value:) -> Ok(value)
+    NoActiveSessionToTerminateTx(value:) -> Ok(value)
+  }
+}
+
+pub fn with_key_deactivation_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.KeyDeactivationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_grant_revocation_tx(
+  deps: Deps,
+  body: fn(Repositories) ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use #(_receipt, value) <- result.try(with_tx(deps, body))
+  Ok(value)
+}
+
+pub fn with_optional_grant_revocation_tx(
+  deps: Deps,
+  body: fn(Repositories) -> Result(OptionalGrantRevocation(a), UsecaseError),
+) -> Result(a, UsecaseError) {
+  use outcome <- result.try(with_tx(deps, body))
+  case outcome {
+    GrantRevokedTx(receipt: _, value:) -> Ok(value)
+    NoMatchingGrantToRevokeTx(value:) -> Ok(value)
+  }
+}
+
 pub fn with_terminated_session(
   repos: Repositories,
   pending: kukuri_session.PendingSessionTermination,
-  between_ranks: fn() -> Result(a, UsecaseError),
+  between_ranks: fn() ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
 ) -> Result(
   #(
     store.SessionTerminationReceipt,
@@ -934,7 +998,8 @@ pub fn with_terminated_session(
 pub fn with_terminated_sessions(
   repos: Repositories,
   pendings: List(kukuri_session.PendingSessionTermination),
-  between_ranks: fn() -> Result(a, UsecaseError),
+  between_ranks: fn() ->
+    Result(#(store.GrantRevocationReceipt, a), UsecaseError),
 ) -> Result(
   #(
     store.SessionTerminationReceipt,
@@ -956,13 +1021,7 @@ pub fn persist_deactivated_keyring(
 pub fn refresh_revocation_reason_for_grant(
   reason: grant.GrantRevocationReason,
 ) -> refresh.RefreshRevocationReason {
-  case reason {
-    grant.UserRevoked -> refresh.RevokedByUser
-    grant.AdminRevoked -> refresh.RevokedByAdmin
-    grant.SessionTerminated -> refresh.RevokedBySessionTermination
-    grant.ReplayDetected -> refresh.RevokedByReplayDetection
-    grant.CodeReuseDetected -> refresh.RevokedByGrantRevocation
-  }
+  store.refresh_revocation_reason_for_grant(reason)
 }
 
 /// Revokes all active grants in `grants` and cascades revocation to all
@@ -975,29 +1034,29 @@ pub fn revoke_grants_and_tokens(
   now: Timestamp,
   reason: grant.GrantRevocationReason,
 ) -> Result(#(store.GrantRevocationReceipt, Int), UsecaseError) {
-  let rt_reason = refresh_revocation_reason_for_grant(reason)
-  let all_grant_ids = list.map(grants, grant.grant_id)
-  use pendings_rev <- result.try(
-    list.try_fold(grants, [], fn(acc, g) {
+  use #(already_revoked_rev, pendings_rev) <- result.try(
+    list.try_fold(grants, #([], []), fn(acc, g) {
+      let #(already_acc, pending_acc) = acc
       case grant.is_active(g) {
-        False -> Ok(acc)
+        False -> Ok(#([g, ..already_acc], pending_acc))
         True -> {
           use pending <- result.try(
             grant.revoke(g, now, reason) |> result.map_error(Grant),
           )
-          Ok([pending, ..acc])
+          Ok(#(already_acc, [pending, ..pending_acc]))
         }
       }
     }),
   )
+  let already_revoked = list.reverse(already_revoked_rev)
   let pendings = list.reverse(pendings_rev)
   use receipt <- result.try(
     store.persist_revoked_grants_and_cascade(
       repos,
-      all_grant_ids,
+      already_revoked,
       pendings,
+      reason,
       now,
-      rt_reason,
     )
     |> result.map_error(Storage),
   )
@@ -1033,21 +1092,22 @@ pub fn persist_revoked_grant_with_loaded_tokens(
   now: Timestamp,
   reason: grant.GrantRevocationReason,
 ) -> Result(store.GrantRevocationReceipt, UsecaseError) {
-  let gid = grant.grant_id(grant_record)
-  use pending_opt <- result.try(case grant.is_active(grant_record) {
-    False -> Ok(None)
+  use target <- result.try(case grant.is_active(grant_record) {
+    False ->
+      Ok(store.SweepAlreadyRevokedGrant(
+        already_revoked_grant: grant_record,
+        reason: reason,
+      ))
     True ->
       grant.revoke(grant_record, now, reason)
-      |> result.map(Some)
+      |> result.map(store.RevokeActiveGrant)
       |> result.map_error(Grant)
   })
   store.persist_revoked_grant_with_loaded_tokens(
     repos,
-    gid,
-    pending_opt,
+    target,
     loaded_grant_tokens,
     now,
-    refresh_revocation_reason_for_grant(reason),
   )
   |> result.map_error(Storage)
 }
@@ -1077,27 +1137,42 @@ pub fn commit_code_reuse_revocation_penalty(
   use grant_opt <- result.try(
     repos.get_grant(reused_gid) |> result.map_error(Storage),
   )
-  use pendings <- result.try(case grant_opt {
+  use _receipt <- result.try(case grant_opt {
     Some(g) ->
       case grant.is_active(g) {
-        True ->
-          grant.revoke(g, now, grant.CodeReuseDetected)
-          |> result.map(fn(pending) { [pending] })
-          |> result.map_error(Grant)
-        False -> Ok([])
+        True -> {
+          use pending <- result.try(
+            grant.revoke(g, now, grant.CodeReuseDetected)
+            |> result.map_error(Grant),
+          )
+          store.persist_revoked_grants_and_cascade(
+            repos,
+            [],
+            [pending],
+            grant.CodeReuseDetected,
+            now,
+          )
+          |> result.map_error(Storage)
+        }
+        False ->
+          store.persist_revoked_grants_and_cascade(
+            repos,
+            [g],
+            [],
+            grant.CodeReuseDetected,
+            now,
+          )
+          |> result.map_error(Storage)
       }
-    None -> Ok([])
+    None ->
+      store.sweep_absent_grant_refresh_tokens(
+        repos,
+        reused_gid,
+        grant.CodeReuseDetected,
+        now,
+      )
+      |> result.map_error(Storage)
   })
-  use _receipt <- result.try(
-    store.persist_revoked_grants_and_cascade(
-      repos,
-      [reused_gid],
-      pendings,
-      now,
-      refresh.RevokedByGrantRevocation,
-    )
-    |> result.map_error(Storage),
-  )
   Ok(CommitPenalty(
     proof: PenaltyCommitted,
     error: AuthorizationCodeReused(grant_id: reused_gid),
@@ -1110,10 +1185,10 @@ pub fn commit_replay_revocation_penalty(
   repos: Repositories,
   active_grant: grant.Grant,
   loaded_grant_tokens: List(refresh.RefreshTokenRecord),
-  grant_id: GrantId,
   reason: String,
   now: Timestamp,
 ) -> Result(TxVerdict(a), UsecaseError) {
+  let grant_id = grant.grant_id(active_grant)
   use pending <- result.try(
     grant.revoke(active_grant, now, grant.ReplayDetected)
     |> result.map_error(Grant),
@@ -1121,11 +1196,9 @@ pub fn commit_replay_revocation_penalty(
   use _receipt <- result.try(
     store.persist_revoked_grant_with_loaded_tokens(
       repos,
-      grant_id,
-      Some(pending),
+      store.RevokeActiveGrant(pending),
       loaded_grant_tokens,
       now,
-      refresh.RevokedByReplayDetection,
     )
     |> result.map_error(Storage),
   )
