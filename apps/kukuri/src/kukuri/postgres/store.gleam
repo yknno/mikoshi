@@ -14,8 +14,8 @@ import kukuri/internal/postgres/codec
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
   type StoreError, type TxAbort, type TxError, AbortedByCallback, BclDelivered,
-  BclLeased, BclPending, Conflict, NotFound, PurgeStats, Repositories, Retryable,
-  StorageFailure, Store, TransactionStoreError,
+  BclFailed, BclLeased, BclPending, Conflict, NotFound, PurgeStats, Repositories,
+  Retryable, StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -1232,6 +1232,24 @@ fn build_repos(
         transient_box,
       )
     },
+    fail_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      failed_at,
+      error_message,
+    ) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      fail_bcl_job_sql(
+        conn,
+        session_id,
+        client_id,
+        expected_lease_token,
+        failed_at,
+        error_message,
+        transient_box,
+      )
+    },
     // -----------------------------------------------------------------------
     // GC / Purge (6-step child-to-parent order, FK-safe)
     // -----------------------------------------------------------------------
@@ -2062,7 +2080,7 @@ fn update_refresh_token_row(
 }
 
 fn bcl_select_sql() -> String {
-  "SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM bcl_outbox"
+  "SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at FROM bcl_outbox"
 }
 
 fn enqueue_bcl_jobs_atomic(
@@ -2103,7 +2121,7 @@ fn enqueue_bcl_jobs_atomic(
         })
       use sub_box <- with_savepoint(conn, SavepointBclEnqueue, transient_box)
       let insert_sql =
-        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
+        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
       list.try_each(sorted_jobs, fn(job) {
         case
           pog.query(insert_sql)
@@ -2148,7 +2166,7 @@ fn claim_due_bcl_jobs_sql(
   transient_box: Subject(String),
 ) -> Result(List(BclOutboxRecord), StoreError) {
   let sql =
-    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
+    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint, failed_at = NULL FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, b.failed_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
   case
     pog.query(sql)
     |> pog.parameter(pog.int(codec.ts_to_int(now)))
@@ -2194,6 +2212,7 @@ fn complete_bcl_job_sql(
   use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
   let should_update = case rec.state, expected_lease_token {
     BclDelivered(..), _ -> Ok(False)
+    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
     BclPending(..), None -> Ok(True)
     BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
     BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
@@ -2206,7 +2225,7 @@ fn complete_bcl_job_sql(
     True ->
       case
         pog.query(
-          "UPDATE bcl_outbox SET state = 'delivered', next_attempt_at = NULL, lease_until = NULL, delivered_at = $3::bigint WHERE session_id = $1 AND client_id = $2",
+          "UPDATE bcl_outbox SET state = 'delivered', next_attempt_at = NULL, lease_until = NULL, delivered_at = $3::bigint, failed_at = NULL WHERE session_id = $1 AND client_id = $2",
         )
         |> pog.parameter(
           pog.text(mikoshi_kernel.session_id_to_string(session_id)),
@@ -2235,6 +2254,7 @@ fn retry_bcl_job_sql(
   use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
   use _ <- result.try(case rec.state, expected_lease_token {
     BclDelivered(..), _ -> Error(Conflict("bcl_job_already_delivered"))
+    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
     BclPending(..), None -> Ok(Nil)
     BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
     BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(Nil)
@@ -2243,12 +2263,50 @@ fn retry_bcl_job_sql(
   })
   case
     pog.query(
-      "UPDATE bcl_outbox SET state = 'pending', attempts = attempts + 1, last_error = $4, next_attempt_at = $3::bigint, lease_until = NULL, delivered_at = NULL WHERE session_id = $1 AND client_id = $2",
+      "UPDATE bcl_outbox SET state = 'pending', attempts = attempts + 1, last_error = $4, next_attempt_at = $3::bigint, lease_until = NULL, delivered_at = NULL, failed_at = NULL WHERE session_id = $1 AND client_id = $2",
     )
     |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
     |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
     |> pog.parameter(pog.int(codec.ts_to_int(retry_at)))
     |> pog.parameter(pog.text(error_message))
+    |> pog.execute(conn)
+  {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+fn fail_bcl_job_sql(
+  conn: pog.Connection,
+  session_id: mikoshi_kernel.SessionId,
+  client_id: mikoshi_kernel.ClientId,
+  expected_lease_token: Option(Int),
+  failed_at: Timestamp,
+  error_message: String,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
+  use _ <- result.try(case rec.state, expected_lease_token {
+    BclDelivered(..), _ -> Error(Conflict("bcl_job_already_delivered"))
+    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
+    BclPending(..), None -> Ok(Nil)
+    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(Nil)
+    BclLeased(..), None | BclLeased(..), Some(_) ->
+      Error(Conflict("bcl_lease_mismatch"))
+  })
+  let non_empty_error = case error_message {
+    "" -> "bcl_delivery_failed"
+    other -> other
+  }
+  case
+    pog.query(
+      "UPDATE bcl_outbox SET state = 'failed', attempts = attempts + 1, last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
+    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
+    |> pog.parameter(pog.int(codec.ts_to_int(failed_at)))
+    |> pog.parameter(pog.text(non_empty_error))
     |> pog.execute(conn)
   {
     Ok(_) -> Ok(Nil)
@@ -2271,9 +2329,9 @@ fn do_purge_expired(
     }
   }
 
-  // 1. Delete delivered BCL outbox rows whose delivered_at <= cutoff.
+  // 1. Delete delivered or terminally failed BCL outbox rows at or before cutoff.
   use bcl_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT session_id, client_id FROM bcl_outbox WHERE state = 'delivered' AND delivered_at <= $1::bigint FOR UPDATE SKIP LOCKED) DELETE FROM bcl_outbox b USING to_delete d WHERE b.session_id = d.session_id AND b.client_id = d.client_id",
+    "WITH to_delete AS (SELECT session_id, client_id FROM bcl_outbox WHERE (state = 'delivered' AND delivered_at <= $1::bigint) OR (state = 'failed' AND failed_at <= $1::bigint) FOR UPDATE SKIP LOCKED) DELETE FROM bcl_outbox b USING to_delete d WHERE b.session_id = d.session_id AND b.client_id = d.client_id",
   ))
 
   // 2a. Delete eligible refresh tokens predecessor/referencer-first so

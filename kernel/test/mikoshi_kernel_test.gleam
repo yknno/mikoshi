@@ -713,3 +713,62 @@ pub fn issuer_origin_matches_test() {
   assert !mikoshi_kernel.issuer_origin_matches(iss, "")
   assert !mikoshi_kernel.issuer_origin_matches(iss, " https://auth.example.com")
 }
+
+pub fn public_ip_address_validation_test() {
+  let assert Ok(v4) = mikoshi_kernel.parse_public_ip("93.184.216.34")
+  assert mikoshi_kernel.public_ip_to_string(v4) == "93.184.216.34"
+  assert mikoshi_kernel.public_ip_to_uri_host(v4) == "93.184.216.34"
+  assert !mikoshi_kernel.public_ip_is_ipv6(v4)
+
+  let assert Ok(v6) =
+    mikoshi_kernel.parse_public_ip("[2606:2800:0220:0001:0248:1893:25C8:1946]")
+  assert mikoshi_kernel.public_ip_to_string(v6)
+    == "2606:2800:220:1:248:1893:25c8:1946"
+  assert mikoshi_kernel.public_ip_to_uri_host(v6)
+    == "[2606:2800:220:1:248:1893:25c8:1946]"
+  assert mikoshi_kernel.public_ip_is_ipv6(v6)
+
+  let assert Ok(v6_unbracketed) =
+    mikoshi_kernel.parse_public_ip("2606:2800:220:1:248:1893:25c8:1946")
+  assert v6_unbracketed == v6
+
+  // Public IPv4-mapped IPv6 and public 6to4 are accepted.
+  let assert Ok(_) = mikoshi_kernel.parse_public_ip("::ffff:93.184.216.34")
+  let assert Ok(_) = mikoshi_kernel.parse_public_ip("2002:5db8:d822::1")
+
+  // Non-public IPv4 and IPv6 ranges are strictly rejected.
+  let non_public = [
+    "0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.254", "127.0.0.1",
+    "169.254.169.254", "172.16.0.1", "172.31.255.254", "192.0.0.1", "192.0.2.1",
+    "192.88.99.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+    "224.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1", "::ffff:169.254.169.254", "64:ff9b::169.254.169.254",
+    "64:ff9b:1::1", "100::1", "2001::1", "2001:2::1", "2001:db8::1",
+    "2002:7f00:1::", "fc00::1", "fd00:ec2::254", "fe80::1", "fec0::1", "ff02::1",
+  ]
+  list.each(non_public, fn(raw) {
+    assert mikoshi_kernel.parse_public_ip(raw)
+      == Error(mikoshi_kernel.NonPublicIpAddress)
+  })
+
+  // Malformed, whitespace-padded, DNS, and alternative-radix forms are rejected.
+  let invalid = [
+    "", " 93.184.216.34", "93.184.216.34 ", "example.com", "127.1", "0177.0.0.1",
+    "2130706433", "0x7f000001", "[93.184.216.34]", "[::1", "::1]",
+    "93.184.216.256",
+  ]
+  list.each(invalid, fn(raw) {
+    assert mikoshi_kernel.parse_public_ip(raw)
+      == Error(mikoshi_kernel.InvalidIpAddress)
+  })
+
+  // BCL URI validation also rejects the newly added non-public ranges.
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://192.88.99.1/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[2001::1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[2001:2::1]/bcl")
+  let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://[2002:7f00:1::]/bcl")
+}

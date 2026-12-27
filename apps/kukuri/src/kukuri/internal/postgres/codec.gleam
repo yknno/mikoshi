@@ -7,7 +7,7 @@ import gleam/result
 import gleam/string
 import kukuri/port/store.{
   type BclDeliveryState, type BclOutboxRecord, type StoreError, BclDelivered,
-  BclLeased, BclOutboxRecord, BclPending, Conflict, StorageFailure,
+  BclFailed, BclLeased, BclOutboxRecord, BclPending, Conflict, StorageFailure,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -1607,6 +1607,7 @@ pub type BclOutboxRow {
     next_attempt_at: Option(Int),
     lease_until: Option(Int),
     delivered_at: Option(Int),
+    failed_at: Option(Int),
   )
 }
 
@@ -1625,6 +1626,7 @@ pub fn bcl_outbox_row_decoder() -> Decoder(BclOutboxRow) {
   use next_attempt_at <- decode.field(11, decode.optional(decode.int))
   use lease_until <- decode.field(12, decode.optional(decode.int))
   use delivered_at <- decode.field(13, decode.optional(decode.int))
+  use failed_at <- decode.field(14, decode.optional(decode.int))
   decode.success(BclOutboxRow(
     session_id:,
     oidc_sid:,
@@ -1640,6 +1642,7 @@ pub fn bcl_outbox_row_decoder() -> Decoder(BclOutboxRow) {
     next_attempt_at:,
     lease_until:,
     delivered_at:,
+    failed_at:,
   ))
 }
 
@@ -1698,6 +1701,12 @@ pub fn hydrate_bcl_outbox(
       ))
       use delivered_at <- result.try(ts_from_int("bcl_delivered_at", del_raw))
       Ok(BclDelivered(delivered_at:))
+    }
+    "failed" -> {
+      use _ <- result.try(require_some(row.last_error, "bcl_last_error"))
+      use fail_raw <- result.try(require_some(row.failed_at, "bcl_failed_at"))
+      use failed_at <- result.try(ts_from_int("bcl_failed_at", fail_raw))
+      Ok(BclFailed(failed_at:))
     }
     _ -> Error(corrupt("bcl_state"))
   })

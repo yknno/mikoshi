@@ -10,9 +10,9 @@ import gleam/set
 import gleam/string
 import kukuri/port/store.{
   type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
-  type StoreError, AbortedByCallback, BclDelivered, BclLeased, BclOutboxRecord,
-  BclPending, Conflict, NotFound, PurgeStats, Repositories, Retryable,
-  StorageFailure, Store, TransactionStoreError,
+  type StoreError, AbortedByCallback, BclDelivered, BclFailed, BclLeased,
+  BclOutboxRecord, BclPending, Conflict, NotFound, PurgeStats, Repositories,
+  Retryable, StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -351,6 +351,8 @@ fn do_purge_expired(
       let should_purge = case rec.state {
         BclDelivered(delivered_at:) ->
           mikoshi_kernel.timestamp_is_at_or_before(delivered_at, cutoff)
+        BclFailed(failed_at:) ->
+          mikoshi_kernel.timestamp_is_at_or_before(failed_at, cutoff)
         BclPending(..) | BclLeased(..) -> False
       }
       case should_purge {
@@ -1302,7 +1304,8 @@ fn build_repos(
                           let next_token = rec.lease_token + 1
                           let next_attempts = case rec.state {
                             BclLeased(..) -> rec.attempts + 1
-                            BclPending(..) | BclDelivered(..) -> rec.attempts
+                            BclPending(..) | BclDelivered(..) | BclFailed(..) ->
+                              rec.attempts
                           }
                           let leased =
                             BclOutboxRecord(
@@ -1348,6 +1351,7 @@ fn build_repos(
           Ok(rec) ->
             case rec.state, expected_lease_token {
               BclDelivered(..), _ -> Ok(db)
+              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
               BclPending(..), None -> {
                 let updated =
                   BclOutboxRecord(
@@ -1399,6 +1403,7 @@ fn build_repos(
             case rec.state, expected_lease_token {
               BclDelivered(..), _ ->
                 Error(Conflict("bcl_job_already_delivered"))
+              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
               BclPending(..), None -> {
                 let updated =
                   BclOutboxRecord(
@@ -1424,6 +1429,66 @@ fn build_repos(
                     attempts: rec.attempts + 1,
                     last_error: Some(error_message),
                     state: BclPending(next_attempt_at: retry_at),
+                  )
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                  ),
+                )
+              }
+              BclLeased(..), None | BclLeased(..), Some(_) ->
+                Error(Conflict("bcl_lease_mismatch"))
+            }
+        }
+      })
+    },
+    fail_bcl_job: fn(
+      session_id,
+      client_id,
+      expected_lease_token,
+      failed_at,
+      error_message,
+    ) {
+      use _ <- result.try(lock_rank(rank_bcl_outbox))
+      let non_empty_error = case error_message {
+        "" -> "bcl_delivery_failed"
+        other -> other
+      }
+      try_write(fn(db) {
+        let key = #(session_id, client_id)
+        case dict.get(db.bcl_outbox, key) {
+          Error(_) -> Error(NotFound("bcl_job_not_found"))
+          Ok(rec) ->
+            case rec.state, expected_lease_token {
+              BclDelivered(..), _ ->
+                Error(Conflict("bcl_job_already_delivered"))
+              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
+              BclPending(..), None -> {
+                let updated =
+                  BclOutboxRecord(
+                    ..rec,
+                    attempts: rec.attempts + 1,
+                    last_error: Some(non_empty_error),
+                    state: BclFailed(failed_at: failed_at),
+                  )
+                Ok(
+                  MemoryDb(
+                    ..db,
+                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
+                  ),
+                )
+              }
+              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
+              BclLeased(lease_token: current_tok, ..), Some(tok)
+                if tok == current_tok
+              -> {
+                let updated =
+                  BclOutboxRecord(
+                    ..rec,
+                    attempts: rec.attempts + 1,
+                    last_error: Some(non_empty_error),
+                    state: BclFailed(failed_at: failed_at),
                   )
                 Ok(
                   MemoryDb(
@@ -1482,7 +1547,7 @@ fn select_due_bcl_records(
             mikoshi_kernel.timestamp_is_at_or_before(next_attempt_at, now)
           BclLeased(lease_until:, ..) ->
             mikoshi_kernel.timestamp_is_at_or_before(lease_until, now)
-          BclDelivered(..) -> False
+          BclDelivered(..) | BclFailed(..) -> False
         }
       })
       |> list.sort(fn(a, b) {
@@ -1524,5 +1589,6 @@ fn bcl_due_at(rec: BclOutboxRecord) -> Timestamp {
     BclPending(next_attempt_at:) -> next_attempt_at
     BclLeased(lease_until:, ..) -> lease_until
     BclDelivered(delivered_at:) -> delivered_at
+    BclFailed(failed_at:) -> failed_at
   }
 }
