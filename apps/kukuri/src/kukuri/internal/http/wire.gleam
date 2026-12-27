@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/dict.{type Dict}
 import gleam/http/cookie
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -13,6 +14,7 @@ import kukuri/usecase/types.{
   CookieDirectives, KeepFlowBrowserCookie, KeepSessionCookie,
   SetFlowBrowserCookie, SetSessionCookie,
 }
+import mikoshi_contracts.{type ClaimValue}
 import mikoshi_kernel.{type AuthFlowId, type IssuerUri}
 import mikoshi_kernel/credential
 
@@ -593,6 +595,43 @@ pub fn oauth_error_json(
         "Basic realm=\"kukuri\", charset=\"UTF-8\"",
       )
     False -> resp
+  }
+}
+
+/// Builds an RFC 6750 Bearer OAuth error JSON response with `no-store`,
+/// security headers, and an optional explicit `WWW-Authenticate` header.
+pub fn bearer_error_json(
+  status: Int,
+  error_code: String,
+  description: String,
+  www_authenticate: Option(String),
+) -> Response(String) {
+  let body =
+    json.object([
+      #("error", json.string(error_code)),
+      #("error_description", json.string(description)),
+    ])
+  let resp = json_response(status, body) |> with_no_store
+  case www_authenticate {
+    Some(hdr) -> response.set_header(resp, "www-authenticate", hdr)
+    None -> resp
+  }
+}
+
+pub fn claims_to_json(claims_map: Dict(String, ClaimValue)) -> Json {
+  json.dict(claims_map, fn(k) { k }, claim_value_to_json)
+}
+
+pub fn claim_value_to_json(value: ClaimValue) -> Json {
+  case value {
+    mikoshi_contracts.StringClaim(s) -> json.string(s)
+    mikoshi_contracts.IntClaim(i) -> json.int(i)
+    mikoshi_contracts.FloatClaim(f) -> json.float(f)
+    mikoshi_contracts.BoolClaim(b) -> json.bool(b)
+    mikoshi_contracts.ListClaim(items) -> json.array(items, claim_value_to_json)
+    mikoshi_contracts.ObjectClaim(obj) ->
+      json.dict(obj, fn(k) { k }, claim_value_to_json)
+    mikoshi_contracts.NullClaim -> json.null()
   }
 }
 

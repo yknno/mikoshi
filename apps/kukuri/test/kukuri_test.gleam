@@ -18,11 +18,13 @@ import kukuri/port/crypto
 import kukuri/port/id_token_claims
 import kukuri/port/key_protector
 import kukuri/port/store
+import kukuri/port/userinfo_claims
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/error_mapping
 import kukuri/usecase/token_service
 import kukuri/usecase/types
+import kukuri/usecase/userinfo_service
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/claims
@@ -11704,4 +11706,396 @@ pub fn client_credentials_grant_and_error_mapping_test() {
       assert m.category == error_mapping.InternalError
     },
   )
+}
+
+pub fn userinfo_service_claims_port_and_security_test() {
+  let #(base_deps, clock, _client, _raw_secret) = setup_env()
+  let issuer = base_deps.config.issuer
+  let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer)
+  let api_a = uri("https://api-a.example.com")
+  let cb = cb_uri("https://ui.example.com/cb")
+  let pkce = "userinfo-unit-pkce-verifier-0123456789abcdefghijkl"
+  let loader_calls = process.new_subject()
+  let user_mat_dict =
+    dict.from_list([
+      #("name", mikoshi_contracts.StringClaim("Ada Lovelace")),
+      #("email", mikoshi_contracts.StringClaim("ada@example.com")),
+      #("email_verified", mikoshi_contracts.BoolClaim(True)),
+      #(
+        "address",
+        mikoshi_contracts.ObjectClaim(
+          dict.from_list([
+            #("country", mikoshi_contracts.StringClaim("JP")),
+            #("locality", mikoshi_contracts.StringClaim("Tokyo")),
+          ]),
+        ),
+      ),
+      #("phone_number", mikoshi_contracts.StringClaim("+81-3-0000-0000")),
+      #("phone_number_verified", mikoshi_contracts.BoolClaim(True)),
+    ])
+  let assert Ok(user_mat) =
+    mikoshi_contracts.new_claim_material(1, user_mat_dict)
+  let loader_port =
+    userinfo_claims.oidc_userinfo_claims_with_user_loader(fn(subj) {
+      process.send(loader_calls, subj)
+      Ok(user_mat)
+    })
+  let deps = types.Deps(..base_deps, userinfo_claims: loader_port)
+
+  let assert Ok(#(_, ui_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("ui-app"),
+      redirect_uris: [cb],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("address"),
+        scope("phone"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [api_a],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+
+  // 1. Default UserInfoClaimsPort returns only authoritative "sub" and skips loader.
+  let #(_sid0, tok_self) =
+    complete_par_to_tokens(
+      deps,
+      "f-ui-default",
+      cid("ui-app"),
+      cb,
+      ui_issued.raw_secret,
+      sub("user-ui-1"),
+      [
+        scope("openid"),
+        scope("profile"),
+        scope("email"),
+        scope("offline_access"),
+      ],
+      [],
+      pkce,
+    )
+  let assert Ok(default_resp) =
+    userinfo_service.get_userinfo(base_deps, tok_self.access_token)
+  assert default_resp.subject == sub("user-ui-1")
+  assert dict.keys(default_resp.claims) == ["sub"]
+
+  // 2. oidc_userinfo_claims_with_user_loader projects only granted scopes (profile + email).
+  let assert Ok(loaded_resp) =
+    userinfo_service.get_userinfo(deps, tok_self.access_token)
+  assert process.receive(loader_calls, within: 0) == Ok(sub("user-ui-1"))
+  assert list.sort(dict.keys(loaded_resp.claims), string.compare)
+    == ["email", "email_verified", "name", "sub"]
+  assert dict.get(loaded_resp.claims, "sub")
+    == Ok(mikoshi_contracts.StringClaim("user-ui-1"))
+  assert dict.get(loaded_resp.claims, "name")
+    == Ok(mikoshi_contracts.StringClaim("Ada Lovelace"))
+
+  // 3. When token has only openid (no profile/email/address/phone), loader is NOT called.
+  let assert Some(rt_self) = tok_self.refresh_token
+  let assert Ok(tok_openid_only) =
+    token_service.exchange_refresh_token(
+      deps: deps,
+      raw_refresh_token: credential.refresh_token_to_string(rt_self),
+      client_id: cid("ui-app"),
+      raw_client_secret: Some(ui_issued.raw_secret),
+      requested_scopes: Some([scope("openid")]),
+      requested_resources: Some([issuer_res]),
+      requested_aud: None,
+    )
+  let assert Ok(openid_only_resp) =
+    userinfo_service.get_userinfo(deps, tok_openid_only.access_token)
+  assert dict.keys(openid_only_resp.claims) == ["sub"]
+  assert process.receive(loader_calls, within: 0) == Error(Nil)
+
+  // 4. Custom UserInfoClaimsPort: non-reserved custom claim works; reserved claim collides -> 500.
+  let custom_deps =
+    types.Deps(
+      ..base_deps,
+      userinfo_claims: userinfo_claims.UserInfoClaimsPort(
+        resolve_claims: fn(_ctx) {
+          Ok(
+            dict.from_list([#("tenant", mikoshi_contracts.StringClaim("acme"))]),
+          )
+        },
+      ),
+    )
+  let assert Ok(custom_resp) =
+    userinfo_service.get_userinfo(custom_deps, tok_openid_only.access_token)
+  assert dict.get(custom_resp.claims, "tenant")
+    == Ok(mikoshi_contracts.StringClaim("acme"))
+  assert dict.get(custom_resp.claims, "sub")
+    == Ok(mikoshi_contracts.StringClaim("user-ui-1"))
+
+  list.each(["sub", "iss", "_claim_names"], fn(reserved) {
+    let colliding_deps =
+      types.Deps(
+        ..base_deps,
+        userinfo_claims: userinfo_claims.UserInfoClaimsPort(
+          resolve_claims: fn(_ctx) {
+            Ok(
+              dict.from_list([#(reserved, mikoshi_contracts.StringClaim("x"))]),
+            )
+          },
+        ),
+      )
+    assert userinfo_service.get_userinfo(
+        colliding_deps,
+        tok_openid_only.access_token,
+      )
+      == Error(types.Claim(claims.ReservedClaimCollision([reserved])))
+  })
+
+  // 5. InsufficientUserInfoScope when aud == issuer without openid scope.
+  let _ = fake_clock.advance_seconds(clock, 11)
+  let #(_sid_no_oid, tok_no_oid) =
+    complete_par_to_tokens(
+      deps,
+      "f-ui-no-oid",
+      cid("ui-app"),
+      cb,
+      ui_issued.raw_secret,
+      sub("user-ui-2"),
+      [scope("profile")],
+      [],
+      pkce,
+    )
+  assert userinfo_service.get_userinfo(deps, tok_no_oid.access_token)
+    == Error(types.UserInfo(types.InsufficientUserInfoScope))
+
+  // 6. Reject ID Token, external API AT, and client_credentials AT.
+  let assert Some(idt) = tok_self.id_token
+  assert userinfo_service.get_userinfo(deps, idt)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  let #(_sid_api, tok_api) =
+    complete_par_to_tokens(
+      deps,
+      "f-ui-api",
+      cid("ui-app"),
+      cb,
+      ui_issued.raw_secret,
+      sub("user-ui-3"),
+      [scope("openid"), scope("items:read")],
+      [api_a],
+      pkce,
+    )
+  assert userinfo_service.get_userinfo(deps, tok_api.access_token)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  let assert Ok(cc_tok) =
+    token_service.issue_client_credentials_token(
+      deps: deps,
+      client_id: cid("ui-app"),
+      raw_client_secret: Some(ui_issued.raw_secret),
+      requested_scopes: Some([scope("items:read")]),
+      requested_resource: Some(api_a),
+    )
+  assert userinfo_service.get_userinfo(deps, cc_tok.access_token)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // 7. Helper to sign custom JWTs using a keyring key (active or PublishOnly).
+  let sign_with_key = fn(
+    target_kid: mikoshi_kernel.KeyId,
+    typ: claims.JwtTyp,
+    extra_claims: List(#(String, mikoshi_contracts.ClaimValue)),
+  ) {
+    let assert Ok(#(pub_jwk, wrapped)) =
+      types.with_read_tx(deps, fn(repos) {
+        let assert Ok(Some(ring)) = repos.get_keyring()
+        let assert Ok(rec) = kukuri_keyring.get_key(ring, target_kid)
+        let assert Ok(Some(w)) = repos.get_private_key(target_kid)
+        Ok(#(rec.public_key, w))
+      })
+    let assert Ok(priv) =
+      deps.key_protector.unwrap_private_key(target_kid, wrapped)
+    let now_s =
+      mikoshi_kernel.timestamp_to_unix_seconds(fake_clock.as_clock(clock).now())
+    let base = [
+      #(
+        "iss",
+        mikoshi_contracts.StringClaim(mikoshi_kernel.issuer_uri_to_string(
+          issuer,
+        )),
+      ),
+      #(
+        "aud",
+        mikoshi_contracts.StringClaim(mikoshi_kernel.issuer_uri_to_string(
+          issuer,
+        )),
+      ),
+      #("sub", mikoshi_contracts.StringClaim("user-ui-craft")),
+      #("client_id", mikoshi_contracts.StringClaim("ui-app")),
+      #("scope", mikoshi_contracts.StringClaim("openid")),
+      #("jti", mikoshi_contracts.StringClaim("jti-craft-1")),
+      #("iat", mikoshi_contracts.IntClaim(now_s)),
+      #("exp", mikoshi_contracts.IntClaim(now_s + 300)),
+    ]
+    let cmap = dict.from_list(list.append(base, extra_claims))
+    let assert Ok(tok) =
+      deps.crypto.sign_rs256_jws(target_kid, pub_jwk, typ, priv, cmap)
+    tok
+  }
+
+  // Reject LogoutTokenJwt, future iat, future nbf, non-int nbf, cnf, crit, non-canonical b64url, tampered payload.
+  let now_s =
+    mikoshi_kernel.timestamp_to_unix_seconds(fake_clock.as_clock(clock).now())
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.LogoutTokenJwt, []),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("iat", mikoshi_contracts.IntClaim(now_s + 10)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.IntClaim(now_s + 10)),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #("nbf", mikoshi_contracts.StringClaim("not-an-int")),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(
+      deps,
+      sign_with_key(kid("key-1"), claims.AccessTokenJwt, [
+        #(
+          "cnf",
+          mikoshi_contracts.ObjectClaim(
+            dict.from_list([#("jkt", mikoshi_contracts.StringClaim("abc"))]),
+          ),
+        ),
+      ]),
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // Header with `crit` rejected.
+  let assert Ok(#(_pub_k1, wrapped_k1)) =
+    types.with_read_tx(deps, fn(repos) {
+      let assert Ok(Some(ring)) = repos.get_keyring()
+      let assert Ok(rec) = kukuri_keyring.get_key(ring, kid("key-1"))
+      let assert Ok(Some(w)) = repos.get_private_key(kid("key-1"))
+      Ok(#(rec.public_key, w))
+    })
+  let assert Ok(priv_k1) =
+    deps.key_protector.unwrap_private_key(kid("key-1"), wrapped_k1)
+  let assert Ok(gkey_k1) = gose.from_der(priv_k1)
+  let assert Ok(unencoded_signed) =
+    gose_jws.new(gose.DigitalSignature(gose.RsaPkcs1(gose.RsaPkcs1Sha256)))
+    |> gose_jws.with_kid("key-1")
+    |> gose_jws.with_typ("at+jwt")
+    |> gose_jws.with_unencoded()
+    |> gose_jws.sign(key: gkey_k1, payload: <<"{\"sub\":\"u\"}":utf8>>)
+  let assert Ok(unencoded_tok) = gose_jws.serialize_compact(unencoded_signed)
+  assert userinfo_service.get_userinfo(deps, unencoded_tok)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // Header with `crit` rejected.
+  let crit_hdr =
+    adapter.base64url_encode(<<
+      "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"key-1\",\"crit\":[\"exp\"]}":utf8,
+    >>)
+  let assert [_, ok_p_b64, ok_s_b64] =
+    string.split(tok_openid_only.access_token, ".")
+  assert userinfo_service.get_userinfo(
+      deps,
+      crit_hdr <> "." <> ok_p_b64 <> "." <> ok_s_b64,
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // Non-canonical base64url padding & tampered payload rejected.
+  let assert [h_b64, p_b64, s_b64] =
+    string.split(tok_openid_only.access_token, ".")
+  assert userinfo_service.get_userinfo(
+      deps,
+      h_b64 <> "." <> p_b64 <> "." <> s_b64 <> "=",
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  let tampered_payload =
+    adapter.base64url_encode(<<
+      "{\"iss\":\"https://id.example.com\",\"aud\":\"https://id.example.com\",\"sub\":\"evil\",\"client_id\":\"ui-app\",\"scope\":\"openid\",\"jti\":\"j\",\"iat\":1700000000,\"exp\":1700009999}":utf8,
+    >>)
+  assert userinfo_service.get_userinfo(
+      deps,
+      h_b64 <> "." <> tampered_payload <> "." <> s_b64,
+    )
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // 8. Key lifecycle: PublishOnly rejected, Retired accepted until retain_until then rejected,
+  //    RevokedCompromised rejected immediately.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("ui-k2"))
+  let pub_only_tok = sign_with_key(kid("ui-k2"), claims.AccessTokenJwt, [])
+  assert userinfo_service.get_userinfo(deps, pub_only_tok)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("ui-k2"))
+  let valid_k2_tok = sign_with_key(kid("ui-k2"), claims.AccessTokenJwt, [])
+  let assert Ok(_) = userinfo_service.get_userinfo(deps, valid_k2_tok)
+
+  let now_ret = fake_clock.as_clock(clock).now()
+  let assert Ok(retain_until) =
+    mikoshi_kernel.timestamp_add_seconds(
+      now_ret,
+      deps.config.min_key_retain_seconds,
+    )
+  let valid_retired_tok = sign_with_key(kid("key-1"), claims.AccessTokenJwt, [])
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("key-1"), retain_until)
+  let assert Ok(_) = userinfo_service.get_userinfo(deps, valid_retired_tok)
+
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds)
+  assert userinfo_service.get_userinfo(deps, valid_retired_tok)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+  assert userinfo_service.get_userinfo(deps, valid_k2_tok)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  let fresh_k2_tok = sign_with_key(kid("ui-k2"), claims.AccessTokenJwt, [])
+  let assert Ok(_) = userinfo_service.get_userinfo(deps, fresh_k2_tok)
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("ui-k3"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("ui-k3"))
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(deps, kid("ui-k2"), "compromised")
+  assert userinfo_service.get_userinfo(deps, fresh_k2_tok)
+    == Error(types.UserInfo(types.InvalidAccessToken))
+
+  // 9. Exhaustive error_mapping invariants for UserInfoEndpoint.
+  let assert Ok(gid) = mikoshi_kernel.new_grant_id("g-ui-map")
+  let ui_errors = [
+    types.UserInfo(types.InvalidAccessToken),
+    types.UserInfo(types.InsufficientUserInfoScope),
+    types.InvalidConfig(types.NonPositiveTtl("login_ttl_seconds", 0)),
+    types.Storage(store.StorageFailure("db")),
+    types.Storage(store.Retryable("40001")),
+    types.Storage(store.Conflict("dup")),
+    types.Storage(store.NotFound("missing")),
+    types.NotFound("keyring"),
+    types.GraceClockSkew,
+    types.Claim(claims.ReservedClaimCollision(["sub"])),
+    types.Grant(grant.GrantAlreadyRevoked(gid)),
+    types.LogoutCsrfRejected,
+  ]
+  list.each(ui_errors, fn(err) {
+    let m = error_mapping.map_usecase_error(err, error_mapping.UserInfoEndpoint)
+    assert case m.http_status, m.oauth_code {
+      401, error_mapping.InvalidToken -> True
+      403, error_mapping.InsufficientScope -> True
+      503, error_mapping.TemporarilyUnavailable -> True
+      500, error_mapping.ServerError -> True
+      _, _ -> False
+    }
+  })
 }

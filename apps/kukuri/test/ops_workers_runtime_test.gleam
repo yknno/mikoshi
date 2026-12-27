@@ -23,13 +23,16 @@ import kukuri/port/bcl_client
 import kukuri/port/clock as port_clock
 import kukuri/port/id_token_claims
 import kukuri/port/store
+import kukuri/port/userinfo_claims
 import kukuri/runtime
 import kukuri/usecase/admin_service
 import kukuri/usecase/types
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
 import kukuri_grant/claims
+import kukuri_keyring
 import kukuri_session
+import mikoshi_contracts
 import mikoshi_kernel
 
 const admin_token = "ops-test-admin-bearer-0123456789abcdef-aaaa"
@@ -1870,4 +1873,85 @@ pub fn runtime_validate_roles_overlap_and_prefixed_internal_isolation_test() {
   assert handler(req_get("/tenant1/internal/keyring", None)).status == 404
   assert handler(req_get("/tenant1/healthz", None)).status == 404
   assert handler(req_get("/healthz", None)).status == 200
+}
+
+pub fn runtime_userinfo_claims_di_and_combined_handler_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let secrets =
+    runtime.PepperedSecrets(
+      current_client_secret_pepper: c.random_bytes(32),
+      previous_client_secret_peppers: [],
+      key_encryption_key: c.random_bytes(32),
+    )
+  let assert Ok(user_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("name", mikoshi_contracts.StringClaim("Runtime User")),
+      ]),
+    )
+  let assert Ok(deps) =
+    runtime.new_production_deps_with_userinfo_claims_and_clock(
+      config: types.default_config(issuer),
+      store: memory_store.new_store(),
+      clock: fake_clock.as_clock(clock),
+      secrets: secrets,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      userinfo_claims: userinfo_claims.oidc_userinfo_claims_with_user_loader(
+        fn(_subj) { Ok(user_mat) },
+      ),
+      authn: authn.trusted_in_process_authn(),
+    )
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: "https://id.example.com/consent",
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rt-ui-k1"))
+  let assert Ok(#(pub_jwk, wrapped)) =
+    types.with_read_tx(deps, fn(repos) {
+      let assert Ok(Some(ring)) = repos.get_keyring()
+      let assert Ok(rec) = kukuri_keyring.get_key(ring, kid("rt-ui-k1"))
+      let assert Ok(Some(w)) = repos.get_private_key(kid("rt-ui-k1"))
+      Ok(#(rec.public_key, w))
+    })
+  let assert Ok(priv) =
+    deps.key_protector.unwrap_private_key(kid("rt-ui-k1"), wrapped)
+  let assert Ok(at) =
+    deps.crypto.sign_rs256_jws(
+      kid("rt-ui-k1"),
+      pub_jwk,
+      claims.AccessTokenJwt,
+      priv,
+      dict.from_list([
+        #("iss", mikoshi_contracts.StringClaim("https://id.example.com")),
+        #("aud", mikoshi_contracts.StringClaim("https://id.example.com")),
+        #("sub", mikoshi_contracts.StringClaim("user-rt-1")),
+        #("client_id", mikoshi_contracts.StringClaim("rt-app")),
+        #("scope", mikoshi_contracts.StringClaim("openid profile")),
+        #("jti", mikoshi_contracts.StringClaim("jti-rt-ui-1")),
+        #("iat", mikoshi_contracts.IntClaim(1_700_000_000)),
+        #("exp", mikoshi_contracts.IntClaim(1_700_000_300)),
+      ]),
+    )
+  let handler =
+    runtime.combine_http_handlers(
+      deps: deps,
+      public_config: Some(pub_cfg),
+      internal_config: None,
+      ops_config: None,
+    )
+  let resp =
+    handler(
+      req_get("/oauth/userinfo", None)
+      |> request.set_header("authorization", "Bearer " <> at),
+    )
+  assert resp.status == 200
+  assert json.parse(resp.body, decode.at(["sub"], decode.string))
+    == Ok("user-rt-1")
+  assert json.parse(resp.body, decode.at(["name"], decode.string))
+    == Ok("Runtime User")
 }

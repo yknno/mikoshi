@@ -14,7 +14,7 @@ import kukuri/usecase/types.{
   NotFound, RedirectAccessDenied, RedirectInvalidRequest, RedirectInvalidScope,
   RedirectLoginRequired, RedirectServerError, RedirectTemporarilyUnavailable,
   Refresh, RefreshTokenExpired, RefreshTokenRevoked, ReplayDetected, Session,
-  Storage, redirect_error_code_to_string,
+  Storage, UserInfo, redirect_error_code_to_string,
 }
 import kukuri_client
 import kukuri_flow
@@ -35,9 +35,11 @@ pub type OAuthErrorCode {
   InvalidRequest
   InvalidRequestUri
   InvalidClient
+  InvalidToken
   InvalidGrant
   UnauthorizedClient
   InvalidScope
+  InsufficientScope
   InvalidTarget
   UnsupportedGrantType
   UnsupportedResponseType
@@ -52,6 +54,7 @@ pub type EndpointContext {
   AuthorizeEndpoint
   ConsentEndpoint
   TokenEndpoint
+  UserInfoEndpoint
   RevokeEndpoint
   LogoutEndpoint
   AdminEndpoint
@@ -73,9 +76,11 @@ pub fn oauth_code_to_string(code: OAuthErrorCode) -> String {
     InvalidRequest -> "invalid_request"
     InvalidRequestUri -> "invalid_request_uri"
     InvalidClient -> "invalid_client"
+    InvalidToken -> "invalid_token"
     InvalidGrant -> "invalid_grant"
     UnauthorizedClient -> "unauthorized_client"
     InvalidScope -> "invalid_scope"
+    InsufficientScope -> "insufficient_scope"
     InvalidTarget -> "invalid_target"
     UnsupportedGrantType -> "unsupported_grant_type"
     UnsupportedResponseType -> "unsupported_response_type"
@@ -97,11 +102,97 @@ pub fn map_usecase_error(
   case endpoint {
     RevokeEndpoint -> map_revoke_error(error)
     LogoutEndpoint -> map_logout_error(error)
+    UserInfoEndpoint -> map_userinfo_error(error)
     ParEndpoint
     | AuthorizeEndpoint
     | ConsentEndpoint
     | TokenEndpoint
     | AdminEndpoint -> map_oauth_usecase_error(error, endpoint)
+  }
+}
+
+/// RFC 6750 / OIDC Core 1.0 §5.3.3 error mapping for `GET`/`POST /oauth/userinfo`.
+fn map_userinfo_error(error: UsecaseError) -> MappedError {
+  case error {
+    UserInfo(types.InvalidAccessToken) ->
+      mapped(
+        InvalidToken,
+        401,
+        ClientError,
+        False,
+        "invalid or expired access token",
+      )
+    UserInfo(types.InsufficientUserInfoScope) ->
+      mapped(
+        InsufficientScope,
+        403,
+        ClientError,
+        False,
+        "openid scope is required",
+      )
+    InvalidConfig(_) ->
+      mapped(
+        ServerError,
+        500,
+        ConfigurationError,
+        False,
+        "server configuration error",
+      )
+    Flow(kukuri_flow.InvalidTtlSeconds(_))
+    | Flow(kukuri_flow.InvalidFlowTimestamps) ->
+      mapped(
+        ServerError,
+        500,
+        ConfigurationError,
+        False,
+        "server configuration error",
+      )
+    Storage(StorageFailure(_))
+    | Storage(StoreRetryable(_))
+    | Storage(Conflict(_)) ->
+      mapped(
+        TemporarilyUnavailable,
+        503,
+        Retryable,
+        True,
+        "service temporarily unavailable",
+      )
+    GraceClockSkew ->
+      mapped(
+        TemporarilyUnavailable,
+        503,
+        Retryable,
+        True,
+        "temporary clock skew; please retry",
+      )
+    Storage(StoreNotFound(_))
+    | Authn(_)
+    | NotFound(_)
+    | InvalidClientSecret(_)
+    | ClientSecretRequired(_)
+    | GrantClientMismatch(_, _)
+    | ConsentNotCovered
+    | GrantRevoked(_)
+    | RefreshTokenRevoked
+    | RefreshTokenExpired
+    | GraceParameterMismatch
+    | ReplayDetected(_, _)
+    | AuthorizationCodeReused(_)
+    | CryptoFailure(_)
+    | Kernel(_)
+    | Contract(_)
+    | Keyring(_)
+    | ClientPolicy(_)
+    | ClientCredentials(_)
+    | Session(_)
+    | Consent(_)
+    | Grant(_)
+    | Refresh(_)
+    | Claim(_)
+    | Flow(_)
+    | Credential(_)
+    | LogoutCsrfRejected ->
+      mapped(ServerError, 500, InternalError, False, "internal server error")
   }
 }
 
@@ -178,6 +269,7 @@ fn map_revoke_error(error: UsecaseError) -> MappedError {
     | Claim(_)
     | Flow(_)
     | ClientCredentials(_)
+    | UserInfo(_)
     | LogoutCsrfRejected ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -257,6 +349,7 @@ fn map_logout_error(error: UsecaseError) -> MappedError {
     | Claim(_)
     | Flow(_)
     | ClientCredentials(_)
+    | UserInfo(_)
     | Credential(_) ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -303,6 +396,7 @@ fn map_oauth_usecase_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
@@ -316,6 +410,7 @@ fn map_oauth_usecase_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint ->
           mapped(
             TemporarilyUnavailable,
@@ -341,7 +436,11 @@ fn map_oauth_usecase_error(
             False,
             "invalid external login submission",
           )
-        ParEndpoint | TokenEndpoint | RevokeEndpoint | LogoutEndpoint ->
+        ParEndpoint
+        | TokenEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint ->
           mapped(
             InvalidClient,
             401,
@@ -368,6 +467,7 @@ fn map_oauth_usecase_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
@@ -386,7 +486,11 @@ fn map_oauth_usecase_error(
         TokenEndpoint -> uniform_invalid_grant()
         ConsentEndpoint ->
           mapped(AccessDenied, 403, ClientError, False, "invalid consent flow")
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
@@ -401,7 +505,11 @@ fn map_oauth_usecase_error(
             "authentication required",
           )
         TokenEndpoint -> uniform_invalid_grant()
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
           mapped(InvalidRequest, 404, ClientError, False, "resource not found")
       }
 
@@ -414,6 +522,7 @@ fn map_oauth_usecase_error(
         | ConsentEndpoint
         | TokenEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint ->
           mapped(
             ServerError,
@@ -436,6 +545,7 @@ fn map_oauth_usecase_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
@@ -476,7 +586,11 @@ fn map_oauth_usecase_error(
             False,
             "consent does not cover the requested permissions",
           )
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
           mapped(
             InvalidRequest,
             400,
@@ -503,6 +617,7 @@ fn map_oauth_usecase_error(
         ParEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
@@ -527,7 +642,11 @@ fn map_oauth_usecase_error(
             False,
             "internal server error",
           )
-        ParEndpoint | ConsentEndpoint | RevokeEndpoint | LogoutEndpoint ->
+        ParEndpoint
+        | ConsentEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -585,6 +704,7 @@ fn map_oauth_usecase_error(
         | ConsentEndpoint
         | TokenEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint ->
           mapped(
             ServerError,
@@ -711,6 +831,8 @@ fn map_oauth_usecase_error(
           )
       }
 
+    UserInfo(err) -> map_userinfo_error(UserInfo(err))
+
     Session(err) ->
       case endpoint {
         AuthorizeEndpoint | ConsentEndpoint ->
@@ -735,7 +857,7 @@ fn map_oauth_usecase_error(
             _ ->
               mapped(InvalidRequest, 400, ClientError, False, "invalid session")
           }
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint ->
+        ParEndpoint | RevokeEndpoint | UserInfoEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid session")
       }
 
@@ -812,6 +934,7 @@ fn map_flow_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(
@@ -838,7 +961,11 @@ fn map_flow_error(
             False,
             "session is no longer active",
           )
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid session")
       }
 
@@ -856,6 +983,7 @@ fn map_flow_error(
         ParEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
@@ -871,7 +999,7 @@ fn map_flow_error(
             False,
             "authorization code already issued for this request",
           )
-        RevokeEndpoint | LogoutEndpoint ->
+        RevokeEndpoint | UserInfoEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
         ParEndpoint | AuthorizeEndpoint | TokenEndpoint | AdminEndpoint ->
           uniform_invalid_grant()
@@ -886,6 +1014,7 @@ fn map_flow_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(
@@ -911,7 +1040,11 @@ fn map_flow_error(
             False,
             "authorization flow is expired or closed",
           )
-        ParEndpoint | RevokeEndpoint | LogoutEndpoint | AdminEndpoint ->
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -934,7 +1067,11 @@ fn map_flow_error(
             False,
             "authorization flow state conflict",
           )
-        ParEndpoint | AuthorizeEndpoint | RevokeEndpoint | LogoutEndpoint ->
+        ParEndpoint
+        | AuthorizeEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -963,6 +1100,7 @@ fn map_flow_error(
         | AuthorizeEndpoint
         | ConsentEndpoint
         | RevokeEndpoint
+        | UserInfoEndpoint
         | LogoutEndpoint
         | AdminEndpoint ->
           mapped(
@@ -1002,7 +1140,11 @@ fn uniform_invalid_grant() -> MappedError {
 
 fn uniform_invalid_client(endpoint: EndpointContext) -> MappedError {
   case endpoint {
-    TokenEndpoint | ParEndpoint | RevokeEndpoint | LogoutEndpoint ->
+    TokenEndpoint
+    | ParEndpoint
+    | RevokeEndpoint
+    | UserInfoEndpoint
+    | LogoutEndpoint ->
       mapped(
         InvalidClient,
         401,
@@ -1245,6 +1387,7 @@ fn browser_redirect_error_for(
     | AuthorizationCodeReused(_)
     | ClientPolicy(_)
     | ClientCredentials(_)
+    | UserInfo(_)
     | Refresh(_)
     | Grant(grant.GrantAlreadyRevoked(_))
     | Grant(grant.GrantIsRevoked(_))

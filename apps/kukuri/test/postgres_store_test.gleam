@@ -27,6 +27,7 @@ import kukuri/port/crypto as port_crypto
 import kukuri/port/id_token_claims
 import kukuri/port/key_protector
 import kukuri/port/store
+import kukuri/port/userinfo_claims
 import kukuri/postgres/schema as pg_schema
 import kukuri/postgres/store as pg_store
 import kukuri/usecase/admin_service
@@ -4237,4 +4238,193 @@ pub fn pg_client_credentials_jwks_rotation_and_zero_writes_test() {
   assert count_table("refresh_tokens") == 0
   assert count_table("consents") == 0
   assert count_table("bcl_outbox") == 0
+}
+
+pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
+  let conn = start_pg_pool("userinfo_e2e", 2)
+  let di_claims = id_token_claims.default_oidc_id_token_claims()
+  let #(base_deps, clock, _crypto) =
+    make_pg_deps(conn, 1_700_000_000, di_claims)
+  let assert Ok(user_mat) =
+    mikoshi_contracts.new_claim_material(
+      1,
+      dict.from_list([
+        #("name", mikoshi_contracts.StringClaim("PG User")),
+        #("email", mikoshi_contracts.StringClaim("pg@example.com")),
+        #("email_verified", mikoshi_contracts.BoolClaim(True)),
+      ]),
+    )
+  let deps =
+    types.Deps(
+      ..base_deps,
+      userinfo_claims: userinfo_claims.oidc_userinfo_claims_with_user_loader(
+        fn(_subj) { Ok(user_mat) },
+      ),
+    )
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: deps.config.issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: "https://id.example.com/consent",
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("pg-ui-k1"))
+  let assert Ok(#(_, ui_issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("pg-ui-app"),
+      redirect_uris: [cb_uri("https://pg-app.example.com/cb")],
+      allowed_scopes: [scope("openid"), scope("profile"), scope("email")],
+      allowed_resources: [],
+      backchannel_logout_uri: None,
+      initial_secret_id: "s1",
+    )
+
+  let pkce_ver = "pg-userinfo-pkce-verifier-0123456789abcdefghijklmno"
+  let assert Ok(pkce_ch) =
+    kukuri_flow.new_pkce_s256_challenge(
+      adapter.base64url_encode(adapter.sha256_bytes(<<pkce_ver:utf8>>)),
+    )
+  let issue_pg_token = fn(state_s: String, subj_s: String) {
+    let assert Ok(par) =
+      authorize_service.submit_par(
+        deps,
+        kukuri_flow.AuthorizationRequest(
+          client_id: cid("pg-ui-app"),
+          redirect_uri: cb_uri("https://pg-app.example.com/cb"),
+          scopes: [scope("openid"), scope("profile")],
+          resources: [],
+          state: Some(state_s),
+          nonce: None,
+          pkce_challenge: pkce_ch,
+        ),
+        Some(ui_issued.raw_secret),
+      )
+    let assert Ok(started) =
+      authorize_service.start_authorization_from_par(
+        deps,
+        cid("pg-ui-app"),
+        credential.par_request_uri_to_string(par.request_uri),
+        None,
+      )
+    let assert Ok(empty_mat) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(login_done) =
+      authorize_service.complete_external_login(
+        deps,
+        started.auth_flow_id,
+        authn.TrustedDirectLogin(
+          subject: sub(subj_s),
+          authenticated_at: fake_clock.as_clock(clock).now(),
+          amr: ["pwd"],
+          acr: Some("urn:mikoshi:aal1"),
+          claim_material: empty_mat,
+        ),
+      )
+    let assert Ok(ret) =
+      authorize_service.verify_login_return(
+        deps,
+        started.browser_cookie,
+        login_done.verifier,
+        None,
+      )
+    let assert Some(csrf) = ret.consent_csrf_token
+    let assert Ok(code_res) =
+      authorize_service.approve_consent_and_issue_code(
+        deps,
+        started.browser_cookie,
+        ret.session_cookie,
+        csrf,
+      )
+    let assert Ok(tok) =
+      token_service.exchange_authorization_code(
+        deps: deps,
+        raw_code: credential.authorization_code_to_string(code_res.code),
+        pkce_verifier: pkce_ver,
+        client_id: cid("pg-ui-app"),
+        redirect_uri: cb_uri("https://pg-app.example.com/cb"),
+        raw_client_secret: Some(ui_issued.raw_secret),
+        requested_resource: None,
+      )
+    tok
+  }
+
+  let tok = issue_pg_token("st-pg-ui", "user-pg-ui")
+
+  let call_userinfo = fn(method: http.Method, token: String) {
+    let req =
+      request.new()
+      |> request.set_method(method)
+      |> request.set_scheme(http.Https)
+      |> request.set_host("id.example.com")
+      |> request.set_path("/oauth/userinfo")
+      |> request.set_header("authorization", "Bearer " <> token)
+    http_public.handle(deps, pub_cfg, req)
+  }
+  let count_table = fn(table_name: String) {
+    let assert Ok(pog.Returned(rows: [count], ..)) =
+      pog.query("SELECT count(*)::integer FROM " <> table_name)
+      |> pog.returning(decode.at([0], decode.int))
+      |> pog.execute(conn)
+    count
+  }
+
+  let grants_before = count_table("grants")
+  let sessions_before = count_table("sessions")
+  let flows_before = count_table("flows")
+  let rts_before = count_table("refresh_tokens")
+  let consents_before = count_table("consents")
+  let bcl_before = count_table("bcl_outbox")
+
+  let r_get = call_userinfo(http.Get, tok.access_token)
+  assert r_get.status == 200
+  assert response.get_header(r_get, "cache-control") == Ok("no-store")
+  assert json.parse(r_get.body, decode.at(["sub"], decode.string))
+    == Ok("user-pg-ui")
+  assert json.parse(r_get.body, decode.at(["name"], decode.string))
+    == Ok("PG User")
+  assert json.parse(r_get.body, decode.at(["email"], decode.string))
+    == Error(
+      json.UnableToDecode([decode.DecodeError("Field", "Nothing", ["email"])]),
+    )
+
+  let r_post = call_userinfo(http.Post, tok.access_token)
+  assert r_post.status == 200
+  assert json.parse(r_post.body, decode.at(["name"], decode.string))
+    == Ok("PG User")
+
+  // Zero writes from UserInfo calls.
+  assert count_table("grants") == grants_before
+  assert count_table("sessions") == sessions_before
+  assert count_table("flows") == flows_before
+  assert count_table("refresh_tokens") == rts_before
+  assert count_table("consents") == consents_before
+  assert count_table("bcl_outbox") == bcl_before
+
+  // Key rotation lifecycle: Retired within retain_until succeeds; past retain_until fails 401;
+  // RevokedCompromised fails immediately with 401.
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-ui-k2"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-ui-k2"))
+  let now_ret = fake_clock.as_clock(clock).now()
+  let assert Ok(retain_until) =
+    mikoshi_kernel.timestamp_add_seconds(
+      now_ret,
+      deps.config.min_key_retain_seconds,
+    )
+  let assert Ok(Nil) =
+    admin_service.retire_key(deps, kid("pg-ui-k1"), retain_until)
+  assert call_userinfo(http.Get, tok.access_token).status == 200
+
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_retain_seconds)
+  assert call_userinfo(http.Get, tok.access_token).status == 401
+
+  // Issue a fresh token signed by pg-ui-k2, promote pg-ui-k3, compromise-revoke pg-ui-k2 -> immediate 401.
+  let tok2 = issue_pg_token("st-pg-ui-2", "user-pg-ui-2")
+  assert call_userinfo(http.Get, tok2.access_token).status == 200
+  let assert Ok(Nil) = admin_service.add_publish_only_key(deps, kid("pg-ui-k3"))
+  let _ = fake_clock.advance_seconds(clock, deps.config.min_key_publish_seconds)
+  let assert Ok(Nil) = admin_service.promote_key(deps, kid("pg-ui-k3"))
+  let assert Ok(Nil) =
+    admin_service.revoke_key_compromised(deps, kid("pg-ui-k2"), "compromised")
+  assert call_userinfo(http.Get, tok2.access_token).status == 401
 }

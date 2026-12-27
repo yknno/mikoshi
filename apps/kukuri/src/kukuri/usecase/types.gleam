@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -9,6 +10,7 @@ import kukuri/port/crypto.{type Crypto}
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
 import kukuri/port/key_protector.{type KeyProtectorPort}
 import kukuri/port/store.{type Repositories, type Store, type StoreError}
+import kukuri/port/userinfo_claims.{type UserInfoClaimsPort}
 import kukuri_client.{type Client, type ClientError}
 import kukuri_flow.{type FlowError, type PostLoginStep}
 import kukuri_grant/claims.{type ClaimError}
@@ -18,7 +20,7 @@ import kukuri_grant/refresh.{type RefreshError}
 import kukuri_grant/scope.{type ScopeGrant}
 import kukuri_keyring.{type KeyringError}
 import kukuri_session.{type SessionError}
-import mikoshi_contracts.{type ContractError}
+import mikoshi_contracts.{type ClaimValue, type ContractError}
 import mikoshi_kernel.{
   type AuthFlowId, type ClientId, type GrantId, type IssuerUri, type KernelError,
   type RedirectUri, type ResourceUri, type Scope, type SessionId, type Subject,
@@ -255,6 +257,7 @@ pub type Deps {
     clock: Clock,
     crypto: Crypto,
     id_token_claims: IdTokenClaimsPort,
+    userinfo_claims: UserInfoClaimsPort,
     authn: AuthnPort,
     key_protector: KeyProtectorPort,
   )
@@ -267,12 +270,13 @@ pub fn new_deps(
   crypto crypto: Crypto,
   key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
-  new_deps_with_ports(
+  new_deps_with_userinfo_claims(
     config: config,
     store: store,
     clock: clock,
     crypto: crypto,
     id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
     authn: authn.default_direct_authn(),
     key_protector: key_protector,
   )
@@ -286,12 +290,13 @@ pub fn new_deps_with_id_token_claims(
   id_token_claims id_token_claims: IdTokenClaimsPort,
   key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
-  new_deps_with_ports(
+  new_deps_with_userinfo_claims(
     config: config,
     store: store,
     clock: clock,
     crypto: crypto,
     id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
     authn: authn.default_direct_authn(),
     key_protector: key_protector,
   )
@@ -306,18 +311,16 @@ pub fn new_deps_with_ports(
   authn authn: AuthnPort,
   key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
-  use valid_config <- result.try(
-    validate_config(config) |> result.map_error(InvalidConfig),
-  )
-  Ok(Deps(
-    config: valid_config,
+  new_deps_with_userinfo_claims(
+    config: config,
     store: store,
     clock: clock,
     crypto: crypto,
     id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
     authn: authn,
     key_protector: key_protector,
-  ))
+  )
 }
 
 pub fn new_deps_with_all_ports(
@@ -329,15 +332,41 @@ pub fn new_deps_with_all_ports(
   authn authn: AuthnPort,
   key_protector key_protector: KeyProtectorPort,
 ) -> Result(Deps, UsecaseError) {
-  new_deps_with_ports(
+  new_deps_with_userinfo_claims(
     config: config,
     store: store,
     clock: clock,
     crypto: crypto,
     id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
     authn: authn,
     key_protector: key_protector,
   )
+}
+
+pub fn new_deps_with_userinfo_claims(
+  config config: Config,
+  store store: Store,
+  clock clock: Clock,
+  crypto crypto: Crypto,
+  id_token_claims id_token_claims: IdTokenClaimsPort,
+  userinfo_claims userinfo_claims: UserInfoClaimsPort,
+  authn authn: AuthnPort,
+  key_protector key_protector: KeyProtectorPort,
+) -> Result(Deps, UsecaseError) {
+  use valid_config <- result.try(
+    validate_config(config) |> result.map_error(InvalidConfig),
+  )
+  Ok(Deps(
+    config: valid_config,
+    store: store,
+    clock: clock,
+    crypto: crypto,
+    id_token_claims: id_token_claims,
+    userinfo_claims: userinfo_claims,
+    authn: authn,
+    key_protector: key_protector,
+  ))
 }
 
 pub fn ensure_valid_config(deps: Deps) -> Result(Nil, UsecaseError) {
@@ -375,7 +404,20 @@ pub type UsecaseError {
   Flow(FlowError)
   Credential(CredentialError)
   ClientCredentials(ClientCredentialsError)
+  UserInfo(UserInfoError)
   LogoutCsrfRejected
+}
+
+/// Errors specific to OIDC Core 1.0 §5.3 UserInfo Bearer verification.
+pub type UserInfoError {
+  InvalidAccessToken
+  InsufficientUserInfoScope
+}
+
+/// Verified OIDC UserInfo response with authoritative `subject` and claim map
+/// (which always includes `"sub"`).
+pub type UserInfoResponse {
+  UserInfoResponse(subject: Subject, claims: Dict(String, ClaimValue))
 }
 
 /// Errors specific to stateless OAuth 2.0 `client_credentials` scope and
