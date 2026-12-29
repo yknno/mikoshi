@@ -40,10 +40,12 @@ jobs:
           version-type: strict
       - name: Check packages
         env:
+          KAGURA_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
           KUKURI_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
         run: |
           for pkg in \
             kernel \
+            kagura \
             contracts \
             domains/keyring \
             domains/client \

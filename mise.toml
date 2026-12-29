@@ -21,6 +21,10 @@ run = "gleam format src test"
 extends = "pkg:check"
 dir = "kernel"
 
+[tasks."check:kagura"]
+extends = "pkg:check"
+dir = "kagura"
+
 [tasks."check:contracts"]
 extends = "pkg:check"
 dir = "contracts"
@@ -52,6 +56,10 @@ dir = "apps/kukuri"
 [tasks."test:kernel"]
 extends = "pkg:test"
 dir = "kernel"
+
+[tasks."test:kagura"]
+extends = "pkg:test"
+dir = "kagura"
 
 [tasks."test:contracts"]
 extends = "pkg:test"
@@ -85,6 +93,10 @@ dir = "apps/kukuri"
 extends = "pkg:fmt"
 dir = "kernel"
 
+[tasks."fmt:kagura"]
+extends = "pkg:fmt"
+dir = "kagura"
+
 [tasks."fmt:contracts"]
 extends = "pkg:fmt"
 dir = "contracts"
@@ -117,6 +129,7 @@ dir = "apps/kukuri"
 description = "Download deps, build (--warnings-as-errors), test, and format-check all packages sequentially"
 run = [
   { task = "check:kernel" },
+  { task = "check:kagura" },
   { task = "check:contracts" },
   { task = "check:keyring" },
   { task = "check:client" },
@@ -130,6 +143,7 @@ run = [
 description = "Run gleam test across all packages sequentially"
 run = [
   { task = "test:kernel" },
+  { task = "test:kagura" },
   { task = "test:contracts" },
   { task = "test:keyring" },
   { task = "test:client" },
@@ -143,6 +157,7 @@ run = [
 description = "Format src and test across all packages sequentially"
 run = [
   { task = "fmt:kernel" },
+  { task = "fmt:kagura" },
   { task = "fmt:contracts" },
   { task = "fmt:keyring" },
   { task = "fmt:client" },
