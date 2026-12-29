@@ -3,13 +3,19 @@ import gleam/list
 import gleam/order
 import gleam/string
 
-/// Strips ASCII NUL bytes (`\u{0000}`), trims surrounding whitespace, substitutes
-/// `"unspecified_error"` when empty, and truncates cleanly on UTF-8 codepoint
-/// boundaries so the result is guaranteed to occupy `1..max_bytes` UTF-8 bytes
-/// (assuming `max_bytes >= 17`).
+/// Strips ASCII NUL and C0/DEL/C1 control characters (`0x00..0x1F`, `0x7F..0x9F`),
+/// trims surrounding whitespace, substitutes `"unspecified_error"` when empty,
+/// and truncates cleanly on UTF-8 codepoint boundaries so the result is
+/// guaranteed to occupy `1..max_bytes` UTF-8 bytes (assuming `max_bytes >= 17`).
 pub fn sanitize_error_reason(raw: String, max_bytes: Int) -> String {
-  let no_nul = string.replace(raw, each: "\u{0000}", with: "")
-  let trimmed = string.trim(no_nul)
+  let cleaned =
+    string.to_utf_codepoints(raw)
+    |> list.filter(fn(cp) {
+      let code = string.utf_codepoint_to_int(cp)
+      code > 0x1F && { code < 0x7F || code > 0x9F }
+    })
+    |> string.from_utf_codepoints
+  let trimmed = string.trim(cleaned)
   case trimmed {
     "" -> "unspecified_error"
     non_empty -> truncate_utf8_bytes(non_empty, max_bytes)
