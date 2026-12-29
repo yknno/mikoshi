@@ -293,13 +293,34 @@ pub fn supervised(
   config config: DispatcherConfig,
   handler handler: fn(ClaimedJob(payload), JobContext) -> HandlerOutcome,
 ) -> supervision.ChildSpecification(Dispatcher) {
+  supervised_with_drain_check(
+    topic: topic,
+    backend: backend,
+    notifier: notifier,
+    clock: clock,
+    config: config,
+    external_is_draining: fn() { False },
+    handler: handler,
+  )
+}
+
+pub fn supervised_with_drain_check(
+  topic topic: Topic(payload),
+  backend backend: KaguraBackend,
+  notifier notifier: NotifierPort,
+  clock clock: Clock,
+  config config: DispatcherConfig,
+  external_is_draining external_is_draining: fn() -> Bool,
+  handler handler: fn(ClaimedJob(payload), JobContext) -> HandlerOutcome,
+) -> supervision.ChildSpecification(Dispatcher) {
   supervision.worker(fn() {
-    start(
+    start_with_drain_check(
       topic: topic,
       backend: backend,
       notifier: notifier,
       clock: clock,
       config: config,
+      external_is_draining: external_is_draining,
       handler: handler,
     )
   })
@@ -363,7 +384,7 @@ fn handle_message(
           }
       }
     TriggerSync(reply) -> {
-      let next = case state.draining {
+      let next = case state.draining || state.external_is_draining() {
         True -> state
         False -> poll_and_dispatch(state)
       }

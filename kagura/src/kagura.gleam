@@ -787,6 +787,31 @@ pub opaque type JobContext {
 @external(erlang, "clock_ffi", "monotonic_ms")
 fn erlang_monotonic_ms() -> Int
 
+@external(erlang, "clock_ffi", "new_atomic_flag")
+fn ffi_new_atomic_flag() -> DrainFlag
+
+@external(erlang, "clock_ffi", "set_atomic_flag")
+fn ffi_set_atomic_flag(flag: DrainFlag) -> Nil
+
+@external(erlang, "clock_ffi", "get_atomic_flag")
+fn ffi_get_atomic_flag(flag: DrainFlag) -> Bool
+
+/// Lock-free monotonic drain flag shared across readiness probes (`/readyz`)
+/// and `kagura/dispatcher` workers so shutdown immediately stops new claims.
+pub type DrainFlag
+
+pub fn new_drain_flag() -> DrainFlag {
+  ffi_new_atomic_flag()
+}
+
+pub fn mark_draining(flag: DrainFlag) -> Nil {
+  ffi_set_atomic_flag(flag)
+}
+
+pub fn is_draining(flag: DrainFlag) -> Bool {
+  ffi_get_atomic_flag(flag)
+}
+
 pub fn new_job_context(
   timeout_ms timeout_ms: Int,
   is_draining is_draining: fn() -> Bool,
