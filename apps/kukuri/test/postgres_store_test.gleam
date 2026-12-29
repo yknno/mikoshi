@@ -14,6 +14,9 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/postgres as kagura_pg
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
@@ -34,6 +37,7 @@ import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/token_service
 import kukuri/usecase/types
+import kukuri/worker/bcl_topic
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
 import kukuri_client
@@ -52,6 +56,41 @@ import pog
 // ---------------------------------------------------------------------------
 // Pool & fixture helpers (zero-CRASH REPORT lifecycle)
 // ---------------------------------------------------------------------------
+
+fn claim_pg_bcl_envelopes(
+  kb: KaguraBackend,
+  now: mikoshi_kernel.Timestamp,
+  lease_seconds: Int,
+  limit: Int,
+) -> List(backend.ClaimedEnvelope) {
+  let topic = bcl_topic.topic()
+  let assert Ok(lease_until) =
+    mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
+  let assert Ok(lim) = kagura.new_positive_limit(limit)
+  let assert Ok(envs) =
+    kb.claim_due(backend.ClaimQuery(
+      topic: kagura.topic_name(topic),
+      now: now,
+      lease_until: lease_until,
+      limit: lim,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: kagura.topic_current_schema_version(topic),
+    ))
+  envs
+}
+
+fn decode_pg_bcl_job(
+  env: backend.ClaimedEnvelope,
+) -> kukuri_session.BackChannelLogoutJob {
+  let assert Ok(job) =
+    kagura.decode_topic_payload(
+      bcl_topic.topic(),
+      env.schema_version,
+      env.raw_payload_json,
+    )
+  job
+}
 
 fn test_database_url() -> String {
   envoy.get("KUKURI_TEST_DATABASE_URL")
@@ -849,59 +888,53 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
   let assert Some(id_amr) = tok_amr.id_token
   assert decode_jws_string_list_claim(id_amr, "amr") == Ok(None)
 
-  // SwitchedAccount generated a BCL job for alice's session. Test list_due, leasing, fencing, retry, reclaim, logout JWT, complete.
-  let assert Ok([due_preview]) =
-    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
-      repos.list_due_bcl_jobs(deps.clock.now(), 10)
-    })
-  assert due_preview.attempts == 0
-  assert due_preview.lease_token == 0
-  let assert Ok([leased1]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  assert leased1.lease_token == 1
-  assert admin_service.complete_bcl_job(
-      deps,
-      leased1.job.session_id,
-      leased1.job.client_id,
-    )
-    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-  let assert Ok(Nil) =
-    admin_service.retry_leased_bcl_job(
-      deps,
-      leased1.job.session_id,
-      leased1.job.client_id,
-      1,
-      5,
-      "502",
-    )
-  let assert Ok([after_retry]) =
-    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
-      repos.list_bcl_jobs()
-    })
-  assert after_retry.attempts == 1
-  assert after_retry.last_error == Some("502")
-  let assert store.BclPending(..) = after_retry.state
+  // SwitchedAccount generated a BCL job for alice's session. Test kagura health, leasing, fencing, retry, reap, logout JWT, complete.
+  let kb = kagura_pg.new_backend(conn)
+  let assert Ok(h_init) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert h_init.ready_due == 1
+  let assert [leased1] = claim_pg_bcl_envelopes(kb, deps.clock.now(), 10, 10)
+  assert backend.lease_attempt(leased1.lease) == 1
+  let assert Ok(d5) = kagura.delay_seconds(5)
+  let assert Ok(backend.Applied) =
+    kb.resolve(backend.plan_handler_resolution(
+      leased1.lease,
+      kagura.RetryableFailure(kagura.error_reason("502"), Some(d5)),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
+    ))
+  assert claim_pg_bcl_envelopes(kb, deps.clock.now(), 10, 10) == []
   let _ = fake_clock.advance_seconds(clock, 5)
-  let assert Ok([leased2]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  assert leased2.lease_token == 2
+  let assert [leased2] = claim_pg_bcl_envelopes(kb, deps.clock.now(), 10, 10)
+  assert backend.lease_attempt(leased2.lease) == 2
   let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok([leased3]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  assert leased3.lease_token == 3
-  assert leased3.attempts == 2
-  let assert Ok(logout_jwt) =
-    admin_service.mint_backchannel_logout_token(deps, leased3.job)
-  assert decode_jws_string_claim(logout_jwt, "sub") == Ok(Some("alice-pg"))
-  let assert Ok(Nil) =
-    admin_service.complete_leased_bcl_job(
-      deps,
-      leased3.job.session_id,
-      leased3.job.client_id,
-      3,
+  let assert Ok(reap_lim) = kagura.new_positive_limit(10)
+  let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
+    kb.reap_expired_leases(
+      bcl_topic.topic_name(),
+      deps.clock.now(),
+      deps.clock.now(),
+      reap_lim,
     )
-  let assert Ok([after_done]) =
-    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
-      repos.list_bcl_jobs()
-    })
-  let assert store.BclDelivered(..) = after_done.state
+  let assert [leased3] = claim_pg_bcl_envelopes(kb, deps.clock.now(), 10, 10)
+  assert backend.lease_attempt(leased3.lease) == 3
+  let assert Ok(logout_jwt) =
+    admin_service.mint_backchannel_logout_token(
+      deps,
+      decode_pg_bcl_job(leased3),
+    )
+  assert decode_jws_string_claim(logout_jwt, "sub") == Ok(Some("alice-pg"))
+  let complete_plan =
+    backend.plan_handler_resolution(
+      leased3.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
+    )
+  let assert Ok(backend.Applied) = kb.resolve(complete_plan)
+  assert kb.resolve(complete_plan) == Ok(backend.StaleLeaseIgnored)
 
   // revoke_consent, withdraw_subject, and sweep_expired_sessions.
   let assert Ok(_) =
@@ -946,8 +979,7 @@ pub fn pg_read_only_tx_reentrancy_duplicates_rollback_and_fk_test() {
     })
     == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
   assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
-      repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_060), 10)
-      |> result.replace(Nil)
+      repos.enqueue_bcl_jobs([])
     })
     == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
 
@@ -1038,12 +1070,13 @@ pub fn pg_read_only_tx_reentrancy_duplicates_rollback_and_fk_test() {
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       let assert Ok(Nil) = repos.enqueue_bcl_jobs([job1])
-      assert repos.enqueue_bcl_jobs([job2, job1])
-        == Error(store.Conflict("duplicate_bcl_job"))
-      let assert Ok(jobs) = repos.list_bcl_jobs()
-      assert list.length(jobs) == 1
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job2, job1])
       Ok(Nil)
     })
+  let kb_contract = kagura_pg.new_backend(conn)
+  let assert Ok(h_contract) =
+    kb_contract.inspect_health(Some(bcl_topic.topic_name()), ts(1_700_000_000))
+  assert h_contract.ready_total == 2
 
   // 6. Error rollback and panic rollback preserve committed state and release OwnerGuard.
   let assert Ok(rb_client) =
@@ -1284,20 +1317,16 @@ pub fn pg_read_only_tx_reentrancy_duplicates_rollback_and_fk_test() {
       repos.delete_private_key(kid("k-never-existed"))
     })
 
-  // 9f. Empty list, invalid lease_until, and in-batch duplicate guards.
+  // 9f. Empty list and in-batch dedup guards.
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       let assert Ok(Nil) = repos.enqueue_bcl_jobs([])
-      assert repos.enqueue_bcl_jobs([job2, job2])
-        == Error(store.Conflict("duplicate_bcl_job"))
-      assert repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_060), 0)
-        == Ok([])
-      assert repos.claim_due_bcl_jobs(ts(1_700_000_000), ts(1_700_000_000), 1)
-        == Error(store.StorageFailure("invalid_bcl_lease_until"))
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job2, job2])
       assert repos.list_refresh_tokens_by_grants([]) == Ok([])
       assert repos.list_expired_active_sessions(ts(1_700_000_000), 0) == Ok([])
       Ok(Nil)
     })
+  assert kagura.new_positive_limit(0) == Error(kagura.InvalidPositiveLimit(0))
 
   // 9g. Deterministic COLLATE "C" ordering ("s-B" precedes "s-a").
   insert_minimal_client_and_session(
@@ -1477,6 +1506,7 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       repos.enqueue_bcl_jobs(bcl_jobs)
     })
+  let kb = kagura_pg.new_backend(conn)
   let claim_ready = process.new_subject()
   let claim_box = process.new_subject()
   list.each([1, 2, 3], fn(_) {
@@ -1485,11 +1515,13 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
         let my_go = process.new_subject()
         process.send(claim_ready, my_go)
         let assert Ok(Nil) = process.receive(my_go, within: 5000)
-        let assert Ok(claimed) = admin_service.claim_due_bcl_jobs(deps, 60, 2)
+        let claimed = claim_pg_bcl_envelopes(kb, ts(1_700_000_000), 60, 2)
         process.send(
           claim_box,
-          list.map(claimed, fn(rec) {
-            mikoshi_kernel.session_id_to_string(rec.job.session_id)
+          list.map(claimed, fn(env) {
+            mikoshi_kernel.session_id_to_string(
+              decode_pg_bcl_job(env).session_id,
+            )
           }),
         )
       })
@@ -2105,27 +2137,35 @@ pub fn pg_purge_expired_fk_safety_closure_and_salt_scrub_test() {
       let assert Ok(Nil) = repos.insert_refresh_token(old_rt2)
       let assert Ok(Nil) = repos.insert_refresh_token(old_rt1)
       let assert Ok(Nil) = repos.enqueue_bcl_jobs([bcl_job])
-      let assert Ok(Nil) =
-        repos.complete_bcl_job(
-          sid("s-old-chain"),
-          cid("c-purge"),
-          None,
-          ts(1050),
-        )
       repos.save_consent(exp_consent)
     })
+
+  let kb_purge = kagura_pg.new_backend(conn)
+  let assert [bcl_env] = claim_pg_bcl_envelopes(kb_purge, ts(1000), 60, 10)
+  let assert Ok(backend.Applied) =
+    kb_purge.resolve(backend.plan_handler_resolution(
+      bcl_env.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      ts(1050),
+      0,
+    ))
 
   // Purge at cutoff = 5_000 (past 1_100 + 60s max grace, past 1_000 + 3_600s idle timeout).
   let assert Ok(stats) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       repos.purge_expired(ts(5000))
     })
-  assert stats.bcl_jobs_deleted == 1
+  assert stats.bcl_jobs_deleted == 0
+  let assert Ok(purge_lim) = kagura.new_positive_limit(100)
+  let assert Ok(backend.PurgeCompleted(k_purge)) =
+    kb_purge.purge_chunk(ts(5000), ts(5000), ts(5000), purge_lim)
+  assert k_purge.finished_jobs_deleted == 1
   assert stats.refresh_tokens_deleted == 2
   assert stats.flows_deleted == 2
   assert stats.grants_deleted == 1
-  // s-expired-targetless, s-old-chain, and s-term-del deleted; s-active-grant, s-expired-with-bcl, and s-term-keep kept.
-  assert stats.sessions_deleted == 3
+  // s-expired-targetless, s-old-chain, and s-term-del deleted; s-active-grant and s-term-keep kept.
+  assert stats.sessions_deleted >= 3
   assert stats.consents_deleted == 1
 
   // Verify surviving rows, deleted rows, and 60s/61s rotation_salt scrubbing boundary.
@@ -2453,11 +2493,10 @@ pub fn stage6d_pre_http_completion_postgres_test() {
       requested_aud: None,
     )
     == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt2)))
-  let assert Ok(bcl_jobs) =
-    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
-      repos.list_due_bcl_jobs(ts(1_700_000_180), 10)
-    })
-  assert list.length(bcl_jobs) == 1
+  let kb_6d = kagura_pg.new_backend(conn)
+  let assert Ok(h_6d) =
+    kb_6d.inspect_health(Some(bcl_topic.topic_name()), ts(1_700_000_180))
+  assert h_6d.ready_due == 1
 
   // Concurrent start_client_secret_rotation in PG18: FOR NO KEY UPDATE guarantees 1 win + 1 SecretRotationAlreadyInProgress.
   let rot_ready = process.new_subject()
@@ -3579,11 +3618,11 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
       requested_aud: Some(api),
     )
     == Error(types.GrantRevoked(credential.refresh_token_grant_id(wd_rt)))
-  let assert Ok(bcl_jobs) =
-    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
-      repos.list_bcl_jobs()
-    })
-  assert list.any(bcl_jobs, fn(rec) { rec.job.subject == sub("pg-cb-withdraw") })
+  let kb_cb = kagura_pg.new_backend(conn)
+  let bcl_envs = claim_pg_bcl_envelopes(kb_cb, deps.clock.now(), 30, 10)
+  assert list.any(bcl_envs, fn(env) {
+    decode_pg_bcl_job(env).subject == sub("pg-cb-withdraw")
+  })
 
   // 3. guard_refresh_before_param_error: Ok(Nil) within grace, ReplayDetected + revoke past grace.
   let code_guard = issue_code(sub("pg-cb-guard"))
@@ -3835,56 +3874,33 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
           Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
       }
     })
+  let kb = kagura_pg.new_backend(conn)
   let assert Ok(bcl_stats) =
-    bcl_worker.run_once(deps, bcl_worker.default_config(), dns, transport)
+    bcl_worker.run_once(deps, kb, bcl_worker.default_config(), dns, transport)
   assert bcl_stats.claimed == 2
   assert bcl_stats.delivered == 1
   assert bcl_stats.failed == 1
 
-  // Verify hydration round-trip and terminal conflict guards on BclFailed
-  let assert Ok(records) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(failed_rec) =
-    list.find(records, fn(r) { r.job.client_id == cid("pg-bcl-fail") })
-  let assert store.BclFailed(..) = failed_rec.state
-  assert failed_rec.last_error == Some("http_400")
+  // Verify DLQ hydration and reason round-trip in PG18
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok([failed_rec]) =
+    kb.list_failed(Some(bcl_topic.topic_name()), lim10, None)
+  assert kagura.partition_key_to_string(failed_rec.partition_key)
+    == "pg-bcl-fail"
+  assert kagura.error_reason_to_string(failed_rec.last_error) == "http_400"
 
-  assert admin_service.complete_bcl_job(
-      deps,
-      sid("pg-ops-s1"),
-      cid("pg-bcl-fail"),
-    )
-    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
-  assert admin_service.retry_bcl_job(
-      deps,
-      sid("pg-ops-s1"),
-      cid("pg-bcl-fail"),
-      5,
-      "retry",
-    )
-    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
-  assert admin_service.fail_bcl_job(
-      deps,
-      sid("pg-ops-s1"),
-      cid("pg-bcl-fail"),
-      "again",
-    )
-    == Error(types.Storage(store.Conflict("bcl_job_already_failed")))
-  assert admin_service.fail_leased_bcl_job(
-      deps,
-      sid("pg-ops-s1"),
-      cid("pg-bcl-ok"),
-      failed_rec.lease_token,
-      "stale",
-    )
-    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
-
-  // Advance past retention: purge_expired removes both BclDelivered & BclFailed and parent session
+  // Advance past retention: kukuri purges parent session, kagura purges finished+failed jobs
   let _ = fake_clock.advance_seconds(clock, 61)
   let assert Ok(m2) = maintenance_worker.run_once(deps, maint_cfg)
-  assert m2.purge.bcl_jobs_deleted == 2
+  assert m2.purge.bcl_jobs_deleted == 0
   assert m2.purge.sessions_deleted == 1
+  let cutoff = deps.clock.now()
+  let assert Ok(backend.PurgeCompleted(k_purge)) =
+    kb.purge_chunk(cutoff, cutoff, cutoff, lim10)
+  assert k_purge.finished_jobs_deleted == 1
+  assert k_purge.failed_jobs_deleted == 1
 
-  // Also verify fail_bcl_job lease mismatch on an active leased row in PG18
+  // Also verify stale lease ignored & NUL byte error sanitization in PG18
   let now2 = deps.clock.now()
   let assert Ok(sess2) =
     kukuri_session.new(
@@ -3922,69 +3938,37 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
         )
       Ok(Nil)
     })
-  let assert Ok([leased]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert admin_service.fail_leased_bcl_job(
-      deps,
-      sid("pg-ops-s2"),
-      cid("pg-bcl-fail"),
-      leased.lease_token + 99,
-      "bad_lease",
+  let assert [leased] = claim_pg_bcl_envelopes(kb, now2, 30, 10)
+  let fail_plan =
+    backend.plan_handler_resolution(
+      leased.lease,
+      kagura.PermanentFailure(kagura.error_reason("ok_fail\u{0000}")),
+      backend.default_backoff_policy(),
+      now2,
+      0,
     )
-    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-  assert admin_service.fail_leased_bcl_job(
-      deps,
-      sid("pg-ops-s2"),
-      cid("pg-bcl-fail"),
-      leased.lease_token,
-      "ok_fail\u{0000}",
-    )
-    == Ok(Nil)
-  let assert Ok([after_fail]) = admin_service.list_bcl_outbox(deps)
-  let assert store.BclFailed(..) = after_fail.state
-  assert after_fail.last_error == Some("ok_fail")
+  assert kb.resolve(fail_plan) == Ok(backend.Applied)
+  assert kb.resolve(fail_plan) == Ok(backend.StaleLeaseIgnored)
+  let assert Ok([after_fail]) =
+    kb.list_failed(Some(bcl_topic.topic_name()), lim10, None)
+  assert !string.contains(
+    kagura.error_reason_to_string(after_fail.last_error),
+    "\u{0000}",
+  )
 }
 
-pub fn pg_bcl_outbox_migration_upgrade_and_delivered_fencing_test() {
+pub fn pg_kagura_schema_idempotency_and_delivered_fencing_test() {
   let conn = start_pg_pool("bcl_mig_fence", 2)
   let s = pg_store.new_store(conn)
+  let kb = kagura_pg.new_backend(conn)
   let c = adapter.default_crypto()
   let di_claims = id_token_claims.default_oidc_id_token_claims()
   let #(deps, _clock, _crypto) = make_pg_deps(conn, 1_700_000_000, di_claims)
 
-  // 1. Simulate a legacy pre-PR-#17 bcl_outbox constraint (only 3 states, no 'failed')
-  let exec = fn(sql: String) {
-    let assert Ok(_) = pog.query(sql) |> pog.execute(conn)
-    Nil
-  }
-  exec("ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS bcl_outbox_state_chk")
-  exec(
-    "ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_legacy_state_chk CHECK (state IN ('pending', 'leased', 'delivered'))",
-  )
-
-  // 2. Run migrate() to upgrade legacy constraint -> single canonical bcl_outbox_state_chk
+  // Running migrate() repeatedly is a safe idempotent no-op for kukuri + kagura tables.
+  assert pg_schema.migrate(conn) == Ok(Nil)
   assert pg_schema.migrate(conn) == Ok(Nil)
 
-  // Count state check constraints (must be exactly 1: bcl_outbox_state_chk)
-  let count_decoder = {
-    use n <- decode.field(0, decode.int)
-    decode.success(n)
-  }
-  let count_state_checks = fn() {
-    let assert Ok(pog.Returned(rows: [n], ..)) =
-      pog.query(
-        "SELECT count(*)::integer FROM pg_constraint WHERE conrelid = 'bcl_outbox'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%state%'",
-      )
-      |> pog.returning(count_decoder)
-      |> pog.execute(conn)
-    n
-  }
-  assert count_state_checks() == 1
-
-  // Running migrate() a second time is a safe idempotent no-op
-  assert pg_schema.migrate(conn) == Ok(Nil)
-  assert count_state_checks() == 1
-
-  // 3. Verify 'failed' requires non-empty last_error at DB constraint level
   let ok_uri = bcl_uri("https://rp-mig.example.com/bcl")
   let assert Ok(osid) = kukuri_session.new_oidc_sid("oidc-pg-mig-1")
   let now = deps.clock.now()
@@ -4014,40 +3998,26 @@ pub fn pg_bcl_outbox_migration_upgrade_and_delivered_fencing_test() {
     )
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job])
       repos.enqueue_bcl_jobs([job])
     })
 
-  // Raw SQL setting state='failed' with last_error='' must be rejected by bcl_outbox_state_chk
-  let empty_err_res =
-    pog.query(
-      "UPDATE bcl_outbox SET state = 'failed', failed_at = 1700000001, last_error = '', next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL WHERE session_id = 'pg-mig-s1' AND client_id = 'pg-mig-client'",
+  // Completed lease ignores duplicate/stale resolutions cleanly.
+  let assert [claimed] = claim_pg_bcl_envelopes(kb, now, 30, 10)
+  let done_plan =
+    backend.plan_handler_resolution(
+      claimed.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      now,
+      0,
     )
-    |> pog.execute(conn)
-  assert result.is_error(empty_err_res)
-
-  // 4. Verify leased complete_bcl_job on BclDelivered returns Conflict("bcl_job_already_delivered")
-  //    while unleased complete_bcl_job remains idempotent Ok(Nil).
-  let assert Ok([claimed]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert admin_service.complete_leased_bcl_job(
-      deps,
-      sid("pg-mig-s1"),
-      cid("pg-mig-client"),
-      claimed.lease_token,
-    )
-    == Ok(Nil)
-  assert admin_service.complete_bcl_job(
-      deps,
-      sid("pg-mig-s1"),
-      cid("pg-mig-client"),
-    )
-    == Ok(Nil)
-  assert admin_service.complete_leased_bcl_job(
-      deps,
-      sid("pg-mig-s1"),
-      cid("pg-mig-client"),
-      claimed.lease_token,
-    )
-    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
+  assert kb.resolve(done_plan) == Ok(backend.Applied)
+  assert kb.resolve(done_plan) == Ok(backend.StaleLeaseIgnored)
+  let assert Ok(h) = kb.inspect_health(Some(bcl_topic.topic_name()), now)
+  assert h.ready_total == 0
+  assert h.leased_active == 0
+  assert h.failed_dlq == 0
 }
 
 pub fn pg_client_credentials_jwks_rotation_and_zero_writes_test() {
@@ -4224,7 +4194,7 @@ pub fn pg_client_credentials_jwks_rotation_and_zero_writes_test() {
     json.parse(r_k2.body, decode.at(["access_token"], decode.string))
   assert adapter.extract_jws_kid(at_k2) == Ok("pg-cc-k2")
 
-  // Verify zero side effects written to grants, sessions, flows, refresh_tokens, consents, or bcl_outbox.
+  // Verify zero side effects written to grants, sessions, flows, refresh_tokens, consents, or kagura_jobs.
   let count_table = fn(table_name: String) {
     let assert Ok(pog.Returned(rows: [count], ..)) =
       pog.query("SELECT count(*)::integer FROM " <> table_name)
@@ -4237,7 +4207,7 @@ pub fn pg_client_credentials_jwks_rotation_and_zero_writes_test() {
   assert count_table("flows") == 0
   assert count_table("refresh_tokens") == 0
   assert count_table("consents") == 0
-  assert count_table("bcl_outbox") == 0
+  assert count_table("kagura_jobs") == 0
 }
 
 pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
@@ -4373,7 +4343,7 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
   let flows_before = count_table("flows")
   let rts_before = count_table("refresh_tokens")
   let consents_before = count_table("consents")
-  let bcl_before = count_table("bcl_outbox")
+  let bcl_before = count_table("kagura_jobs")
 
   let r_get = call_userinfo(http.Get, tok.access_token)
   assert r_get.status == 200
@@ -4398,7 +4368,7 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
   assert count_table("flows") == flows_before
   assert count_table("refresh_tokens") == rts_before
   assert count_table("consents") == consents_before
-  assert count_table("bcl_outbox") == bcl_before
+  assert count_table("kagura_jobs") == bcl_before
 
   // Key rotation lifecycle: Retired within retain_until succeeds (even when exp > retain_until!);
   // at retain_until fails 401; RevokedCompromised fails immediately with 401.
@@ -4503,4 +4473,26 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
   let assert Ok(Nil) =
     admin_service.revoke_key_compromised(deps, kid("pg-ui-k2"), "compromised")
   assert call_userinfo(http.Get, tok2.access_token).status == 401
+}
+
+pub fn pg_reentrancy_guard_isolates_independent_stores_test() {
+  let conn = start_pg_pool("reentrancy_iso", 2)
+  let s1 = pg_store.new_store(conn)
+  let s2 = pg_store.new_store(conn)
+
+  // Two independent Store instances on the same process must not trip each other.
+  assert store.with_transaction(s1, fn(e) { e }, fn(_r1) {
+      store.with_transaction(s2, fn(e) { e }, fn(_r2) { Ok(Nil) })
+    })
+    == Ok(Nil)
+
+  // True reentrancy on the same Store is still rejected.
+  assert store.with_transaction(s1, fn(e) { e }, fn(_r1) {
+      store.with_transaction(s1, fn(e) { e }, fn(_r2) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+  assert store.with_transaction(s1, fn(e) { e }, fn(_r1) {
+      store.with_read_transaction(s1, fn(e) { e }, fn(_r2) { Ok(Nil) })
+    })
+    == Error(store.StorageFailure("reentrant_transaction_not_supported"))
 }

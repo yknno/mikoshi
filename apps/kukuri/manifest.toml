@@ -24,6 +24,7 @@ packages = [
   { name = "gose", version = "2.2.0", build_tools = ["gleam"], requirements = ["gleam_json", "gleam_stdlib", "gleam_time", "kryptos", "splitter"], otp_app = "gose", source = "hex", outer_checksum = "D46667C0A6634A38F0C5D90B5F6BA9D68107F90EA0950EEBC95C2ADC41DDA118" },
   { name = "gramps", version = "6.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_http", "gleam_stdlib"], otp_app = "gramps", source = "hex", outer_checksum = "D55636072DEE173F6586A5679D3C02EC7A0DE3F8646B78C351B72908FF223DF7" },
   { name = "hpack_erl", version = "0.3.0", build_tools = ["rebar3"], requirements = [], otp_app = "hpack", source = "hex", outer_checksum = "D6137D7079169D8C485C6962DFE261AF5B9EF60FBC557344511C1E65E3D95FB0" },
+  { name = "kagura", version = "0.1.0", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_json", "gleam_otp", "gleam_stdlib", "gleam_time", "mikoshi_kernel", "pog"], source = "local", path = "../../kagura" },
   { name = "kryptos", version = "1.6.0", build_tools = ["gleam"], requirements = ["bigi", "gleam_stdlib", "gleam_time"], otp_app = "kryptos", source = "hex", outer_checksum = "5288D42D5413497C60EEF0D9E268ED77E2619B294DACC3BC7D71FB26E94626D8" },
   { name = "kukuri_client", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib", "mikoshi_kernel"], source = "local", path = "../../domains/client" },
   { name = "kukuri_flow", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib", "kukuri_client", "kukuri_grant", "kukuri_session", "mikoshi_contracts", "mikoshi_kernel"], source = "local", path = "../../domains/flow" },
@@ -54,6 +55,7 @@ gleam_stdlib = { version = ">= 1.0.0 and < 2.0.0" }
 gleam_time = { version = ">= 1.12.0 and < 2.0.0" }
 gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
 gose = { version = ">= 2.2.0 and < 3.0.0" }
+kagura = { path = "../../kagura" }
 kukuri_client = { path = "../../domains/client" }
 kukuri_flow = { path = "../../domains/flow" }
 kukuri_grant = { path = "../../domains/grant" }

@@ -1,4 +1,6 @@
 import gleam/list
+import kagura
+import kagura/postgres/schema as kagura_schema
 import kukuri/internal/postgres/codec
 import kukuri/port/store.{type StoreError, StorageFailure}
 import pog
@@ -390,78 +392,7 @@ pub fn ddl_statements() -> List(String) {
     "CREATE INDEX IF NOT EXISTS refresh_tokens_abs_exp_idx ON refresh_tokens (absolute_expires_at)",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_revoked_at_idx ON refresh_tokens (revoked_at) WHERE state = 'revoked'",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_rotation_salt_idx ON refresh_tokens (rotated_at) WHERE state = 'rotated' AND rotation_salt IS NOT NULL",
-    // 7. bcl_outbox (rank 7)
-    "CREATE TABLE IF NOT EXISTS bcl_outbox (
-      session_id TEXT COLLATE \"C\" NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
-      client_id TEXT COLLATE \"C\" NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
-      oidc_sid TEXT NOT NULL,
-      subject TEXT COLLATE \"C\" NOT NULL,
-      logout_uri TEXT NOT NULL,
-      triggered_at BIGINT NOT NULL CHECK (triggered_at >= 0),
-      reason TEXT NOT NULL CHECK (reason IN ('user_logout', 'switched_account', 'admin_revoked', 'idle_expired', 'absolute_expired')),
-      inserted_seq BIGSERIAL NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-      lease_token BIGINT NOT NULL DEFAULT 0 CHECK (lease_token >= 0),
-      last_error TEXT,
-      state TEXT NOT NULL,
-      next_attempt_at BIGINT CHECK (next_attempt_at IS NULL OR next_attempt_at >= 0),
-      lease_until BIGINT CHECK (lease_until IS NULL OR lease_until >= 0),
-      delivered_at BIGINT CHECK (delivered_at IS NULL OR delivered_at >= 0),
-      failed_at BIGINT CHECK (failed_at IS NULL OR failed_at >= 0),
-      PRIMARY KEY (session_id, client_id),
-      CONSTRAINT bcl_outbox_state_chk CHECK (
-        (state = 'pending' AND next_attempt_at IS NOT NULL AND lease_until IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-        OR (state = 'leased' AND lease_until IS NOT NULL AND lease_token >= 1 AND next_attempt_at IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-        OR (state = 'delivered' AND delivered_at IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND failed_at IS NULL)
-        OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND length(last_error) > 0 AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
-      )
-    )",
-    "ALTER TABLE bcl_outbox ADD COLUMN IF NOT EXISTS failed_at BIGINT CHECK (failed_at IS NULL OR failed_at >= 0)",
-    "DO $$
-    DECLARE
-      c RECORD;
-    BEGIN
-      IF NOT EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conrelid = 'bcl_outbox'::regclass
-          AND contype = 'c'
-          AND conname = 'bcl_outbox_state_chk'
-          AND pg_get_constraintdef(oid) LIKE '%failed%'
-          AND pg_get_constraintdef(oid) LIKE '%length(last_error)%'
-      ) OR EXISTS (
-        SELECT 1
-        FROM pg_constraint
-        WHERE conrelid = 'bcl_outbox'::regclass
-          AND contype = 'c'
-          AND conname <> 'bcl_outbox_state_chk'
-          AND pg_get_constraintdef(oid) LIKE '%state%'
-      ) THEN
-        FOR c IN
-          SELECT conname
-          FROM pg_constraint
-          WHERE conrelid = 'bcl_outbox'::regclass
-            AND contype = 'c'
-            AND (
-              conname = 'bcl_outbox_state_chk'
-              OR pg_get_constraintdef(oid) LIKE '%state%'
-            )
-        LOOP
-          EXECUTE format('ALTER TABLE bcl_outbox DROP CONSTRAINT IF EXISTS %I', c.conname);
-        END LOOP;
-        ALTER TABLE bcl_outbox ADD CONSTRAINT bcl_outbox_state_chk CHECK (
-          (state = 'pending' AND next_attempt_at IS NOT NULL AND lease_until IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-          OR (state = 'leased' AND lease_until IS NOT NULL AND lease_token >= 1 AND next_attempt_at IS NULL AND delivered_at IS NULL AND failed_at IS NULL)
-          OR (state = 'delivered' AND delivered_at IS NOT NULL AND next_attempt_at IS NULL AND lease_until IS NULL AND failed_at IS NULL)
-          OR (state = 'failed' AND failed_at IS NOT NULL AND last_error IS NOT NULL AND length(last_error) > 0 AND next_attempt_at IS NULL AND lease_until IS NULL AND delivered_at IS NULL)
-        );
-      END IF;
-    END $$",
-    "CREATE INDEX IF NOT EXISTS bcl_outbox_client_id_idx ON bcl_outbox (client_id)",
-    "CREATE INDEX IF NOT EXISTS bcl_outbox_due_idx ON bcl_outbox (COALESCE(next_attempt_at, lease_until), triggered_at, session_id, client_id) WHERE state IN ('pending', 'leased')",
-    "CREATE INDEX IF NOT EXISTS bcl_outbox_delivered_idx ON bcl_outbox (delivered_at) WHERE state = 'delivered'",
-    "CREATE INDEX IF NOT EXISTS bcl_outbox_failed_idx ON bcl_outbox (failed_at) WHERE state = 'failed'",
-    // 8. keyring_meta & keyring_keys (rank 8)
+    // 7. keyring_meta & keyring_keys (rank 8)
     "CREATE TABLE IF NOT EXISTS keyring_meta (
       id BOOLEAN PRIMARY KEY CHECK (id = TRUE),
       updated_at BIGINT NOT NULL DEFAULT 0 CHECK (updated_at >= 0)
@@ -524,22 +455,39 @@ pub fn ddl_statements() -> List(String) {
   ]
 }
 
-/// Applies all schema DDL statements idempotently against `conn`.
+/// Applies all schema DDL statements idempotently against `conn` (including `kagura`).
 pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
-  list.try_each(ddl_statements(), fn(sql) {
-    case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
-      Ok(_) -> Ok(Nil)
-      Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
-    }
-  })
+  let run_kukuri =
+    list.try_each(ddl_statements(), fn(sql) {
+      case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
+      }
+    })
+  case run_kukuri {
+    Error(err) -> Error(err)
+    Ok(Nil) ->
+      case kagura_schema.migrate(conn) {
+        Ok(Nil) -> Ok(Nil)
+        Error(kagura.BackendFailure(msg))
+        | Error(kagura.BackendRetryable(msg)) -> Error(StorageFailure(msg))
+        Error(_) -> Error(StorageFailure("kagura_migration_failed"))
+      }
+  }
 }
 
-/// Truncates all kukuri tables (intended for test isolation).
+/// Truncates all kukuri and kagura tables (intended for test isolation).
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   let sql =
-    "TRUNCATE TABLE bcl_outbox, refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
+    "TRUNCATE TABLE refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
   case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
-    Ok(_) -> Ok(Nil)
     Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
+    Ok(_) ->
+      case kagura_schema.truncate_all(conn) {
+        Ok(Nil) -> Ok(Nil)
+        Error(kagura.BackendFailure(msg))
+        | Error(kagura.BackendRetryable(msg)) -> Error(StorageFailure(msg))
+        Error(_) -> Error(StorageFailure("kagura_truncate_failed"))
+      }
   }
 }

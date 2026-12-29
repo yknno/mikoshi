@@ -1,4 +1,7 @@
-import gleam/erlang/process.{type Subject, type Timer}
+import exception
+import gleam/erlang/process.{
+  type ExitMessage, type Pid, type Subject, type Timer,
+}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -11,6 +14,11 @@ import kukuri/usecase/types.{
   type Deps, type ExpiredSessionSweepStats, type UsecaseError,
 }
 import mikoshi_kernel
+
+const drain_timeout_ms = 5000
+
+@external(erlang, "reentrancy_ffi", "parent_pid")
+fn get_parent_pid() -> Result(Pid, Nil)
 
 pub opaque type MaintenanceConfig {
   MaintenanceConfig(
@@ -89,7 +97,7 @@ pub fn run_once(
 }
 
 // ---------------------------------------------------------------------------
-// Supervised OTP periodic actor (non-blocking tick runner)
+// Supervised OTP periodic actor (non-blocking tick runner with graceful drain)
 // ---------------------------------------------------------------------------
 
 pub opaque type MaintenanceWorker {
@@ -100,17 +108,22 @@ type Message {
   ScheduledTick
   TriggerSync(reply: Subject(Result(MaintenanceTickStats, UsecaseError)))
   TickFinished(task_id: Int, result: Result(MaintenanceTickStats, UsecaseError))
+  TrappedExit(ExitMessage)
+  DrainTimedOut
   Shutdown(reply: Subject(Nil))
 }
 
 type WorkerState {
   WorkerState(
     subject: Subject(Message),
+    parent_pid: Option(Pid),
     deps: Deps,
     config: MaintenanceConfig,
     timer: Option(Timer),
+    drain_timer: Option(Timer),
+    draining: Bool,
     next_task_id: Int,
-    in_flight_task_id: Option(Int),
+    in_flight: Option(#(Int, Pid)),
     active_waiters: List(Subject(Result(MaintenanceTickStats, UsecaseError))),
     queued_waiters: List(Subject(Result(MaintenanceTickStats, UsecaseError))),
   )
@@ -121,20 +134,30 @@ pub fn start(
   config: MaintenanceConfig,
 ) -> actor.StartResult(MaintenanceWorker) {
   actor.new_with_initialiser(5000, fn(subject) {
+    process.trap_exits(True)
+    let parent_pid = get_parent_pid() |> option.from_result
+    let selector =
+      process.new_selector()
+      |> process.select(subject)
+      |> process.select_trapped_exits(TrappedExit)
     let timer =
       process.send_after(subject, config.poll_interval_ms, ScheduledTick)
     let state =
       WorkerState(
         subject: subject,
+        parent_pid: parent_pid,
         deps: deps,
         config: config,
         timer: Some(timer),
+        drain_timer: None,
+        draining: False,
         next_task_id: 1,
-        in_flight_task_id: None,
+        in_flight: None,
         active_waiters: [],
         queued_waiters: [],
       )
     actor.initialised(state)
+    |> actor.selecting(selector)
     |> actor.returning(MaintenanceWorker(subject: subject))
     |> Ok
   })
@@ -148,6 +171,7 @@ pub fn supervised(
 ) -> supervision.ChildSpecification(MaintenanceWorker) {
   supervision.worker(fn() { start(deps, config) })
   |> supervision.restart(supervision.Transient)
+  |> supervision.timeout(ms: drain_timeout_ms + 2000)
 }
 
 pub fn trigger_sync(
@@ -170,8 +194,8 @@ fn spawn_tick(
   let subject = state.subject
   let deps = state.deps
   let config = state.config
-  let _ =
-    process.spawn_unlinked(fn() {
+  let pid =
+    process.spawn(fn() {
       let res = run_once(deps, config)
       process.send(subject, TickFinished(task_id, res))
     })
@@ -179,7 +203,7 @@ fn spawn_tick(
     ..state,
     timer: None,
     next_task_id: task_id + 1,
-    in_flight_task_id: Some(task_id),
+    in_flight: Some(#(task_id, pid)),
     active_waiters: waiters,
     queued_waiters: [],
   )
@@ -195,54 +219,144 @@ fn cancel_timer_if_any(timer: Option(Timer)) -> Nil {
   }
 }
 
+fn begin_parent_drain(state: WorkerState) -> actor.Next(WorkerState, Message) {
+  cancel_timer_if_any(state.timer)
+  let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
+  list.each(state.queued_waiters, fn(waiter) {
+    process.send(waiter, stopped_err)
+  })
+  let next_state =
+    WorkerState(..state, timer: None, draining: True, queued_waiters: [])
+  case next_state.in_flight {
+    None -> {
+      cancel_timer_if_any(next_state.drain_timer)
+      actor.stop()
+    }
+    Some(_) ->
+      case next_state.drain_timer {
+        Some(_) -> actor.continue(next_state)
+        None -> {
+          let dt =
+            process.send_after(
+              next_state.subject,
+              drain_timeout_ms,
+              DrainTimedOut,
+            )
+          actor.continue(WorkerState(..next_state, drain_timer: Some(dt)))
+        }
+      }
+  }
+}
+
+fn finish_tick(
+  state: WorkerState,
+  res: Result(MaintenanceTickStats, UsecaseError),
+) -> actor.Next(WorkerState, Message) {
+  list.each(list.reverse(state.active_waiters), fn(reply) {
+    process.send(reply, res)
+  })
+  case state.draining {
+    True -> {
+      cancel_timer_if_any(state.drain_timer)
+      actor.stop()
+    }
+    False ->
+      case state.queued_waiters {
+        [] -> {
+          let next_timer =
+            process.send_after(
+              state.subject,
+              state.config.poll_interval_ms,
+              ScheduledTick,
+            )
+          actor.continue(
+            WorkerState(
+              ..state,
+              timer: Some(next_timer),
+              in_flight: None,
+              active_waiters: [],
+            ),
+          )
+        }
+        queued -> actor.continue(spawn_tick(state, queued))
+      }
+  }
+}
+
 fn handle_message(
   state: WorkerState,
   msg: Message,
 ) -> actor.Next(WorkerState, Message) {
   case msg {
     ScheduledTick ->
-      case state.in_flight_task_id {
-        Some(_) -> actor.continue(WorkerState(..state, timer: None))
-        None -> actor.continue(spawn_tick(state, []))
+      case state.draining, state.in_flight {
+        True, _ -> actor.continue(WorkerState(..state, timer: None))
+        False, Some(_) -> actor.continue(WorkerState(..state, timer: None))
+        False, None -> actor.continue(spawn_tick(state, []))
       }
     TriggerSync(reply) ->
-      case state.in_flight_task_id {
-        None -> actor.continue(spawn_tick(state, [reply]))
-        Some(_) ->
-          actor.continue(
-            WorkerState(..state, queued_waiters: [reply, ..state.queued_waiters]),
+      case state.draining {
+        True -> {
+          process.send(
+            reply,
+            Error(types.Storage(store.Retryable("worker_stopped"))),
           )
+          actor.continue(state)
+        }
+        False ->
+          case state.in_flight {
+            None -> actor.continue(spawn_tick(state, [reply]))
+            Some(_) ->
+              actor.continue(
+                WorkerState(..state, queued_waiters: [
+                  reply,
+                  ..state.queued_waiters
+                ]),
+              )
+          }
       }
     TickFinished(task_id, res) ->
-      case state.in_flight_task_id == Some(task_id) {
-        False -> actor.continue(state)
-        True -> {
-          list.each(list.reverse(state.active_waiters), fn(reply) {
-            process.send(reply, res)
-          })
-          case state.queued_waiters {
-            [] -> {
-              let next_timer =
-                process.send_after(
-                  state.subject,
-                  state.config.poll_interval_ms,
-                  ScheduledTick,
-                )
-              actor.continue(
-                WorkerState(
-                  ..state,
-                  timer: Some(next_timer),
-                  in_flight_task_id: None,
-                  active_waiters: [],
+      case state.in_flight {
+        Some(#(active_id, _)) if active_id == task_id -> finish_tick(state, res)
+        _ -> actor.continue(state)
+      }
+    TrappedExit(exit_msg) ->
+      case state.parent_pid == Some(exit_msg.pid) {
+        True -> begin_parent_drain(state)
+        False ->
+          case state.in_flight, exit_msg.reason {
+            Some(#(_, pid)), process.Normal if pid == exit_msg.pid ->
+              actor.continue(state)
+            Some(#(_, pid)), _ if pid == exit_msg.pid ->
+              finish_tick(
+                state,
+                Error(
+                  types.Storage(store.Retryable("maintenance_tick_crashed")),
                 ),
               )
-            }
-            queued -> actor.continue(spawn_tick(state, queued))
+            _, _ -> actor.continue(state)
           }
-        }
       }
+    DrainTimedOut -> {
+      case state.in_flight {
+        Some(#(_, pid)) -> {
+          let _ = exception.rescue(fn() { process.kill(pid) })
+          Nil
+        }
+        None -> Nil
+      }
+      let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
+      list.each(state.active_waiters, fn(waiter) {
+        process.send(waiter, stopped_err)
+      })
+      list.each(state.queued_waiters, fn(waiter) {
+        process.send(waiter, stopped_err)
+      })
+      actor.stop()
+    }
     Shutdown(reply) -> {
       cancel_timer_if_any(state.timer)
+      cancel_timer_if_any(state.drain_timer)
       let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
       list.each(state.active_waiters, fn(waiter) {
         process.send(waiter, stopped_err)

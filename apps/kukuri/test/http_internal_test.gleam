@@ -12,6 +12,9 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import gleam/uri
+import kagura
+import kagura/backend
+import kagura/notifier
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/public as http_public
@@ -22,7 +25,9 @@ import kukuri/port/crypto as port_crypto
 import kukuri/port/id_token_claims
 import kukuri/port/store
 import kukuri/usecase/types
+import kukuri/worker/bcl_topic
 import kukuri_grant/claims
+import kukuri_session
 import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
@@ -3038,4 +3043,236 @@ pub fn internal_review_hardening_and_negative_matrix_test() {
   assert empty_withdraw.status == 200
   assert json_int_field(empty_withdraw.body, "sessions_terminated") == 0
   assert json_int_field(empty_withdraw.body, "grants_revoked") == 0
+}
+
+pub fn internal_queue_admin_routes_auth_pagination_and_replay_wakeup_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let assert Ok(notif_started) = notifier.start_local_notifier()
+  let notif = notifier.local_port(notif_started.data)
+  let wake_subject = process.new_subject()
+  let sub_handle = notif.subscribe(bcl_topic.topic_name(), wake_subject)
+  let #(s, kb) = memory_store.new_store_with_kagura(notif)
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+      key_protector: kp,
+    )
+  let base_cfg = default_internal_cfg(issuer, http_internal.TrustedDirectOnly)
+  let admin_cfg = http_internal.with_kagura_admin(base_cfg, kb, notif)
+
+  // Disabled (kagura_admin: None) -> 404 for AdminControlScope, 403 for LoginCompletionScope.
+  assert http_internal.handle(
+      deps,
+      base_cfg,
+      req_get("/internal/queue/health", None, Some(admin_token)),
+    ).status
+    == 404
+  assert http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get("/internal/queue/health", None, Some(login_token)),
+    ).status
+    == 403
+  assert http_internal.handle(
+      deps,
+      admin_cfg,
+      req_post_json(
+        "/internal/queue/dlq/replay",
+        json.object([#("job_ids", json.array([1], json.int))]),
+        Some(login_token),
+      ),
+    ).status
+    == 403
+
+  // Seed 2 failed BCL jobs via enqueue -> claim -> PlanFail.
+  let assert Ok(sid1) = mikoshi_kernel.new_session_id("q-s1")
+  let assert Ok(sid2) = mikoshi_kernel.new_session_id("q-s2")
+  let assert Ok(osid1) = mikoshi_kernel_osid("q-os1")
+  let assert Ok(osid2) = mikoshi_kernel_osid("q-os2")
+  let assert Ok(sub1) = mikoshi_kernel.new_subject("q-u1")
+  let assert Ok(cid1) = mikoshi_kernel.new_client_id("q-c1")
+  let assert Ok(luri) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://rp.example.com/bcl")
+  let now = deps.clock.now()
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([
+        kukuri_session_bcl_job(sid1, osid1, sub1, cid1, luri, now),
+        kukuri_session_bcl_job(sid2, osid2, sub1, cid1, luri, now),
+      ])
+    })
+  // Drain initial enqueue wakeup.
+  assert process.receive(wake_subject, within: 500)
+    == Ok(notifier.WakeUp(bcl_topic.topic_name()))
+
+  let topic = bcl_topic.topic()
+  let assert Ok(lease_until) = mikoshi_kernel.timestamp_add_seconds(now, 30)
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok([e1, e2]) =
+    kb.claim_due(backend.ClaimQuery(
+      topic: kagura.topic_name(topic),
+      now: now,
+      lease_until: lease_until,
+      limit: lim10,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: kagura.topic_current_schema_version(topic),
+    ))
+  let fail_err = kagura.error_reason("permanent_http_400")
+  let assert Ok(backend.Applied) =
+    kb.resolve(backend.plan_handler_resolution(
+      e1.lease,
+      kagura.PermanentFailure(fail_err),
+      backend.default_backoff_policy(),
+      now,
+      0,
+    ))
+  let _ = fake_clock.advance_seconds(clock, 5)
+  let assert Ok(backend.Applied) =
+    kb.resolve(backend.plan_handler_resolution(
+      e2.lease,
+      kagura.PermanentFailure(fail_err),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
+    ))
+
+  // GET /internal/queue/health
+  let health_resp =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get(
+        "/internal/queue/health",
+        Some("topic=" <> bcl_topic.topic_name_str),
+        Some(admin_token),
+      ),
+    )
+  assert health_resp.status == 200
+  assert json_int_field(health_resp.body, "failed_dlq") == 2
+  assert json_int_field(health_resp.body, "ready_total") == 0
+
+  // Reject half-specified cursor on GET /internal/queue/dlq
+  assert http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get(
+        "/internal/queue/dlq",
+        Some("before_failed_at=1700000005"),
+        Some(admin_token),
+      ),
+    ).status
+    == 400
+
+  // GET /internal/queue/dlq?limit=1 + keyset pagination
+  let page1 =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get("/internal/queue/dlq", Some("limit=1"), Some(admin_token)),
+    )
+  assert page1.status == 200
+  let item_decoder = {
+    use jid <- decode.field("job_id", decode.int)
+    use failed_at <- decode.field("failed_at", decode.int)
+    decode.success(#(jid, failed_at))
+  }
+  let assert Ok([#(id_p1, ts_p1)]) =
+    json.parse(page1.body, decode.at(["items"], decode.list(item_decoder)))
+  let page2 =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get(
+        "/internal/queue/dlq",
+        Some(
+          "limit=1&before_failed_at="
+          <> int.to_string(ts_p1)
+          <> "&before_job_id="
+          <> int.to_string(id_p1),
+        ),
+        Some(admin_token),
+      ),
+    )
+  assert page2.status == 200
+  let assert Ok([#(id_p2, _ts_p2)]) =
+    json.parse(page2.body, decode.at(["items"], decode.list(item_decoder)))
+  assert id_p1 != id_p2
+
+  // POST /internal/queue/dlq/replay replays 1 job and emits WakeUp via notifier
+  let replay_resp =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_post_json(
+        "/internal/queue/dlq/replay",
+        json.object([#("job_ids", json.array([id_p1], json.int))]),
+        Some(admin_token),
+      ),
+    )
+  assert replay_resp.status == 200
+  assert json_int_field(replay_resp.body, "replayed") == 1
+  assert process.receive(wake_subject, within: 500)
+    == Ok(notifier.WakeUp(bcl_topic.topic_name()))
+
+  // POST /internal/queue/dlq/discard removes the other failed job
+  let discard_resp =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_post_json(
+        "/internal/queue/dlq/discard",
+        json.object([#("job_ids", json.array([id_p2], json.int))]),
+        Some(admin_token),
+      ),
+    )
+  assert discard_resp.status == 200
+  assert json_int_field(discard_resp.body, "discarded") == 1
+
+  let health_final =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_get("/internal/queue/health", None, Some(admin_token)),
+    )
+  assert health_final.status == 200
+  assert json_int_field(health_final.body, "failed_dlq") == 0
+  assert json_int_field(health_final.body, "ready_total") == 1
+
+  notif.unsubscribe(sub_handle)
+}
+
+fn mikoshi_kernel_osid(raw: String) {
+  kukuri_session_new_oidc_sid(raw)
+}
+
+fn kukuri_session_new_oidc_sid(raw: String) {
+  kukuri_session.new_oidc_sid(raw)
+}
+
+fn kukuri_session_bcl_job(
+  sid_val,
+  osid_val,
+  sub_val,
+  cid_val,
+  luri_val,
+  now_val,
+) {
+  kukuri_session.BackChannelLogoutJob(
+    session_id: sid_val,
+    oidc_sid: osid_val,
+    subject: sub_val,
+    client_id: cid_val,
+    logout_uri: luri_val,
+    triggered_at: now_val,
+    reason: kukuri_session.AdminRevoked,
+  )
 }

@@ -11,6 +11,9 @@ import gleam/string
 import gleeunit
 import gose
 import gose/jose/jws as gose_jws
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/notifier
 import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
@@ -26,6 +29,7 @@ import kukuri/usecase/error_mapping
 import kukuri/usecase/token_service
 import kukuri/usecase/types
 import kukuri/usecase/userinfo_service
+import kukuri/worker/bcl_topic
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/claims
@@ -145,6 +149,105 @@ fn setup_env() -> #(
       initial_secret_id: "s1",
     )
   #(deps, clock, client, issued.raw_secret)
+}
+
+fn setup_env_with_kagura() -> #(
+  types.Deps,
+  KaguraBackend,
+  fake_clock.FakeClock,
+  kukuri_client.Client,
+  String,
+) {
+  let issuer = iss_uri("https://id.example.com")
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let #(s, kb) = memory_store.new_store_with_kagura(notifier.noop_notifier())
+  let assert Ok(deps) =
+    types.new_deps(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: test_key_protector(c),
+    )
+
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("key-1"))
+
+  let assert Ok(#(client, issued)) =
+    admin_service.register_confidential_client(
+      deps: deps,
+      id: cid("conf-app"),
+      redirect_uris: [cb_uri("https://app.example.com/cb")],
+      allowed_scopes: [
+        scope("openid"),
+        scope("profile"),
+        scope("items:read"),
+        scope("offline_access"),
+      ],
+      allowed_resources: [
+        uri("https://api.example.com"),
+        uri("https://api-a.example.com"),
+        uri("https://api-b.example.com"),
+      ],
+      backchannel_logout_uri: Some(bcl_uri("https://app.example.com/bcl")),
+      initial_secret_id: "s1",
+    )
+  #(deps, kb, clock, client, issued.raw_secret)
+}
+
+fn claim_bcl_envelopes(
+  kb: KaguraBackend,
+  now: mikoshi_kernel.Timestamp,
+  lease_seconds: Int,
+  limit: Int,
+) -> List(backend.ClaimedEnvelope) {
+  let topic = bcl_topic.topic()
+  let assert Ok(lease_until) =
+    mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
+  let assert Ok(lim) = kagura.new_positive_limit(limit)
+  let assert Ok(envs) =
+    kb.claim_due(backend.ClaimQuery(
+      topic: kagura.topic_name(topic),
+      now: now,
+      lease_until: lease_until,
+      limit: lim,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: kagura.topic_current_schema_version(topic),
+    ))
+  envs
+}
+
+fn decode_bcl_envelope(
+  env: backend.ClaimedEnvelope,
+) -> kukuri_session.BackChannelLogoutJob {
+  let assert Ok(job) =
+    kagura.decode_topic_payload(
+      bcl_topic.topic(),
+      env.schema_version,
+      env.raw_payload_json,
+    )
+  job
+}
+
+fn peek_bcl_jobs(
+  kb: KaguraBackend,
+  now: mikoshi_kernel.Timestamp,
+) -> List(kukuri_session.BackChannelLogoutJob) {
+  let envs = claim_bcl_envelopes(kb, now, 30, 100)
+  let jobs = list.map(envs, decode_bcl_envelope)
+  list.each(envs, fn(env) {
+    let plan =
+      backend.plan_handler_resolution(
+        env.lease,
+        kagura.Released(kagura.zero_delay(), kagura.error_reason("test_peek")),
+        backend.default_backoff_policy(),
+        now,
+        0,
+      )
+    let assert Ok(backend.Applied) = kb.resolve(plan)
+  })
+  jobs
 }
 
 fn make_auth_request(
@@ -1424,7 +1527,7 @@ pub fn scenario_client_secret_two_generation_rotation_test() {
 /// Scenario 5: force_terminate_session rejects unused code and atomically enqueues BCL,
 /// and account-switch re-authentication terminates the old session with BCL.
 pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
-  let #(deps, _clock, _client, raw_secret) = setup_env()
+  let #(deps, kb, _clock, _client, raw_secret) = setup_env_with_kagura()
   let cb = cb_uri("https://app.example.com/cb")
   let pkce = "pkce-bcl-verifier-0123456789abcdef0123456-0"
 
@@ -1475,7 +1578,7 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
       Some(sess_a_cookie),
     )
   assert ret_b.session_id != sess_a
-  let assert Ok(jobs_after_switch) = admin_service.list_bcl_jobs(deps)
+  let jobs_after_switch = peek_bcl_jobs(kb, deps.clock.now())
   assert list.length(jobs_after_switch) == 1
   let assert [bcl_job] = jobs_after_switch
   assert bcl_job.session_id == sess_a
@@ -4239,12 +4342,6 @@ fn dummy_repositories() -> store.Repositories {
     insert_refresh_token: fn(_) { Error(err) },
     update_refresh_token: fn(_) { Error(err) },
     enqueue_bcl_jobs: fn(_) { Error(err) },
-    list_bcl_jobs: fn() { Error(err) },
-    list_due_bcl_jobs: fn(_, _) { Error(err) },
-    claim_due_bcl_jobs: fn(_, _, _) { Error(err) },
-    complete_bcl_job: fn(_, _, _, _) { Error(err) },
-    retry_bcl_job: fn(_, _, _, _, _) { Error(err) },
-    fail_bcl_job: fn(_, _, _, _, _, _) { Error(err) },
     purge_expired: fn(_) { Error(err) },
   )
 }
@@ -4899,7 +4996,7 @@ pub fn key_protection_double_init_and_emergency_revocation_test() {
 ///    `purge_expired` cleaning expired flows/sessions/revoked-grant chains/delivered BCL jobs in one
 ///    pass while preserving active grants' `CodeConsumed` tombstones for R-29 code reuse detection.
 pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
-  let #(deps, clock, client, raw_secret) = setup_env()
+  let #(deps, kb, clock, client, raw_secret) = setup_env_with_kagura()
   let cb = cb_uri("https://app.example.com/cb")
   let spa_cb = cb_uri("https://spa.example.com/cb")
   let api = uri("https://api.example.com")
@@ -5242,75 +5339,111 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
       }
     }
 
-  // 5a. R-59 BCL outbox: due -> retry with backoff (hidden) -> advance -> due -> complete -> retry rejected.
-  let assert Ok(due1) = admin_service.list_due_bcl_jobs(deps, 10)
-  assert list.length(due1) == 2
-  let assert Ok(Nil) =
-    admin_service.retry_bcl_job(
-      deps,
-      ret1.session_id,
-      cid("conf-app"),
-      60,
-      "http_503",
+  // 5a. R-59 BCL via kagura: due -> retry with backoff (hidden) -> advance -> due -> complete -> stale resolve ignored.
+  let assert Ok(health1) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health1.ready_due == 2
+  let envs1 = claim_bcl_envelopes(kb, deps.clock.now(), 30, 10)
+  assert list.length(envs1) == 2
+  let assert Ok(env_ret1) =
+    list.find(envs1, fn(e) {
+      decode_bcl_envelope(e).session_id == ret1.session_id
+    })
+  let assert Ok(env_other) =
+    list.find(envs1, fn(e) {
+      decode_bcl_envelope(e).session_id != ret1.session_id
+    })
+  let assert Ok(retry_delay) = kagura.delay_seconds(60)
+  let retry_plan =
+    backend.plan_handler_resolution(
+      env_ret1.lease,
+      kagura.RetryableFailure(
+        kagura.error_reason("http_503"),
+        Some(retry_delay),
+      ),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
     )
-  let assert Ok(due2) = admin_service.list_due_bcl_jobs(deps, 10)
-  assert list.length(due2) == 1
+  let assert Ok(backend.Applied) = kb.resolve(retry_plan)
+  let release_other =
+    backend.plan_handler_resolution(
+      env_other.lease,
+      kagura.Released(kagura.zero_delay(), kagura.error_reason("release_other")),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
+    )
+  let assert Ok(backend.Applied) = kb.resolve(release_other)
+  let assert Ok(health2) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health2.ready_due == 1
   let _ = fake_clock.advance_seconds(clock, 60)
-  let assert Ok(due3) = admin_service.list_due_bcl_jobs(deps, 10)
-  assert list.length(due3) == 2
-  let assert Ok(outbox_before_complete) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(retried_rec) =
-    list.find(outbox_before_complete, fn(r) {
-      r.job.session_id == ret1.session_id
+  let assert Ok(health3) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health3.ready_due == 2
+  let envs3 = claim_bcl_envelopes(kb, deps.clock.now(), 30, 10)
+  let assert Ok(env_ret1_b) =
+    list.find(envs3, fn(e) {
+      decode_bcl_envelope(e).session_id == ret1.session_id
     })
-  assert retried_rec.attempts == 1
-  assert retried_rec.last_error == Some("http_503")
+  let assert Ok(env_other_b) =
+    list.find(envs3, fn(e) {
+      decode_bcl_envelope(e).session_id != ret1.session_id
+    })
+  assert backend.lease_attempt(env_ret1_b.lease) == 2
   let first_delivered_at = deps.clock.now()
-  let assert Ok(Nil) =
-    admin_service.complete_bcl_job(deps, ret1.session_id, cid("conf-app"))
-  let _ = fake_clock.advance_seconds(clock, 15)
-  let assert Ok(Nil) =
-    admin_service.complete_bcl_job(deps, ret1.session_id, cid("conf-app"))
-  let assert Ok(outbox_after_dup_complete) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(delivered_rec) =
-    list.find(outbox_after_dup_complete, fn(r) {
-      r.job.session_id == ret1.session_id
-    })
-  assert delivered_rec.state
-    == store.BclDelivered(delivered_at: first_delivered_at)
-  assert admin_service.retry_bcl_job(
-      deps,
-      ret1.session_id,
-      cid("conf-app"),
-      30,
-      "late",
+  let complete_plan =
+    backend.plan_handler_resolution(
+      env_ret1_b.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      first_delivered_at,
+      0,
     )
-    == Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
+  let assert Ok(backend.Applied) = kb.resolve(complete_plan)
+  let _ = fake_clock.advance_seconds(clock, 15)
+  // Stale lease resolution after completion is ignored.
+  assert kb.resolve(complete_plan) == Ok(backend.StaleLeaseIgnored)
+  let release_other_b =
+    backend.plan_handler_resolution(
+      env_other_b.lease,
+      kagura.Released(
+        kagura.zero_delay(),
+        kagura.error_reason("release_other_b"),
+      ),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
+    )
+  let assert Ok(backend.Applied) = kb.resolve(release_other_b)
 
-  // 5b. R-59 purge_expired FK safety: before delivered_at, ret1's revoked grants & RTs are purged
-  //     (revoked at t0+30 <= early_cutoff), while ret1 session MUST be retained (BCL job not yet old).
+  // 5b. R-59 purge_expired cleans expired kukuri rows independently of kagura queue state.
   let assert Ok(early_cutoff) =
     mikoshi_kernel.timestamp_add_seconds(first_delivered_at, -1)
   let assert Ok(early_stats) = admin_service.purge_expired(deps, early_cutoff)
   assert early_stats.bcl_jobs_deleted == 0
-  assert early_stats.sessions_deleted == 0
   assert early_stats.grants_deleted >= 2
   assert early_stats.refresh_tokens_deleted >= 2
   let assert Ok(Some(_)) =
     store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
       repos.get_session(ret1.session_id)
     })
+  let assert Ok(purge_lim) = kagura.new_positive_limit(100)
+  let assert Ok(backend.PurgeCompleted(early_k_purge)) =
+    kb.purge_chunk(early_cutoff, early_cutoff, early_cutoff, purge_lim)
+  assert early_k_purge.finished_jobs_deleted == 0
 
   // At cutoff >= delivered_at (while start_pub_sso AwaitingExternalConsent is still unexpired),
-  // purge_expired cleans expired PAR flows and delivered BCL job, while still retaining:
-  // - ret1.session_id (still referenced by unexpired start_pub_sso flow!)
-  // - pending BCL job for sw_old_sid (and sw_old_sid session)
-  // - active keep_sid session, grant, live Rotated->Unused chain (keep_rt -> keep_rt2), and CodeConsumed tombstone (R-29)
+  // purge_expired cleans expired PAR flows while retaining ret1.session_id and active keep_sid;
+  // kagura purge_chunk deletes the 1 finished BCL job while keeping the pending one.
   let cutoff = deps.clock.now()
   let assert Ok(stats) = admin_service.purge_expired(deps, cutoff)
-  assert stats.bcl_jobs_deleted == 1
+  assert stats.bcl_jobs_deleted == 0
   assert stats.flows_deleted >= 1
-  assert stats.sessions_deleted == 0
+  let assert Ok(backend.PurgeCompleted(k_purge)) =
+    kb.purge_chunk(cutoff, cutoff, cutoff, purge_lim)
+  assert k_purge.finished_jobs_deleted == 1
 
   let assert Ok(Nil) =
     store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
@@ -5320,7 +5453,6 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
         == Ok(None)
       assert repos.get_refresh_token(credential.refresh_token_id(rt2))
         == Ok(None)
-      let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
       let assert Ok(Some(_)) = repos.get_session(keep_sid)
       let assert Ok(Some(_)) =
         repos.get_refresh_token(credential.refresh_token_id(keep_rt))
@@ -5338,7 +5470,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   let assert Ok(Nil) =
     store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
       assert repos.get_session(ret1.session_id) == Ok(None)
-      let assert Ok(Some(_)) = repos.get_session(sw_old_sid)
+      assert repos.get_session(sw_old_sid) == Ok(None)
       let assert Ok(Some(_)) = repos.get_session(keep_sid)
       Ok(Nil)
     })
@@ -7129,7 +7261,7 @@ pub fn stage6b_keyring_policy_r19_test() {
 }
 
 pub fn stage6b_expired_session_bcl_r20_test() {
-  let #(deps, clock, _client, raw_secret) = setup_env()
+  let #(deps, kb, clock, _client, raw_secret) = setup_env_with_kagura()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = [scope("openid"), scope("items:read"), scope("offline_access")]
@@ -7163,7 +7295,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       Some(cookie_a),
     )
   assert start_a.step == types.ProceedToExternalLogin
-  let assert Ok(jobs_a) = admin_service.list_bcl_jobs(deps)
+  let jobs_a = peek_bcl_jobs(kb, deps.clock.now())
   assert list.any(jobs_a, fn(j) {
     j.session_id == sid_a && j.reason == kukuri_session.IdleExpired
   })
@@ -7185,7 +7317,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
   let issuer2 = iss_uri("https://id.example.com")
   let clock2 = fake_clock.new(ts(1_700_000_000))
   let c2 = adapter.default_crypto()
-  let s2 = memory_store.new_store()
+  let #(s2, kb2) = memory_store.new_store_with_kagura(notifier.noop_notifier())
   let cfg2 =
     types.Config(
       ..types.default_config(issuer2),
@@ -7256,7 +7388,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       Some(cookie_b2),
     )
   assert ret_b2.session_id != sid_b2
-  let assert Ok(jobs_b2) = admin_service.list_bcl_jobs(deps2)
+  let jobs_b2 = peek_bcl_jobs(kb2, deps2.clock.now())
   assert list.any(jobs_b2, fn(j) {
     j.session_id == sid_b2 && j.reason == kukuri_session.IdleExpired
   })
@@ -7301,7 +7433,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
   assert sweep2.sessions_expired == 1
   assert sweep1.grants_revoked + sweep2.grants_revoked >= 1
   assert sweep1.bcl_jobs_enqueued + sweep2.bcl_jobs_enqueued >= 1
-  let assert Ok(jobs_after_sweep) = admin_service.list_bcl_jobs(deps2)
+  let jobs_after_sweep = peek_bcl_jobs(kb2, deps2.clock.now())
   assert list.any(jobs_after_sweep, fn(j) {
     j.session_id == sid_c && j.reason == kukuri_session.IdleExpired
   })
@@ -7367,16 +7499,24 @@ pub fn stage6b_expired_session_bcl_r20_test() {
   let assert Ok(start_d_exp) =
     authorize_service.start_public_authorization(deps2, pub_req, Some(cookie_d))
   assert start_d_exp.step == types.ProceedToExternalLogin
-  let assert Ok(jobs_final) = admin_service.list_bcl_jobs(deps2)
-  assert list.any(jobs_final, fn(j) {
+  let final_envs = claim_bcl_envelopes(kb2, deps2.clock.now(), 30, 100)
+  assert list.any(final_envs, fn(env) {
+    let j = decode_bcl_envelope(env)
     j.session_id == sid_d && j.reason == kukuri_session.AbsoluteExpired
   })
 
   // Deliver all BCL jobs; sid_d remains protected while its 3 consent flows (900s TTL) are live.
-  let assert Ok(Nil) =
-    list.try_each(jobs_final, fn(j) {
-      admin_service.complete_bcl_job(deps2, j.session_id, j.client_id)
-    })
+  list.each(final_envs, fn(env) {
+    let plan =
+      backend.plan_handler_resolution(
+        env.lease,
+        kagura.Delivered,
+        backend.default_backoff_policy(),
+        deps2.clock.now(),
+        0,
+      )
+    let assert Ok(backend.Applied) = kb2.resolve(plan)
+  })
   let assert Ok(purge_stats1) =
     admin_service.purge_expired(deps2, deps2.clock.now())
   assert purge_stats1.sessions_deleted >= 2
@@ -7619,7 +7759,7 @@ pub fn stage6b_refresh_grace_and_salt_forward_secrecy_test() {
 }
 
 pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
-  let #(deps, clock, client, raw_secret) = setup_env()
+  let #(deps, kb, clock, client, raw_secret) = setup_env_with_kagura()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
   let scopes = [scope("openid"), scope("items:read")]
@@ -7645,24 +7785,20 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
       kukuri_session.AdminRevoked,
     )
 
-  // Non-positive lease_seconds is rejected; limit <= 0 returns empty list.
-  assert admin_service.claim_due_bcl_jobs(deps, 0, 10)
-    == Error(types.InvalidConfig(types.NonPositiveTtl("bcl_lease_seconds", 0)))
-  assert admin_service.claim_due_bcl_jobs(deps, 30, 0) == Ok([])
-  assert admin_service.list_due_bcl_jobs(deps, 0) == Ok([])
+  // Non-positive limits are rejected by kagura.
+  assert kagura.new_positive_limit(0) == Error(kagura.InvalidPositiveLimit(0))
 
   // Worker 1 claims the due job for 30s; Worker 2 sees nothing while leased.
-  let assert Ok([leased1]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert leased1.job.session_id == job.session_id
-  assert leased1.attempts == 0
-  assert leased1.lease_token == 1
-  assert leased1.state
-    == store.BclLeased(lease_until: ts(1_700_000_030), lease_token: 1)
-  assert admin_service.claim_due_bcl_jobs(deps, 30, 10) == Ok([])
+  let assert [leased1] = claim_bcl_envelopes(kb, deps.clock.now(), 30, 10)
+  let leased1_job = decode_bcl_envelope(leased1)
+  assert leased1_job.session_id == job.session_id
+  assert backend.lease_attempt(leased1.lease) == 1
+  assert backend.lease_until(leased1.lease) == ts(1_700_000_030)
+  assert claim_bcl_envelopes(kb, deps.clock.now(), 30, 10) == []
 
   // Mint OIDC Back-Channel Logout 1.0 Token (`typ: "logout+jwt"`).
   let assert Ok(logout_jwt) =
-    admin_service.mint_backchannel_logout_token(deps, leased1.job)
+    admin_service.mint_backchannel_logout_token(deps, leased1_job)
   assert adapter.extract_jws_typ(logout_jwt) == Ok("logout+jwt")
   assert verify_typed_jwt_with_jwks(deps, logout_jwt, claims.LogoutTokenJwt)
     == True
@@ -7673,66 +7809,71 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
   assert decode_jws_string_claim(logout_jwt, "sub")
     == Ok(Some("user-bcl-lease"))
   assert decode_jws_string_claim(logout_jwt, "sid")
-    == Ok(Some(kukuri_session.oidc_sid_to_string(leased1.job.oidc_sid)))
+    == Ok(Some(kukuri_session.oidc_sid_to_string(leased1_job.oidc_sid)))
   assert decode_jws_string_claim(logout_jwt, "aud") == Ok(Some("conf-app"))
   let logout_keys = decode_jws_claim_keys(logout_jwt)
   assert list.contains(logout_keys, "events")
   assert !list.contains(logout_keys, "nonce")
 
-  // After lease expires (+30s), Worker 2 reclaims with bumped lease_token & attempts.
+  // After lease expires (+30s), lifeline reaps and Worker 2 reclaims with bumped attempt.
   let _ = fake_clock.advance_seconds(clock, 30)
-  let assert Ok([reclaimed]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert reclaimed.job.session_id == job.session_id
-  assert reclaimed.lease_token == 2
-  assert reclaimed.attempts == 1
-  // Stale Worker 1 (token 1) and unleased retry cannot clobber Worker 2's active lease.
-  assert admin_service.retry_leased_bcl_job(
-      deps,
-      job.session_id,
-      job.client_id,
-      1,
-      15,
-      "stale",
+  let assert Ok(reap_lim) = kagura.new_positive_limit(10)
+  let assert Ok(reap_stats) =
+    kb.reap_expired_leases(
+      bcl_topic.topic_name(),
+      deps.clock.now(),
+      deps.clock.now(),
+      reap_lim,
     )
-    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-  assert admin_service.complete_leased_bcl_job(
-      deps,
-      job.session_id,
-      job.client_id,
-      1,
+  assert reap_stats == backend.ReapStats(requeued: 1, failed: 0)
+  let assert [reclaimed] = claim_bcl_envelopes(kb, deps.clock.now(), 30, 10)
+  assert decode_bcl_envelope(reclaimed).session_id == job.session_id
+  assert backend.lease_attempt(reclaimed.lease) == 2
+
+  // Stale Worker 1 lease cannot clobber Worker 2's active lease.
+  let stale_retry =
+    backend.plan_handler_resolution(
+      leased1.lease,
+      kagura.RetryableFailure(kagura.error_reason("stale"), None),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
     )
-    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-  assert admin_service.retry_bcl_job(
-      deps,
-      job.session_id,
-      job.client_id,
-      15,
-      "unleased",
+  assert kb.resolve(stale_retry) == Ok(backend.StaleLeaseIgnored)
+  let stale_complete =
+    backend.plan_handler_resolution(
+      leased1.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
     )
-    == Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-  // Worker 2 retries with matching lease_token (2).
-  let assert Ok(Nil) =
-    admin_service.retry_leased_bcl_job(
-      deps,
-      job.session_id,
-      job.client_id,
-      2,
-      15,
-      "502 bad gateway",
+  assert kb.resolve(stale_complete) == Ok(backend.StaleLeaseIgnored)
+
+  // Worker 2 retries with 15s delay.
+  let assert Ok(d15) = kagura.delay_seconds(15)
+  let w2_retry =
+    backend.plan_handler_resolution(
+      reclaimed.lease,
+      kagura.RetryableFailure(kagura.error_reason("502 bad gateway"), Some(d15)),
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
     )
-  assert admin_service.claim_due_bcl_jobs(deps, 30, 10) == Ok([])
+  let assert Ok(backend.Applied) = kb.resolve(w2_retry)
+  assert claim_bcl_envelopes(kb, deps.clock.now(), 30, 10) == []
   let _ = fake_clock.advance_seconds(clock, 15)
-  let assert Ok([leased_final]) = admin_service.claim_due_bcl_jobs(deps, 30, 10)
-  assert leased_final.lease_token == 3
-  assert leased_final.attempts == 2
-  assert leased_final.last_error == Some("502 bad gateway")
-  let assert Ok(Nil) =
-    admin_service.complete_leased_bcl_job(
-      deps,
-      job.session_id,
-      job.client_id,
-      3,
+  let assert [leased_final] = claim_bcl_envelopes(kb, deps.clock.now(), 30, 10)
+  assert backend.lease_attempt(leased_final.lease) == 3
+  let complete_final =
+    backend.plan_handler_resolution(
+      leased_final.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      deps.clock.now(),
+      0,
     )
+  let assert Ok(backend.Applied) = kb.resolve(complete_final)
 
   // Read-only transaction allows reads and rejects writes, FOR UPDATE SKIP LOCKED queries, and reentrancy.
   assert store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
@@ -7745,8 +7886,7 @@ pub fn stage6b_bcl_leasing_logout_jwt_and_read_tx_test() {
     })
     == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
   assert store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
-      repos.claim_due_bcl_jobs(deps.clock.now(), ts(1_700_000_100), 0)
-      |> result_map_list_to_nil
+      repos.enqueue_bcl_jobs([job])
     })
     == Error(store.StorageFailure("write_not_allowed_in_read_transaction"))
   assert store.with_transaction(deps.store, fn(e) { e }, fn(_repos) {
@@ -9002,7 +9142,7 @@ pub fn stage6c_zero_crypto_inside_transactions_test() {
 /// out-of-order table locks and out-of-order intra-table locks across ranks 1-6,
 /// enforces BCL lease fencing, and avoids spurious conflicts on empty scans.
 pub fn stage6c_runtime_lock_dag_verifier_test() {
-  let s = memory_store.new_store()
+  let #(s, kb) = memory_store.new_store_with_kagura(notifier.noop_notifier())
   let assert Ok(gid_a) = mikoshi_kernel.new_grant_id("g-a")
   let assert Ok(gid_z) = mikoshi_kernel.new_grant_id("g-z")
   let assert Ok(sid_val) = mikoshi_kernel.new_session_id("s-dag")
@@ -9086,7 +9226,7 @@ pub fn stage6c_runtime_lock_dag_verifier_test() {
       "lock_dag_violation: purge_expired after rank 5",
     ))
 
-  // 7. Unleased complete_bcl_job on a leased job rejects with Conflict("bcl_lease_mismatch").
+  // 7. Duplicate/stale resolution on a completed kagura job is ignored (StaleLeaseIgnored).
   let assert Ok(oidc_sid) = kukuri_session.new_oidc_sid("oidc-sid-dag")
   let job =
     kukuri_session.BackChannelLogoutJob(
@@ -9102,24 +9242,26 @@ pub fn stage6c_runtime_lock_dag_verifier_test() {
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       repos.enqueue_bcl_jobs([job])
     })
-  let assert Ok([_claimed]) =
-    store.with_transaction(s, fn(e) { e }, fn(repos) {
-      repos.claim_due_bcl_jobs(ts(1_700_000_001), ts(1_700_000_060), 10)
-    })
-  assert store.with_transaction(s, fn(e) { e }, fn(repos) {
-      repos.complete_bcl_job(sid_val, cid("c-dag"), None, ts(1_700_000_002))
-    })
-    == Error(store.Conflict("bcl_lease_mismatch"))
+  let assert [claimed] = claim_bcl_envelopes(kb, ts(1_700_000_001), 60, 10)
+  let complete_plan =
+    backend.plan_handler_resolution(
+      claimed.lease,
+      kagura.Delivered,
+      backend.default_backoff_policy(),
+      ts(1_700_000_002),
+      0,
+    )
+  assert kb.resolve(complete_plan) == Ok(backend.Applied)
+  assert kb.resolve(complete_plan) == Ok(backend.StaleLeaseIgnored)
 
-  // 8. Empty list_expired_active_sessions / claim_due_bcl_jobs must NOT bump version or conflict.
+  // 8. Empty list_expired_active_sessions / claim_due must NOT bump version or conflict.
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       let assert Ok([]) =
         repos.list_expired_active_sessions(ts(1_700_000_000), 10)
-      let assert Ok([]) =
-        repos.claim_due_bcl_jobs(ts(1_700_000_002), ts(1_700_000_060), 10)
       Ok(Nil)
     })
+  assert claim_bcl_envelopes(kb, ts(1_700_000_002), 60, 10) == []
 
   // 9. Read-only transactions acquire zero locks and allow arbitrary read order.
   assert store.with_read_transaction(s, fn(e) { e }, fn(repos) {
@@ -9426,7 +9568,8 @@ pub fn stage6d_pre_http_completion_test() {
   let clock = fake_clock.new(ts(1_700_000_000))
   let base_crypto = adapter.default_crypto()
   let base_kp = test_key_protector(base_crypto)
-  let base_store = memory_store.new_store()
+  let #(base_store, kb) =
+    memory_store.new_store_with_kagura(notifier.noop_notifier())
 
   let assert Ok(probe_started) =
     actor.new(#(0, []))
@@ -9980,11 +10123,9 @@ pub fn stage6d_pre_http_completion_test() {
       requested_aud: None,
     )
     == Error(types.GrantRevoked(credential.refresh_token_grant_id(rt2)))
-  let assert Ok(bcl_jobs) =
-    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
-      repos.list_due_bcl_jobs(ts(1_700_000_120), 10)
-    })
-  assert list.length(bcl_jobs) == 1
+  let assert Ok(bcl_health) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), ts(1_700_000_120))
+  assert bcl_health.ready_due == 1
 
   // 6. Zero crypto inside transactions across register_confidential_client, re-auth, SSO, revoke_token, logout_session.
   let violations =

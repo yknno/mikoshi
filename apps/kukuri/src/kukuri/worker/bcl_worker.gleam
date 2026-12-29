@@ -1,17 +1,24 @@
-import gleam/erlang/process.{type Subject, type Timer}
+import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/dispatcher.{type Dispatcher}
+import kagura/notifier.{type NotifierPort}
 import kukuri/port/bcl_client.{
   type BclTransportPort, type DnsResolverPort, BclDeliveryPermanentFailure,
   BclDeliveryRetryable, BclDeliverySucceeded,
 }
-import kukuri/port/store.{type BclOutboxRecord}
+import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/types.{type Deps, type UsecaseError}
+import kukuri/worker/bcl_topic
+import kukuri_session.{type BackChannelLogoutJob}
+import mikoshi_kernel
 
 pub opaque type BclWorkerConfig {
   BclWorkerConfig(
@@ -160,115 +167,136 @@ fn double_clamped(current: Int, cap: Int, remaining_steps: Int) -> Int {
   }
 }
 
-/// Claims up to `config.batch_size` due Back-Channel Logout jobs, mints each
-/// `logout+jwt` outside DB transactions, delivers over the SSRF-safe pinned
-/// HTTPS transport port, and completes, retries, or dead-letters each row
-/// using monotonic lease-token fencing. All claimed jobs in the batch are
-/// attempted even if an individual item encounters a transient storage error.
-pub fn run_once(
-  deps: Deps,
+/// Translates a validated `BclWorkerConfig` into a `kagura/dispatcher.DispatcherConfig`
+/// while preserving `lease_ms >= job_deadline_ms + kill_grace_ms + finalize_budget_ms + 2 * max_clock_skew_ms`.
+pub fn to_dispatcher_config(
   config: BclWorkerConfig,
-  dns: DnsResolverPort,
-  transport: BclTransportPort,
-) -> Result(BclTickStats, UsecaseError) {
-  use claimed <- result.try(admin_service.claim_due_bcl_jobs(
-    deps,
-    config.lease_seconds,
-    config.batch_size,
-  ))
-  let initial =
-    BclTickStats(
-      claimed: list.length(claimed),
-      delivered: 0,
-      retried: 0,
-      failed: 0,
-      lease_conflicts: 0,
-    )
-  let #(final_stats, first_err) =
-    list.fold(claimed, #(initial, None), fn(acc, rec) {
-      let #(stats, err_opt) = acc
-      case process_claimed_job(deps, config, dns, transport, rec, stats) {
-        Ok(next_stats) -> #(next_stats, err_opt)
-        Error(err) ->
-          case err_opt {
-            None -> #(stats, Some(err))
-            Some(_) -> #(stats, err_opt)
-          }
-      }
-    })
-  case first_err {
-    None -> Ok(final_stats)
-    Some(err) -> Error(err)
+) -> dispatcher.DispatcherConfig {
+  let lease_ms = config.lease_seconds * 1000
+  let headroom = lease_ms - config.request_timeout_ms
+  let #(kill_grace_ms, finalize_budget_ms, max_clock_skew_ms) = case
+    headroom >= 10_000
+  {
+    True -> #(2000, 3000, 2000)
+    False -> {
+      let finalize = int.min(1000, headroom / 2)
+      let kill = int.min(500, headroom - finalize)
+      #(kill, finalize, 0)
+    }
   }
+  let max_concurrency = int.min(config.batch_size, 16)
+  let assert Ok(partition_cap) =
+    kagura.new_positive_limit(int.min(4, max_concurrency))
+  let capped_max_backoff =
+    int.min(config.max_backoff_seconds, backend.max_backoff_seconds)
+  let capped_base_backoff =
+    int.min(config.base_backoff_seconds, capped_max_backoff)
+  let assert Ok(backoff) =
+    backend.new_backoff_policy(
+      base_seconds: capped_base_backoff,
+      max_seconds: capped_max_backoff,
+    )
+  let reap_interval_ms = int.max(10, int.min(config.poll_interval_ms, 5000))
+  let drain_timeout_ms =
+    int.max(50, int.min(config.request_timeout_ms + 2000, 30_000))
+  let assert Ok(disp_cfg) =
+    dispatcher.new_config(
+      max_concurrency: max_concurrency,
+      batch_size: config.batch_size,
+      per_node_partition_cap: Some(partition_cap),
+      poll_interval_ms: config.poll_interval_ms,
+      reap_interval_ms: reap_interval_ms,
+      lease_seconds: config.lease_seconds,
+      job_deadline_ms: config.request_timeout_ms,
+      kill_grace_ms: kill_grace_ms,
+      finalize_budget_ms: finalize_budget_ms,
+      max_clock_skew_ms: max_clock_skew_ms,
+      drain_timeout_ms: drain_timeout_ms,
+      backoff: backoff,
+    )
+  disp_cfg
 }
 
-fn process_claimed_job(
+fn to_backoff_policy(config: BclWorkerConfig) -> backend.BackoffPolicy {
+  let capped_max =
+    int.min(config.max_backoff_seconds, backend.max_backoff_seconds)
+  let capped_base = int.min(config.base_backoff_seconds, capped_max)
+  let assert Ok(policy) =
+    backend.new_backoff_policy(
+      base_seconds: capped_base,
+      max_seconds: capped_max,
+    )
+  policy
+}
+
+/// Shared BCL delivery handler executed by both `kagura/dispatcher` workers
+/// and the synchronous `run_once` helper.
+pub fn handle_bcl_job(
   deps: Deps,
   config: BclWorkerConfig,
   dns: DnsResolverPort,
   transport: BclTransportPort,
-  rec: BclOutboxRecord,
-  stats: BclTickStats,
-) -> Result(BclTickStats, UsecaseError) {
-  let sid = rec.job.session_id
-  let cid = rec.job.client_id
-  let tok = rec.lease_token
-  case rec.attempts >= config.max_attempts {
+  claimed: kagura.ClaimedJob(BackChannelLogoutJob),
+  ctx: kagura.JobContext,
+) -> kagura.HandlerOutcome {
+  case kagura.is_cancel_requested(ctx) {
     True ->
-      record_terminal_outcome(
-        admin_service.abandon_leased_bcl_job(
-          deps,
-          sid,
-          cid,
-          tok,
-          "max_attempts_exceeded",
-        ),
-        stats,
-        fn(s) { BclTickStats(..s, failed: s.failed + 1) },
+      kagura.Released(
+        delay: kagura.zero_delay(),
+        reason: kagura.error_reason("bcl_job_cancelled"),
       )
     False ->
-      case admin_service.mint_backchannel_logout_token(deps, rec.job) {
-        Error(types.Storage(store.Retryable(_) as store_err)) ->
-          Error(types.Storage(store_err))
-        Error(types.Storage(store.StorageFailure(_) as store_err)) ->
-          Error(types.Storage(store_err))
+      case admin_service.mint_backchannel_logout_token(deps, claimed.payload) {
+        Error(types.Storage(store.Retryable(_)))
+        | Error(types.Storage(store.StorageFailure(_))) ->
+          kagura.Released(
+            delay: kagura.zero_delay(),
+            reason: kagura.error_reason("mint_logout_token_transient_storage"),
+          )
         Error(permanent_err) ->
-          record_terminal_outcome(
-            admin_service.fail_leased_bcl_job(
-              deps,
-              sid,
-              cid,
-              tok,
-              classify_mint_error_reason(permanent_err),
-            ),
-            stats,
-            fn(s) { BclTickStats(..s, failed: s.failed + 1) },
+          kagura.PermanentFailure(
+            reason: kagura.error_reason(classify_mint_error_reason(
+              permanent_err,
+            )),
           )
         Ok(jwt) ->
           case
-            bcl_client.deliver(
-              logout_uri: rec.job.logout_uri,
+            bcl_client.deliver_with_budget(
+              logout_uri: claimed.payload.logout_uri,
               logout_token: jwt,
               timeout_ms: config.request_timeout_ms,
               max_response_bytes: config.max_response_bytes,
               dns: dns,
               transport: transport,
+              remaining_ms: fn() { kagura.remaining_ms(ctx) },
+              is_cancelled: fn() { kagura.is_cancel_requested(ctx) },
             )
           {
-            BclDeliverySucceeded(_) ->
-              record_terminal_outcome(
-                admin_service.complete_leased_bcl_job(deps, sid, cid, tok),
-                stats,
-                fn(s) { BclTickStats(..s, delivered: s.delivered + 1) },
-              )
+            BclDeliverySucceeded(_) -> kagura.Delivered
             BclDeliveryPermanentFailure(reason) ->
-              record_terminal_outcome(
-                admin_service.fail_leased_bcl_job(deps, sid, cid, tok, reason),
-                stats,
-                fn(s) { BclTickStats(..s, failed: s.failed + 1) },
-              )
+              kagura.PermanentFailure(reason: kagura.error_reason(reason))
             BclDeliveryRetryable(reason, retry_after) ->
-              handle_retryable(deps, config, rec, reason, retry_after, stats)
+              case kagura.is_cancel_requested(ctx) {
+                True ->
+                  kagura.Released(
+                    delay: kagura.zero_delay(),
+                    reason: kagura.error_reason(reason),
+                  )
+                False -> {
+                  let delay_opt =
+                    option.map(retry_after, fn(s) {
+                      kagura.delay_seconds(int.max(
+                        0,
+                        int.min(s, kagura.max_delay_seconds),
+                      ))
+                      |> result.unwrap(kagura.zero_delay())
+                    })
+                  kagura.RetryableFailure(
+                    reason: kagura.error_reason(reason),
+                    retry_after: delay_opt,
+                  )
+                }
+              }
           }
       }
   }
@@ -289,224 +317,313 @@ fn classify_mint_error_reason(err: UsecaseError) -> String {
   }
 }
 
-fn handle_retryable(
+/// Synchronously reaps expired leases, claims up to `config.batch_size` due
+/// Back-Channel Logout jobs from `kagura_backend`, runs `handle_bcl_job` outside
+/// DB transactions, and resolves each lease via `backend.plan_handler_resolution`.
+pub fn run_once(
   deps: Deps,
+  kagura_backend: KaguraBackend,
   config: BclWorkerConfig,
-  rec: BclOutboxRecord,
-  reason: String,
-  retry_after: Option(Int),
-  stats: BclTickStats,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
 ) -> Result(BclTickStats, UsecaseError) {
-  let sid = rec.job.session_id
-  let cid = rec.job.client_id
-  let tok = rec.lease_token
-  case rec.attempts + 1 >= config.max_attempts {
-    True ->
-      record_terminal_outcome(
-        admin_service.fail_leased_bcl_job(deps, sid, cid, tok, reason),
-        stats,
-        fn(s) { BclTickStats(..s, failed: s.failed + 1) },
-      )
-    False -> {
-      let backoff = compute_backoff_seconds(config, rec.attempts, retry_after)
-      record_terminal_outcome(
-        admin_service.retry_leased_bcl_job(deps, sid, cid, tok, backoff, reason),
-        stats,
-        fn(s) { BclTickStats(..s, retried: s.retried + 1) },
-      )
-    }
+  let topic = bcl_topic.topic()
+  let topic_name = kagura.topic_name(topic)
+  let now = deps.clock.now()
+  let assert Ok(limit) = kagura.new_positive_limit(config.batch_size)
+  let backoff = to_backoff_policy(config)
+  use requeue_run_at <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(
+      now,
+      backend.backoff_base_seconds(backoff),
+    )
+    |> result.map_error(types.Kernel),
+  )
+  use _reaped <- result.try(
+    kagura_backend.reap_expired_leases(topic_name, now, requeue_run_at, limit)
+    |> result.map_error(map_kagura_error),
+  )
+  use lease_until <- result.try(
+    mikoshi_kernel.timestamp_add_seconds(now, config.lease_seconds)
+    |> result.map_error(types.Kernel),
+  )
+  let query =
+    backend.ClaimQuery(
+      topic: topic_name,
+      now: now,
+      lease_until: lease_until,
+      limit: limit,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: kagura.topic_current_schema_version(topic),
+    )
+  use claimed <- result.try(
+    kagura_backend.claim_due(query) |> result.map_error(map_kagura_error),
+  )
+  let initial =
+    BclTickStats(
+      claimed: list.length(claimed),
+      delivered: 0,
+      retried: 0,
+      failed: 0,
+      lease_conflicts: 0,
+    )
+  let #(final_stats, first_err) =
+    list.fold(claimed, #(initial, None), fn(acc, env) {
+      let #(stats, err_opt) = acc
+      case
+        process_envelope(
+          deps,
+          kagura_backend,
+          topic,
+          config,
+          backoff,
+          dns,
+          transport,
+          env,
+          stats,
+        )
+      {
+        Ok(next_stats) -> #(next_stats, err_opt)
+        Error(err) ->
+          case err_opt {
+            None -> #(stats, Some(err))
+            Some(_) -> #(stats, err_opt)
+          }
+      }
+    })
+  case first_err {
+    None -> Ok(final_stats)
+    Some(err) -> Error(err)
   }
 }
 
-fn record_terminal_outcome(
-  res: Result(Nil, UsecaseError),
+fn process_envelope(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  topic: kagura.Topic(BackChannelLogoutJob),
+  config: BclWorkerConfig,
+  backoff: backend.BackoffPolicy,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  env: backend.ClaimedEnvelope,
   stats: BclTickStats,
-  on_ok: fn(BclTickStats) -> BclTickStats,
 ) -> Result(BclTickStats, UsecaseError) {
-  case res {
-    Ok(Nil) -> Ok(on_ok(stats))
-    Error(types.Storage(store.Conflict("bcl_lease_mismatch")))
-    | Error(types.Storage(store.Conflict("bcl_job_already_delivered")))
-    | Error(types.Storage(store.Conflict("bcl_job_already_failed"))) ->
-      Ok(BclTickStats(..stats, lease_conflicts: stats.lease_conflicts + 1))
+  let now = deps.clock.now()
+  let lease = env.lease
+  let jitter_seed = kagura.job_id_to_int(backend.lease_job_id(lease))
+  let #(plan, kind) = case
+    kagura.decode_topic_payload(topic, env.schema_version, env.raw_payload_json)
+  {
+    Error(err) -> #(
+      backend.plan_corrupt_payload_failure(
+        lease,
+        kagura.error_reason(format_kagura_error(err)),
+        now,
+      ),
+      OutcomeFailed,
+    )
+    Ok(payload) -> {
+      let job =
+        kagura.ClaimedJob(
+          job_id: backend.lease_job_id(lease),
+          dedup_key: env.dedup_key,
+          partition_key: env.partition_key,
+          schema_version: env.schema_version,
+          payload: payload,
+          created_at: env.created_at,
+          attempt: backend.lease_attempt(lease),
+          max_attempts: backend.lease_max_attempts(lease),
+          releases: backend.lease_releases(lease),
+          max_releases: backend.lease_max_releases(lease),
+        )
+      let ctx =
+        kagura.new_job_context(
+          timeout_ms: config.request_timeout_ms,
+          is_draining: fn() { False },
+        )
+      let outcome = handle_bcl_job(deps, config, dns, transport, job, ctx)
+      let plan =
+        backend.plan_handler_resolution(
+          lease,
+          outcome,
+          backoff,
+          now,
+          jitter_seed,
+        )
+      let outcome_kind = classify_plan(outcome, lease)
+      #(plan, outcome_kind)
+    }
+  }
+  case kagura_backend.resolve(plan) |> result.map_error(map_kagura_error) {
     Error(err) -> Error(err)
+    Ok(backend.StaleLeaseIgnored) ->
+      Ok(BclTickStats(..stats, lease_conflicts: stats.lease_conflicts + 1))
+    Ok(backend.Applied) ->
+      Ok(case kind {
+        OutcomeDelivered ->
+          BclTickStats(..stats, delivered: stats.delivered + 1)
+        OutcomeRetried -> BclTickStats(..stats, retried: stats.retried + 1)
+        OutcomeFailed -> BclTickStats(..stats, failed: stats.failed + 1)
+      })
+  }
+}
+
+type OutcomeKind {
+  OutcomeDelivered
+  OutcomeRetried
+  OutcomeFailed
+}
+
+fn classify_plan(
+  outcome: kagura.HandlerOutcome,
+  lease: backend.ExecutionLease,
+) -> OutcomeKind {
+  case outcome {
+    kagura.Delivered -> OutcomeDelivered
+    kagura.PermanentFailure(_) -> OutcomeFailed
+    kagura.Released(..) ->
+      case backend.lease_releases(lease) < backend.lease_max_releases(lease) {
+        True -> OutcomeRetried
+        False ->
+          case
+            backend.lease_attempt(lease) >= backend.lease_max_attempts(lease)
+          {
+            True -> OutcomeFailed
+            False -> OutcomeRetried
+          }
+      }
+    kagura.RetryableFailure(..) ->
+      case backend.lease_attempt(lease) >= backend.lease_max_attempts(lease) {
+        True -> OutcomeFailed
+        False -> OutcomeRetried
+      }
+  }
+}
+
+fn map_kagura_error(err: kagura.KaguraError) -> UsecaseError {
+  case err {
+    kagura.BackendRetryable(msg) -> types.Storage(store.Retryable(msg))
+    other -> types.Storage(store.StorageFailure(format_kagura_error(other)))
+  }
+}
+
+fn format_kagura_error(err: kagura.KaguraError) -> String {
+  case err {
+    kagura.BackendRetryable(msg) -> msg
+    kagura.BackendFailure(msg) -> msg
+    kagura.CorruptPayload(msg) -> msg
+    kagura.InvalidKey(_) -> "invalid_bcl_key"
+    kagura.UnsupportedFutureSchemaVersion(found:, max_supported:) ->
+      "unsupported_schema_version:"
+      <> int.to_string(found)
+      <> ">"
+      <> int.to_string(max_supported)
   }
 }
 
 // ---------------------------------------------------------------------------
-// Supervised OTP periodic actor (non-blocking tick runner)
+// Supervised OTP dispatcher wrapper
 // ---------------------------------------------------------------------------
 
 pub opaque type BclWorker {
-  BclWorker(subject: Subject(Message))
-}
-
-type Message {
-  ScheduledTick
-  TriggerSync(reply: Subject(Result(BclTickStats, UsecaseError)))
-  TickFinished(task_id: Int, result: Result(BclTickStats, UsecaseError))
-  Shutdown(reply: Subject(Nil))
-}
-
-type WorkerState {
-  WorkerState(
-    subject: Subject(Message),
-    deps: Deps,
-    config: BclWorkerConfig,
-    dns: DnsResolverPort,
-    transport: BclTransportPort,
-    timer: Option(Timer),
-    next_task_id: Int,
-    in_flight_task_id: Option(Int),
-    active_waiters: List(Subject(Result(BclTickStats, UsecaseError))),
-    queued_waiters: List(Subject(Result(BclTickStats, UsecaseError))),
-  )
+  BclWorker(dispatcher: Dispatcher)
 }
 
 pub fn start(
   deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
   config: BclWorkerConfig,
   dns: DnsResolverPort,
   transport: BclTransportPort,
 ) -> actor.StartResult(BclWorker) {
-  actor.new_with_initialiser(5000, fn(subject) {
-    let timer =
-      process.send_after(subject, config.poll_interval_ms, ScheduledTick)
-    let state =
-      WorkerState(
-        subject: subject,
-        deps: deps,
-        config: config,
-        dns: dns,
-        transport: transport,
-        timer: Some(timer),
-        next_task_id: 1,
-        in_flight_task_id: None,
-        active_waiters: [],
-        queued_waiters: [],
-      )
-    actor.initialised(state)
-    |> actor.returning(BclWorker(subject: subject))
-    |> Ok
+  start_with_drain_check(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    fn() { False },
+  )
+}
+
+pub fn start_with_drain_check(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+) -> actor.StartResult(BclWorker) {
+  dispatcher.start_with_drain_check(
+    topic: bcl_topic.topic(),
+    backend: kagura_backend,
+    notifier: notifier,
+    clock: kagura.Clock(now: deps.clock.now),
+    config: to_dispatcher_config(config),
+    external_is_draining: is_draining,
+    handler: fn(claimed, ctx) {
+      handle_bcl_job(deps, config, dns, transport, claimed, ctx)
+    },
+  )
+  |> result.map(fn(started) {
+    actor.Started(pid: started.pid, data: BclWorker(dispatcher: started.data))
   })
-  |> actor.on_message(handle_message)
-  |> actor.start
 }
 
 pub fn supervised(
   deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
   config: BclWorkerConfig,
   dns: DnsResolverPort,
   transport: BclTransportPort,
 ) -> supervision.ChildSpecification(BclWorker) {
-  supervision.worker(fn() { start(deps, config, dns, transport) })
-  |> supervision.restart(supervision.Transient)
-}
-
-pub fn trigger_sync(
-  worker: BclWorker,
-  timeout_ms: Int,
-) -> Result(BclTickStats, UsecaseError) {
-  process.call(worker.subject, waiting: timeout_ms, sending: TriggerSync)
-}
-
-pub fn stop(worker: BclWorker, timeout_ms: Int) -> Nil {
-  process.call(worker.subject, waiting: timeout_ms, sending: Shutdown)
-}
-
-fn spawn_tick(
-  state: WorkerState,
-  waiters: List(Subject(Result(BclTickStats, UsecaseError))),
-) -> WorkerState {
-  cancel_timer_if_any(state.timer)
-  let task_id = state.next_task_id
-  let subject = state.subject
-  let deps = state.deps
-  let config = state.config
-  let dns = state.dns
-  let transport = state.transport
-  let _ =
-    process.spawn_unlinked(fn() {
-      let res = run_once(deps, config, dns, transport)
-      process.send(subject, TickFinished(task_id, res))
-    })
-  WorkerState(
-    ..state,
-    timer: None,
-    next_task_id: task_id + 1,
-    in_flight_task_id: Some(task_id),
-    active_waiters: waiters,
-    queued_waiters: [],
+  supervised_with_drain_check(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    fn() { False },
   )
 }
 
-fn cancel_timer_if_any(timer: Option(Timer)) -> Nil {
-  case timer {
-    Some(t) -> {
-      let _ = process.cancel_timer(t)
-      Nil
-    }
-    None -> Nil
-  }
+pub fn supervised_with_drain_check(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+) -> supervision.ChildSpecification(BclWorker) {
+  let disp_cfg = to_dispatcher_config(config)
+  supervision.worker(fn() {
+    start_with_drain_check(
+      deps,
+      kagura_backend,
+      notifier,
+      config,
+      dns,
+      transport,
+      is_draining,
+    )
+  })
+  |> supervision.restart(supervision.Transient)
+  |> supervision.timeout(
+    ms: dispatcher.config_drain_timeout_ms(disp_cfg) + 2000,
+  )
 }
 
-fn handle_message(
-  state: WorkerState,
-  msg: Message,
-) -> actor.Next(WorkerState, Message) {
-  case msg {
-    ScheduledTick ->
-      case state.in_flight_task_id {
-        Some(_) -> actor.continue(WorkerState(..state, timer: None))
-        None -> actor.continue(spawn_tick(state, []))
-      }
-    TriggerSync(reply) ->
-      case state.in_flight_task_id {
-        None -> actor.continue(spawn_tick(state, [reply]))
-        Some(_) ->
-          actor.continue(
-            WorkerState(..state, queued_waiters: [reply, ..state.queued_waiters]),
-          )
-      }
-    TickFinished(task_id, res) ->
-      case state.in_flight_task_id == Some(task_id) {
-        False -> actor.continue(state)
-        True -> {
-          list.each(list.reverse(state.active_waiters), fn(reply) {
-            process.send(reply, res)
-          })
-          case state.queued_waiters {
-            [] -> {
-              let next_timer =
-                process.send_after(
-                  state.subject,
-                  state.config.poll_interval_ms,
-                  ScheduledTick,
-                )
-              actor.continue(
-                WorkerState(
-                  ..state,
-                  timer: Some(next_timer),
-                  in_flight_task_id: None,
-                  active_waiters: [],
-                ),
-              )
-            }
-            queued -> actor.continue(spawn_tick(state, queued))
-          }
-        }
-      }
-    Shutdown(reply) -> {
-      cancel_timer_if_any(state.timer)
-      let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
-      list.each(state.active_waiters, fn(waiter) {
-        process.send(waiter, stopped_err)
-      })
-      list.each(state.queued_waiters, fn(waiter) {
-        process.send(waiter, stopped_err)
-      })
-      process.send(reply, Nil)
-      actor.stop()
-    }
-  }
+pub fn trigger_sync(worker: BclWorker, timeout_ms: Int) -> Nil {
+  dispatcher.trigger_sync(worker.dispatcher, timeout_ms)
+}
+
+pub fn stop(worker: BclWorker, timeout_ms: Int) -> Nil {
+  dispatcher.stop_gracefully(worker.dispatcher, timeout_ms)
 }

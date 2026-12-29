@@ -8,6 +8,9 @@ import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
 import gleam/string
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/notifier.{type NotifierPort}
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
@@ -184,6 +187,35 @@ fn is_internal_segments(
   }
 }
 
+/// Lock-free shutdown coordinator shared by `kukuri/http/ops` (`/readyz`) and
+/// `kukuri/worker/bcl_worker` (`kagura/dispatcher`).
+pub opaque type DrainController {
+  DrainController(flag: kagura.DrainFlag)
+}
+
+pub fn new_drain_controller() -> DrainController {
+  DrainController(flag: kagura.new_drain_flag())
+}
+
+pub fn begin_drain(ctrl: DrainController) -> Nil {
+  kagura.mark_draining(ctrl.flag)
+}
+
+pub fn is_draining(ctrl: DrainController) -> Bool {
+  kagura.is_draining(ctrl.flag)
+}
+
+pub type BclWorkerRole {
+  BclWorkerRole(
+    backend: KaguraBackend,
+    notifier: NotifierPort,
+    config: bcl_worker.BclWorkerConfig,
+    dns: DnsResolverPort,
+    transport: BclTransportPort,
+    drain_controller: Option(DrainController),
+  )
+}
+
 /// Configurable multi-role deployment topology (`public` / `internal` / `ops`
 /// listeners plus BCL delivery and maintenance workers).
 pub type RuntimeRoles {
@@ -193,9 +225,7 @@ pub type RuntimeRoles {
       #(http_server.BindConfig, http_internal.InternalConfig),
     ),
     ops_listener: Option(#(http_server.BindConfig, http_ops.OpsConfig)),
-    bcl_worker: Option(
-      #(bcl_worker.BclWorkerConfig, DnsResolverPort, BclTransportPort),
-    ),
+    bcl_worker: Option(BclWorkerRole),
     maintenance_worker: Option(maintenance_worker.MaintenanceConfig),
   )
 }
@@ -434,11 +464,24 @@ fn build_supervisor(
   }
   let sup = case valid.bcl_worker {
     None -> sup
-    Some(#(cfg, dns, transport)) ->
+    Some(role) -> {
+      let drain_check = case role.drain_controller {
+        None -> fn() { False }
+        Some(ctrl) -> fn() { is_draining(ctrl) }
+      }
       static_supervisor.add(
         sup,
-        bcl_worker.supervised(deps, cfg, dns, transport),
+        bcl_worker.supervised_with_drain_check(
+          deps,
+          role.backend,
+          role.notifier,
+          role.config,
+          role.dns,
+          role.transport,
+          drain_check,
+        ),
       )
+    }
   }
   let sup = case valid.maintenance_worker {
     None -> sup

@@ -31,23 +31,6 @@ pub type TxError {
   TransactionStoreError(StoreError)
 }
 
-pub type BclDeliveryState {
-  BclPending(next_attempt_at: Timestamp)
-  BclLeased(lease_until: Timestamp, lease_token: Int)
-  BclDelivered(delivered_at: Timestamp)
-  BclFailed(failed_at: Timestamp)
-}
-
-pub type BclOutboxRecord {
-  BclOutboxRecord(
-    job: BackChannelLogoutJob,
-    attempts: Int,
-    lease_token: Int,
-    last_error: Option(String),
-    state: BclDeliveryState,
-  )
-}
-
 pub type PurgeStats {
   PurgeStats(
     flows_deleted: Int,
@@ -181,18 +164,7 @@ pub type Repositories {
     insert_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
     update_refresh_token: fn(RefreshTokenRecord) -> Result(Nil, StoreError),
     enqueue_bcl_jobs: fn(List(BackChannelLogoutJob)) -> Result(Nil, StoreError),
-    list_bcl_jobs: fn() -> Result(List(BclOutboxRecord), StoreError),
-    list_due_bcl_jobs: fn(Timestamp, Int) ->
-      Result(List(BclOutboxRecord), StoreError),
-    claim_due_bcl_jobs: fn(Timestamp, Timestamp, Int) ->
-      Result(List(BclOutboxRecord), StoreError),
-    complete_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp) ->
-      Result(Nil, StoreError),
-    retry_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp, String) ->
-      Result(Nil, StoreError),
-    fail_bcl_job: fn(SessionId, ClientId, Option(Int), Timestamp, String, Bool) ->
-      Result(Nil, StoreError),
-    /// Deletes expired rows in FK-safe order (`bcl_outbox`, `refresh_tokens`,
+    /// Deletes expired rows in FK-safe order (`refresh_tokens`,
     /// `flows`, `grants`, `sessions`, `consents`) while preserving active grants'
     /// `CodeConsumed` tombstones (R-29) and any referenced parent rows. Also scrubs
     /// `Rotated.rotation_salt` on surviving rotated tokens past max grace.

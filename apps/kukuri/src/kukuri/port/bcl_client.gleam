@@ -282,80 +282,145 @@ pub fn deliver(
   dns dns: DnsResolverPort,
   transport transport: BclTransportPort,
 ) -> BclDeliveryOutcome {
-  case
-    prepare_pinned_requests(
-      logout_uri: logout_uri,
-      logout_token: logout_token,
-      timeout_ms: timeout_ms,
-      max_response_bytes: max_response_bytes,
-      dns: dns,
-    )
-  {
-    Error(InvalidLogoutUri) -> BclDeliveryPermanentFailure("invalid_logout_uri")
-    Error(InvalidLimits) -> BclDeliveryPermanentFailure("invalid_bcl_limits")
-    Error(EmptyLogoutToken) -> BclDeliveryPermanentFailure("empty_logout_token")
-    Error(DnsResolutionFailed(msg)) ->
-      BclDeliveryRetryable(
-        "dns_resolution_failed: " <> sanitize_reason_detail(msg),
-        None,
-      )
-    Error(EmptyDnsResult) -> BclDeliveryRetryable("dns_empty_result", None)
-    Error(TooManyDnsAddresses(n)) ->
-      BclDeliveryRetryable("dns_too_many_addresses_" <> int.to_string(n), None)
-    Error(ResolvedInvalidIp(raw)) ->
-      BclDeliveryRetryable(
-        "dns_invalid_ip: " <> sanitize_reason_detail(raw),
-        None,
-      )
-    Error(ResolvedNonPublicIp(raw)) ->
-      BclDeliveryRetryable(
-        "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw),
-        None,
-      )
-    Ok(requests) -> attempt_pinned_requests(requests, transport)
+  deliver_with_budget(
+    logout_uri: logout_uri,
+    logout_token: logout_token,
+    timeout_ms: timeout_ms,
+    max_response_bytes: max_response_bytes,
+    dns: dns,
+    transport: transport,
+    remaining_ms: fn() { timeout_ms },
+    is_cancelled: fn() { False },
+  )
+}
+
+/// Budget- and cancellation-aware variant of `deliver` that clamps each
+/// pinned-IP request timeout to `remaining_ms()` and stops failover cleanly
+/// once cancelled or out of budget.
+pub fn deliver_with_budget(
+  logout_uri logout_uri: BackChannelLogoutUri,
+  logout_token logout_token: String,
+  timeout_ms timeout_ms: Int,
+  max_response_bytes max_response_bytes: Int,
+  dns dns: DnsResolverPort,
+  transport transport: BclTransportPort,
+  remaining_ms remaining_ms: fn() -> Int,
+  is_cancelled is_cancelled: fn() -> Bool,
+) -> BclDeliveryOutcome {
+  case is_cancelled() || remaining_ms() <= 0 {
+    True -> BclDeliveryRetryable("delivery_cancelled_or_deadline_expired", None)
+    False ->
+      case
+        prepare_pinned_requests(
+          logout_uri: logout_uri,
+          logout_token: logout_token,
+          timeout_ms: timeout_ms,
+          max_response_bytes: max_response_bytes,
+          dns: dns,
+        )
+      {
+        Error(InvalidLogoutUri) ->
+          BclDeliveryPermanentFailure("invalid_logout_uri")
+        Error(InvalidLimits) ->
+          BclDeliveryPermanentFailure("invalid_bcl_limits")
+        Error(EmptyLogoutToken) ->
+          BclDeliveryPermanentFailure("empty_logout_token")
+        Error(DnsResolutionFailed(msg)) ->
+          BclDeliveryRetryable(
+            "dns_resolution_failed: " <> sanitize_reason_detail(msg),
+            None,
+          )
+        Error(EmptyDnsResult) -> BclDeliveryRetryable("dns_empty_result", None)
+        Error(TooManyDnsAddresses(n)) ->
+          BclDeliveryRetryable(
+            "dns_too_many_addresses_" <> int.to_string(n),
+            None,
+          )
+        Error(ResolvedInvalidIp(raw)) ->
+          BclDeliveryRetryable(
+            "dns_invalid_ip: " <> sanitize_reason_detail(raw),
+            None,
+          )
+        Error(ResolvedNonPublicIp(raw)) ->
+          BclDeliveryRetryable(
+            "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw),
+            None,
+          )
+        Ok(requests) ->
+          attempt_pinned_requests(
+            requests,
+            transport,
+            remaining_ms,
+            is_cancelled,
+          )
+      }
   }
 }
 
 fn attempt_pinned_requests(
   requests: List(PinnedBclRequest),
   transport: BclTransportPort,
+  remaining_ms: fn() -> Int,
+  is_cancelled: fn() -> Bool,
 ) -> BclDeliveryOutcome {
   case requests {
     [] -> BclDeliveryRetryable("no_pinned_addresses", None)
-    [req, ..rest] ->
-      case transport.send_pinned_https(req) {
-        Ok(resp) -> classify_response(resp, req.max_response_bytes)
-        Error(RedirectBlocked(code)) ->
-          BclDeliveryPermanentFailure(
-            "redirect_blocked_http_" <> int.to_string(code),
-          )
-        Error(ResponseTooLarge) ->
-          BclDeliveryRetryable("response_too_large", None)
-        Error(ConnectionFailed(msg)) ->
-          case rest {
-            [] ->
+    [req, ..rest] -> {
+      let rem = remaining_ms()
+      case is_cancelled() || rem <= 0 {
+        True ->
+          BclDeliveryRetryable("delivery_cancelled_or_deadline_expired", None)
+        False -> {
+          let bounded_req =
+            PinnedBclRequest(..req, timeout_ms: int.min(req.timeout_ms, rem))
+          case transport.send_pinned_https(bounded_req) {
+            Ok(resp) -> classify_response(resp, bounded_req.max_response_bytes)
+            Error(RedirectBlocked(code)) ->
+              BclDeliveryPermanentFailure(
+                "redirect_blocked_http_" <> int.to_string(code),
+              )
+            Error(ResponseTooLarge) ->
+              BclDeliveryRetryable("response_too_large", None)
+            Error(ConnectionFailed(msg)) ->
+              case rest {
+                [] ->
+                  BclDeliveryRetryable(
+                    "connection_failed: " <> sanitize_reason_detail(msg),
+                    None,
+                  )
+                _ ->
+                  attempt_pinned_requests(
+                    rest,
+                    transport,
+                    remaining_ms,
+                    is_cancelled,
+                  )
+              }
+            Error(TransportTimeout) ->
+              case rest {
+                [] -> BclDeliveryRetryable("transport_timeout", None)
+                _ ->
+                  attempt_pinned_requests(
+                    rest,
+                    transport,
+                    remaining_ms,
+                    is_cancelled,
+                  )
+              }
+            Error(TlsVerificationFailed(msg)) ->
               BclDeliveryRetryable(
-                "connection_failed: " <> sanitize_reason_detail(msg),
+                "tls_verification_failed: " <> sanitize_reason_detail(msg),
                 None,
               )
-            _ -> attempt_pinned_requests(rest, transport)
+            Error(ProtocolError(msg)) ->
+              BclDeliveryRetryable(
+                "protocol_error: " <> sanitize_reason_detail(msg),
+                None,
+              )
           }
-        Error(TransportTimeout) ->
-          case rest {
-            [] -> BclDeliveryRetryable("transport_timeout", None)
-            _ -> attempt_pinned_requests(rest, transport)
-          }
-        Error(TlsVerificationFailed(msg)) ->
-          BclDeliveryRetryable(
-            "tls_verification_failed: " <> sanitize_reason_detail(msg),
-            None,
-          )
-        Error(ProtocolError(msg)) ->
-          BclDeliveryRetryable(
-            "protocol_error: " <> sanitize_reason_detail(msg),
-            None,
-          )
+        }
       }
+    }
   }
 }
 
