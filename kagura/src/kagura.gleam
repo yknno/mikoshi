@@ -88,8 +88,10 @@ pub opaque type JobId {
   JobId(Int)
 }
 
+const pg_bigint_max = 9_223_372_036_854_775_807
+
 pub fn new_job_id(id: Int) -> Result(JobId, KaguraKeyError) {
-  case id >= 1 {
+  case id >= 1 && id <= pg_bigint_max {
     True -> Ok(JobId(id))
     False -> Error(InvalidJobId(id))
   }

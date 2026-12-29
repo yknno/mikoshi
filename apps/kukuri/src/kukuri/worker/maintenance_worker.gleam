@@ -126,6 +126,7 @@ type WorkerState {
     in_flight: Option(#(Int, Pid)),
     active_waiters: List(Subject(Result(MaintenanceTickStats, UsecaseError))),
     queued_waiters: List(Subject(Result(MaintenanceTickStats, UsecaseError))),
+    shutdown_waiters: List(Subject(Nil)),
   )
 }
 
@@ -155,6 +156,7 @@ pub fn start(
         in_flight: None,
         active_waiters: [],
         queued_waiters: [],
+        shutdown_waiters: [],
       )
     actor.initialised(state)
     |> actor.selecting(selector)
@@ -258,6 +260,7 @@ fn finish_tick(
   case state.draining {
     True -> {
       cancel_timer_if_any(state.drain_timer)
+      list.each(state.shutdown_waiters, fn(w) { process.send(w, Nil) })
       actor.stop()
     }
     False ->
@@ -352,20 +355,43 @@ fn handle_message(
       list.each(state.queued_waiters, fn(waiter) {
         process.send(waiter, stopped_err)
       })
+      list.each(state.shutdown_waiters, fn(w) { process.send(w, Nil) })
       actor.stop()
     }
     Shutdown(reply) -> {
       cancel_timer_if_any(state.timer)
-      cancel_timer_if_any(state.drain_timer)
       let stopped_err = Error(types.Storage(store.Retryable("worker_stopped")))
-      list.each(state.active_waiters, fn(waiter) {
-        process.send(waiter, stopped_err)
-      })
       list.each(state.queued_waiters, fn(waiter) {
         process.send(waiter, stopped_err)
       })
-      process.send(reply, Nil)
-      actor.stop()
+      let next_state =
+        WorkerState(
+          ..state,
+          timer: None,
+          draining: True,
+          queued_waiters: [],
+          shutdown_waiters: [reply, ..state.shutdown_waiters],
+        )
+      case next_state.in_flight {
+        None -> {
+          cancel_timer_if_any(next_state.drain_timer)
+          list.each(next_state.shutdown_waiters, fn(w) { process.send(w, Nil) })
+          actor.stop()
+        }
+        Some(_) ->
+          case next_state.drain_timer {
+            Some(_) -> actor.continue(next_state)
+            None -> {
+              let dt =
+                process.send_after(
+                  next_state.subject,
+                  drain_timeout_ms,
+                  DrainTimedOut,
+                )
+              actor.continue(WorkerState(..next_state, drain_timer: Some(dt)))
+            }
+          }
+      }
     }
   }
 }

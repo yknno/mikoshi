@@ -38,6 +38,24 @@ fn identify_job(
 ) -> Result(kagura.JobIdentity, kagura.KaguraKeyError) {
   let sid_str = mikoshi_kernel.session_id_to_string(job.session_id)
   let cid_str = mikoshi_kernel.client_id_to_string(job.client_id)
+  use _ <- result.try(case string.contains(cid_str, "\u{0000}") {
+    True ->
+      Error(
+        kagura.EmptyOrOversizedPartitionKey(
+          byte_size: bit_array.byte_size(<<cid_str:utf8>>),
+        ),
+      )
+    False -> Ok(Nil)
+  })
+  use _ <- result.try(case string.contains(sid_str, "\u{0000}") {
+    True ->
+      Error(
+        kagura.EmptyOrOversizedDedupKey(
+          byte_size: bit_array.byte_size(<<sid_str:utf8>>),
+        ),
+      )
+    False -> Ok(Nil)
+  })
   use pk <- result.try(case kagura.new_partition_key(cid_str) {
     Ok(k) -> Ok(k)
     Error(_) -> kagura.new_partition_key("sha256:" <> sha256_hex(cid_str))
@@ -48,15 +66,15 @@ fn identify_job(
       kagura.new_dedup_key(
         "sha256:"
         <> sha256_hex(
-          string.length(sid_str)
-          |> string_append(":" <> sid_str <> "|" <> cid_str),
+          bit_array.byte_size(<<sid_str:utf8>>)
+          |> prefix_length_hex(":" <> sid_str <> "|" <> cid_str),
         ),
       )
   })
   Ok(kagura.job_identity(partition_key: pk, dedup_key: Some(dk)))
 }
 
-fn string_append(n: Int, rest: String) -> String {
+fn prefix_length_hex(n: Int, rest: String) -> String {
   bit_array.base16_encode(<<n:64>>) <> rest
 }
 

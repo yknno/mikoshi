@@ -1,3 +1,4 @@
+import exception
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
@@ -9,6 +10,7 @@ import gleam/httpc
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
 import gleam/uri
 import kagura
@@ -2289,4 +2291,116 @@ pub fn ops_readyz_returns_503_draining_with_drain_controller_test() {
   let draining_resp = http_ops.handle(deps, ops_cfg, req_get("/readyz", None))
   assert draining_resp.status == 503
   assert decode_json_string_field(draining_resp.body, "status") == "draining"
+}
+
+pub fn bcl_topic_nul_memory_panic_cleanup_and_max_attempts_test() {
+  let #(deps, kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rev-k1"))
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-rev")
+
+  // 1. bcl_topic rejects NUL bytes in client_id and session_id instead of hashing them.
+  let bad_cid_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-ok"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("bad\u{0000}cid"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let bad_sid_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("bad\u{0000}sid"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("c-ok"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Error(kagura.InvalidKey(_)) =
+    kb.run_tx(fn(tx) {
+      kagura.enqueue(tx, bcl_topic.topic(), bad_cid_job, now)
+      |> result.map(fn(p) { #(kagura.receipt_inserted_count(p.0), p.1) })
+    })
+  let assert Error(kagura.InvalidKey(_)) =
+    kb.run_tx(fn(tx) {
+      kagura.enqueue(tx, bcl_topic.topic(), bad_sid_job, now)
+      |> result.map(fn(p) { #(kagura.receipt_inserted_count(p.0), p.1) })
+    })
+
+  // 2. Panicking inside write/read transactions must propagate and release owner.
+  let assert Error(_) =
+    exception.rescue(fn() {
+      store.with_transaction(deps.store, fn(e) { e }, fn(_repos) {
+        panic as "write tx boom"
+      })
+    })
+  let assert Error(_) =
+    exception.rescue(fn() {
+      store.with_read_transaction(deps.store, fn(e) { e }, fn(_repos) {
+        panic as "read tx boom"
+      })
+    })
+  // Subsequent transaction from the same process must succeed cleanly.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(_repos) { Ok(Nil) })
+
+  // 3. BclWorkerConfig.max_attempts is enforced on retryable delivery outcomes.
+  let assert Ok(worker_cfg) =
+    bcl_worker.new_config(
+      poll_interval_ms: 100,
+      batch_size: 2,
+      lease_seconds: 30,
+      max_attempts: 2,
+      base_backoff_seconds: 1,
+      max_backoff_seconds: 10,
+      request_timeout_ms: 2000,
+      max_response_bytes: 4096,
+    )
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let transport_503 =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status: 503, headers: [], body_bytes: 0))
+    })
+  let ok_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-ok"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("c-ok"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Ok(jid) = kagura.new_job_id(1)
+  let assert Ok(pk) = kagura.new_partition_key("c-ok")
+  let claimed =
+    kagura.ClaimedJob(
+      job_id: jid,
+      dedup_key: None,
+      partition_key: pk,
+      schema_version: 1,
+      payload: ok_job,
+      created_at: now,
+      attempt: 2,
+      max_attempts: 5,
+      releases: 0,
+      max_releases: 10,
+    )
+  let ctx =
+    kagura.new_job_context(timeout_ms: 2000, is_draining: fn() { False })
+  let assert kagura.PermanentFailure(_) =
+    bcl_worker.handle_bcl_job(
+      deps,
+      worker_cfg,
+      dns,
+      transport_503,
+      claimed,
+      ctx,
+    )
 }

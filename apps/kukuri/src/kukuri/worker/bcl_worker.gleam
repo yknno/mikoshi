@@ -248,11 +248,18 @@ pub fn handle_bcl_job(
     False ->
       case admin_service.mint_backchannel_logout_token(deps, claimed.payload) {
         Error(types.Storage(store.Retryable(_)))
-        | Error(types.Storage(store.StorageFailure(_))) ->
+        | Error(types.Storage(store.StorageFailure(_))) -> {
+          let delay =
+            kagura.delay_seconds(int.min(
+              config.base_backoff_seconds,
+              kagura.max_delay_seconds,
+            ))
+            |> result.unwrap(kagura.zero_delay())
           kagura.Released(
-            delay: kagura.zero_delay(),
+            delay: delay,
             reason: kagura.error_reason("mint_logout_token_transient_storage"),
           )
+        }
         Error(permanent_err) ->
           kagura.PermanentFailure(
             reason: kagura.error_reason(classify_mint_error_reason(
@@ -282,20 +289,27 @@ pub fn handle_bcl_job(
                     delay: kagura.zero_delay(),
                     reason: kagura.error_reason(reason),
                   )
-                False -> {
-                  let delay_opt =
-                    option.map(retry_after, fn(s) {
-                      kagura.delay_seconds(int.max(
-                        0,
-                        int.min(s, kagura.max_delay_seconds),
+                False ->
+                  case claimed.attempt >= config.max_attempts {
+                    True ->
+                      kagura.PermanentFailure(reason: kagura.error_reason(
+                        reason,
                       ))
-                      |> result.unwrap(kagura.zero_delay())
-                    })
-                  kagura.RetryableFailure(
-                    reason: kagura.error_reason(reason),
-                    retry_after: delay_opt,
-                  )
-                }
+                    False -> {
+                      let delay_opt =
+                        option.map(retry_after, fn(s) {
+                          kagura.delay_seconds(int.max(
+                            0,
+                            int.min(s, kagura.max_delay_seconds),
+                          ))
+                          |> result.unwrap(kagura.zero_delay())
+                        })
+                      kagura.RetryableFailure(
+                        reason: kagura.error_reason(reason),
+                        retry_after: delay_opt,
+                      )
+                    }
+                  }
               }
           }
       }

@@ -27,6 +27,10 @@ pub fn value_object_bounds_test() {
   assert kagura.new_job_id(-5) == Error(kagura.InvalidJobId(-5))
   let assert Ok(jid) = kagura.new_job_id(42)
   assert kagura.job_id_to_int(jid) == 42
+  let assert Ok(max_jid) = kagura.new_job_id(9_223_372_036_854_775_807)
+  assert kagura.job_id_to_int(max_jid) == 9_223_372_036_854_775_807
+  assert kagura.new_job_id(9_223_372_036_854_775_808)
+    == Error(kagura.InvalidJobId(9_223_372_036_854_775_808))
 
   // TopicName
   assert kagura.new_topic_name("") == Error(kagura.InvalidTopicName(""))

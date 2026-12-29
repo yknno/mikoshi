@@ -27,5 +27,10 @@ release(Ref) ->
 parent_pid() ->
     case erlang:get('$ancestors') of
         [Pid | _] when is_pid(Pid) -> {ok, Pid};
+        [Name | _] when is_atom(Name) ->
+            case erlang:whereis(Name) of
+                Pid when is_pid(Pid) -> {ok, Pid};
+                _ -> {error, nil}
+            end;
         _ -> {error, nil}
     end.

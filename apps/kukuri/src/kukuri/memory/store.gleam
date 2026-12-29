@@ -1,3 +1,4 @@
+import exception
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
@@ -846,50 +847,50 @@ pub fn new_store_with_kagura(
                     stage_signal,
                     assert_writable,
                   )
-                let run_res = body(fn() { callback(repos) })
-                // Unlink before stopping so `trap_exits(True)` callers never
-                // receive a leaked `{'EXIT', Pid, normal}` message.
-                case run_res {
-                  Ok(#(Nil, _)) -> {
-                    process.unlink(working_started.pid)
-                    let #(dirty, final_db, staged) =
-                      actor.call(
-                        working_subject,
-                        waiting: actor_timeout_ms,
-                        sending: FinishWorking,
-                      )
-                    case dirty {
-                      False -> {
-                        process.send(store_subject, ReleaseOwner(caller_pid))
-                        Ok(#(Nil, kagura.no_signal()))
-                      }
-                      True ->
-                        case
-                          actor.call(
-                            store_subject,
-                            waiting: actor_timeout_ms,
-                            sending: fn(r) {
-                              CommitSnapshot(
-                                owner: caller_pid,
-                                expected_version: version,
-                                next_db: final_db,
-                                reply: r,
-                              )
-                            },
-                          )
-                        {
-                          Ok(Nil) -> Ok(#(Nil, staged))
-                          Error(err) -> Error(TransactionStoreError(err))
-                        }
-                    }
-                  }
-                  Error(err) -> {
+                exception.defer(
+                  fn() {
                     process.unlink(working_started.pid)
                     process.send(working_subject, StopWorking)
                     process.send(store_subject, ReleaseOwner(caller_pid))
-                    Error(err)
-                  }
-                }
+                  },
+                  fn() {
+                    // Unlink before stopping so `trap_exits(True)` callers never
+                    // receive a leaked `{'EXIT', Pid, normal}` message.
+                    case body(fn() { callback(repos) }) {
+                      Ok(#(Nil, _)) -> {
+                        process.unlink(working_started.pid)
+                        let #(dirty, final_db, staged) =
+                          actor.call(
+                            working_subject,
+                            waiting: actor_timeout_ms,
+                            sending: FinishWorking,
+                          )
+                        case dirty {
+                          False -> Ok(#(Nil, kagura.no_signal()))
+                          True ->
+                            case
+                              actor.call(
+                                store_subject,
+                                waiting: actor_timeout_ms,
+                                sending: fn(r) {
+                                  CommitSnapshot(
+                                    owner: caller_pid,
+                                    expected_version: version,
+                                    next_db: final_db,
+                                    reply: r,
+                                  )
+                                },
+                              )
+                            {
+                              Ok(Nil) -> Ok(#(Nil, staged))
+                              Error(err) -> Error(TransactionStoreError(err))
+                            }
+                        }
+                      }
+                      Error(err) -> Error(err)
+                    }
+                  },
+                )
               }
             }
           },
@@ -938,8 +939,11 @@ pub fn new_store_with_kagura(
                 noop_stage,
                 assert_writable,
               )
-            let result = callback(repos)
-            process.send(store_subject, ReleaseOwner(caller_pid))
+            let result =
+              exception.defer(
+                fn() { process.send(store_subject, ReleaseOwner(caller_pid)) },
+                fn() { callback(repos) },
+              )
             case result {
               Ok(Nil) -> Ok(Nil)
               Error(_) -> Error(AbortedByCallback)
@@ -1087,6 +1091,7 @@ fn kagura_run_tx(
               process.send(reply, #(dirty, kstate))
               actor.stop()
             }
+            KaguraTxAbort -> actor.stop()
           }
         })
         |> actor.start
@@ -1104,35 +1109,46 @@ fn kagura_run_tx(
             })
           },
         )
-      let res = body(tx)
-      process.unlink(tx_actor.pid)
-      let #(dirty, final_k) =
-        actor.call(tx_sub, waiting: actor_timeout_ms, sending: KaguraTxFinish)
-      case res, dirty {
-        Error(err), _ -> {
+      exception.defer(
+        fn() {
+          process.unlink(tx_actor.pid)
+          process.send(tx_sub, KaguraTxAbort)
           process.send(store_subject, ReleaseOwner(caller_pid))
-          Error(err)
-        }
-        Ok(val), False -> {
-          process.send(store_subject, ReleaseOwner(caller_pid))
-          Ok(val)
-        }
-        Ok(val), True ->
-          case
-            actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-              CommitSnapshot(
-                owner: caller_pid,
-                expected_version: version,
-                next_db: MemoryDb(..snapshot, kagura: final_k),
-                reply: r,
-              )
-            })
-          {
-            Ok(Nil) -> Ok(val)
-            Error(Retryable(msg)) -> Error(BackendRetryable(msg))
-            Error(err) -> Error(BackendFailure(format_store_error(err)))
+        },
+        fn() {
+          let res = body(tx)
+          process.unlink(tx_actor.pid)
+          let #(dirty, final_k) =
+            actor.call(
+              tx_sub,
+              waiting: actor_timeout_ms,
+              sending: KaguraTxFinish,
+            )
+          case res, dirty {
+            Error(err), _ -> Error(err)
+            Ok(val), False -> Ok(val)
+            Ok(val), True ->
+              case
+                actor.call(
+                  store_subject,
+                  waiting: actor_timeout_ms,
+                  sending: fn(r) {
+                    CommitSnapshot(
+                      owner: caller_pid,
+                      expected_version: version,
+                      next_db: MemoryDb(..snapshot, kagura: final_k),
+                      reply: r,
+                    )
+                  },
+                )
+              {
+                Ok(Nil) -> Ok(val)
+                Error(Retryable(msg)) -> Error(BackendRetryable(msg))
+                Error(err) -> Error(BackendFailure(format_store_error(err)))
+              }
           }
-      }
+        },
+      )
     }
   }
 }
@@ -1151,6 +1167,7 @@ type KaguraTxMsg {
     reply: Subject(Result(Bool, KaguraError)),
   )
   KaguraTxFinish(reply: Subject(#(Bool, kagura_memory.MemoryState)))
+  KaguraTxAbort
 }
 
 fn format_store_error(err: StoreError) -> String {

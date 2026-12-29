@@ -498,6 +498,10 @@ pub fn direct_pg_ssl_mode(cfg: DirectPgConfig) -> SslMode {
   cfg.ssl_mode
 }
 
+pub fn direct_pg_application_name(cfg: DirectPgConfig) -> Option(String) {
+  cfg.application_name
+}
+
 pub fn direct_pg_with_app_name(
   cfg: DirectPgConfig,
   application_name: Option(String),
@@ -737,9 +741,9 @@ fn parse_url_options(
           _ -> Error("unsupported_sslmode")
         }
       #("application_name", raw_name) ->
-        case decode_non_empty_no_nul(raw_name) {
-          Ok(name) -> Ok(#(acc.0, Some(name)))
-          Error(e) -> Error(e)
+        case raw_name != "" && !string.contains(raw_name, "\u{0000}") {
+          True -> Ok(#(acc.0, Some(raw_name)))
+          False -> Error("invalid_database_url")
         }
       _ -> Error("unsupported_database_url_parameter")
     }
@@ -783,7 +787,11 @@ type PgNotifierMsg {
 }
 
 type PgNotifierState {
-  PgNotifierState(listener_pid: Pid, reg: Registry)
+  PgNotifierState(
+    listener_pid: Pid,
+    sender_subject: Subject(SenderMsg),
+    reg: Registry,
+  )
 }
 
 type SenderMsg {
@@ -805,12 +813,16 @@ pub fn start_postgres_notifier(
   direct_config: DirectPgConfig,
   pool_conn: pog.Connection,
 ) -> actor.StartResult(PostgresNotifier) {
-  use sender_started <- result.try(start_pg_sender(pool_conn))
-  let sender_subject = sender_started.data
-  case
-    actor.new_with_initialiser(actor_timeout_ms, fn(self_subject) {
-      let self_pid = process.self()
-      use listener_pid <- result.try(erlang_pg_listener_start_link(
+  actor.new_with_initialiser(actor_timeout_ms, fn(self_subject) {
+    let self_pid = process.self()
+    // Start sender inside PgNotifier so both sender and listener are linked to
+    // PgNotifier (never leaking onto the caller/supervisor on restart or stop).
+    use sender_started <- result.try(
+      start_pg_sender(pool_conn) |> result.map_error(format_start_error),
+    )
+    let sender_subject = sender_started.data
+    case
+      erlang_pg_listener_start_link(
         self_pid,
         direct_config.host,
         direct_config.port,
@@ -820,49 +832,67 @@ pub fn start_postgres_notifier(
         direct_config.ssl_mode,
         direct_config.ip_version,
         direct_config.application_name,
-      ))
-      let notify_tag = atom.create("kagura_pg_notify")
-      let reconnect_tag = atom.create("kagura_pg_reconnected")
-      let selector =
-        process.new_selector()
-        |> process.select(self_subject)
-        |> process.select_monitors(fn(down) { PgDown(down.monitor) })
-        |> process.select_record(tag: notify_tag, fields: 1, mapping: fn(dyn) {
-          case decode.run(dyn, decode.at([1], decode.string)) {
-            Ok(raw) -> PgIncomingNotify(raw)
-            Error(_) -> PgIncomingNotify("")
-          }
-        })
-        |> process.select_record(tag: reconnect_tag, fields: 0, mapping: fn(_) {
-          PgReconnected
-        })
-      actor.initialised(PgNotifierState(
-        listener_pid: listener_pid,
-        reg: empty_registry(),
-      ))
-      |> actor.selecting(selector)
-      |> actor.returning(PostgresNotifier(
-        subject: self_subject,
-        sender_subject: sender_subject,
-      ))
-      |> Ok
-    })
-    |> actor.on_message(handle_pg_notifier_msg)
-    |> actor.start
-  {
-    Ok(started) -> Ok(started)
-    Error(err) -> {
-      let _ =
-        exception.rescue(fn() {
-          process.call(
-            sender_subject,
-            waiting: actor_timeout_ms,
-            sending: SenderStop,
+      )
+    {
+      Error(reason) -> {
+        process.unlink(sender_started.pid)
+        stop_pg_sender_best_effort(sender_subject)
+        Error(reason)
+      }
+      Ok(listener_pid) -> {
+        let notify_tag = atom.create("kagura_pg_notify")
+        let reconnect_tag = atom.create("kagura_pg_reconnected")
+        let selector =
+          process.new_selector()
+          |> process.select(self_subject)
+          |> process.select_monitors(fn(down) { PgDown(down.monitor) })
+          |> process.select_record(tag: notify_tag, fields: 1, mapping: fn(dyn) {
+            case decode.run(dyn, decode.at([1], decode.string)) {
+              Ok(raw) -> PgIncomingNotify(raw)
+              Error(_) -> PgIncomingNotify("")
+            }
+          })
+          |> process.select_record(
+            tag: reconnect_tag,
+            fields: 0,
+            mapping: fn(_) { PgReconnected },
           )
-        })
-      Error(err)
+        actor.initialised(PgNotifierState(
+          listener_pid: listener_pid,
+          sender_subject: sender_subject,
+          reg: empty_registry(),
+        ))
+        |> actor.selecting(selector)
+        |> actor.returning(PostgresNotifier(
+          subject: self_subject,
+          sender_subject: sender_subject,
+        ))
+        |> Ok
+      }
     }
+  })
+  |> actor.on_message(handle_pg_notifier_msg)
+  |> actor.start
+}
+
+fn format_start_error(err: actor.StartError) -> String {
+  case err {
+    actor.InitTimeout -> "pg_sender_init_timeout"
+    actor.InitFailed(reason) -> reason
+    actor.InitExited(_) -> "pg_sender_init_exited"
   }
+}
+
+fn stop_pg_sender_best_effort(sender_subject: Subject(SenderMsg)) -> Nil {
+  let _ =
+    exception.rescue(fn() {
+      process.call(
+        sender_subject,
+        waiting: actor_timeout_ms,
+        sending: SenderStop,
+      )
+    })
+  Nil
 }
 
 pub fn supervised_postgres_notifier(
@@ -901,14 +931,9 @@ pub fn postgres_port(n: PostgresNotifier) -> NotifierPort {
 }
 
 pub fn stop_postgres_notifier(n: PostgresNotifier) -> Nil {
-  process.call(n.subject, waiting: actor_timeout_ms, sending: PgStop)
   let _ =
     exception.rescue(fn() {
-      process.call(
-        n.sender_subject,
-        waiting: actor_timeout_ms,
-        sending: SenderStop,
-      )
+      process.call(n.subject, waiting: actor_timeout_ms, sending: PgStop)
     })
   Nil
 }
@@ -944,6 +969,7 @@ fn handle_pg_notifier_msg(
     }
     PgStop(reply) -> {
       erlang_pg_listener_stop(state.listener_pid)
+      stop_pg_sender_best_effort(state.sender_subject)
       registry_cleanup(state.reg)
       process.send(reply, Nil)
       actor.stop()

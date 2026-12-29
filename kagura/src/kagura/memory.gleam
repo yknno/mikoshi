@@ -1,3 +1,4 @@
+import exception
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Subject}
 import gleam/int
@@ -1107,6 +1108,7 @@ fn run_tx(
           process.send(reply, st)
           actor.stop()
         }
+        TxAbort -> actor.stop()
       }
     })
     |> actor.start
@@ -1130,9 +1132,20 @@ fn run_tx(
         ))
       },
     )
-  let res = body(tx)
-  let final_state =
-    process.call(tx_sub, waiting: actor_timeout_ms, sending: TxFinish)
+  let #(res, final_state) =
+    exception.defer(
+      fn() {
+        process.unlink(tx_actor.pid)
+        process.send(tx_sub, TxAbort)
+      },
+      fn() {
+        let out = body(tx)
+        process.unlink(tx_actor.pid)
+        let st =
+          process.call(tx_sub, waiting: actor_timeout_ms, sending: TxFinish)
+        #(out, st)
+      },
+    )
   case res {
     Error(err) -> Error(err)
     Ok(val) ->
@@ -1163,6 +1176,7 @@ type TxMsg {
     reply: Subject(Result(Bool, KaguraError)),
   )
   TxFinish(reply: Subject(MemoryState))
+  TxAbort
 }
 
 fn handle_message(

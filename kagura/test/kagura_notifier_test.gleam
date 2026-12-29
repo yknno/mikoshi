@@ -1,4 +1,5 @@
 import envoy
+import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/option.{Some}
 import gleam/string
@@ -87,12 +88,13 @@ pub fn direct_pg_config_tls_and_secret_redaction_test() {
     )
   assert notifier.direct_pg_ssl_mode(cfg_remote) == notifier.SslVerified
 
-  // Loopback allows default disabled TLS
+  // Loopback allows default disabled TLS and application_name is decoded exactly once.
   let assert Ok(cfg_local) =
     notifier.direct_pg_config_from_url(
-      "postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi",
+      "postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi?application_name=app%2520name",
     )
   assert notifier.direct_pg_ssl_mode(cfg_local) == notifier.SslDisabled
+  assert notifier.direct_pg_application_name(cfg_local) == Some("app%20name")
 }
 
 pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
@@ -141,8 +143,34 @@ pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
 
       port.unsubscribe(sub)
       notifier.stop_postgres_notifier(pg_notifier_started.data)
+
+      // Killing a second PgNotifier abruptly (bypassing stop_postgres_notifier)
+      // must terminate its linked pg_listener and close the direct PG connection.
+      let crash_cfg =
+        notifier.direct_pg_with_app_name(
+          base_cfg,
+          Some("kagura_pg_listener_crash_test"),
+        )
+      let assert Ok(crash_started) =
+        notifier.start_postgres_notifier(crash_cfg, pool_conn)
+      process.sleep(200)
+      process.unlink(crash_started.pid)
+      process.kill(crash_started.pid)
+      process.sleep(250)
+      let assert Ok(returned) =
+        pog.query(
+          "SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE application_name = 'kagura_pg_listener_crash_test'",
+        )
+        |> pog.returning(decode_single_int())
+        |> pog.execute(pool_conn)
+      assert returned.rows == [0]
+
       process.unlink(pool_started.pid)
       process.kill(pool_started.pid)
     }
   }
+}
+
+fn decode_single_int() {
+  decode.at([0], decode.int)
 }

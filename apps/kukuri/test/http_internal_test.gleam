@@ -3247,6 +3247,20 @@ pub fn internal_queue_admin_routes_auth_pagination_and_replay_wakeup_test() {
   assert json_int_field(health_final.body, "failed_dlq") == 0
   assert json_int_field(health_final.body, "ready_total") == 1
 
+  let overflow_resp =
+    http_internal.handle(
+      deps,
+      admin_cfg,
+      req_post_json(
+        "/internal/queue/dlq/replay",
+        json.object([
+          #("job_ids", json.array([9_223_372_036_854_775_808], json.int)),
+        ]),
+        Some(admin_token),
+      ),
+    )
+  assert overflow_resp.status == 400
+
   notif.unsubscribe(sub_handle)
 }
 

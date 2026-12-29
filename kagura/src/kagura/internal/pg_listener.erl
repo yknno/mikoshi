@@ -34,34 +34,39 @@ channel_name() ->
 %% SslMode is one of: ssl_disabled | ssl_verified.
 %% IpVersion is one of: ipv4 | ipv6.
 start_link(TargetPid, Host, Port, Database, User, PasswordOpt, SslMode, IpVersion, AppNameOpt) ->
-    {SslEnabled, SslOptions} = ssl_config(Host, SslMode),
-    SocketOptions = case IpVersion of
-        ipv6 -> [inet6];
-        _ -> []
-    end,
-    ConnParams = case AppNameOpt of
-        {some, AppName} -> [{<<"application_name">>, AppName}];
-        none -> []
-    end,
-    Config0 = #{
-        host => binary_to_list(Host),
-        port => Port,
-        database => Database,
-        user => User,
-        ssl => SslEnabled,
-        ssl_options => SslOptions,
-        socket_options => SocketOptions,
-        connection_parameters => ConnParams,
-        trace => false,
-        queue => false
-    },
-    Config = case PasswordOpt of
-        {some, Pw} -> Config0#{password => Pw};
-        none -> Config0
-    end,
-    case gen_statem:start_link(?MODULE, [TargetPid, Config, AppNameOpt], []) of
-        {ok, Pid} -> {ok, Pid};
-        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    try ssl_config(Host, SslMode) of
+        {SslEnabled, SslOptions} ->
+            SocketOptions = case IpVersion of
+                ipv6 -> [inet6];
+                _ -> []
+            end,
+            ConnParams = case AppNameOpt of
+                {some, AppName} -> [{<<"application_name">>, AppName}];
+                none -> []
+            end,
+            Config0 = #{
+                host => binary_to_list(Host),
+                port => Port,
+                database => Database,
+                user => User,
+                ssl => SslEnabled,
+                ssl_options => SslOptions,
+                socket_options => SocketOptions,
+                connection_parameters => ConnParams,
+                trace => false,
+                queue => false
+            },
+            Config = case PasswordOpt of
+                {some, Pw} -> Config0#{password => Pw};
+                none -> Config0
+            end,
+            case gen_statem:start_link(?MODULE, [TargetPid, Config, AppNameOpt], []) of
+                {ok, Pid} -> {ok, Pid};
+                {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+            end
+    catch
+        Class:Reason ->
+            {error, iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]))}
     end.
 
 stop(Pid) when is_pid(Pid) ->
@@ -75,10 +80,15 @@ stop(Pid) when is_pid(Pid) ->
 ssl_config(_Host, ssl_disabled) ->
     {false, []};
 ssl_config(Host, ssl_verified) ->
+    HostList = binary_to_list(Host),
+    SniOpt = case inet:parse_address(HostList) of
+        {ok, _IpAddr} -> {server_name_indication, disable};
+        {error, _} -> {server_name_indication, HostList}
+    end,
     {true, [
         {verify, verify_peer},
         {cacerts, public_key:cacerts_get()},
-        {server_name_indication, binary_to_list(Host)},
+        SniOpt,
         {customize_hostname_check, [
             {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
         ]}
@@ -175,6 +185,8 @@ handle_common(info, {ErrorTag, Socket, _Reason}, Data = #data{conn = Conn})
         Socket -> close_and_reconnect(Data);
         _ -> keep_state_and_data
     end;
+handle_common(info, {'EXIT', TargetPid, Reason}, Data = #data{target_pid = TargetPid}) ->
+    {stop, Reason, Data};
 handle_common(info, {'EXIT', PortOrPid, _Reason}, Data = #data{conn = Conn})
   when Conn =/= undefined ->
     case conn_socket(Conn) of
@@ -204,24 +216,29 @@ safe_open(Config) ->
         Class:Reason -> {error, {Class, Reason}}
     end.
 
+%% pgo_handler:setup_startup/2 uses lists:keymerge(1, ConnectionParams, Default),
+%% which keeps duplicate application_name tuples with node() last, so Postgres
+%% overwrites our startup value. Override it here via a zero-row hex-encoded DO
+%% block (only [0-9A-F] digits are interpolated; safe regardless of escaping mode).
 safe_setup_session(Conn, AppNameOpt) ->
     AppOk = case AppNameOpt of
         none -> ok;
         {some, AppName} ->
             case binary:match(AppName, <<0>>) of
                 nomatch ->
-                    Escaped = binary:replace(AppName, <<"'">>, <<"''">>, [global]),
-                    SetQuery = [<<"SET application_name = '">>, Escaped, <<"'">>],
+                    Hex = binary:encode_hex(AppName),
+                    SetQuery = [
+                        <<"DO $$ BEGIN PERFORM set_config('application_name', convert_from(decode('">>,
+                        Hex,
+                        <<"', 'hex'), 'UTF8'), false); END $$">>
+                    ],
                     try pgo_handler:extended_query(Conn, SetQuery, []) of
-                        #{command := set} -> ok;
-                        {error, _} -> error;
-                        #{command := _} -> ok;
+                        #{command := do} -> ok;
                         _ -> error
                     catch
                         _:_ -> error
                     end;
-                _ ->
-                    error
+                _ -> error
             end
     end,
     case AppOk of
@@ -263,9 +280,16 @@ safe_close(undefined) ->
 safe_close(Conn) ->
     case conn_socket(Conn) of
         closed -> ok;
-        _Socket ->
+        Socket ->
             try
-                pgo_handler:close(Conn)
+                case conn_socket_module(Conn) of
+                    ssl ->
+                        %% pgo_handler:close/1 calls ssl:shutdown/2 without ssl:close/1.
+                        _ = (try ssl:shutdown(Socket, read_write) catch _:_ -> ok end),
+                        ssl:close(Socket);
+                    _ ->
+                        pgo_handler:close(Conn)
+                end
             catch
                 _:_ -> ok
             end,
@@ -274,8 +298,12 @@ safe_close(Conn) ->
 
 %% pgo_internal.hrl #conn{} tuple layout (pgo 0.20.0):
 %% {conn, owner, socket, socket_module, pool, parameters, ...}
-conn_socket(Conn) ->
-    element(3, Conn).
+conn_socket(Conn) when is_tuple(Conn), tuple_size(Conn) >= 4, element(1, Conn) =:= conn ->
+    element(3, Conn);
+conn_socket(_) ->
+    closed.
 
-conn_socket_module(Conn) ->
-    element(4, Conn).
+conn_socket_module(Conn) when is_tuple(Conn), tuple_size(Conn) >= 4, element(1, Conn) =:= conn ->
+    element(4, Conn);
+conn_socket_module(_) ->
+    undefined.

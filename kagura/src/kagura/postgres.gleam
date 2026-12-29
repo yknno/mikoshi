@@ -373,7 +373,7 @@ fn claim_due_sql(
           FROM UNNEST($5::text[], $6::integer[]) AS t(k, c)
         ),
         parts AS (
-          SELECT DISTINCT e.partition_key
+          SELECT e.partition_key
           FROM kagura_executions e
           LEFT JOIN in_flight f ON f.partition_key = e.partition_key
           WHERE e.topic = $1::text
@@ -381,6 +381,9 @@ fn claim_due_sql(
             AND e.run_at <= $2::bigint
             AND e.schema_version <= $8::integer
             AND COALESCE(f.active_cnt, 0) < $7::integer
+          GROUP BY e.partition_key
+          ORDER BY MIN(e.priority) ASC, MIN(e.run_at) ASC, e.partition_key ASC
+          LIMIT GREATEST($4::integer, 1) * 8
         ),
         per_part AS (
           SELECT l.job_id, l.priority, l.run_at

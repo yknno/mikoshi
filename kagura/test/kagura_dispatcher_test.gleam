@@ -405,3 +405,64 @@ pub fn dispatcher_supervisor_shutdown_drains_and_kills_child_on_crash_test() {
   process.kill(sup_started.pid)
   memory.stop(store)
 }
+
+pub fn dispatcher_lifeline_skips_reap_and_claim_when_externally_draining_test() {
+  let topic = make_topic("dispatch.drain.lifeline", 3)
+  let events = process.new_subject()
+  let fake_backend =
+    backend.from_driver(
+      backend.BackendDriver(
+        reap_expired_leases: fn(_, _, _, _) {
+          process.send(events, "reap")
+          Ok(backend.ReapStats(requeued: 1, failed: 0))
+        },
+        claim_due: fn(_) {
+          process.send(events, "claim")
+          Ok([])
+        },
+        complete_leased: fn(_, _, _) { Ok(backend.Applied) },
+        release_leased: fn(_, _, _, _) { Ok(backend.Applied) },
+        retry_leased: fn(_, _, _, _) { Ok(backend.Applied) },
+        fail_leased: fn(_, _, _, _) { Ok(backend.Applied) },
+        list_failed: fn(_, _, _) { Ok([]) },
+        replay_failed: fn(_, _) { Ok(#(0, [])) },
+        discard_failed: fn(_) { Ok(0) },
+        try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
+        run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
+        purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
+        inspect_health: fn(_, _) {
+          Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
+        },
+      ),
+    )
+
+  let assert Ok(cfg) =
+    dispatcher.new_config(
+      max_concurrency: 2,
+      batch_size: 2,
+      per_node_partition_cap: None,
+      poll_interval_ms: 5000,
+      reap_interval_ms: 20,
+      lease_seconds: 10,
+      job_deadline_ms: 500,
+      kill_grace_ms: 100,
+      finalize_budget_ms: 150,
+      max_clock_skew_ms: 1000,
+      drain_timeout_ms: 2000,
+      backoff: backend.default_backoff_policy(),
+    )
+
+  let assert Ok(d_started) =
+    dispatcher.start_with_drain_check(
+      topic: topic,
+      backend: fake_backend,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(100) }),
+      config: cfg,
+      external_is_draining: fn() { True },
+      handler: fn(_, _) { kagura.Delivered },
+    )
+  // Several reap intervals must pass with zero reap or claim calls while draining.
+  assert process.receive(events, within: 120) == Error(Nil)
+  dispatcher.stop_gracefully(d_started.data, 2000)
+}

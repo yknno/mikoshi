@@ -356,8 +356,20 @@ fn handle_message(
     }
     LifelineTick -> {
       let next = State(..state, reap_timer: None)
-      case next.draining {
-        True -> actor.continue(next)
+      case next.draining || next.external_is_draining() {
+        True ->
+          case next.draining {
+            True -> actor.continue(next)
+            False -> {
+              let reap_timer =
+                process.send_after(
+                  next.self_subject,
+                  next.config.reap_interval_ms,
+                  LifelineTick,
+                )
+              actor.continue(State(..next, reap_timer: Some(reap_timer)))
+            }
+          }
         False -> {
           let after_reap = run_lifeline(next)
           let reap_timer =
@@ -542,7 +554,9 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
     )
   {
     Ok(stats) ->
-      case stats.requeued > 0 {
+      case
+        stats.requeued > 0 && !state.draining && !state.external_is_draining()
+      {
         True -> poll_and_dispatch(State(..state, error_backoff_ms: 0))
         False -> State(..state, error_backoff_ms: 0)
       }
