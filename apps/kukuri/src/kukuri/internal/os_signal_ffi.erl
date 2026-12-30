@@ -31,7 +31,7 @@
 ]).
 
 -define(LOCK_TABLE, kukuri_signal_lock_ets).
--define(LOCK_MAX_RETRIES, 200).
+-define(LOCK_MAX_RETRIES, 1000).
 
 -spec install(pid()) -> {ok, reference()} | {error, binary()}.
 install(TargetPid) when is_pid(TargetPid) ->
@@ -104,9 +104,16 @@ uninstall(Ref) ->
             _:_ -> nil
         end
     end),
+    drain_signal_ref(Ref),
     case Res of
         nil -> nil;
         _ -> nil
+    end.
+
+drain_signal_ref(Ref) ->
+    receive
+        {kukuri_os_signal, Ref, _} -> drain_signal_ref(Ref)
+    after 0 -> ok
     end.
 
 with_signal_lock(Fun) ->
@@ -129,7 +136,7 @@ with_signal_lock(Fun, Retries) ->
                 try ets:delete(Tab) catch _:_ -> ok end
             end;
         busy ->
-            timer:sleep(1),
+            timer:sleep(5),
             with_signal_lock(Fun, Retries - 1)
     end.
 
@@ -206,14 +213,17 @@ match_signal_msg(_, _) ->
 
 -spec stop_supervisor(pid(), pos_integer()) -> nil.
 stop_supervisor(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
-    MonRef = erlang:monitor(process, Pid),
     PrevTrap = erlang:process_flag(trap_exit, true),
+    MonRef = erlang:monitor(process, Pid),
     try
         try
             gen_server:stop(Pid, shutdown, max(100, TimeoutMs))
         catch
             exit:noproc ->
-                ok;
+                receive
+                    {'DOWN', MonRef, process, Pid, _} -> ok
+                after 100 -> ok
+                end;
             exit:_ ->
                 try erlang:exit(Pid, kill) catch _:_ -> ok end,
                 receive
@@ -222,6 +232,7 @@ stop_supervisor(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
                 end
         end
     after
+        try erlang:unlink(Pid) catch _:_ -> ok end,
         erlang:demonitor(MonRef, [flush]),
         drain_exit_raw(Pid),
         erlang:process_flag(trap_exit, PrevTrap)
@@ -230,12 +241,15 @@ stop_supervisor(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
 
 -spec kill_and_wait(pid(), pos_integer()) -> nil.
 kill_and_wait(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
-    MonRef = erlang:monitor(process, Pid),
     PrevTrap = erlang:process_flag(trap_exit, true),
+    MonRef = erlang:monitor(process, Pid),
     try
         case erlang:is_process_alive(Pid) of
             false ->
-                ok;
+                receive
+                    {'DOWN', MonRef, process, Pid, _} -> ok
+                after 100 -> ok
+                end;
             true ->
                 try erlang:exit(Pid, kill) catch _:_ -> ok end,
                 receive
@@ -244,6 +258,7 @@ kill_and_wait(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
                 end
         end
     after
+        try erlang:unlink(Pid) catch _:_ -> ok end,
         erlang:demonitor(MonRef, [flush]),
         drain_exit_raw(Pid),
         erlang:process_flag(trap_exit, PrevTrap)
@@ -257,7 +272,7 @@ drain_exit(Pid) when is_pid(Pid) ->
 
 drain_exit_raw(Pid) ->
     receive
-        {'EXIT', Pid, _} -> ok
+        {'EXIT', Pid, _} -> drain_exit_raw(Pid)
     after 0 -> ok
     end.
 
@@ -298,7 +313,6 @@ watch_target(TargetPid, Ref) ->
     end.
 
 init({{TargetPid, Ref}, TermResult}) ->
-    WatcherPid = spawn(fun() -> watch_target(TargetPid, Ref) end),
     HadDefault = (TermResult =:= ok),
     Prev =
         case HadDefault of
@@ -308,6 +322,7 @@ init({{TargetPid, Ref}, TermResult}) ->
             false ->
                 #{}
         end,
+    WatcherPid = spawn(fun() -> watch_target(TargetPid, Ref) end),
     {ok, #{
         target => TargetPid,
         watcher => WatcherPid,

@@ -159,6 +159,17 @@ fn poll_for_draining(port: Int, remaining_ms: Int) -> Bool {
   }
 }
 
+fn poll_until_default_signal_handler(remaining_ms: Int) -> Bool {
+  case has_default_signal_handler() && !has_kukuri_signal_handler() {
+    True -> True
+    False if remaining_ms > 0 -> {
+      process.sleep(10)
+      poll_until_default_signal_handler(remaining_ms - 10)
+    }
+    False -> False
+  }
+}
+
 pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   // 1. Default all-in-one config and summary redaction.
   let env = base_valid_env()
@@ -191,8 +202,9 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert string.contains(bound_summary, "internal(127.0.0.1:18081")
   assert string.contains(bound_summary, "ops(127.0.0.1:19090)")
 
-  // Standalone default ports reject default SignedAssertionOnly.
-  assert result.is_error(app.default_production_ports_for_config(cfg))
+  // Standalone login check & default ports reject default SignedAssertionOnly.
+  assert app.validate_standalone_login_mode(cfg)
+    == Error(app.UnsupportedStandaloneLoginMode)
   let assert Error(app.UnsupportedStandaloneLoginMode) =
     app.default_production_ports_for_config(cfg)
 
@@ -212,6 +224,7 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert option.is_some(split_cfg.ops_role)
   assert option.is_some(split_cfg.bcl_worker)
   assert option.is_some(split_cfg.maintenance_worker)
+  assert app.validate_standalone_login_mode(split_cfg) == Ok(Nil)
   assert result.is_ok(app.default_production_ports_for_config(split_cfg))
 
   // 3. Shared token across admin and login lists merges scopes without duplicate error.
@@ -224,7 +237,15 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   let assert Ok(merged_cfg) = config.from_lookup(map_lookup(merged_env))
   let assert Some(int_role) = merged_cfg.internal_role
   assert int_role.login_submission_mode == http_internal.TrustedDirectOnly
+  assert app.validate_standalone_login_mode(merged_cfg) == Ok(Nil)
   assert result.is_ok(app.default_production_ports_for_config(merged_cfg))
+
+  // Whitespace-only optional lists behave like empty (unset).
+  let ws_list_env =
+    env
+    |> with_override("KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS", "   ")
+    |> with_override("KUKURI_INTERNAL_ADMIN_TOKENS", "   ")
+  assert result.is_ok(config.from_lookup(map_lookup(ws_list_env)))
 
   // Intra-list duplicate token is rejected.
   let dup_env =
@@ -236,11 +257,22 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert config.from_lookup(map_lookup(dup_env))
     == Error(config.InvalidInternalConfig(http_internal.DuplicateBearerToken))
 
-  // 4. Missing required env vars & empty string fail closed (no silent fallback).
+  // 4. Missing required env vars & empty string fail closed; unset KUKURI_DATABASE_URL falls back.
   assert config.from_lookup(map_lookup(without_key(env, "KUKURI_ISSUER")))
     == Error(config.MissingEnvVar("KUKURI_ISSUER"))
   assert config.from_lookup(map_lookup(without_key(env, "KUKURI_DATABASE_URL")))
     == Error(config.MissingEnvVar("KUKURI_DATABASE_URL"))
+  let db_fallback_env =
+    env
+    |> without_key("KUKURI_DATABASE_URL")
+    |> with_override("DATABASE_URL", test_database_url())
+  assert result.is_ok(config.from_lookup(map_lookup(db_fallback_env)))
+  let blank_fallback_env =
+    env
+    |> without_key("KUKURI_DATABASE_URL")
+    |> with_override("DATABASE_URL", "   ")
+  assert config.from_lookup(map_lookup(blank_fallback_env))
+    == Error(config.InvalidEnvVar("DATABASE_URL", "must not be blank"))
   let empty_db_with_fallback =
     env
     |> with_override("KUKURI_DATABASE_URL", "")
@@ -264,10 +296,27 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
     with_override(env, "KUKURI_CLIENT_SECRET_PEPPER", secret_sentinel)
   let assert Error(bad_pepper_err) =
     config.from_lookup(map_lookup(bad_pepper_env))
-  let bad_pepper_msg = config.format_error(bad_pepper_err)
-  assert !string.contains(bad_pepper_msg, secret_sentinel)
+  assert !string.contains(config.format_error(bad_pepper_err), secret_sentinel)
 
-  // Strict canonical base64url rejects padding, standard +//, and whitespace.
+  let kek_sentinel = "super-secret-invalid-kek-value-do-not-leak"
+  let assert Error(bad_kek_err) =
+    config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_KEY_ENCRYPTION_KEY", kek_sentinel)),
+    )
+  assert !string.contains(config.format_error(bad_kek_err), kek_sentinel)
+
+  let db_pw_sentinel = "super-secret-db-password-do-not-leak"
+  let bad_db_url =
+    "postgres://mikoshi:"
+    <> db_pw_sentinel
+    <> "@db.example.com:5432/mikoshi?sslmode=disable"
+  let assert Error(bad_db_err) =
+    config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_DATABASE_URL", bad_db_url)),
+    )
+  assert !string.contains(config.format_error(bad_db_err), db_pw_sentinel)
+
+  // Strict canonical base64url rejects padding, standard +//, internal whitespace, and non-canonical trailing bits.
   let padded_pepper = b64_32(0x11) <> "="
   let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
     config.from_lookup(
@@ -293,6 +342,15 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
     config.from_lookup(
       map_lookup(with_override(env, "KUKURI_CLIENT_SECRET_PEPPER", space_pepper)),
+    )
+  let non_canonical_pepper = string.repeat("A", 42) <> "B"
+  let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_CLIENT_SECRET_PEPPER",
+        non_canonical_pepper,
+      )),
     )
 
   // Pepper ring duplicates and >4 previous peppers fail in config.from_lookup.
@@ -392,12 +450,17 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   // 9. CLI command parser.
   assert kukuri.parse_command([]) == Ok(kukuri.ServeCommand)
   assert kukuri.parse_command(["serve"]) == Ok(kukuri.ServeCommand)
+  assert kukuri.parse_command(["serve", "--help"]) == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["serve", "-h"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["serve", "--extra"])
     == Error("unexpected arguments for serve")
   assert kukuri.parse_command(["migrate"]) == Ok(kukuri.MigrateCommand)
+  assert kukuri.parse_command(["migrate", "--help"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["migrate", "--dry-run"])
     == Error("unexpected arguments for migrate")
   assert kukuri.parse_command(["check-config"]) == Ok(kukuri.CheckConfigCommand)
+  assert kukuri.parse_command(["check-config", "--help"])
+    == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["check-config", "extra"])
     == Error("unexpected arguments for check-config")
   assert kukuri.parse_command(["bootstrap-key", "k1"])
@@ -405,6 +468,10 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert kukuri.parse_command(["bootstrap-key", "--help"])
     == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["bootstrap-key", "-h"]) == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["bootstrap-key", " k1 "])
+    == Error(
+      "bootstrap-key <key_id> must not have leading or trailing whitespace",
+    )
   assert kukuri.parse_command(["bootstrap-key", "-flag"])
     == Error("bootstrap-key <key_id> must not start with '-'")
   assert kukuri.parse_command(["bootstrap-key", "   "])
@@ -413,6 +480,10 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
     == Error("unexpected arguments for bootstrap-key")
   assert kukuri.parse_command(["--help"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["-h"]) == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["--help", "extra"])
+    == Error("unexpected arguments for help")
+  assert kukuri.parse_command(["-h", "extra"])
+    == Error("unexpected arguments for help")
   assert kukuri.parse_command(["help"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["help", "extra"])
     == Error("unexpected arguments for help")
@@ -450,23 +521,27 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
   let done_box = process.new_subject()
   let owner_pid =
     process.spawn_unlinked(fn() {
-      let assert Ok(running) = app.start(app_cfg, ports)
-      let bound = app.listener_ports(running)
       let res =
-        app.await_shutdown_with_ready_hook(running, fn() {
-          process.send(ready_box, bound)
+        app.start_and_await_shutdown(app_cfg, ports, fn(running) {
+          process.send(ready_box, app.listener_ports(running))
         })
       process.send(done_box, res)
     })
-  let owner_mon = process.monitor(owner_pid)
   use <- exception.defer(fn() {
-    process.demonitor_process(owner_mon)
-    case is_process_alive_ffi(owner_pid) && has_kukuri_signal_handler() {
-      True -> {
-        notify_signal_for_test("sigterm")
-        let _ = process.receive(done_box, within: 5000)
-        Nil
-      }
+    case is_process_alive_ffi(owner_pid) {
+      True ->
+        case has_kukuri_signal_handler() {
+          True -> {
+            notify_signal_for_test("sigterm")
+            let _ = process.receive(done_box, within: 5000)
+            Nil
+          }
+          False -> {
+            process.kill(owner_pid)
+            let _ = poll_until_default_signal_handler(2000)
+            Nil
+          }
+        }
       False -> Nil
     }
   })
@@ -572,28 +647,36 @@ pub fn app_supervisor_down_and_dead_caller_signal_restore_test() {
 
   let sup_box = process.new_subject()
   let done_box = process.new_subject()
-  let _ =
+  let owner_pid =
     process.spawn_unlinked(fn() {
-      let assert Ok(running) = app.start(app_cfg, ports)
-      let sup_pid = app.runtime_supervisor_pid(running)
       let res =
-        app.await_shutdown_with_ready_hook(running, fn() {
-          process.send(sup_box, sup_pid)
+        app.start_and_await_shutdown(app_cfg, ports, fn(running) {
+          process.send(sup_box, app.runtime_supervisor_pid(running))
         })
       process.send(done_box, res)
     })
+  use <- exception.defer(fn() {
+    case is_process_alive_ffi(owner_pid) {
+      True -> {
+        process.kill(owner_pid)
+        let _ = poll_until_default_signal_handler(2000)
+        Nil
+      }
+      False -> Nil
+    }
+  })
 
   let assert Ok(runtime_sup_pid) = process.receive(sup_box, within: 5000)
   assert has_kukuri_signal_handler()
   stop_supervisor_ffi(runtime_sup_pid, 5000)
 
   assert process.receive(done_box, within: 5000)
-    == Ok(Error("supervisor_exited_unexpectedly"))
+    == Ok(Error(app.ShutdownWaitFailed("supervisor_exited_unexpectedly")))
   assert has_default_signal_handler()
   assert !has_kukuri_signal_handler()
 
   // 2. If a caller holding os_signal_ffi dies abruptly, the handler auto-restores
-  // erl_signal_handler via TargetPid monitor.
+  // erl_signal_handler via the watcher process.
   let installed_box = process.new_subject()
   let victim =
     process.spawn_unlinked(fn() {
@@ -604,7 +687,5 @@ pub fn app_supervisor_down_and_dead_caller_signal_restore_test() {
   let assert Ok(Ok(_ref)) = process.receive(installed_box, within: 2000)
   assert has_kukuri_signal_handler()
   process.kill(victim)
-  process.sleep(50)
-  assert has_default_signal_handler()
-  assert !has_kukuri_signal_handler()
+  assert poll_until_default_signal_handler(2000)
 }

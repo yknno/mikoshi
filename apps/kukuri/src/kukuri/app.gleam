@@ -141,18 +141,26 @@ pub fn runtime_supervisor_pid(app: RunningApp) -> Pid {
   app.runtime_sup_pid
 }
 
-pub fn default_production_ports() -> Result(AppPorts, AppStartError) {
-  use bcl_t <- result.try(
-    bcl_transport.erlang_https_transport()
-    |> result.map_error(TransportInitFailed),
-  )
-  Ok(AppPorts(
-    authn: authn.trusted_in_process_authn(),
-    id_token_claims: id_token_claims.default_oidc_id_token_claims(),
-    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
-    dns: bcl_transport.erlang_dns_resolver(),
-    bcl_transport: bcl_t,
-  ))
+pub type AppRunError {
+  StartupFailed(AppStartError)
+  ShutdownWaitFailed(String)
+}
+
+/// Validates that `cfg` is compatible with standalone CLI execution (no
+/// injected signature-verifying `AuthnPort`). Shared by `kukuri check-config`
+/// and `default_production_ports_for_config`.
+pub fn validate_standalone_login_mode(
+  cfg: AppConfig,
+) -> Result(Nil, AppStartError) {
+  case cfg.internal_role {
+    Some(int_role) ->
+      case int_role.login_submission_mode {
+        http_internal.SignedAssertionOnly ->
+          Error(UnsupportedStandaloneLoginMode)
+        http_internal.TrustedDirectOnly -> Ok(Nil)
+      }
+    None -> Ok(Nil)
+  }
 }
 
 /// Builds standalone CLI `AppPorts` for `cfg`. Fails closed when the `internal`
@@ -162,15 +170,7 @@ pub fn default_production_ports() -> Result(AppPorts, AppStartError) {
 pub fn default_production_ports_for_config(
   cfg: AppConfig,
 ) -> Result(AppPorts, AppStartError) {
-  use _ <- result.try(case cfg.internal_role {
-    Some(int_role) ->
-      case int_role.login_submission_mode {
-        http_internal.SignedAssertionOnly ->
-          Error(UnsupportedStandaloneLoginMode)
-        http_internal.TrustedDirectOnly -> Ok(Nil)
-      }
-    None -> Ok(Nil)
-  })
+  use _ <- result.try(validate_standalone_login_mode(cfg))
   use bcl_t <- result.try(case cfg.bcl_worker {
     Some(_) ->
       bcl_transport.erlang_https_transport()
@@ -189,6 +189,26 @@ pub fn default_production_ports_for_config(
     dns: bcl_transport.erlang_dns_resolver(),
     bcl_transport: bcl_t,
   ))
+}
+
+/// Starts the application and waits for `SIGTERM` (or unexpected supervisor /
+/// notifier death) while keeping `trap_exit` continuously enabled across both
+/// phases so there is no unguarded window between `start` and `await_shutdown`.
+pub fn start_and_await_shutdown(
+  cfg: AppConfig,
+  ports: AppPorts,
+  on_ready: fn(RunningApp) -> Nil,
+) -> Result(String, AppRunError) {
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  use running <- result.try(
+    start(cfg, ports) |> result.map_error(StartupFailed),
+  )
+  await_shutdown_with_ready_hook(running, fn() { on_ready(running) })
+  |> result.map_error(ShutdownWaitFailed)
 }
 
 pub fn start(
@@ -472,6 +492,10 @@ fn await_optional_port(
 fn start_pg_pool(
   db: DatabaseConfig,
 ) -> Result(#(Pid, pog.Connection), AppStartError) {
+  use _ <- result.try(
+    pg_store.validate_database_url(db.database_url)
+    |> result.map_error(InvalidDatabaseConfig),
+  )
   let pool_name = process.new_name("kukuri_pg_pool")
   use pg_cfg <- result.try(
     pg_store.config_from_url(pool_name, db.database_url, db.pool_size)
@@ -527,25 +551,33 @@ fn start_notifier(
   }
 }
 
+fn stop_notifier_with_monitor(pid: Pid, stop_fn: fn() -> Nil) -> Nil {
+  let mon = process.monitor(pid)
+  let _ = exception.rescue(stop_fn)
+  let down_sel =
+    process.new_selector()
+    |> process.select_specific_monitor(mon, fn(_) { Nil })
+  case process.selector_receive(down_sel, within: notifier_kill_timeout_ms) {
+    Ok(Nil) -> {
+      process.demonitor_process(mon)
+      drain_exit_ffi(pid)
+    }
+    Error(Nil) -> {
+      process.demonitor_process(mon)
+      kill_and_wait_ffi(pid, notifier_kill_timeout_ms)
+    }
+  }
+}
+
 fn stop_managed_notifier(managed: ManagedNotifier) -> Nil {
   case managed {
     ManagedNoop -> Nil
-    ManagedLocal(n, pid) -> {
-      let _ = exception.rescue(fn() { notifier.stop_local_notifier(n) })
-      case is_process_alive_ffi(pid) {
-        True -> kill_and_wait_ffi(pid, notifier_kill_timeout_ms)
-        False -> Nil
-      }
-      drain_exit_ffi(pid)
-    }
-    ManagedPostgres(n, pid) -> {
-      let _ = exception.rescue(fn() { notifier.stop_postgres_notifier(n) })
-      case is_process_alive_ffi(pid) {
-        True -> kill_and_wait_ffi(pid, notifier_kill_timeout_ms)
-        False -> Nil
-      }
-      drain_exit_ffi(pid)
-    }
+    ManagedLocal(n, pid) ->
+      stop_notifier_with_monitor(pid, fn() { notifier.stop_local_notifier(n) })
+    ManagedPostgres(n, pid) ->
+      stop_notifier_with_monitor(pid, fn() {
+        notifier.stop_postgres_notifier(n)
+      })
   }
 }
 
@@ -633,25 +665,53 @@ pub fn await_shutdown_with_ready_hook(
     }
   })
 
-  let signal_tag = atom.create("kukuri_os_signal")
-  let base_sel =
-    process.new_selector()
-    |> process.select_record(tag: signal_tag, fields: 2, mapping: fn(msg) {
-      case match_signal_msg(msg, ref) {
-        Ok(sig_name) -> OsSignal(sig_name)
-        Error(Nil) -> IgnoredSignal
-      }
-    })
-    |> process.select_specific_monitor(runtime_mon, fn(_) { SupervisorDown })
-    |> process.select_specific_monitor(pg_mon, fn(_) { SupervisorDown })
-  let sel = case notifier_mon {
-    None -> base_sel
-    Some(m) ->
-      process.select_specific_monitor(base_sel, m, fn(_) { NotifierDown })
+  let notifier_dead = case running.notifier {
+    ManagedNoop -> False
+    ManagedLocal(_, pid) | ManagedPostgres(_, pid) -> !is_process_alive_ffi(pid)
   }
+  case
+    !is_process_alive_ffi(running.runtime_sup_pid)
+    || !is_process_alive_ffi(running.pg_sup_pid),
+    notifier_dead
+  {
+    True, _ -> {
+      shutdown_with_options(
+        running,
+        0,
+        running.shutdown_config.shutdown_timeout_ms,
+      )
+      Error("supervisor_exited_unexpectedly")
+    }
+    False, True -> {
+      shutdown_with_options(
+        running,
+        0,
+        running.shutdown_config.shutdown_timeout_ms,
+      )
+      Error("notifier_exited_unexpectedly")
+    }
+    False, False -> {
+      let signal_tag = atom.create("kukuri_os_signal")
+      let base_sel =
+        process.new_selector()
+        |> process.select_record(tag: signal_tag, fields: 2, mapping: fn(msg) {
+          case match_signal_msg(msg, ref) {
+            Ok(sig_name) -> OsSignal(sig_name)
+            Error(Nil) -> IgnoredSignal
+          }
+        })
+        |> process.select_specific_monitor(runtime_mon, fn(_) { SupervisorDown })
+        |> process.select_specific_monitor(pg_mon, fn(_) { SupervisorDown })
+      let sel = case notifier_mon {
+        None -> base_sel
+        Some(m) ->
+          process.select_specific_monitor(base_sel, m, fn(_) { NotifierDown })
+      }
 
-  on_ready()
-  await_shutdown_loop(running, sel)
+      on_ready()
+      await_shutdown_loop(running, sel)
+    }
+  }
 }
 
 fn await_shutdown_loop(

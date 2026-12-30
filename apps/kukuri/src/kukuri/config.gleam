@@ -672,23 +672,27 @@ fn parse_secrets(
   ))
   use previous <- result.try(
     case lookup("KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS") {
-      Error(Nil) | Ok("") -> Ok([])
+      Error(Nil) -> Ok([])
       Ok(raw) ->
-        string.split(raw, ",")
-        |> list.try_map(fn(part) {
-          case string.trim(part) {
-            "" ->
-              Error(InvalidEnvVar(
-                "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
-                "must not contain empty items",
-              ))
-            item ->
-              parse_base64url_32_bytes(
-                "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
-                item,
-              )
-          }
-        })
+        case string.trim(raw) == "" {
+          True -> Ok([])
+          False ->
+            string.split(raw, ",")
+            |> list.try_map(fn(part) {
+              case string.trim(part) {
+                "" ->
+                  Error(InvalidEnvVar(
+                    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+                    "must not contain empty items",
+                  ))
+                item ->
+                  parse_base64url_32_bytes(
+                    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+                    item,
+                  )
+              }
+            })
+        }
     },
   )
   use _ <- result.try(
@@ -809,21 +813,26 @@ fn parse_token_list(
   name: String,
 ) -> Result(List(String), ConfigLoadError) {
   case lookup(name) {
-    Error(Nil) | Ok("") -> Ok([])
-    Ok(raw) -> {
-      use items <- result.try(
-        string.split(raw, ",")
-        |> list.try_map(fn(part) {
-          let trimmed = string.trim(part)
-          case trimmed == "" {
-            True -> Error(InvalidEnvVar(name, "must not contain empty tokens"))
-            False -> Ok(trimmed)
-          }
-        }),
-      )
-      use _ <- result.try(reject_duplicate_tokens(items, []))
-      Ok(items)
-    }
+    Error(Nil) -> Ok([])
+    Ok(raw) ->
+      case string.trim(raw) == "" {
+        True -> Ok([])
+        False -> {
+          use items <- result.try(
+            string.split(raw, ",")
+            |> list.try_map(fn(part) {
+              let trimmed = string.trim(part)
+              case trimmed == "" {
+                True ->
+                  Error(InvalidEnvVar(name, "must not contain empty tokens"))
+                False -> Ok(trimmed)
+              }
+            }),
+          )
+          use _ <- result.try(reject_duplicate_tokens(items, []))
+          Ok(items)
+        }
+      }
   }
 }
 

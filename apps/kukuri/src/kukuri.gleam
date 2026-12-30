@@ -20,25 +20,36 @@ pub type CliCommand {
 pub fn parse_command(args: List(String)) -> Result(CliCommand, String) {
   case args {
     [] | ["serve"] -> Ok(ServeCommand)
+    ["serve", "--help"] | ["serve", "-h"] -> Ok(HelpCommand)
     ["serve", ..] -> Error("unexpected arguments for serve")
     ["migrate"] -> Ok(MigrateCommand)
+    ["migrate", "--help"] | ["migrate", "-h"] -> Ok(HelpCommand)
     ["migrate", ..] -> Error("unexpected arguments for migrate")
     ["check-config"] -> Ok(CheckConfigCommand)
+    ["check-config", "--help"] | ["check-config", "-h"] -> Ok(HelpCommand)
     ["check-config", ..] -> Error("unexpected arguments for check-config")
     ["bootstrap-key", "--help"] | ["bootstrap-key", "-h"] -> Ok(HelpCommand)
     ["bootstrap-key", key_id] ->
       case string.trim(key_id) {
         "" -> Error("bootstrap-key <key_id> must not be empty")
         trimmed ->
-          case string.starts_with(trimmed, "-") {
-            True -> Error("bootstrap-key <key_id> must not start with '-'")
-            False -> Ok(BootstrapKeyCommand(key_id: key_id))
+          case key_id != trimmed {
+            True ->
+              Error(
+                "bootstrap-key <key_id> must not have leading or trailing whitespace",
+              )
+            False ->
+              case string.starts_with(trimmed, "-") {
+                True -> Error("bootstrap-key <key_id> must not start with '-'")
+                False -> Ok(BootstrapKeyCommand(key_id: key_id))
+              }
           }
       }
     ["bootstrap-key"] -> Error("bootstrap-key requires a <key_id> argument")
     ["bootstrap-key", _, ..] -> Error("unexpected arguments for bootstrap-key")
     ["--help"] | ["-h"] | ["help"] -> Ok(HelpCommand)
-    ["help", ..] -> Error("unexpected arguments for help")
+    ["--help", ..] | ["-h", ..] | ["help", ..] ->
+      Error("unexpected arguments for help")
     [other, ..] -> Error("unknown command: " <> other)
   }
 }
@@ -66,14 +77,21 @@ pub fn main() -> Nil {
     }
     Ok(CheckConfigCommand) ->
       case config.load_from_env() {
-        Ok(cfg) -> {
-          io.println("ok " <> config.format_summary(cfg))
-          halt_with_code(0)
-        }
         Error(err) -> {
           io.println_error("error: " <> config.format_error(err))
           halt_with_code(1)
         }
+        Ok(cfg) ->
+          case app.validate_standalone_login_mode(cfg) {
+            Error(err) -> {
+              io.println_error("error: " <> app.format_start_error(err))
+              halt_with_code(1)
+            }
+            Ok(Nil) -> {
+              io.println("ok " <> config.format_summary(cfg))
+              halt_with_code(0)
+            }
+          }
       }
     Ok(MigrateCommand) ->
       case config.load_database_config_from_env() {
@@ -124,35 +142,31 @@ pub fn main() -> Nil {
               halt_with_code(1)
             }
             Ok(ports) ->
-              case app.start(cfg, ports) {
-                Error(err) -> {
+              case
+                app.start_and_await_shutdown(cfg, ports, fn(running) {
+                  let bound = app.listener_ports(running)
+                  io.println(
+                    "serving "
+                    <> config.format_summary_with_ports(
+                      cfg,
+                      bound.public_port,
+                      bound.internal_port,
+                      bound.ops_port,
+                    ),
+                  )
+                })
+              {
+                Ok(sig_name) -> {
+                  io.println("shutdown complete signal=" <> sig_name)
+                  halt_with_code(0)
+                }
+                Error(app.StartupFailed(err)) -> {
                   io.println_error("error: " <> app.format_start_error(err))
                   halt_with_code(1)
                 }
-                Ok(running) -> {
-                  let bound = app.listener_ports(running)
-                  case
-                    app.await_shutdown_with_ready_hook(running, fn() {
-                      io.println(
-                        "serving "
-                        <> config.format_summary_with_ports(
-                          cfg,
-                          bound.public_port,
-                          bound.internal_port,
-                          bound.ops_port,
-                        ),
-                      )
-                    })
-                  {
-                    Ok(sig_name) -> {
-                      io.println("shutdown complete signal=" <> sig_name)
-                      halt_with_code(0)
-                    }
-                    Error(reason) -> {
-                      io.println_error("error: " <> reason)
-                      halt_with_code(1)
-                    }
-                  }
+                Error(app.ShutdownWaitFailed(reason)) -> {
+                  io.println_error("error: " <> reason)
+                  halt_with_code(1)
                 }
               }
           }
