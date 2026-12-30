@@ -14,6 +14,7 @@ import kagura/memory
 import kagura/notifier
 import kagura/postgres
 import kagura/postgres/schema
+import kagura_test_support
 import mikoshi_kernel
 import pog
 
@@ -35,8 +36,7 @@ fn with_pg(f: fn(pog.Connection) -> Nil) -> Nil {
       let assert Ok(Nil) = schema.migrate(conn)
       let assert Ok(Nil) = schema.truncate_all(conn)
       f(conn)
-      process.unlink(started.pid)
-      process.kill(started.pid)
+      kagura_test_support.shutdown(started.pid)
       Nil
     }
   }
@@ -767,10 +767,8 @@ pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_t
       assert process.receive(seen_unavail, within: 500)
         == Ok(postgres.ConnectionUnavailable)
 
-      process.unlink(tiny_started.pid)
-      process.kill(tiny_started.pid)
-      process.unlink(main_started.pid)
-      process.kill(main_started.pid)
+      kagura_test_support.shutdown(tiny_started.pid)
+      kagura_test_support.shutdown(main_started.pid)
     }
   }
 }
