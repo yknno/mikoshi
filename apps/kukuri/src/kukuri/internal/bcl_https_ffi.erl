@@ -1,6 +1,7 @@
 -module(bcl_https_ffi).
 
--export([resolve_host/1,
+-export([getaddrs_v4/2,
+         getaddrs_v6/2,
          system_cacerts/0,
          connect/6,
          send/2,
@@ -8,44 +9,40 @@
          close/1,
          monotonic_ms/0]).
 
-resolve_host(HostBin) when is_binary(HostBin) ->
+getaddrs_v4(HostBin, TimeoutMs) ->
+    getaddrs_family(HostBin, inet, TimeoutMs).
+
+getaddrs_v6(HostBin, TimeoutMs) ->
+    getaddrs_family(HostBin, inet6, TimeoutMs).
+
+getaddrs_family(HostBin, Family, TimeoutMs)
+  when is_binary(HostBin), is_integer(TimeoutMs) ->
     case is_valid_host_bin(HostBin) of
         false ->
             {error, <<"invalid_hostname">>};
         true ->
-            HostStr = binary_to_list(HostBin),
-            V4Res = safe_getaddrs(HostStr, inet),
-            V6Res = safe_getaddrs(HostStr, inet6),
-            V4 = case V4Res of
-                {ok, Addrs4} -> [ip_to_bin(A) || A <- Addrs4];
-                {error, _} -> []
-            end,
-            V6 = case V6Res of
-                {ok, Addrs6} -> [ip_to_bin(A) || A <- Addrs6];
-                {error, _} -> []
-            end,
-            case dedup(V4 ++ V6, []) of
-                [] ->
-                    Err = case {V4Res, V6Res} of
-                        {{error, R1}, _} -> R1;
-                        {_, {error, R2}} -> R2;
-                        _ -> empty_dns_result
-                    end,
-                    {error, format_reason(Err)};
-                Ips ->
-                    {ok, Ips}
+            case TimeoutMs =< 0 of
+                true ->
+                    {error, <<"timeout">>};
+                false ->
+                    HostStr = binary_to_list(HostBin),
+                    try inet:getaddrs(HostStr, Family, TimeoutMs) of
+                        {ok, Addrs} when is_list(Addrs) ->
+                            {ok, dedup([ip_to_bin(A) || A <- Addrs], [])};
+                        {error, timeout} ->
+                            {error, <<"timeout">>};
+                        {error, nxdomain} ->
+                            {error, <<"nxdomain">>};
+                        {error, Reason} ->
+                            {error, format_reason(Reason)}
+                    catch
+                        Class:Reason ->
+                            {error, format_reason({Class, Reason})}
+                    end
             end
     end;
-resolve_host(_) ->
+getaddrs_family(_, _, _) ->
     {error, <<"invalid_hostname">>}.
-
-safe_getaddrs(HostStr, Family) ->
-    try inet:getaddrs(HostStr, Family) of
-        {ok, Addrs} when is_list(Addrs) -> {ok, Addrs};
-        {error, Reason} -> {error, Reason}
-    catch
-        Class:Reason -> {error, {Class, Reason}}
-    end.
 
 system_cacerts() ->
     try public_key:cacerts_get() of
@@ -83,53 +80,90 @@ connect(IpBin, Port, TlsServerNameBin, IsDnsName, DerCacerts, TimeoutMs)
                         {error, ReasonBin} ->
                             {error, {tls_failed, ReasonBin}};
                         {ok, SniOpt, RefId} ->
-                            MatchFun = public_key:pkix_verify_hostname_match_fun(https),
-                            VerifyFun = fun
-                                (OtpCert, valid_peer, State) ->
-                                    case public_key:pkix_verify_hostname(
-                                           OtpCert,
-                                           [RefId],
-                                           [{match_fun, MatchFun}]
-                                         ) of
-                                        true -> {valid, State};
-                                        false -> {fail, {bad_cert, hostname_check_failed}}
-                                    end;
-                                (_OtpCert, valid, State) ->
-                                    {valid, State};
-                                (_OtpCert, {extension, _}, State) ->
-                                    {unknown, State};
-                                (_OtpCert, {bad_cert, Reason}, _State) ->
-                                    {fail, {bad_cert, Reason}}
-                            end,
-                            Opts = [
+                            DeadlineMs = erlang:monotonic_time(millisecond) + TimeoutMs,
+                            TcpOpts = [
                                 binary,
                                 {active, false},
                                 {packet, raw},
                                 Family,
-                                {nodelay, true},
-                                {versions, ['tlsv1.3', 'tlsv1.2']},
-                                {verify, verify_peer},
-                                {depth, 4},
-                                {cacerts, DerCacerts},
-                                {log_level, none},
-                                {customize_hostname_check, [{match_fun, MatchFun}]},
-                                SniOpt,
-                                {verify_fun, {VerifyFun, []}}
+                                {nodelay, true}
                             ],
-                            try ssl:connect(IpTuple, Port, Opts, TimeoutMs) of
-                                {ok, Sock} ->
-                                    {ok, Sock};
-                                {error, Reason} ->
-                                    {error, classify_connect_error(Reason)}
-                            catch
-                                Class:Reason ->
-                                    {error, classify_connect_error({Class, Reason})}
+                            case safe_tcp_connect(IpTuple, Port, TcpOpts, TimeoutMs) of
+                                {error, ErrTuple} ->
+                                    {error, ErrTuple};
+                                {ok, TcpSock} ->
+                                    Rem = DeadlineMs - erlang:monotonic_time(millisecond),
+                                    case Rem =< 0 of
+                                        true ->
+                                            try gen_tcp:close(TcpSock) catch _:_ -> ok end,
+                                            {error, {timeout, <<"connect_timeout">>}};
+                                        false ->
+                                            upgrade_to_tls(
+                                              TcpSock,
+                                              RefId,
+                                              SniOpt,
+                                              DerCacerts,
+                                              Rem
+                                            )
+                                    end
                             end
                     end
             end
     end;
 connect(_, _, _, _, _, _) ->
     {error, {conn_failed, <<"invalid_connect_args">>}}.
+
+safe_tcp_connect(IpTuple, Port, TcpOpts, TimeoutMs) ->
+    try gen_tcp:connect(IpTuple, Port, TcpOpts, TimeoutMs) of
+        {ok, TcpSock} -> {ok, TcpSock};
+        {error, Reason} -> {error, classify_connect_error(Reason)}
+    catch
+        Class:Reason -> {error, classify_connect_error({Class, Reason})}
+    end.
+
+upgrade_to_tls(TcpSock, RefId, SniOpt, DerCacerts, TimeoutMs) ->
+    MatchFun = public_key:pkix_verify_hostname_match_fun(https),
+    VerifyFun = fun
+        (OtpCert, valid_peer, State) ->
+            case public_key:pkix_verify_hostname(
+                   OtpCert,
+                   [RefId],
+                   [{match_fun, MatchFun}]
+                 ) of
+                true -> {valid, State};
+                false -> {fail, {bad_cert, hostname_check_failed}}
+            end;
+        (_OtpCert, valid, State) ->
+            {valid, State};
+        (_OtpCert, {extension, _}, State) ->
+            {unknown, State};
+        (_OtpCert, {bad_cert, Reason}, _State) ->
+            {fail, {bad_cert, Reason}}
+    end,
+    TlsOpts = [
+        binary,
+        {active, false},
+        {packet, raw},
+        {versions, ['tlsv1.3', 'tlsv1.2']},
+        {verify, verify_peer},
+        {depth, 4},
+        {cacerts, DerCacerts},
+        {log_level, none},
+        {customize_hostname_check, [{match_fun, MatchFun}]},
+        SniOpt,
+        {verify_fun, {VerifyFun, []}}
+    ],
+    try ssl:connect(TcpSock, TlsOpts, TimeoutMs) of
+        {ok, SslSock} ->
+            {ok, SslSock};
+        {error, Reason} ->
+            try gen_tcp:close(TcpSock) catch _:_ -> ok end,
+            {error, classify_connect_error(Reason)}
+    catch
+        Class:Reason ->
+            try gen_tcp:close(TcpSock) catch _:_ -> ok end,
+            {error, classify_connect_error({Class, Reason})}
+    end.
 
 send(Sock, DataBin) when is_binary(DataBin) ->
     try ssl:send(Sock, DataBin) of

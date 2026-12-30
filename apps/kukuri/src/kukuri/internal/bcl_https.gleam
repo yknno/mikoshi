@@ -1,21 +1,25 @@
 import exception
 import gleam/bit_array
+import gleam/erlang/process
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kukuri/port/bcl_client.{
-  type BclHttpResponse, type BclTransportError, BclHttpResponse,
-  ConnectionFailed, ProtocolError, RedirectBlocked, ResponseTooLarge,
+  type BclHttpResponse, type BclTransportError, type PinnedBclRequest,
+  BclHttpResponse, ConnectionFailed, ProtocolError, RedirectBlocked,
   TlsVerificationFailed, TransportTimeout,
 }
+import mikoshi_kernel
 
 const max_header_bytes = 16_384
 
 const max_header_count = 100
 
-const max_chunk_line_bytes = 256
+const max_interim_responses = 5
+
+const default_dns_grace_ms = 100
 
 const default_user_agent = "mikoshi-kukuri-bcl/0.1"
 
@@ -47,12 +51,20 @@ pub type RawPinnedRequest {
     headers: List(#(String, String)),
     body: String,
     timeout_ms: Int,
-    max_response_bytes: Int,
   )
 }
 
-@external(erlang, "bcl_https_ffi", "resolve_host")
-fn ffi_resolve_host(host: String) -> Result(List(String), String)
+@external(erlang, "bcl_https_ffi", "getaddrs_v4")
+fn ffi_getaddrs_v4(
+  host: String,
+  timeout_ms: Int,
+) -> Result(List(String), String)
+
+@external(erlang, "bcl_https_ffi", "getaddrs_v6")
+fn ffi_getaddrs_v6(
+  host: String,
+  timeout_ms: Int,
+) -> Result(List(String), String)
 
 @external(erlang, "bcl_https_ffi", "system_cacerts")
 fn ffi_system_cacerts() -> Result(List(BitArray), String)
@@ -79,12 +91,170 @@ fn ffi_close(sock: SslSocket) -> Nil
 @external(erlang, "bcl_https_ffi", "monotonic_ms")
 fn ffi_monotonic_ms() -> Int
 
-pub fn resolve_host(host: String) -> Result(List(String), String) {
-  ffi_resolve_host(host)
+pub fn from_pinned_request(req: PinnedBclRequest) -> RawPinnedRequest {
+  RawPinnedRequest(
+    ip: mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req)),
+    tls_server_name: bcl_client.tls_server_name(req),
+    tls_server_is_dns_name: bcl_client.tls_server_is_dns_name(req),
+    port: bcl_client.request_port(req),
+    path_and_query: bcl_client.request_path_and_query(req),
+    headers: bcl_client.request_headers(req),
+    body: bcl_client.request_body(req),
+    timeout_ms: bcl_client.request_timeout_ms(req),
+  )
+}
+
+pub fn send_pinned(
+  req: PinnedBclRequest,
+  der_cacerts: List(BitArray),
+) -> Result(BclHttpResponse, BclTransportError) {
+  send_raw(from_pinned_request(req), der_cacerts)
 }
 
 pub fn system_cacerts() -> Result(List(BitArray), String) {
   ffi_system_cacerts()
+}
+
+pub fn resolve_host(
+  host: String,
+  timeout_ms: Int,
+) -> Result(List(String), String) {
+  resolve_dual_stack_with(
+    host,
+    timeout_ms,
+    default_dns_grace_ms,
+    ffi_getaddrs_v4,
+    ffi_getaddrs_v6,
+  )
+}
+
+type DnsLookupMsg {
+  V4Res(Result(List(String), String))
+  V6Res(Result(List(String), String))
+}
+
+/// Resolves IPv4 and IPv6 in parallel within `timeout_ms`.
+/// Once one family returns non-empty addresses, waits at most `grace_ms` (clamped
+/// to the remaining deadline) for the other family so a silent/hanging IPv6 DNS
+/// never starves IPv4 delivery.
+pub fn resolve_dual_stack_with(
+  host: String,
+  timeout_ms: Int,
+  grace_ms: Int,
+  lookup_v4: fn(String, Int) -> Result(List(String), String),
+  lookup_v6: fn(String, Int) -> Result(List(String), String),
+) -> Result(List(String), String) {
+  let host_bytes = <<host:utf8>>
+  let host_len = bit_array.byte_size(host_bytes)
+  case host_len > 0 && host_len <= 253 && is_non_ws_vchar_bytes(host_bytes) {
+    False -> Error("invalid_hostname")
+    True ->
+      case timeout_ms <= 0 {
+        True -> Error("timeout")
+        False -> {
+          let deadline_ms = ffi_monotonic_ms() + timeout_ms
+          let reply = process.new_subject()
+          let _ =
+            process.spawn_unlinked(fn() {
+              process.send(reply, V4Res(lookup_v4(host, timeout_ms)))
+            })
+          let _ =
+            process.spawn_unlinked(fn() {
+              process.send(reply, V6Res(lookup_v6(host, timeout_ms)))
+            })
+          let first_wait = int.max(remaining_ms(deadline_ms), 0)
+          case process.receive(reply, within: first_wait) {
+            Error(Nil) -> Error("timeout")
+            Ok(first) -> {
+              let #(first_is_v4, first_res) = case first {
+                V4Res(r) -> #(True, r)
+                V6Res(r) -> #(False, r)
+              }
+              case first_res {
+                Ok([_, ..] as ips1) -> {
+                  let second_wait =
+                    int.min(
+                      int.max(grace_ms, 0),
+                      int.max(remaining_ms(deadline_ms), 0),
+                    )
+                  case process.receive(reply, within: second_wait) {
+                    Ok(second) -> {
+                      let second_res = case second {
+                        V4Res(r) | V6Res(r) -> r
+                      }
+                      case second_res {
+                        Ok(ips2) ->
+                          case first_is_v4 {
+                            True -> Ok(dedup_strings(list.append(ips1, ips2)))
+                            False -> Ok(dedup_strings(list.append(ips2, ips1)))
+                          }
+                        Error(_) -> Ok(dedup_strings(ips1))
+                      }
+                    }
+                    Error(Nil) -> Ok(dedup_strings(ips1))
+                  }
+                }
+                Ok([]) -> {
+                  let second_wait = int.max(remaining_ms(deadline_ms), 0)
+                  case process.receive(reply, within: second_wait) {
+                    Error(Nil) -> Error("timeout")
+                    Ok(second) ->
+                      case second {
+                        V4Res(Ok(ips2)) | V6Res(Ok(ips2)) ->
+                          Ok(dedup_strings(ips2))
+                        V4Res(Error(err2)) | V6Res(Error(err2)) -> Error(err2)
+                      }
+                  }
+                }
+                Error(err1) -> {
+                  let second_wait = int.max(remaining_ms(deadline_ms), 0)
+                  case process.receive(reply, within: second_wait) {
+                    Error(Nil) -> Error("timeout")
+                    Ok(second) ->
+                      case second {
+                        V4Res(Ok([_, ..] as ips2))
+                        | V6Res(Ok([_, ..] as ips2)) -> Ok(dedup_strings(ips2))
+                        V4Res(Ok([])) | V6Res(Ok([])) -> Error(err1)
+                        V4Res(Error(err2)) | V6Res(Error(err2)) ->
+                          Error(pick_dns_error(err1, err2))
+                      }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+  }
+}
+
+fn pick_dns_error(err1: String, err2: String) -> String {
+  case err1 == "timeout" || err2 == "timeout" {
+    True -> "timeout"
+    False ->
+      case err1 == "nxdomain" {
+        True -> err2
+        False -> err1
+      }
+  }
+}
+
+fn dedup_strings(items: List(String)) -> List(String) {
+  do_dedup_strings(items, [])
+}
+
+fn do_dedup_strings(
+  items: List(String),
+  acc_rev: List(String),
+) -> List(String) {
+  case items {
+    [] -> list.reverse(acc_rev)
+    [head, ..tail] ->
+      case list.contains(acc_rev, head) {
+        True -> do_dedup_strings(tail, acc_rev)
+        False -> do_dedup_strings(tail, [head, ..acc_rev])
+      }
+  }
 }
 
 /// Formats and validates a minimal HTTP/1.1 POST request with `Connection: close`.
@@ -208,11 +378,13 @@ fn is_header_value_bytes(bytes: BitArray) -> Bool {
 
 /// Sends an HTTP/1.1 POST request directly to `req.ip` over TLS 1.2/1.3 using
 /// `der_cacerts`, verifying the peer certificate against `req.tls_server_name`.
+/// Reads up to the final response headers (skipping 1xx interim responses except
+/// 101) and closes the socket immediately without waiting for any response body.
 pub fn send_raw(
   req: RawPinnedRequest,
   der_cacerts: List(BitArray),
 ) -> Result(BclHttpResponse, BclTransportError) {
-  use _ <- result.try(case req.timeout_ms > 0 && req.max_response_bytes > 0 {
+  use _ <- result.try(case req.timeout_ms > 0 {
     True -> Ok(Nil)
     False -> Error(ProtocolError("invalid_transport_limits"))
   })
@@ -254,7 +426,13 @@ pub fn send_raw(
         }
     }
   }
-  read_http1_response(next_chunk, req.max_response_bytes)
+  read_final_response_head(
+    fn(_state) {
+      use chunk <- result.map(next_chunk())
+      #(chunk, Nil)
+    },
+    Nil,
+  )
 }
 
 fn remaining_ms(deadline_ms: Int) -> Int {
@@ -269,27 +447,12 @@ fn map_ffi_error(err: FfiError) -> BclTransportError {
   }
 }
 
-/// Pure response-parser entry point sharing the exact reader state machine used
-/// by `send_raw`, for deterministic fragmentation and framing tests.
+/// Pure response-head parser sharing the exact O(n) incremental reader state
+/// machine used by `send_raw`, for deterministic fragmentation and 1xx tests.
 pub fn parse_response_from_chunks(
   chunks: List(BitArray),
-  max_response_bytes: Int,
 ) -> Result(BclHttpResponse, BclTransportError) {
-  use _ <- result.try(case max_response_bytes > 0 {
-    True -> Ok(Nil)
-    False -> Error(ProtocolError("invalid_max_response_bytes"))
-  })
-  // Use a simple pure buffer-backed reader over the chunk list via `read_head_pure`
-  // or feed chunks using a recursive cursor.
-  read_http1_response_list(chunks, max_response_bytes)
-}
-
-fn read_http1_response_list(
-  chunks: List(BitArray),
-  max_response_bytes: Int,
-) -> Result(BclHttpResponse, BclTransportError) {
-  read_headers_from_stream(
-    <<>>,
+  read_final_response_head(
     fn(cur_chunks) {
       case cur_chunks {
         [] -> Ok(#(ChunkClosed, []))
@@ -297,350 +460,113 @@ fn read_http1_response_list(
       }
     },
     chunks,
-    max_response_bytes,
   )
 }
 
-fn read_http1_response(
-  next_chunk: fn() -> Result(RecvChunk, BclTransportError),
-  max_response_bytes: Int,
-) -> Result(BclHttpResponse, BclTransportError) {
-  read_headers_from_stream(
-    <<>>,
-    fn(_state) {
-      use chunk <- result.map(next_chunk())
-      #(chunk, Nil)
-    },
-    Nil,
-    max_response_bytes,
-  )
-}
-
-fn read_headers_from_stream(
-  buf: BitArray,
+fn read_final_response_head(
   pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
   state: state,
-  max_response_bytes: Int,
 ) -> Result(BclHttpResponse, BclTransportError) {
-  case split_header_block(buf) {
-    Some(#(head_bytes, rest_bytes)) ->
-      case bit_array.byte_size(head_bytes) > max_header_bytes {
-        True -> Error(ProtocolError("response_headers_too_large"))
-        False -> {
-          use #(status, headers) <- result.try(parse_head(head_bytes))
-          handle_parsed_head(
-            status,
-            headers,
-            rest_bytes,
-            pull,
-            state,
-            max_response_bytes,
-          )
-        }
-      }
-    None ->
-      case bit_array.byte_size(buf) > max_header_bytes {
-        True -> Error(ProtocolError("response_headers_too_large"))
-        False -> {
-          use #(chunk, next_state) <- result.try(pull(state))
-          case chunk {
-            ChunkClosed -> Error(ProtocolError("unexpected_eof_in_headers"))
-            ChunkData(data) ->
-              read_headers_from_stream(
-                bit_array.concat([buf, data]),
-                pull,
-                next_state,
-                max_response_bytes,
-              )
-          }
-        }
-      }
-  }
+  read_next_header_block(<<>>, [], 0, <<>>, 0, 0, pull, state)
 }
 
-fn handle_parsed_head(
-  status: Int,
-  headers: List(#(String, String)),
-  initial_body: BitArray,
+fn read_next_header_block(
+  pending: BitArray,
+  chunks_rev: List(BitArray),
+  accumulated_bytes: Int,
+  tail_window: BitArray,
+  prior_header_bytes: Int,
+  interim_count: Int,
   pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
   state: state,
-  max_response_bytes: Int,
 ) -> Result(BclHttpResponse, BclTransportError) {
-  case status {
-    s if s >= 300 && s <= 399 -> Error(RedirectBlocked(s))
-    s if s >= 100 && s <= 199 -> Error(ProtocolError("unexpected_1xx_response"))
-    204 -> Ok(BclHttpResponse(status: 204, headers: headers, body_bytes: 0))
-    _ -> {
-      let te_headers =
-        list.filter(headers, fn(h) { h.0 == "transfer-encoding" })
-      let cl_headers = list.filter(headers, fn(h) { h.0 == "content-length" })
-      case te_headers, cl_headers {
-        [_, ..], [_, ..] -> Error(ProtocolError("conflicting_framing_headers"))
-        [_, ..], [] ->
-          case te_headers {
-            [#(_, raw_te)] ->
-              case string.lowercase(trim_http_ows(raw_te)) {
-                "chunked" -> {
-                  use total <- result.try(read_chunked_body(
-                    initial_body,
-                    0,
-                    pull,
-                    state,
-                    max_response_bytes,
-                  ))
-                  Ok(BclHttpResponse(
-                    status: status,
-                    headers: headers,
-                    body_bytes: total,
-                  ))
-                }
-                _ -> Error(ProtocolError("unsupported_transfer_encoding"))
-              }
-            _ -> Error(ProtocolError("duplicate_transfer_encoding"))
-          }
-        [], [_, ..] ->
-          case cl_headers {
-            [#(_, raw_cl)] -> {
-              let trimmed = trim_http_ows(raw_cl)
-              case trimmed != "" && is_ascii_digits(<<trimmed:utf8>>) {
-                False -> Error(ProtocolError("invalid_content_length"))
-                True ->
-                  case int.parse(trimmed) {
-                    Ok(expected) if expected > max_response_bytes ->
-                      Error(ResponseTooLarge)
-                    Ok(expected) -> {
-                      use _ <- result.try(read_fixed_body(
-                        bit_array.byte_size(initial_body),
-                        expected,
-                        pull,
-                        state,
-                      ))
-                      Ok(BclHttpResponse(
-                        status: status,
-                        headers: headers,
-                        body_bytes: expected,
-                      ))
+  let feed = fn(data: BitArray, next_state: state) {
+    let window = bit_array.concat([tail_window, data])
+    case find_delimiter(window, <<"\r\n\r\n":utf8>>, 0) {
+      Some(#(window_left, rest_bytes)) -> {
+        let tail_len = bit_array.byte_size(tail_window)
+        let pos = bit_array.byte_size(window_left)
+        let head_len = accumulated_bytes - tail_len + pos
+        let total_headers = prior_header_bytes + head_len
+        case total_headers > max_header_bytes {
+          True -> Error(ProtocolError("response_headers_too_large"))
+          False -> {
+            let full = bit_array.concat(list.reverse([data, ..chunks_rev]))
+            case bit_array.slice(full, 0, head_len) {
+              Error(Nil) -> Error(ProtocolError("invalid_header_slice"))
+              Ok(head_bytes) -> {
+                use #(status, headers) <- result.try(parse_head(head_bytes))
+                case status {
+                  101 ->
+                    Error(ProtocolError("unexpected_101_switching_protocols"))
+                  s if s >= 100 && s <= 199 ->
+                    case interim_count + 1 > max_interim_responses {
+                      True -> Error(ProtocolError("too_many_1xx_responses"))
+                      False ->
+                        read_next_header_block(
+                          rest_bytes,
+                          [],
+                          0,
+                          <<>>,
+                          total_headers + 4,
+                          interim_count + 1,
+                          pull,
+                          next_state,
+                        )
                     }
-                    Error(Nil) -> Error(ProtocolError("invalid_content_length"))
-                  }
-              }
-            }
-            _ -> Error(ProtocolError("duplicate_content_length"))
-          }
-        [], [] -> {
-          use total <- result.try(read_eof_body(
-            bit_array.byte_size(initial_body),
-            pull,
-            state,
-            max_response_bytes,
-          ))
-          Ok(BclHttpResponse(
-            status: status,
-            headers: headers,
-            body_bytes: total,
-          ))
-        }
-      }
-    }
-  }
-}
-
-fn read_fixed_body(
-  have: Int,
-  expected: Int,
-  pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
-  state: state,
-) -> Result(Nil, BclTransportError) {
-  case have == expected, have > expected {
-    True, _ -> Ok(Nil)
-    _, True -> Error(ProtocolError("excess_response_body"))
-    False, False -> {
-      use #(chunk, next_state) <- result.try(pull(state))
-      case chunk {
-        ChunkClosed -> Error(ProtocolError("truncated_response_body"))
-        ChunkData(data) ->
-          read_fixed_body(
-            have + bit_array.byte_size(data),
-            expected,
-            pull,
-            next_state,
-          )
-      }
-    }
-  }
-}
-
-fn read_eof_body(
-  have: Int,
-  pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
-  state: state,
-  max_response_bytes: Int,
-) -> Result(Int, BclTransportError) {
-  case have > max_response_bytes {
-    True -> Error(ResponseTooLarge)
-    False -> {
-      use #(chunk, next_state) <- result.try(pull(state))
-      case chunk {
-        ChunkClosed -> Ok(have)
-        ChunkData(data) ->
-          read_eof_body(
-            have + bit_array.byte_size(data),
-            pull,
-            next_state,
-            max_response_bytes,
-          )
-      }
-    }
-  }
-}
-
-fn read_chunked_body(
-  buf: BitArray,
-  decoded_total: Int,
-  pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
-  state: state,
-  max_response_bytes: Int,
-) -> Result(Int, BclTransportError) {
-  case split_crlf(buf) {
-    Some(#(size_line_bytes, after_line)) ->
-      case bit_array.byte_size(size_line_bytes) > max_chunk_line_bytes {
-        True -> Error(ProtocolError("chunk_size_line_too_large"))
-        False -> {
-          use chunk_size <- result.try(parse_chunk_size(size_line_bytes))
-          case chunk_size {
-            0 -> {
-              use _ <- result.try(consume_chunk_trailers(
-                after_line,
-                pull,
-                state,
-                0,
-              ))
-              Ok(decoded_total)
-            }
-            size ->
-              case decoded_total + size > max_response_bytes {
-                True -> Error(ResponseTooLarge)
-                False -> {
-                  use rest_after_chunk <- result.try(consume_chunk_payload(
-                    after_line,
-                    size,
-                    pull,
-                    state,
-                  ))
-                  read_chunked_body(
-                    rest_after_chunk.0,
-                    decoded_total + size,
-                    pull,
-                    rest_after_chunk.1,
-                    max_response_bytes,
-                  )
+                  s if s >= 300 && s <= 399 -> Error(RedirectBlocked(s))
+                  s ->
+                    Ok(BclHttpResponse(
+                      status: s,
+                      headers: headers,
+                      body_bytes: 0,
+                    ))
                 }
               }
+            }
           }
         }
       }
-    None ->
-      case bit_array.byte_size(buf) > max_chunk_line_bytes {
-        True -> Error(ProtocolError("chunk_size_line_too_large"))
-        False -> {
-          use #(chunk, next_state) <- result.try(pull(state))
-          case chunk {
-            ChunkClosed -> Error(ProtocolError("truncated_chunk_size"))
-            ChunkData(data) ->
-              read_chunked_body(
-                bit_array.concat([buf, data]),
-                decoded_total,
-                pull,
-                next_state,
-                max_response_bytes,
-              )
-          }
+      None -> {
+        let next_accum = accumulated_bytes + bit_array.byte_size(data)
+        case prior_header_bytes + next_accum > max_header_bytes {
+          True -> Error(ProtocolError("response_headers_too_large"))
+          False ->
+            read_next_header_block(
+              <<>>,
+              [data, ..chunks_rev],
+              next_accum,
+              last_3_bytes(window),
+              prior_header_bytes,
+              interim_count,
+              pull,
+              next_state,
+            )
         }
       }
+    }
   }
-}
-
-fn consume_chunk_payload(
-  buf: BitArray,
-  size: Int,
-  pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
-  state: state,
-) -> Result(#(BitArray, state), BclTransportError) {
-  let needed = size + 2
-  case bit_array.byte_size(buf) >= needed {
-    True ->
-      case
-        bit_array.slice(buf, size, 2),
-        bit_array.slice(buf, needed, bit_array.byte_size(buf) - needed)
-      {
-        Ok(<<"\r\n":utf8>>), Ok(rest) -> Ok(#(rest, state))
-        _, _ -> Error(ProtocolError("invalid_chunk_terminator"))
-      }
+  case bit_array.byte_size(pending) > 0 {
+    True -> feed(pending, state)
     False -> {
       use #(chunk, next_state) <- result.try(pull(state))
       case chunk {
-        ChunkClosed -> Error(ProtocolError("truncated_chunk_body"))
-        ChunkData(data) ->
-          consume_chunk_payload(
-            bit_array.concat([buf, data]),
-            size,
-            pull,
-            next_state,
-          )
+        ChunkClosed -> Error(ProtocolError("unexpected_eof_in_headers"))
+        ChunkData(data) -> feed(data, next_state)
       }
     }
   }
 }
 
-fn consume_chunk_trailers(
-  buf: BitArray,
-  pull: fn(state) -> Result(#(RecvChunk, state), BclTransportError),
-  state: state,
-  seen_bytes: Int,
-) -> Result(Nil, BclTransportError) {
-  case split_crlf(buf) {
-    Some(#(<<>>, _rest)) -> Ok(Nil)
-    Some(#(line, rest)) -> {
-      let next_seen = seen_bytes + bit_array.byte_size(line) + 2
-      case next_seen > max_header_bytes {
-        True -> Error(ProtocolError("response_trailers_too_large"))
-        False -> consume_chunk_trailers(rest, pull, state, next_seen)
+fn last_3_bytes(bytes: BitArray) -> BitArray {
+  let len = bit_array.byte_size(bytes)
+  case len <= 3 {
+    True -> bytes
+    False ->
+      case bit_array.slice(bytes, len - 3, 3) {
+        Ok(tail) -> tail
+        Error(Nil) -> <<>>
       }
-    }
-    None ->
-      case seen_bytes + bit_array.byte_size(buf) > max_header_bytes {
-        True -> Error(ProtocolError("response_trailers_too_large"))
-        False -> {
-          use #(chunk, next_state) <- result.try(pull(state))
-          case chunk {
-            ChunkClosed -> Error(ProtocolError("truncated_chunk_trailers"))
-            ChunkData(data) ->
-              consume_chunk_trailers(
-                bit_array.concat([buf, data]),
-                pull,
-                next_state,
-                seen_bytes,
-              )
-          }
-        }
-      }
-  }
-}
-
-fn parse_chunk_size(line_bytes: BitArray) -> Result(Int, BclTransportError) {
-  use line <- result.try(
-    bit_array.to_string(line_bytes)
-    |> result.replace_error(ProtocolError("invalid_chunk_size")),
-  )
-  let raw_hex = case string.split_once(line, ";") {
-    Ok(#(left, _ext)) -> trim_http_ows(left)
-    Error(Nil) -> trim_http_ows(line)
-  }
-  case raw_hex != "" && is_hex_bytes(<<raw_hex:utf8>>) {
-    False -> Error(ProtocolError("invalid_chunk_size"))
-    True ->
-      int.base_parse(raw_hex, 16)
-      |> result.replace_error(ProtocolError("invalid_chunk_size"))
   }
 }
 
@@ -726,14 +652,6 @@ fn parse_header_lines(
   }
 }
 
-fn split_header_block(buf: BitArray) -> Option(#(BitArray, BitArray)) {
-  find_delimiter(buf, <<"\r\n\r\n":utf8>>, 0)
-}
-
-fn split_crlf(buf: BitArray) -> Option(#(BitArray, BitArray)) {
-  find_delimiter(buf, <<"\r\n":utf8>>, 0)
-}
-
 fn find_delimiter(
   buf: BitArray,
   delim: BitArray,
@@ -781,18 +699,6 @@ fn is_ascii_digits(bytes: BitArray) -> Bool {
   case bytes {
     <<>> -> True
     <<b, rest:bits>> if b >= 0x30 && b <= 0x39 -> is_ascii_digits(rest)
-    _ -> False
-  }
-}
-
-fn is_hex_bytes(bytes: BitArray) -> Bool {
-  case bytes {
-    <<>> -> True
-    <<b, rest:bits>>
-      if { b >= 0x30 && b <= 0x39 }
-      || { b >= 0x61 && b <= 0x66 }
-      || { b >= 0x41 && b <= 0x46 }
-    -> is_hex_bytes(rest)
     _ -> False
   }
 }

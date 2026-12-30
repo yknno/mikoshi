@@ -19,7 +19,7 @@ const max_retry_after_seconds = 86_400
 /// All returned IP strings are validated against `mikoshi_kernel.parse_public_ip`
 /// before any network connection is attempted (R-15).
 pub type DnsResolverPort {
-  DnsResolverPort(resolve_host: fn(String) -> Result(List(String), String))
+  DnsResolverPort(resolve_host: fn(String, Int) -> Result(List(String), String))
 }
 
 /// An immutable, pre-validated outbound HTTPS request pinned to a single
@@ -168,7 +168,7 @@ pub fn prepare_pinned_requests(
     },
   )
   use #(pinned_ips, tls_name, tls_is_dns, host_base) <- result.try(
-    resolve_and_validate_target(host, dns),
+    resolve_and_validate_target(host, timeout_ms, dns),
   )
   let path_base = case parsed.path {
     "" -> "/"
@@ -225,6 +225,7 @@ fn is_non_ws_vchar_bytes(bytes: BitArray) -> Bool {
 
 fn resolve_and_validate_target(
   host: String,
+  timeout_ms: Int,
   dns: DnsResolverPort,
 ) -> Result(#(List(PublicIpAddress), String, Bool, String), BclPrepareError) {
   case mikoshi_kernel.parse_public_ip(host) {
@@ -240,7 +241,8 @@ fn resolve_and_validate_target(
         False -> {
           let lower = string.lowercase(host)
           use raw_ips <- result.try(
-            dns.resolve_host(lower) |> result.map_error(DnsResolutionFailed),
+            dns.resolve_host(lower, timeout_ms)
+            |> result.map_error(DnsResolutionFailed),
           )
           use _ <- result.try(case raw_ips {
             [] -> Error(EmptyDnsResult)
@@ -329,14 +331,15 @@ pub fn deliver_with_budget(
   attempt attempt: Int,
   rotation_seed rotation_seed: Int,
 ) -> BclDeliveryOutcome {
-  case is_cancelled() || remaining_ms() <= 0 {
+  let rem = remaining_ms()
+  case is_cancelled() || rem <= 0 {
     True -> BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
     False ->
       case
         prepare_pinned_requests(
           logout_uri: logout_uri,
           logout_token: logout_token,
-          timeout_ms: timeout_ms,
+          timeout_ms: int.min(timeout_ms, rem),
           max_response_bytes: max_response_bytes,
           dns: dns,
         )

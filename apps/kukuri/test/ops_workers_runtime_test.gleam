@@ -508,7 +508,7 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
 
   // Mixed public + link-local metadata IP rejects ENTIRE resolution before transport
   let poisoned_dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       Ok(["93.184.216.34", "169.254.169.254"])
     })
   let assert Error(bcl_client.ResolvedNonPublicIp("169.254.169.254")) =
@@ -538,7 +538,7 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
   ]
   list.each(blocked_ips, fn(bad_ip) {
     let bad_dns =
-      bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok([bad_ip]) })
+      bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok([bad_ip]) })
     let assert Error(bcl_client.ResolvedNonPublicIp(_)) =
       bcl_client.prepare_pinned_requests(
         logout_uri: target,
@@ -552,7 +552,7 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
   // Multi-IP failover without re-resolving DNS
   let dns_calls = process.new_subject()
   let dual_dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(host) {
+    bcl_client.DnsResolverPort(resolve_host: fn(host, _timeout_ms) {
       process.send(dns_calls, host)
       Ok([
         "93.184.216.34",
@@ -619,7 +619,7 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
 
   // Too many DNS records (> 8) rejected
   let many_dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       Ok([
         "93.184.216.1", "93.184.216.2", "93.184.216.3", "93.184.216.4",
         "93.184.216.5", "93.184.216.6", "93.184.216.7", "93.184.216.8",
@@ -645,7 +645,7 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
     make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("bcl-w-k1"))
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let assert Ok(worker_cfg) =
     bcl_worker.new_config(
       poll_interval_ms: 50,
@@ -895,7 +895,7 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
     )
   let delivered_box = process.new_subject()
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       process.send(delivered_box, Nil)
@@ -991,7 +991,7 @@ pub fn maintenance_worker_sweeps_then_purges_delivered_and_failed_bcl_test() {
 
   // Deliver one (200) and permanently fail the other (400)
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       case bcl_client.tls_server_name(req) {
@@ -1459,7 +1459,7 @@ pub fn mist_server_live_e2e_and_payload_limit_test() {
 
   let bcl_jwt_box = process.new_subject()
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       let assert Ok(pair) = string.split_once(bcl_client.request_body(req), "=")
@@ -1545,7 +1545,7 @@ pub fn http_server_connection_close_ows_and_chunked_test() {
 
 pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
   let panic_dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       panic as "DNS must not be called for IP literal logout_uri"
     })
   // Direct public IPv4 literal skips DNS
@@ -1577,7 +1577,7 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
     == "[2606:2800:220:1:248:1893:25c8:1946]:8443"
 
   let ok_dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
 
   // 503 respects single Retry-After header
   let t_503 =
@@ -1794,7 +1794,7 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       deps_nokey.clock.now(),
     )
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let ok_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
@@ -2257,7 +2257,7 @@ pub fn memory_store_commits_enqueues_with_the_transaction_test() {
 
 pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
   let dns_two =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       Ok(["93.184.216.34", "93.184.216.35"])
     })
   let seen_timeouts = process.new_subject()
@@ -2417,7 +2417,7 @@ pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
   process.send(shuffled, ["93.184.216.35", "93.184.216.34"])
   process.send(shuffled, ["93.184.216.34", "93.184.216.35"])
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       let assert Ok(ips) = process.receive(shuffled, within: 0)
       process.send(shuffled, ips)
       Ok(ips)
@@ -2531,7 +2531,7 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
   // 1. [RST, Blackhole, Healthy]: attempt 1 hits RST then Blackhole; attempt 2
   // walks backward and delivers via Healthy instead of repeating Blackhole.
   let dns_three =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       Ok(["93.184.216.10", "93.184.216.20", "93.184.216.30"])
     })
   let seen_ips = process.new_subject()
@@ -2688,7 +2688,7 @@ pub fn bcl_retries_outlast_a_fifteen_minute_outage_test() {
       deps.clock.now(),
     )
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let respond = fn(status) {
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       Ok(bcl_client.BclHttpResponse(status:, headers: [], body_bytes: 0))
@@ -2719,7 +2719,7 @@ pub fn bcl_retries_outlast_a_fifteen_minute_outage_test() {
 
 pub fn bcl_dual_stack_prefers_ipv4_but_still_reaches_ipv6_test() {
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
       Ok([
         "2606:2800:220:1::1",
         "93.184.216.34",
@@ -2820,7 +2820,7 @@ fn make_env_with_kagura_no_notifier(issuer: String) {
 pub fn bcl_client_rejects_control_del_non_ascii_and_oversized_tokens_test() {
   let target = bcl_uri("https://rp.example.com/bcl")
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let bad_tokens = [
     "",
     "tok\u{0000}nul",
@@ -2992,7 +2992,7 @@ pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
 
   let delivered = process.new_subject()
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       process.send(delivered, bcl_client.tls_server_name(req))

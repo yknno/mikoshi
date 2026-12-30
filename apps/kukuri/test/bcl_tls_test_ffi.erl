@@ -4,6 +4,8 @@
          start_tls_server/4,
          await_request/2,
          stop_tls_server/1,
+         start_tcp_stall_server/0,
+         stop_tcp_server/1,
          unused_loopback_port/0]).
 
 %% Generates an ephemeral self-signed CA and a leaf certificate signed by that CA
@@ -163,6 +165,36 @@ await_request({_Port, Ref, _ListenSock}, TimeoutMs) ->
 
 stop_tls_server({_Port, _Ref, ListenSock}) ->
     try ssl:close(ListenSock) catch _:_ -> ok end,
+    nil.
+
+%% Starts a plain TCP listener on 127.0.0.1:0 that accepts one connection and
+%% holds it open without performing a TLS handshake, for testing shared connect
+%% + handshake deadlines.
+start_tcp_stall_server() ->
+    {ok, ListenSock} = gen_tcp:listen(0, [
+        binary,
+        {ip, {127, 0, 0, 1}},
+        {active, false},
+        {reuseaddr, true}
+    ]),
+    {ok, Port} = inet:port(ListenSock),
+    _Pid = spawn(fun() ->
+        case gen_tcp:accept(ListenSock, 5000) of
+            {ok, ClientSock} ->
+                receive
+                    stop -> ok
+                after 2000 -> ok
+                end,
+                try gen_tcp:close(ClientSock) catch _:_ -> ok end;
+            {error, _} ->
+                ok
+        end,
+        try gen_tcp:close(ListenSock) catch _:_ -> ok end
+    end),
+    {Port, ListenSock}.
+
+stop_tcp_server({_Port, ListenSock}) ->
+    try gen_tcp:close(ListenSock) catch _:_ -> ok end,
     nil.
 
 unused_loopback_port() ->

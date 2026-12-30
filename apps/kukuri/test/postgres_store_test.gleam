@@ -3864,7 +3864,7 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
 
   // Deliver ok (200) and permanently fail fail (400) via bcl_worker on PG18
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+    bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       case bcl_client.tls_server_name(req) {
