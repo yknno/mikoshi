@@ -78,6 +78,17 @@ pub fn bind_max_body_bytes(config: BindConfig) -> Int {
   config.max_body_bytes
 }
 
+pub fn with_on_listen(
+  config: BindConfig,
+  on_listen: fn(Int, http.Scheme, mist.IpAddress) -> Nil,
+) -> BindConfig {
+  let prev = config.on_listen
+  BindConfig(..config, on_listen: fn(port, scheme, addr) {
+    prev(port, scheme, addr)
+    on_listen(port, scheme, addr)
+  })
+}
+
 fn is_valid_interface(interface: String) -> Bool {
   case interface {
     "localhost" | "0.0.0.0" | "::" | "127.0.0.1" | "::1" -> True
