@@ -2159,7 +2159,7 @@ pub fn pg_purge_expired_fk_safety_closure_and_salt_scrub_test() {
   assert stats.bcl_jobs_deleted == 0
   let assert Ok(purge_lim) = kagura.new_positive_limit(100)
   let assert Ok(backend.PurgeCompleted(k_purge)) =
-    kb_purge.purge_chunk(ts(5000), ts(5000), ts(5000), purge_lim)
+    kb_purge.purge_chunk(bcl_topic.topic_name(), ts(5000), ts(5000), purge_lim)
   assert k_purge.finished_jobs_deleted == 1
   assert stats.refresh_tokens_deleted == 2
   assert stats.flows_deleted == 2
@@ -3896,7 +3896,7 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
   assert m2.purge.sessions_deleted == 1
   let cutoff = deps.clock.now()
   let assert Ok(backend.PurgeCompleted(k_purge)) =
-    kb.purge_chunk(cutoff, cutoff, cutoff, lim10)
+    kb.purge_chunk(bcl_topic.topic_name(), cutoff, cutoff, lim10)
   assert k_purge.finished_jobs_deleted == 1
   assert k_purge.failed_jobs_deleted == 1
 

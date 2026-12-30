@@ -65,7 +65,7 @@ type StoredSlot {
 }
 
 /// Pure, immutable in-memory representation of the 3 `kagura` tables.
-/// Embeddable directly inside another package's in-memory DB (e.g. `kukuri`)
+/// Embeddable directly inside another package's in-memory DB
 /// so transactional rollbacks and optimistic conflicts remain 100% atomic.
 pub opaque type MemoryState {
   MemoryState(
@@ -639,18 +639,18 @@ pub fn discard_failed_in_state(
 
 pub fn purge_chunk_in_state(
   state: MemoryState,
+  topic: TopicName,
   finished_cutoff: Timestamp,
   failed_cutoff: Timestamp,
-  slot_cutoff: Timestamp,
   limit: PositiveLimit,
 ) -> #(MemoryState, LeaderPurgeOutcome) {
   let max_rows = kagura.positive_limit_to_int(limit)
   let fin_cut = mikoshi_kernel.timestamp_to_unix_seconds(finished_cutoff)
   let fail_cut = mikoshi_kernel.timestamp_to_unix_seconds(failed_cutoff)
-  let slot_cut = mikoshi_kernel.timestamp_to_unix_seconds(slot_cutoff)
 
   let fin_candidates =
     dict.values(state.jobs)
+    |> list.filter(fn(j) { j.topic == topic })
     |> list.filter_map(fn(j) {
       case j.finished_at {
         Some(f) ->
@@ -679,6 +679,7 @@ pub fn purge_chunk_in_state(
 
   let dlq_candidates =
     dict.values(state1.execs)
+    |> list.filter(fn(e) { e.topic == topic })
     |> list.filter_map(fn(e) {
       case e.state {
         Failed(failed_at:) ->
@@ -705,8 +706,31 @@ pub fn purge_chunk_in_state(
   let state2 =
     list.fold(dlq_batch, state1, fn(cur, pair) { delete_job(cur, pair.1) })
 
+  let fin_del = list.length(fin_batch)
+  let dlq_del = list.length(dlq_batch)
+  let has_more =
+    list.length(fin_candidates) > max_rows
+    || list.length(dlq_candidates) > max_rows
+
+  #(
+    state2,
+    PurgeCompleted(PurgeCounts(
+      finished_jobs_deleted: fin_del,
+      failed_jobs_deleted: dlq_del,
+      has_more: has_more,
+    )),
+  )
+}
+
+pub fn purge_recurring_slots_in_state(
+  state: MemoryState,
+  cutoff: Timestamp,
+  limit: PositiveLimit,
+) -> #(MemoryState, Int) {
+  let max_rows = kagura.positive_limit_to_int(limit)
+  let slot_cut = mikoshi_kernel.timestamp_to_unix_seconds(cutoff)
   let slot_candidates =
-    dict.to_list(state2.slots)
+    dict.to_list(state.slots)
     |> list.filter_map(fn(pair) {
       let #(key, slot) = pair
       case
@@ -723,28 +747,12 @@ pub fn purge_chunk_in_state(
       )
     })
   let slot_batch = list.take(slot_candidates, max_rows)
-  let state3 =
-    list.fold(slot_batch, state2, fn(cur, pair) {
+  let next =
+    list.fold(slot_batch, state, fn(cur, pair) {
       MemoryState(..cur, slots: dict.delete(cur.slots, pair.1))
     })
 
-  let fin_del = list.length(fin_batch)
-  let dlq_del = list.length(dlq_batch)
-  let slot_del = list.length(slot_batch)
-  let has_more =
-    list.length(fin_candidates) > max_rows
-    || list.length(dlq_candidates) > max_rows
-    || list.length(slot_candidates) > max_rows
-
-  #(
-    state3,
-    PurgeCompleted(PurgeCounts(
-      finished_jobs_deleted: fin_del,
-      failed_jobs_deleted: dlq_del,
-      recurring_slots_deleted: slot_del,
-      has_more: has_more,
-    )),
-  )
+  #(next, list.length(slot_batch))
 }
 
 pub fn inspect_health_in_state(
@@ -885,12 +893,13 @@ type Message {
   )
   Discard(job_ids: List(JobId), reply: Subject(Int))
   Purge(
+    topic: TopicName,
     finished_cutoff: Timestamp,
     failed_cutoff: Timestamp,
-    slot_cutoff: Timestamp,
     limit: PositiveLimit,
     reply: Subject(LeaderPurgeOutcome),
   )
+  PurgeSlots(cutoff: Timestamp, limit: PositiveLimit, reply: Subject(Int))
   Inspect(
     topic: Option(TopicName),
     now: Timestamp,
@@ -1050,15 +1059,24 @@ fn driver(store: MemoryStore) -> BackendDriver {
       )
     },
     run_tx: fn(body) { run_tx(store, body) },
-    purge_chunk: fn(fin, fail, slot, limit) {
+    purge_chunk: fn(topic, fin, fail, limit) {
       Ok(
         process.call(store.subject, waiting: actor_timeout_ms, sending: Purge(
+          topic,
           fin,
           fail,
-          slot,
           limit,
           _,
         )),
+      )
+    },
+    purge_recurring_slots: fn(cutoff, limit) {
+      Ok(
+        process.call(
+          store.subject,
+          waiting: actor_timeout_ms,
+          sending: PurgeSlots(cutoff, limit, _),
+        ),
       )
     },
     inspect_health: fn(topic, now) {
@@ -1281,9 +1299,15 @@ fn handle_message(
       process.send(reply, cnt)
       actor.continue(ActorState(version: state.version + 1, db: next_db))
     }
-    Purge(fin, fail, slot, limit, reply) -> {
+    PurgeSlots(cutoff, limit, reply) -> {
+      let #(next_db, count) =
+        purge_recurring_slots_in_state(state.db, cutoff, limit)
+      process.send(reply, count)
+      actor.continue(ActorState(version: state.version + 1, db: next_db))
+    }
+    Purge(topic, fin, fail, limit, reply) -> {
       let #(next_db, out) =
-        purge_chunk_in_state(state.db, fin, fail, slot, limit)
+        purge_chunk_in_state(state.db, topic, fin, fail, limit)
       process.send(reply, out)
       actor.continue(ActorState(version: state.version + 1, db: next_db))
     }

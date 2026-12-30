@@ -27,8 +27,8 @@ pub fn ddl_statements() -> List(String) {
     "CREATE UNIQUE INDEX IF NOT EXISTS kagura_jobs_topic_dedup_uniq
       ON kagura_jobs (topic, dedup_key)
       WHERE dedup_key IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS kagura_jobs_finished_purge_idx
-      ON kagura_jobs (finished_at ASC, id ASC)
+    "CREATE INDEX IF NOT EXISTS kagura_jobs_topic_finished_purge_idx
+      ON kagura_jobs (topic, finished_at ASC, id ASC)
       WHERE finished_at IS NOT NULL",
     "ALTER TABLE kagura_jobs SET (
       autovacuum_vacuum_scale_factor = 0.05,
@@ -104,11 +104,9 @@ pub fn ddl_statements() -> List(String) {
     "CREATE INDEX IF NOT EXISTS kagura_executions_leased_reap_idx
       ON kagura_executions (topic, lease_until ASC, job_id ASC)
       WHERE state = 'leased'",
+    // Serves both DLQ listing and the per-topic purge (scanned backwards).
     "CREATE INDEX IF NOT EXISTS kagura_executions_failed_idx
       ON kagura_executions (topic, failed_at DESC, job_id DESC)
-      WHERE state = 'failed'",
-    "CREATE INDEX IF NOT EXISTS kagura_executions_failed_purge_idx
-      ON kagura_executions (failed_at ASC, job_id ASC)
       WHERE state = 'failed'",
     "ALTER TABLE kagura_executions SET (
       fillfactor = 80,

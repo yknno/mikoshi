@@ -299,7 +299,6 @@ pub type PurgeCounts {
   PurgeCounts(
     finished_jobs_deleted: Int,
     failed_jobs_deleted: Int,
-    recurring_slots_deleted: Int,
     has_more: Bool,
   )
 }
@@ -344,8 +343,12 @@ pub type BackendDriver {
       Result(Bool, KaguraError),
     run_tx: fn(fn(TxPort) -> Result(#(Int, kagura.StagedSignal), KaguraError)) ->
       Result(#(Int, kagura.StagedSignal), KaguraError),
-    purge_chunk: fn(Timestamp, Timestamp, Timestamp, PositiveLimit) ->
+    /// Deletes one chunk of `TopicName`'s finished and failed jobs settled at or
+    /// before the respective cutoffs. Never touches other topics.
+    purge_chunk: fn(TopicName, Timestamp, Timestamp, PositiveLimit) ->
       Result(LeaderPurgeOutcome, KaguraError),
+    purge_recurring_slots: fn(Timestamp, PositiveLimit) ->
+      Result(Int, KaguraError),
     inspect_health: fn(Option(TopicName), Timestamp) ->
       Result(QueueHealthStats, KaguraError),
   )
@@ -370,8 +373,12 @@ pub type KaguraBackend {
       Result(Bool, KaguraError),
     run_tx: fn(fn(TxPort) -> Result(#(Int, kagura.StagedSignal), KaguraError)) ->
       Result(#(Int, kagura.StagedSignal), KaguraError),
-    purge_chunk: fn(Timestamp, Timestamp, Timestamp, PositiveLimit) ->
+    /// Deletes one chunk of `TopicName`'s finished and failed jobs settled at or
+    /// before the respective cutoffs. Never touches other topics.
+    purge_chunk: fn(TopicName, Timestamp, Timestamp, PositiveLimit) ->
       Result(LeaderPurgeOutcome, KaguraError),
+    purge_recurring_slots: fn(Timestamp, PositiveLimit) ->
+      Result(Int, KaguraError),
     inspect_health: fn(Option(TopicName), Timestamp) ->
       Result(QueueHealthStats, KaguraError),
   )
@@ -402,6 +409,7 @@ pub fn from_driver(driver: BackendDriver) -> KaguraBackend {
     try_claim_recurring_slot: driver.try_claim_recurring_slot,
     run_tx: driver.run_tx,
     purge_chunk: driver.purge_chunk,
+    purge_recurring_slots: driver.purge_recurring_slots,
     inspect_health: driver.inspect_health,
   )
 }

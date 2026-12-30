@@ -62,6 +62,7 @@ pub type KaguraConfigError {
   InvalidTaskKey(String)
   InvalidNodeId(String)
   InvalidBackoffRange(base_seconds: Int, max_seconds: Int)
+  InvalidRetention(finished_seconds: Int, failed_seconds: Int)
 }
 
 pub type KaguraKeyError {
@@ -243,6 +244,42 @@ pub fn budget_max_releases(b: RetryBudget) -> Int {
   b.max_releases
 }
 
+/// How long a topic's settled jobs are kept before its dispatcher deletes them.
+///
+/// `finished_seconds` is also the deduplication window after delivery: once a
+/// finished job is deleted, its `DedupKey` may be enqueued again.
+/// `failed_seconds` bounds how long a dead-lettered job stays replayable.
+pub opaque type Retention {
+  Retention(finished_seconds: Int, failed_seconds: Int)
+}
+
+pub fn new_retention(
+  finished_seconds finished_seconds: Int,
+  failed_seconds failed_seconds: Int,
+) -> Result(Retention, KaguraConfigError) {
+  let valid = fn(s) { s >= 0 && s <= max_delay_seconds }
+  case valid(finished_seconds) && valid(failed_seconds) {
+    True ->
+      Ok(Retention(
+        finished_seconds: finished_seconds,
+        failed_seconds: failed_seconds,
+      ))
+    False ->
+      Error(InvalidRetention(
+        finished_seconds: finished_seconds,
+        failed_seconds: failed_seconds,
+      ))
+  }
+}
+
+pub fn retention_finished_seconds(r: Retention) -> Int {
+  r.finished_seconds
+}
+
+pub fn retention_failed_seconds(r: Retention) -> Int {
+  r.failed_seconds
+}
+
 /// Non-negative delay bounded to `0..315_360_000` seconds (10 years) so
 /// PostgreSQL `BIGINT` arithmetic cannot overflow.
 pub opaque type Delay {
@@ -398,6 +435,7 @@ pub opaque type Topic(payload) {
     name: TopicName,
     codec: PayloadCodec(payload),
     budget: RetryBudget,
+    retention: Retention,
     priority: Priority,
     identify: fn(payload) -> Result(JobIdentity, KaguraKeyError),
   )
@@ -407,6 +445,7 @@ pub fn new_topic(
   name name: TopicName,
   codec codec: PayloadCodec(payload),
   budget budget: RetryBudget,
+  retention retention: Retention,
   priority priority: Priority,
   identify identify: fn(payload) -> Result(JobIdentity, KaguraKeyError),
 ) -> Topic(payload) {
@@ -414,6 +453,7 @@ pub fn new_topic(
     name: name,
     codec: codec,
     budget: budget,
+    retention: retention,
     priority: priority,
     identify: identify,
   )
@@ -429,6 +469,10 @@ pub fn topic_current_schema_version(topic: Topic(a)) -> Int {
 
 pub fn topic_retry_budget(topic: Topic(a)) -> RetryBudget {
   topic.budget
+}
+
+pub fn topic_retention(topic: Topic(a)) -> Retention {
+  topic.retention
 }
 
 pub fn topic_priority(topic: Topic(a)) -> Priority {
@@ -843,13 +887,9 @@ pub fn remaining_ms(ctx: JobContext) -> Int {
   int.max(0, ctx.expires_at_mono_ms - ctx.now_mono_ms())
 }
 
-pub fn is_cancel_requested(ctx: JobContext) -> Bool {
-  case check_active(ctx) {
-    Ok(Nil) -> False
-    Error(_) -> True
-  }
-}
-
+/// Returns why the handler should stop, if it should. The reasons need different
+/// outcomes: `PodDraining` is not the job's fault and may be `Released`, while
+/// `DeadlineExpired` is a failed attempt and must be `RetryableFailure`.
 pub fn check_active(ctx: JobContext) -> Result(Nil, CancelReason) {
   case ctx.is_draining() {
     True -> Error(PodDraining)

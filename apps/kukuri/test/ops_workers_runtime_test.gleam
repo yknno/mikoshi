@@ -647,7 +647,6 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       poll_interval_ms: 50,
       batch_size: 10,
       lease_seconds: 10,
-      max_attempts: 5,
       base_backoff_seconds: 5,
       max_backoff_seconds: 20,
       request_timeout_ms: 2000,
@@ -926,7 +925,6 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
       poll_interval_ms: 20,
       batch_size: 5,
       lease_seconds: 10,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 2000,
@@ -1035,7 +1033,7 @@ pub fn maintenance_worker_sweeps_then_purges_delivered_and_failed_bcl_test() {
   let assert Ok(lim100) = kagura.new_positive_limit(100)
   let cutoff = deps.clock.now()
   let assert Ok(backend.PurgeCompleted(k_purge)) =
-    kb.purge_chunk(cutoff, cutoff, cutoff, lim100)
+    kb.purge_chunk(bcl_topic.topic_name(), cutoff, cutoff, lim100)
   assert k_purge.finished_jobs_deleted == 1
   assert k_purge.failed_jobs_deleted == 1
 
@@ -1759,7 +1757,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 50,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 5000,
@@ -1770,7 +1767,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 50,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 4999,
@@ -1781,7 +1777,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 9,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 1000,
@@ -2241,6 +2236,7 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
           Error(Nil) -> False
         }
       },
+      attempt: 1,
     )
   assert outcome
     == bcl_client.BclDeliveryRetryable(
@@ -2265,6 +2261,7 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
       transport: never_called,
       remaining_ms: fn() { 0 },
       is_cancelled: fn() { False },
+      attempt: 1,
     )
     == bcl_client.BclDeliveryRetryable(
       "delivery_cancelled_or_deadline_expired",
@@ -2293,7 +2290,7 @@ pub fn ops_readyz_returns_503_draining_with_drain_controller_test() {
   assert decode_json_string_field(draining_resp.body, "status") == "draining"
 }
 
-pub fn bcl_topic_nul_memory_panic_cleanup_and_max_attempts_test() {
+pub fn bcl_topic_nul_memory_panic_cleanup_test() {
   let #(deps, kb, _clock, _pub, _int, _ops) =
     make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rev-k1"))
@@ -2348,24 +2345,48 @@ pub fn bcl_topic_nul_memory_panic_cleanup_and_max_attempts_test() {
   // Subsequent transaction from the same process must succeed cleanly.
   let assert Ok(Nil) =
     store.with_transaction(deps.store, fn(e) { e }, fn(_repos) { Ok(Nil) })
+}
 
-  // 3. BclWorkerConfig.max_attempts is enforced on retryable delivery outcomes.
+pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
+  let #(deps, _kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("timeout-k1"))
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-timeout")
   let assert Ok(worker_cfg) =
     bcl_worker.new_config(
       poll_interval_ms: 100,
       batch_size: 2,
       lease_seconds: 30,
-      max_attempts: 2,
       base_backoff_seconds: 1,
       max_backoff_seconds: 10,
       request_timeout_ms: 2000,
       max_response_bytes: 4096,
     )
+  // The resolver shuffles its answers; .34 never responds, .35 is healthy.
+  let shuffled = process.new_subject()
+  process.send(shuffled, ["93.184.216.35", "93.184.216.34"])
+  process.send(shuffled, ["93.184.216.34", "93.184.216.35"])
   let dns =
-    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
-  let transport_503 =
-    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(status: 503, headers: [], body_bytes: 0))
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      let assert Ok(ips) = process.receive(shuffled, within: 0)
+      process.send(shuffled, ips)
+      Ok(ips)
+    })
+  let seen = process.new_subject()
+  let expired = process.new_subject()
+  let transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      let ip = mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req))
+      process.send(seen, ip)
+      case ip {
+        "93.184.216.34" -> {
+          process.send(expired, Nil)
+          Error(bcl_client.TransportTimeout)
+        }
+        _ ->
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      }
     })
   let ok_job =
     kukuri_session.BackChannelLogoutJob(
@@ -2379,7 +2400,7 @@ pub fn bcl_topic_nul_memory_panic_cleanup_and_max_attempts_test() {
     )
   let assert Ok(jid) = kagura.new_job_id(1)
   let assert Ok(pk) = kagura.new_partition_key("c-ok")
-  let claimed =
+  let claimed = fn(attempt) {
     kagura.ClaimedJob(
       job_id: jid,
       dedup_key: None,
@@ -2387,20 +2408,52 @@ pub fn bcl_topic_nul_memory_panic_cleanup_and_max_attempts_test() {
       schema_version: 1,
       payload: ok_job,
       created_at: now,
-      attempt: 2,
+      attempt: attempt,
       max_attempts: 5,
       releases: 0,
       max_releases: 10,
     )
-  let ctx =
-    kagura.new_job_context(timeout_ms: 2000, is_draining: fn() { False })
-  let assert kagura.PermanentFailure(_) =
+  }
+  let ctx = fn(draining) {
+    // The timed-out request consumes the whole job deadline.
+    kagura.new_job_context_with_clock(
+      timeout_ms: 2000,
+      now_mono_ms: fn() {
+        case process.receive(expired, within: 0) {
+          Ok(Nil) -> {
+            process.send(expired, Nil)
+            2000
+          }
+          Error(Nil) -> 0
+        }
+      },
+      is_draining: draining,
+    )
+  }
+  let run = fn(attempt, draining) {
     bcl_worker.handle_bcl_job(
       deps,
       worker_cfg,
       dns,
-      transport_503,
-      claimed,
-      ctx,
+      transport,
+      claimed(attempt),
+      ctx(draining),
     )
+  }
+
+  // A timeout is a failed attempt (so it backs off), not a free release.
+  let assert kagura.RetryableFailure(reason, None) = run(1, fn() { False })
+  assert kagura.error_reason_to_string(reason) == "transport_timeout"
+  assert process.receive(seen, within: 0) == Ok("93.184.216.34")
+  assert process.receive(seen, within: 0) == Error(Nil)
+
+  // The next attempt starts at the other address and delivers.
+  let assert Ok(Nil) = process.receive(expired, within: 0)
+  assert run(2, fn() { False }) == kagura.Delivered
+  assert process.receive(seen, within: 0) == Ok("93.184.216.35")
+  assert process.receive(seen, within: 0) == Error(Nil)
+
+  // Shutdown is not the RP's fault, so it stays free of charge.
+  let assert kagura.Released(..) = run(1, fn() { True })
+  assert process.receive(seen, within: 0) == Error(Nil)
 }

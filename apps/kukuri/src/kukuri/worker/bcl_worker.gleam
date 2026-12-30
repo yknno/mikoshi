@@ -25,7 +25,6 @@ pub opaque type BclWorkerConfig {
     poll_interval_ms: Int,
     batch_size: Int,
     lease_seconds: Int,
-    max_attempts: Int,
     base_backoff_seconds: Int,
     max_backoff_seconds: Int,
     request_timeout_ms: Int,
@@ -37,7 +36,6 @@ pub type BclWorkerConfigError {
   InvalidPollIntervalMs(Int)
   InvalidBatchSize(Int)
   InvalidLeaseSeconds(Int)
-  InvalidMaxAttempts(Int)
   InvalidBackoffRange(base_seconds: Int, max_seconds: Int)
   InvalidRequestTimeoutMs(timeout_ms: Int, max_allowed_ms: Int)
   InvalidMaxResponseBytes(Int)
@@ -48,7 +46,6 @@ pub fn default_config() -> BclWorkerConfig {
     poll_interval_ms: 1000,
     batch_size: 10,
     lease_seconds: 60,
-    max_attempts: 5,
     base_backoff_seconds: 5,
     max_backoff_seconds: 300,
     request_timeout_ms: bcl_client.default_timeout_ms,
@@ -60,7 +57,6 @@ pub fn new_config(
   poll_interval_ms poll_interval_ms: Int,
   batch_size batch_size: Int,
   lease_seconds lease_seconds: Int,
-  max_attempts max_attempts: Int,
   base_backoff_seconds base_backoff_seconds: Int,
   max_backoff_seconds max_backoff_seconds: Int,
   request_timeout_ms request_timeout_ms: Int,
@@ -77,10 +73,6 @@ pub fn new_config(
   use _ <- result.try(case lease_seconds >= 5 {
     True -> Ok(Nil)
     False -> Error(InvalidLeaseSeconds(lease_seconds))
-  })
-  use _ <- result.try(case max_attempts >= 1 && max_attempts <= 50 {
-    True -> Ok(Nil)
-    False -> Error(InvalidMaxAttempts(max_attempts))
   })
   use _ <- result.try(
     case
@@ -116,7 +108,6 @@ pub fn new_config(
     poll_interval_ms: poll_interval_ms,
     batch_size: batch_size,
     lease_seconds: lease_seconds,
-    max_attempts: max_attempts,
     base_backoff_seconds: base_backoff_seconds,
     max_backoff_seconds: max_backoff_seconds,
     request_timeout_ms: request_timeout_ms,
@@ -239,13 +230,18 @@ pub fn handle_bcl_job(
   claimed: kagura.ClaimedJob(BackChannelLogoutJob),
   ctx: kagura.JobContext,
 ) -> kagura.HandlerOutcome {
-  case kagura.is_cancel_requested(ctx) {
-    True ->
+  case kagura.check_active(ctx) {
+    Error(kagura.PodDraining) ->
       kagura.Released(
         delay: kagura.zero_delay(),
         reason: kagura.error_reason("bcl_job_cancelled"),
       )
-    False ->
+    Error(kagura.DeadlineExpired) ->
+      kagura.RetryableFailure(
+        reason: kagura.error_reason("bcl_job_deadline_expired"),
+        retry_after: None,
+      )
+    Ok(Nil) ->
       case admin_service.mint_backchannel_logout_token(deps, claimed.payload) {
         Error(types.Storage(store.Retryable(_)))
         | Error(types.Storage(store.StorageFailure(_))) -> {
@@ -276,40 +272,31 @@ pub fn handle_bcl_job(
               dns: dns,
               transport: transport,
               remaining_ms: fn() { kagura.remaining_ms(ctx) },
-              is_cancelled: fn() { kagura.is_cancel_requested(ctx) },
+              is_cancelled: fn() { result.is_error(kagura.check_active(ctx)) },
+              attempt: claimed.attempt,
             )
           {
             BclDeliverySucceeded(_) -> kagura.Delivered
             BclDeliveryPermanentFailure(reason) ->
               kagura.PermanentFailure(reason: kagura.error_reason(reason))
             BclDeliveryRetryable(reason, retry_after) ->
-              case kagura.is_cancel_requested(ctx) {
-                True ->
+              case kagura.check_active(ctx) {
+                Error(kagura.PodDraining) ->
                   kagura.Released(
                     delay: kagura.zero_delay(),
                     reason: kagura.error_reason(reason),
                   )
-                False ->
-                  case claimed.attempt >= config.max_attempts {
-                    True ->
-                      kagura.PermanentFailure(reason: kagura.error_reason(
-                        reason,
+                Error(kagura.DeadlineExpired) | Ok(Nil) ->
+                  kagura.RetryableFailure(
+                    reason: kagura.error_reason(reason),
+                    retry_after: option.map(retry_after, fn(s) {
+                      kagura.delay_seconds(int.max(
+                        0,
+                        int.min(s, kagura.max_delay_seconds),
                       ))
-                    False -> {
-                      let delay_opt =
-                        option.map(retry_after, fn(s) {
-                          kagura.delay_seconds(int.max(
-                            0,
-                            int.min(s, kagura.max_delay_seconds),
-                          ))
-                          |> result.unwrap(kagura.zero_delay())
-                        })
-                      kagura.RetryableFailure(
-                        reason: kagura.error_reason(reason),
-                        retry_after: delay_opt,
-                      )
-                    }
-                  }
+                      |> result.unwrap(kagura.zero_delay())
+                    }),
+                  )
               }
           }
       }

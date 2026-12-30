@@ -10,6 +10,14 @@ codebase integration / pragmatism).
 recurring-task library for the entire `mikoshi` monorepo (depending only on
 `mikoshi_kernel`, never on `kukuri`).
 
+### Module boundaries
+- `kagura` knows nothing about its applications. An application only declares a
+  `Topic` and a handler.
+- A `Topic` owns its queue policy: `RetryBudget` and `Retention`. Applications do
+  not re-check attempts in handlers or purge `kagura` tables themselves; each
+  Dispatcher deletes its own topic's settled jobs past retention.
+- `kukuri` maintenance deletes only `kukuri` data.
+
 ### Kept from v5 (with review fixes applied)
 - **3-table PostgreSQL 18 schema**:
   - `kagura_jobs`: immutable payload & audit history with partial unique index
@@ -17,7 +25,7 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
     index bloat) and autovacuum tuning.
   - `kagura_executions`: lean hot execution state (deleted on completion,
     `state = 'failed'` for DLQ) with autovacuum tuning and aligned indexes
-    including `kagura_executions_failed_purge_idx (failed_at ASC, job_id ASC)
+    including `kagura_executions_failed_idx (topic, failed_at DESC, job_id DESC)
     WHERE state = 'failed'`.
   - `kagura_recurring_slots`: leaderless recurring task slot deduplication.
 - **Type-driven contracts (single-file `pub opaque type` boundaries)**:
@@ -81,6 +89,7 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
   - Wire `kagura/postgres.tx_port_with_transient_hook` into `transient_box` so
     `40001`/`40P01` triggers outer transaction retries.
   - Make `bcl_client.deliver_with_budget` deadline/cancel-aware per IP attempt.
+    A timeout ends the attempt; the queue's next attempt starts at the next IP.
   - Rebuild `bcl_worker` as a thin `kagura/dispatcher` adapter; fix
     `maintenance_worker` `spawn_unlinked` -> `trap_exits` + `spawn_link`.
   - Add `/readyz` drain hook in `http/ops.gleam`.
@@ -111,7 +120,7 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
 | Worker `resolve` failure overwrites `Delivered` | Retries `BackendRetryable` within `finalize_budget_ms`, then emits `WorkerFinalizeFailed` (leaving recovery to Lifeline). |
 | `JobTimedOut` kills during finalize | Hard-kill scheduled at `job_deadline_ms + kill_grace_ms + finalize_budget_ms`. |
 | `replay_failed` stale `last_error` / `Lifeline` `COALESCE` | `replay_failed` sets `last_error = NULL`; `Lifeline` overwrites `last_error` with lease-expiry reason and uses `requeue_run_at`. |
-| `dlq_target` missing index / `NULL` dedup bloat | Added `kagura_executions_failed_purge_idx` and partial unique index `WHERE dedup_key IS NOT NULL`; tuned autovacuum on both tables. |
+| `dlq_target` missing index / `NULL` dedup bloat | Covered by `kagura_executions_failed_idx` (purge is per topic) and partial unique index `WHERE dedup_key IS NOT NULL`; tuned autovacuum on both tables. |
 | `Delay` / `Clock` / `\u0000` / `BIGINT` bounds | Added `Clock` port, `Delay` on `ValidatedBatch` capped at 10 years, NUL rejection before `::jsonb`. |
 | `kukuri` `40001`/`40P01` retry & `MemoryStore` rollback | Forwarded `kagura` transient hook into `transient_box`; embedded `kagura/memory.MemoryState` inside `kukuri/memory/store.MemoryDb`. |
 | `bcl_client` multi-IP timeout overrun | Added `deliver_with_budget` clamping each IP attempt to `remaining_ms` and checking cancellation. |

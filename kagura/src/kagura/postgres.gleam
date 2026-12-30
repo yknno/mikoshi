@@ -31,7 +31,7 @@ pub fn tx_port(tx_conn: pog.Connection) -> TxPort {
 
 /// Creates a `TxPort` bound to an active `pog.transaction` connection that
 /// forwards retryable SQLSTATE codes (`40001`, `40P01`, etc.) to `on_transient`
-/// so outer transaction retry loops (such as `kukuri/postgres/store`) can
+/// so outer transaction retry loops can
 /// cooperate seamlessly.
 pub fn tx_port_with_transient_hook(
   tx_conn: pog.Connection,
@@ -96,8 +96,11 @@ fn driver(conn: pog.Connection) -> BackendDriver {
       )
     },
     run_tx: fn(body) { run_tx_sql(conn, body) },
-    purge_chunk: fn(fin_cutoff, fail_cutoff, slot_cutoff, limit) {
-      purge_chunk_sql(conn, fin_cutoff, fail_cutoff, slot_cutoff, limit)
+    purge_chunk: fn(topic, fin_cutoff, fail_cutoff, limit) {
+      purge_chunk_sql(conn, topic, fin_cutoff, fail_cutoff, limit)
+    },
+    purge_recurring_slots: fn(cutoff, limit) {
+      purge_recurring_slots_sql(conn, cutoff, limit)
     },
     inspect_health: fn(topic, now) { inspect_health_sql(conn, topic, now) },
   )
@@ -870,14 +873,43 @@ fn run_tx_sql(
   }
 }
 
+fn purge_recurring_slots_sql(
+  conn: pog.Connection,
+  cutoff: Timestamp,
+  limit: PositiveLimit,
+) -> Result(Int, KaguraError) {
+  pog.query(
+    "WITH slot_target AS (
+      SELECT task_key, slot_unix FROM kagura_recurring_slots
+      WHERE claimed_at <= $1::bigint
+      ORDER BY claimed_at ASC
+      LIMIT $2::integer
+      FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM kagura_recurring_slots s
+    USING slot_target t
+    WHERE s.task_key = t.task_key AND s.slot_unix = t.slot_unix",
+  )
+  |> pog.parameter(pog.int(ts_to_int(cutoff)))
+  |> pog.parameter(pog.int(kagura.positive_limit_to_int(limit)))
+  |> exec_delete_count(conn)
+}
+
 fn purge_chunk_sql(
   conn: pog.Connection,
+  topic: TopicName,
   fin_cutoff: Timestamp,
   fail_cutoff: Timestamp,
-  slot_cutoff: Timestamp,
   limit: PositiveLimit,
 ) -> Result(LeaderPurgeOutcome, KaguraError) {
   let lim_int = kagura.positive_limit_to_int(limit)
+  let delete_settled = fn(tx_conn, sql, cutoff) {
+    pog.query(sql)
+    |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+    |> pog.parameter(pog.int(ts_to_int(cutoff)))
+    |> pog.parameter(pog.int(lim_int))
+    |> exec_delete_count(tx_conn)
+  }
   case
     pog.transaction(conn, fn(tx_conn) {
       use acquired <- result.try(
@@ -898,54 +930,37 @@ fn purge_chunk_sql(
       case acquired {
         False -> Ok(PurgeLockBusy)
         True -> {
-          use fin_del <- result.try(exec_delete_count(
+          use fin_del <- result.try(delete_settled(
             tx_conn,
             "WITH fin_target AS (
               SELECT id FROM kagura_jobs
-              WHERE finished_at IS NOT NULL AND finished_at <= $1::bigint
+              WHERE topic = $1::text
+                AND finished_at IS NOT NULL AND finished_at <= $2::bigint
               ORDER BY finished_at ASC, id ASC
-              LIMIT $2::integer
+              LIMIT $3::integer
               FOR UPDATE SKIP LOCKED
             )
             DELETE FROM kagura_jobs j USING fin_target t WHERE j.id = t.id",
-            ts_to_int(fin_cutoff),
-            lim_int,
+            fin_cutoff,
           ))
-          use dlq_del <- result.try(exec_delete_count(
+          use dlq_del <- result.try(delete_settled(
             tx_conn,
             "WITH dlq_target AS (
               SELECT e.job_id FROM kagura_executions e
-              WHERE e.state = 'failed' AND e.failed_at <= $1::bigint
+              WHERE e.topic = $1::text
+                AND e.state = 'failed' AND e.failed_at <= $2::bigint
               ORDER BY e.failed_at ASC, e.job_id ASC
-              LIMIT $2::integer
+              LIMIT $3::integer
               FOR UPDATE OF e SKIP LOCKED
             )
             DELETE FROM kagura_jobs j USING dlq_target t WHERE j.id = t.job_id",
-            ts_to_int(fail_cutoff),
-            lim_int,
+            fail_cutoff,
           ))
-          use slot_del <- result.try(exec_delete_count(
-            tx_conn,
-            "WITH slot_target AS (
-              SELECT task_key, slot_unix FROM kagura_recurring_slots
-              WHERE claimed_at <= $1::bigint
-              ORDER BY claimed_at ASC
-              LIMIT $2::integer
-              FOR UPDATE SKIP LOCKED
-            )
-            DELETE FROM kagura_recurring_slots s
-            USING slot_target t
-            WHERE s.task_key = t.task_key AND s.slot_unix = t.slot_unix",
-            ts_to_int(slot_cutoff),
-            lim_int,
-          ))
-          let has_more =
-            fin_del >= lim_int || dlq_del >= lim_int || slot_del >= lim_int
+          let has_more = fin_del >= lim_int || dlq_del >= lim_int
           Ok(
             PurgeCompleted(PurgeCounts(
               finished_jobs_deleted: fin_del,
               failed_jobs_deleted: dlq_del,
-              recurring_slots_deleted: slot_del,
               has_more: has_more,
             )),
           )
@@ -961,17 +976,10 @@ fn purge_chunk_sql(
 }
 
 fn exec_delete_count(
+  query: pog.Query(a),
   conn: pog.Connection,
-  sql: String,
-  cutoff_int: Int,
-  limit_int: Int,
 ) -> Result(Int, KaguraError) {
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.int(cutoff_int))
-    |> pog.parameter(pog.int(limit_int))
-    |> pog.execute(conn)
-  {
+  case pog.execute(query, conn) {
     Ok(pog.Returned(count:, ..)) -> Ok(count)
     Error(err) -> Error(map_query_error(err, fn(_) { Nil }))
   }
