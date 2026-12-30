@@ -204,6 +204,7 @@ stop_tcp_server({_Port, ListenSock}) ->
 %%   - healthy.example.test: immediate A 93.184.216.34, NODATA AAAA
 %%   - v4only-drop-v6.example.test: immediate A 93.184.216.34, drop AAAA
 %%   - slow-v4.example.test: immediate AAAA 2606:2800:220:1::1, delayed A (220ms)
+%%   - slow-recursive.example.test: A 93.184.216.34 and NODATA AAAA, both delayed 1200ms
 start_mock_dns_server() ->
     {ok, Sock} = gen_udp:open(0, [
         binary,
@@ -259,6 +260,15 @@ handle_mock_dns_packet(Sock, FromIp, FromPort, Packet) ->
                                 send_dns_reply(Sock, FromIp, FromPort, Id, Q, [
                                     make_a_rr(DomainRaw, {93, 184, 216, 34})
                                 ])
+                            end);
+                        {"slow-recursive.example.test", _} ->
+                            Answers = case QType of
+                                a -> [make_a_rr(DomainRaw, {93, 184, 216, 34})];
+                                _ -> []
+                            end,
+                            spawn(fun() ->
+                                timer:sleep(1200),
+                                send_dns_reply(Sock, FromIp, FromPort, Id, Q, Answers)
                             end);
                         _ ->
                             %% blackhole-*.example.test and unknown names drop silently.

@@ -82,8 +82,11 @@ query_inet_res(HostStr, RrType, TimeoutMs, ExtraOpts) ->
         true -> HostStr ++ ".";
         false -> HostStr
     end,
-    PerTry = max(100, min(TimeoutMs, 1000)),
-    Opts = [{retry, 2}, {timeout, PerTry} | ExtraOpts],
+    %% With two tries, inet_res waits QueryTimeout/2 and then QueryTimeout per
+    %% name server. 3000 waits 1.5s first, long enough for an uncached recursive
+    %% lookup, yet still moves on from a dead first name server in time.
+    QueryTimeout = max(100, min(TimeoutMs, 3000)),
+    Opts = [{retry, 2}, {timeout, QueryTimeout} | ExtraOpts],
     try inet_res:resolve(FqdnStr, in, RrType, Opts, TimeoutMs) of
         {ok, DnsRec} ->
             AnList = inet_dns:msg(DnsRec, anlist),
