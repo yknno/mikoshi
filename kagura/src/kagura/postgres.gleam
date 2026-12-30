@@ -312,6 +312,8 @@ fn claim_due_sql(
   let lease_until_int = ts_to_int(query.lease_until)
   let limit_int = kagura.positive_limit_to_int(query.limit)
 
+  // Both variants update through `= ANY(ARRAY(...))` rather than a join, which
+  // the planner may turn into a scan of the whole table under a generic plan.
   let exec_res = case query.per_node_partition_cap {
     None -> {
       let sql =
@@ -334,8 +336,7 @@ fn claim_due_sql(
             lease_token = e.lease_token + 1,
             lease_until = $3::bigint,
             run_at = NULL
-          FROM locked l
-          WHERE e.job_id = l.job_id
+          WHERE e.job_id = ANY(ARRAY(SELECT job_id FROM locked))
             AND e.state = 'ready'
           RETURNING
             e.job_id, e.partition_key, e.schema_version, e.priority,
@@ -363,24 +364,113 @@ fn claim_due_sql(
       let active_keys =
         list.map(pairs, fn(p) { kagura.partition_key_to_string(p.0) })
       let active_counts = list.map(pairs, fn(p) { p.1 })
-      // Starvation-free per-partition LATERAL SKIP LOCKED with EPQ re-validation.
+      // Every completed job triggers a claim, so its cost must not grow with the
+      // backlog. `parts` picks the partitions to claim from, cheapest way first:
+      //   1. `head`: the oldest due jobs. Enough unless saturated partitions
+      //      crowd it, and exact, because it is a prefix of the claim order.
+      //   2. `walk`: hops from partition to partition on the partition index,
+      //      reading only each one's first due job. Runs when `head` is short.
+      //   3. `every_part`: aggregates the whole backlog. Runs only when more
+      //      than 1000 partitions are waiting behind the saturated ones.
+      // `per_part` then locks rows (re-validated by EvalPlanQual), so pods
+      // claiming the same partition skip past each other instead of starving.
       let sql =
-        "WITH in_flight AS (
+        "WITH RECURSIVE in_flight AS (
           SELECT k COLLATE \"C\" AS partition_key, c AS active_cnt
           FROM UNNEST($5::text[], $6::integer[]) AS t(k, c)
         ),
-        parts AS (
+        head AS MATERIALIZED (
+          SELECT e.partition_key
+          FROM kagura_executions e
+          WHERE e.topic = $1::text
+            AND e.state = 'ready'
+            AND e.run_at <= $2::bigint
+            AND e.schema_version <= $8::integer
+          ORDER BY e.priority ASC, e.run_at ASC, e.job_id ASC
+          LIMIT GREATEST($4::integer, 1) * 8
+        ),
+        head_parts AS MATERIALIZED (
+          SELECT
+            h.partition_key,
+            LEAST(COUNT(*), $7::integer - COALESCE(MAX(f.active_cnt), 0)) AS claimable
+          FROM head h
+          LEFT JOIN in_flight f ON f.partition_key = h.partition_key
+          GROUP BY h.partition_key
+          HAVING COALESCE(MAX(f.active_cnt), 0) < $7::integer
+        ),
+        head_short AS MATERIALIZED (
+          SELECT
+            (SELECT COUNT(*) FROM head) >= GREATEST($4::integer, 1) * 8
+            AND (SELECT COALESCE(SUM(claimable), 0) FROM head_parts) < $4::integer
+            AS yes
+        ),
+        walk AS (
+          (
+            SELECT e.partition_key, 1 AS hops
+            FROM kagura_executions e
+            WHERE (SELECT yes FROM head_short)
+              AND e.topic = $1::text
+              AND e.state = 'ready'
+            ORDER BY e.partition_key ASC
+            LIMIT 1
+          )
+          UNION ALL
+          SELECT n.partition_key, w.hops + 1
+          FROM walk w
+          CROSS JOIN LATERAL (
+            SELECT e.partition_key
+            FROM kagura_executions e
+            WHERE e.topic = $1::text
+              AND e.state = 'ready'
+              AND e.partition_key > w.partition_key
+            ORDER BY e.partition_key ASC
+            LIMIT 1
+          ) n
+          WHERE w.hops <= 1000
+        ),
+        walk_cut AS MATERIALIZED (
+          SELECT EXISTS (SELECT 1 FROM walk WHERE hops > 1000) AS yes
+        ),
+        walk_parts AS (
+          SELECT w.partition_key
+          FROM walk w
+          LEFT JOIN in_flight f ON f.partition_key = w.partition_key
+          CROSS JOIN LATERAL (
+            SELECT e.priority, e.run_at, e.job_id
+            FROM kagura_executions e
+            WHERE e.topic = $1::text
+              AND e.partition_key = w.partition_key
+              AND e.state = 'ready'
+              AND e.run_at <= $2::bigint
+              AND e.schema_version <= $8::integer
+            ORDER BY e.priority ASC, e.run_at ASC, e.job_id ASC
+            LIMIT 1
+          ) first_due
+          WHERE NOT (SELECT yes FROM walk_cut)
+            AND COALESCE(f.active_cnt, 0) < $7::integer
+          ORDER BY first_due.priority ASC, first_due.run_at ASC, first_due.job_id ASC
+          LIMIT GREATEST($4::integer, 1) * 8
+        ),
+        every_part AS (
           SELECT e.partition_key
           FROM kagura_executions e
           LEFT JOIN in_flight f ON f.partition_key = e.partition_key
-          WHERE e.topic = $1::text
+          WHERE (SELECT yes FROM walk_cut)
+            AND e.topic = $1::text
             AND e.state = 'ready'
             AND e.run_at <= $2::bigint
             AND e.schema_version <= $8::integer
             AND COALESCE(f.active_cnt, 0) < $7::integer
           GROUP BY e.partition_key
-          ORDER BY MIN(e.priority) ASC, MIN(e.run_at) ASC, e.partition_key ASC
+          ORDER BY MIN(ROW(e.priority, e.run_at, e.job_id)) ASC
           LIMIT GREATEST($4::integer, 1) * 8
+        ),
+        parts AS (
+          SELECT partition_key FROM head_parts WHERE NOT (SELECT yes FROM head_short)
+          UNION ALL
+          SELECT partition_key FROM walk_parts
+          UNION ALL
+          SELECT partition_key FROM every_part
         ),
         per_part AS (
           SELECT l.job_id, l.priority, l.run_at
@@ -400,15 +490,10 @@ fn claim_due_sql(
           ) l
         ),
         locked AS (
-          SELECT e.job_id
-          FROM kagura_executions e
-          JOIN per_part pp ON pp.job_id = e.job_id
-          WHERE e.state = 'ready'
-            AND e.run_at <= $2::bigint
-            AND e.schema_version <= $8::integer
-          ORDER BY pp.priority ASC, pp.run_at ASC, pp.job_id ASC
+          SELECT job_id
+          FROM per_part
+          ORDER BY priority ASC, run_at ASC, job_id ASC
           LIMIT $4::integer
-          FOR UPDATE OF e SKIP LOCKED
         ),
         claimed AS (
           UPDATE kagura_executions e
@@ -418,8 +503,7 @@ fn claim_due_sql(
             lease_token = e.lease_token + 1,
             lease_until = $3::bigint,
             run_at = NULL
-          FROM locked l
-          WHERE e.job_id = l.job_id
+          WHERE e.job_id = ANY(ARRAY(SELECT job_id FROM locked))
             AND e.state = 'ready'
           RETURNING
             e.job_id, e.partition_key, e.schema_version, e.priority,

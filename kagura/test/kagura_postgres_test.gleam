@@ -7,8 +7,10 @@ import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/set
+import gleam/string
 import kagura
 import kagura/backend
+import kagura/memory
 import kagura/notifier
 import kagura/postgres
 import kagura/postgres/schema
@@ -442,4 +444,152 @@ pub fn postgres_purge_is_scoped_to_one_topic_test() {
   // The other task's slot must remain intact.
   assert b.purge_recurring_slots(other_tk, ts(100), lim) == Ok(1)
   Nil
+}
+
+/// `hot` holds the oldest 400 jobs. `cold` other partitions, with two jobs
+/// each, wait behind it.
+fn hot_then_cold(cold: Int) -> List(#(Int, List(#(String, String)))) {
+  let keyed = fn(prefix, n, part) {
+    list.map(range(1, n), fn(i) {
+      #(part(i), prefix <> "-" <> int.to_string(i))
+    })
+  }
+  [
+    #(100, keyed("h", 400, fn(_) { "hot" })),
+    #(200, keyed("c", cold * 2, fn(i) { "cold-" <> int.to_string(i % cold) })),
+  ]
+}
+
+fn enqueue_groups(
+  b: backend.KaguraBackend,
+  topic: kagura.Topic(#(String, String)),
+  groups: List(#(Int, List(#(String, String)))),
+) -> Nil {
+  list.each(groups, fn(group) {
+    list.each(list.sized_chunk(group.1, 500), fn(items) {
+      let assert Ok(_) =
+        b.run_tx(fn(tx) {
+          let assert Ok(#(r, sig)) =
+            kagura.enqueue_all(tx, topic, items, ts(group.0))
+          Ok(#(kagura.receipt_inserted_count(r), sig))
+        })
+    })
+  })
+}
+
+fn capped_query(
+  topic: kagura.Topic(#(String, String)),
+  limit: Int,
+  active: List(#(String, Int)),
+) -> backend.ClaimQuery {
+  let assert Ok(limit) = kagura.new_positive_limit(limit)
+  let assert Ok(cap) = kagura.new_positive_limit(4)
+  backend.ClaimQuery(
+    topic: kagura.topic_name(topic),
+    now: ts(300),
+    lease_until: ts(360),
+    limit: limit,
+    active_partitions: active
+      |> list.map(fn(pair) {
+        let assert Ok(key) = kagura.new_partition_key(pair.0)
+        #(key, pair.1)
+      })
+      |> dict.from_list,
+    per_node_partition_cap: Some(cap),
+    max_supported_schema_version: 1,
+  )
+}
+
+pub fn postgres_capped_claim_picks_same_jobs_as_memory_test() {
+  use conn <- with_pg
+  let pg = postgres.new_backend(conn)
+  let assert Ok(store) = memory.start()
+  let mem = memory.backend(store.data)
+  let claimed_keys = fn(b: backend.KaguraBackend, query) {
+    let assert Ok(claimed) = b.claim_due(query)
+    list.filter_map(claimed, fn(e) {
+      option.to_result(option.map(e.dedup_key, kagura.dedup_key_to_string), Nil)
+    })
+    |> list.sort(string.compare)
+  }
+  // 0 cold partitions: nothing but the saturated one. 20: found by hopping
+  // over partitions. 1100: more partitions than the hop limit.
+  list.each([0, 20, 1100], fn(cold) {
+    let topic = make_topic("pg.parity." <> int.to_string(cold), 3, 0)
+    let groups = hot_then_cold(cold)
+    enqueue_groups(pg, topic, groups)
+    enqueue_groups(mem, topic, groups)
+    list.each(
+      [
+        #(1, []),
+        #(10, []),
+        #(1, [#("hot", 4)]),
+        #(10, [#("hot", 3), #("cold-1", 4)]),
+        #(30, [#("hot", 4)]),
+      ],
+      fn(step) {
+        let query = capped_query(topic, step.0, step.1)
+        assert claimed_keys(pg, query) == claimed_keys(mem, query)
+      },
+    )
+  })
+  memory.stop(store.data)
+}
+
+pub fn postgres_claim_cost_does_not_grow_with_backlog_test() {
+  use conn <- with_pg
+  let topic = make_topic("pg.cost", 3, 0)
+  let spread =
+    list.map(range(1, 3000), fn(i) {
+      #("cold-" <> int.to_string(i % 20), "s-" <> int.to_string(i))
+    })
+  let uncapped =
+    backend.ClaimQuery(
+      ..capped_query(topic, 1, []),
+      per_node_partition_cap: None,
+    )
+  [
+    #([#(100, spread)], capped_query(topic, 1, [#("cold-1", 3)])),
+    #([#(100, spread)], uncapped),
+    #(
+      [
+        #(100, list.map(spread, fn(item) { #("hot", item.1) })),
+        ..list.drop(hot_then_cold(20), 1)
+      ],
+      capped_query(topic, 1, [#("hot", 4)]),
+    ),
+  ]
+  |> list.each(fn(scenario) {
+    let assert Ok(Nil) = schema.truncate_all(conn)
+    enqueue_groups(postgres.new_backend(conn), topic, scenario.0)
+    let assert Ok(_) =
+      pog.query("ANALYZE kagura_jobs, kagura_executions") |> pog.execute(conn)
+    // Both plan types must stay cheap: pooled connections reuse statements.
+    list.each(["force_custom_plan", "force_generic_plan"], fn(mode) {
+      let assert Ok(read) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query("SET LOCAL plan_cache_mode = " <> mode)
+            |> pog.execute(tx)
+          let before = rows_read(tx)
+          let assert Ok([_]) = postgres.new_backend(tx).claim_due(scenario.1)
+          Ok(rows_read(tx) - before)
+        })
+      // The backlog is 3000 jobs or more.
+      assert read < 500
+    })
+  })
+}
+
+/// Rows of the `kagura` tables this transaction has read so far.
+fn rows_read(tx: pog.Connection) -> Int {
+  let assert Ok(pog.Returned(rows: [read], ..)) =
+    pog.query(
+      "SELECT SUM(seq_tup_read + COALESCE(idx_tup_fetch, 0))::bigint
+      FROM pg_stat_xact_user_tables
+      WHERE relname IN ('kagura_jobs', 'kagura_executions')",
+    )
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(tx)
+  read
 }

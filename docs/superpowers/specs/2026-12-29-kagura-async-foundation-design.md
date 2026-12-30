@@ -59,6 +59,11 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
     - Per-partition `LATERAL (... LIMIT remaining_cap FOR UPDATE OF e SKIP LOCKED)`
       with outer priority ordering and EPQ re-validation when
       `per_node_partition_cap = Some(cap)`.
+    - Partitions to claim from are picked without reading the whole backlog,
+      since every completed job triggers a claim: first from the oldest due
+      jobs, then by hopping over partitions on the partition index. Only when
+      more than 1000 partitions wait behind saturated ones does it fall back to
+      aggregating the backlog.
 - **Robust OTP actors**:
   - `kagura/dispatcher`: `process.trap_exits(True)` with `parent_pid` detection
     so `static_supervisor` shutdown triggers graceful 2-phase drain;
