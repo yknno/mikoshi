@@ -15,6 +15,7 @@ import gleam/string
 import gleam/uri
 import kagura
 import kagura/backend.{type KaguraBackend}
+import kagura/dispatcher as kagura_dispatcher
 import kagura/notifier.{type NotifierPort}
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
@@ -2309,12 +2310,10 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
         }
       },
       attempt: 1,
+      rotation_seed: 0,
     )
   assert outcome
-    == bcl_client.BclDeliveryRetryable(
-      "delivery_cancelled_or_deadline_expired",
-      None,
-    )
+    == bcl_client.BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
   // First attempt clamped timeout_ms from 5000 -> 123, and second IP was never tried.
   assert process.receive(seen_timeouts, within: 0) == Ok(123)
   assert process.receive(seen_timeouts, within: 0) == Error(Nil)
@@ -2334,11 +2333,9 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
       remaining_ms: fn() { 0 },
       is_cancelled: fn() { False },
       attempt: 1,
+      rotation_seed: 0,
     )
-    == bcl_client.BclDeliveryRetryable(
-      "delivery_cancelled_or_deadline_expired",
-      None,
-    )
+    == bcl_client.BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
 }
 
 pub fn ops_readyz_returns_503_draining_with_drain_controller_test() {
@@ -2528,4 +2525,178 @@ pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
   // Shutdown is not the RP's fault, so it stays free of charge.
   let assert kagura.Released(..) = run(1, fn() { True })
   assert process.receive(seen, within: 0) == Error(Nil)
+}
+
+pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
+  let #(deps, kb, clock, _pub, _int, _ops) =
+    make_env_with_kagura_no_notifier("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rot-k1"))
+  let def_disp = bcl_worker.to_dispatcher_config(bcl_worker.default_config())
+  assert kagura_dispatcher.config_drain_timeout_ms(def_disp) >= 10_000
+
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-rot")
+  let ok_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-rot"),
+      oidc_sid: osid,
+      subject: sub("user-rot"),
+      client_id: cid("c-rot"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let worker_cfg = bcl_worker.default_config()
+
+  // 1. [RST, Blackhole, Healthy]: attempt 1 hits RST then Blackhole; attempt 2
+  // walks backward and delivers via Healthy instead of repeating Blackhole.
+  let dns_three =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      Ok(["93.184.216.10", "93.184.216.20", "93.184.216.30"])
+    })
+  let seen_ips = process.new_subject()
+  let transport_three =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      let ip = mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req))
+      process.send(seen_ips, ip)
+      case ip {
+        "93.184.216.10" -> Error(bcl_client.ConnectionFailed("rst"))
+        "93.184.216.20" -> Error(bcl_client.TransportTimeout)
+        _ ->
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      }
+    })
+  assert bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: transport_three,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 1,
+      rotation_seed: 0,
+    )
+    == bcl_client.BclDeliveryRetryable("transport_timeout", None)
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.10")
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.20")
+  assert bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: transport_three,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 2,
+      rotation_seed: 0,
+    )
+    == bcl_client.BclDeliverySucceeded(200)
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.30")
+
+  // Different rotation_seed values spread Attempt 1 across distinct IPs.
+  let capture_ip =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      process.send(
+        seen_ips,
+        mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req)),
+      )
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+  let _ =
+    bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: capture_ip,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 1,
+      rotation_seed: 1,
+    )
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.20")
+
+  // 2. HTTP 429 Retry-After must be preserved even if PodDraining flips mid-request.
+  let drain = kagura.new_drain_flag()
+  let transport_429 =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      kagura.mark_draining(drain)
+      Ok(bcl_client.BclHttpResponse(
+        status: 429,
+        headers: [#("Retry-After", "120")],
+        body_bytes: 0,
+      ))
+    })
+  let assert Ok(jid) = kagura.new_job_id(1)
+  let assert Ok(pk) = kagura.new_partition_key("c-rot")
+  let claimed =
+    kagura.ClaimedJob(
+      job_id: jid,
+      dedup_key: None,
+      partition_key: pk,
+      schema_version: 1,
+      payload: ok_job,
+      created_at: now,
+      attempt: 1,
+      max_attempts: 5,
+      releases: 0,
+      max_releases: 10,
+    )
+  let ctx_429 =
+    kagura.new_job_context(timeout_ms: 5000, is_draining: fn() {
+      kagura.is_draining(drain)
+    })
+  let assert kagura.RetryableFailure(reason_429, Some(delay_429)) =
+    bcl_worker.handle_bcl_job(
+      deps,
+      worker_cfg,
+      dns_three,
+      transport_429,
+      claimed,
+      ctx_429,
+    )
+  assert kagura.error_reason_to_string(reason_429) == "http_429"
+  assert kagura.delay_to_seconds(delay_429) == 120
+
+  // 3. run_once must sample clock.now() AFTER handle_bcl_job so delivery latency
+  // does not shrink backoff (5s elapsed + 5s base backoff => not due at +9s).
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-clk"),
+      cid("c-clk"),
+      bcl_uri("https://clk.example.com/bcl"),
+      deps.clock.now(),
+    )
+  let slow_fail_transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      let _ = fake_clock.advance_seconds(clock, 5)
+      Ok(bcl_client.BclHttpResponse(
+        status: 503,
+        headers: [#("Retry-After", "10")],
+        body_bytes: 0,
+      ))
+    })
+  let assert Ok(s1) =
+    bcl_worker.run_once(deps, kb, worker_cfg, dns_three, slow_fail_transport)
+  assert s1.retried == 1
+  // Only 9s after completion (14s after start): Retry-After: 10 must keep it un-due!
+  let _ = fake_clock.advance_seconds(clock, 9)
+  let assert Ok(h_wait) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert h_wait.ready_due == 0
+  let _ = fake_clock.advance_seconds(clock, 1)
+  let assert Ok(h_due) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert h_due.ready_due == 1
+}
+
+fn make_env_with_kagura_no_notifier(issuer: String) {
+  let #(deps, kb, _notif, clock, pub_h, int_h, ops_h) =
+    make_env_with_kagura(issuer)
+  #(deps, kb, clock, pub_h, int_h, ops_h)
 }

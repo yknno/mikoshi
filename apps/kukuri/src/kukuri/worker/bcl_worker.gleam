@@ -189,7 +189,13 @@ pub fn to_dispatcher_config(
     )
   let reap_interval_ms = int.max(10, int.min(config.poll_interval_ms, 5000))
   let drain_timeout_ms =
-    int.max(50, int.min(config.request_timeout_ms + 2000, 30_000))
+    int.max(
+      50,
+      int.min(
+        config.request_timeout_ms + kill_grace_ms + finalize_budget_ms,
+        60_000,
+      ),
+    )
   let assert Ok(disp_cfg) =
     dispatcher.new_config(
       max_concurrency: max_concurrency,
@@ -274,30 +280,38 @@ pub fn handle_bcl_job(
               remaining_ms: fn() { kagura.remaining_ms(ctx) },
               is_cancelled: fn() { result.is_error(kagura.check_active(ctx)) },
               attempt: claimed.attempt,
+              rotation_seed: kagura.job_id_to_int(claimed.job_id) - 1,
             )
           {
             BclDeliverySucceeded(_) -> kagura.Delivered
             BclDeliveryPermanentFailure(reason) ->
               kagura.PermanentFailure(reason: kagura.error_reason(reason))
-            BclDeliveryRetryable(reason, retry_after) ->
+            bcl_client.BclDeliveryCancelled(reason) ->
               case kagura.check_active(ctx) {
                 Error(kagura.PodDraining) ->
                   kagura.Released(
                     delay: kagura.zero_delay(),
-                    reason: kagura.error_reason(reason),
+                    reason: kagura.error_reason("bcl_job_cancelled"),
                   )
                 Error(kagura.DeadlineExpired) | Ok(Nil) ->
                   kagura.RetryableFailure(
                     reason: kagura.error_reason(reason),
-                    retry_after: option.map(retry_after, fn(s) {
-                      kagura.delay_seconds(int.max(
-                        0,
-                        int.min(s, kagura.max_delay_seconds),
-                      ))
-                      |> result.unwrap(kagura.zero_delay())
-                    }),
+                    retry_after: None,
                   )
               }
+            BclDeliveryRetryable(reason, retry_after) ->
+              // Completed RP responses (including 429 Retry-After / 503) must
+              // preserve their retry delay even if PodDraining started mid-flight.
+              kagura.RetryableFailure(
+                reason: kagura.error_reason(reason),
+                retry_after: option.map(retry_after, fn(s) {
+                  kagura.delay_seconds(int.max(
+                    0,
+                    int.min(s, kagura.max_delay_seconds),
+                  ))
+                  |> result.unwrap(kagura.zero_delay())
+                }),
+              )
           }
       }
   }
@@ -410,7 +424,6 @@ fn process_envelope(
   env: backend.ClaimedEnvelope,
   stats: BclTickStats,
 ) -> Result(BclTickStats, UsecaseError) {
-  let now = deps.clock.now()
   let lease = env.lease
   let jitter_seed = kagura.job_id_to_int(backend.lease_job_id(lease))
   let #(plan, kind) = case
@@ -420,7 +433,7 @@ fn process_envelope(
       backend.plan_corrupt_payload_failure(
         lease,
         kagura.error_reason(format_kagura_error(err)),
-        now,
+        deps.clock.now(),
       ),
       OutcomeFailed,
     )
@@ -444,12 +457,13 @@ fn process_envelope(
           is_draining: fn() { False },
         )
       let outcome = handle_bcl_job(deps, config, dns, transport, job, ctx)
+      let resolved_at = deps.clock.now()
       let plan =
         backend.plan_handler_resolution(
           lease,
           outcome,
           backoff,
-          now,
+          resolved_at,
           jitter_seed,
         )
       let outcome_kind = classify_plan(outcome, lease)

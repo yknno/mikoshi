@@ -347,7 +347,9 @@ pub type BackendDriver {
     /// before the respective cutoffs. Never touches other topics.
     purge_chunk: fn(TopicName, Timestamp, Timestamp, PositiveLimit) ->
       Result(LeaderPurgeOutcome, KaguraError),
-    purge_recurring_slots: fn(Timestamp, PositiveLimit) ->
+    /// Deletes one chunk of `TaskKey`'s expired recurring slots claimed at or
+    /// before the cutoff. Never touches other tasks.
+    purge_recurring_slots: fn(TaskKey, Timestamp, PositiveLimit) ->
       Result(Int, KaguraError),
     inspect_health: fn(Option(TopicName), Timestamp) ->
       Result(QueueHealthStats, KaguraError),
@@ -377,7 +379,9 @@ pub type KaguraBackend {
     /// before the respective cutoffs. Never touches other topics.
     purge_chunk: fn(TopicName, Timestamp, Timestamp, PositiveLimit) ->
       Result(LeaderPurgeOutcome, KaguraError),
-    purge_recurring_slots: fn(Timestamp, PositiveLimit) ->
+    /// Deletes one chunk of `TaskKey`'s expired recurring slots claimed at or
+    /// before the cutoff. Never touches other tasks.
+    purge_recurring_slots: fn(TaskKey, Timestamp, PositiveLimit) ->
       Result(Int, KaguraError),
     inspect_health: fn(Option(TopicName), Timestamp) ->
       Result(QueueHealthStats, KaguraError),

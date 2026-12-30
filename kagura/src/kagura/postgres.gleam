@@ -18,12 +18,6 @@ import kagura/backend.{
 import mikoshi_kernel.{type Timestamp}
 import pog
 
-/// Distinct PostgreSQL transaction-scoped advisory lock key reserved for
-/// `kagura` chunked purge (do not reuse in consumer packages).
-pub const purge_advisory_lock_class = 1_801_545_586
-
-pub const purge_advisory_lock_obj = 1
-
 /// Creates a `TxPort` bound to an active `pog.transaction` connection.
 pub fn tx_port(tx_conn: pog.Connection) -> TxPort {
   tx_port_with_transient_hook(tx_conn, fn(_) { Nil })
@@ -99,8 +93,8 @@ fn driver(conn: pog.Connection) -> BackendDriver {
     purge_chunk: fn(topic, fin_cutoff, fail_cutoff, limit) {
       purge_chunk_sql(conn, topic, fin_cutoff, fail_cutoff, limit)
     },
-    purge_recurring_slots: fn(cutoff, limit) {
-      purge_recurring_slots_sql(conn, cutoff, limit)
+    purge_recurring_slots: fn(task_key, cutoff, limit) {
+      purge_recurring_slots_sql(conn, task_key, cutoff, limit)
     },
     inspect_health: fn(topic, now) { inspect_health_sql(conn, topic, now) },
   )
@@ -875,23 +869,26 @@ fn run_tx_sql(
 
 fn purge_recurring_slots_sql(
   conn: pog.Connection,
+  task_key: TaskKey,
   cutoff: Timestamp,
   limit: PositiveLimit,
 ) -> Result(Int, KaguraError) {
   pog.query(
     "WITH slot_target AS (
       SELECT task_key, slot_unix FROM kagura_recurring_slots
-      WHERE claimed_at <= $1::bigint
-      ORDER BY claimed_at ASC
-      LIMIT $2::integer
+      WHERE task_key = $1::text AND claimed_at <= $2::bigint
+      ORDER BY claimed_at ASC, slot_unix ASC
+      LIMIT $3::integer
       FOR UPDATE SKIP LOCKED
     )
     DELETE FROM kagura_recurring_slots s
     USING slot_target t
     WHERE s.task_key = t.task_key AND s.slot_unix = t.slot_unix",
   )
+  |> pog.parameter(pog.text(kagura.task_key_to_string(task_key)))
   |> pog.parameter(pog.int(ts_to_int(cutoff)))
   |> pog.parameter(pog.int(kagura.positive_limit_to_int(limit)))
+  |> pog.timeout(5000)
   |> exec_delete_count(conn)
 }
 
@@ -903,22 +900,25 @@ fn purge_chunk_sql(
   limit: PositiveLimit,
 ) -> Result(LeaderPurgeOutcome, KaguraError) {
   let lim_int = kagura.positive_limit_to_int(limit)
+  let topic_str = kagura.topic_name_to_string(topic)
   let delete_settled = fn(tx_conn, sql, cutoff) {
     pog.query(sql)
-    |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+    |> pog.parameter(pog.text(topic_str))
     |> pog.parameter(pog.int(ts_to_int(cutoff)))
     |> pog.parameter(pog.int(lim_int))
+    |> pog.timeout(5000)
     |> exec_delete_count(tx_conn)
   }
   case
     pog.transaction(conn, fn(tx_conn) {
       use acquired <- result.try(
         case
+          // 1-arg 64-bit lock namespace is disjoint from 2-arg locks like kukuri's (1801545586, 2).
           pog.query(
-            "SELECT pg_try_advisory_xact_lock($1::integer, $2::integer)",
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('kagura:purge:' || $1::text, 0))",
           )
-          |> pog.parameter(pog.int(purge_advisory_lock_class))
-          |> pog.parameter(pog.int(purge_advisory_lock_obj))
+          |> pog.parameter(pog.text(topic_str))
+          |> pog.timeout(5000)
           |> pog.returning(decode.at([0], decode.bool))
           |> pog.execute(tx_conn)
         {

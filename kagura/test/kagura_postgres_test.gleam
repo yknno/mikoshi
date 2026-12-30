@@ -432,9 +432,14 @@ pub fn postgres_purge_is_scoped_to_one_topic_test() {
   assert rest == backend.PurgeCounts(1, 1, False)
 
   let assert Ok(tk) = kagura.new_task_key("iso.rec")
+  let assert Ok(other_tk) = kagura.new_task_key("iso.rec.other")
   let assert Ok(node) = kagura.new_node_id("pod-1")
   let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(100), node, ts(100))
-  assert b.purge_recurring_slots(ts(99), lim) == Ok(0)
-  assert b.purge_recurring_slots(ts(100), lim) == Ok(1)
+  let assert Ok(True) =
+    b.try_claim_recurring_slot(other_tk, ts(100), node, ts(100))
+  assert b.purge_recurring_slots(tk, ts(99), lim) == Ok(0)
+  assert b.purge_recurring_slots(tk, ts(100), lim) == Ok(1)
+  // The other task's slot must remain intact.
+  assert b.purge_recurring_slots(other_tk, ts(100), lim) == Ok(1)
   Nil
 }

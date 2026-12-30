@@ -128,7 +128,7 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
 | `kukuri` `40001`/`40P01` retry & `MemoryStore` rollback | Forwarded `kagura` transient hook into `transient_box`; `kukuri/memory/store` stages enqueues and hands them to `kagura`'s own memory backend at commit. |
 | `bcl_client` multi-IP timeout overrun | Added `deliver_with_budget` clamping each IP attempt to `remaining_ms` and checking cancellation. |
 | `mikoshi_kernel` unbounded IDs | `bcl_topic.gleam` applies deterministic SHA-256 fallback if `partition_key > 512` or `dedup_key > 1024` UTF-8 bytes. |
-| Advisory lock key separation | `kagura` uses `(1801545586, 1)`; `kukuri` `do_purge_expired` uses `(1801545586, 2)`. |
+| Advisory lock key separation | `kagura` uses per-topic 64-bit `hashtextextended('kagura:purge:' || topic, 0)`; `kukuri` `do_purge_expired` uses 2-arg `(1801545586, 2)`. |
 
 ## 3. Package Layout
 

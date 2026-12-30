@@ -124,6 +124,7 @@ pub type BclPrepareError {
 
 pub type BclDeliveryOutcome {
   BclDeliverySucceeded(status: Int)
+  BclDeliveryCancelled(reason: String)
   BclDeliveryRetryable(reason: String, retry_after_seconds: Option(Int))
   BclDeliveryPermanentFailure(reason: String)
 }
@@ -304,6 +305,7 @@ pub fn deliver(
     remaining_ms: fn() { timeout_ms },
     is_cancelled: fn() { False },
     attempt: 1,
+    rotation_seed: 0,
   )
 }
 
@@ -311,8 +313,10 @@ pub fn deliver(
 /// pinned-IP request timeout to `remaining_ms()` and stops failover cleanly
 /// once cancelled or out of budget.
 ///
-/// `attempt` (1-based) picks which resolved IP goes first, so when one IP times
-/// out and uses up the attempt, the caller's next retry starts at the next IP.
+/// `attempt` (1-based) and `rotation_seed` (e.g. `job_id - 1`) pick the IP order:
+/// odd attempts walk forward from `seed + k`, even attempts walk backward from
+/// `seed - k`, so a fast RST followed by a blackholed IP still reaches a healthy
+/// IP on attempt 2 while spreading attempt 1 traffic across all addresses.
 pub fn deliver_with_budget(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
@@ -323,9 +327,10 @@ pub fn deliver_with_budget(
   remaining_ms remaining_ms: fn() -> Int,
   is_cancelled is_cancelled: fn() -> Bool,
   attempt attempt: Int,
+  rotation_seed rotation_seed: Int,
 ) -> BclDeliveryOutcome {
   case is_cancelled() || remaining_ms() <= 0 {
-    True -> BclDeliveryRetryable("delivery_cancelled_or_deadline_expired", None)
+    True -> BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
     False ->
       case
         prepare_pinned_requests(
@@ -365,7 +370,7 @@ pub fn deliver_with_budget(
           )
         Ok(requests) ->
           attempt_pinned_requests(
-            rotate(requests, attempt - 1),
+            order_for_attempt(requests, rotation_seed, attempt),
             transport,
             remaining_ms,
             is_cancelled,
@@ -374,11 +379,29 @@ pub fn deliver_with_budget(
   }
 }
 
+fn order_for_attempt(
+  items: List(a),
+  rotation_seed: Int,
+  attempt: Int,
+) -> List(a) {
+  let att = int.max(attempt, 1)
+  let seed = int.max(rotation_seed, 0)
+  case att % 2 == 1 {
+    True -> rotate(items, seed + { att - 1 } / 2)
+    False -> list.reverse(rotate(items, seed - { att - 2 } / 2))
+  }
+}
+
 fn rotate(items: List(a), by: Int) -> List(a) {
-  let offset =
-    int.modulo(by, int.max(list.length(items), 1)) |> result.unwrap(0)
-  let #(front, back) = list.split(items, offset)
-  list.append(back, front)
+  let len = list.length(items)
+  case len <= 1 {
+    True -> items
+    False -> {
+      let offset = int.modulo(by, len) |> result.unwrap(0)
+      let #(front, back) = list.split(items, offset)
+      list.append(back, front)
+    }
+  }
 }
 
 fn attempt_pinned_requests(
@@ -392,8 +415,7 @@ fn attempt_pinned_requests(
     [req, ..rest] -> {
       let rem = remaining_ms()
       case is_cancelled() || rem <= 0 {
-        True ->
-          BclDeliveryRetryable("delivery_cancelled_or_deadline_expired", None)
+        True -> BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
         False -> {
           let bounded_req =
             PinnedBclRequest(..req, timeout_ms: int.min(req.timeout_ms, rem))

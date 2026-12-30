@@ -3,6 +3,7 @@ import gleam/dynamic/decode
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import kagura
 import kagura/backend
 import kagura/memory
@@ -331,9 +332,36 @@ pub fn memory_purge_is_scoped_to_one_topic_test() {
   assert rest == backend.PurgeCounts(1, 1, False)
 
   let assert Ok(tk) = kagura.new_task_key("iso.rec")
+  let assert Ok(other_tk) = kagura.new_task_key("iso.rec.other")
   let assert Ok(node) = kagura.new_node_id("pod-1")
   let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(100), node, ts(100))
-  assert b.purge_recurring_slots(ts(99), lim) == Ok(0)
-  assert b.purge_recurring_slots(ts(100), lim) == Ok(1)
+  let assert Ok(True) =
+    b.try_claim_recurring_slot(other_tk, ts(100), node, ts(100))
+  assert b.purge_recurring_slots(tk, ts(99), lim) == Ok(0)
+  assert b.purge_recurring_slots(tk, ts(100), lim) == Ok(1)
+  // The other task's slot must remain intact.
+  assert b.purge_recurring_slots(other_tk, ts(100), lim) == Ok(1)
+
+  // No-op claim/reap/purge must NOT bump MemoryStore version or cause tx conflict.
+  let assert Ok(Nil) =
+    b.run_tx(fn(_tx) {
+      let assert Ok(_) =
+        b.claim_due(backend.ClaimQuery(
+          topic: kagura.topic_name(mine),
+          now: ts(500),
+          lease_until: ts(530),
+          limit: lim,
+          active_partitions: dict.new(),
+          per_node_partition_cap: None,
+          max_supported_schema_version: 1,
+        ))
+      let assert Ok(_) =
+        b.reap_expired_leases(kagura.topic_name(mine), ts(500), ts(501), lim)
+      let assert Ok(_) =
+        b.purge_chunk(kagura.topic_name(mine), ts(500), ts(500), lim)
+      let assert Ok(0) = b.purge_recurring_slots(tk, ts(500), lim)
+      Ok(#(0, kagura.no_signal()))
+    })
+    |> result.replace(Nil)
   memory.stop(started.data)
 }

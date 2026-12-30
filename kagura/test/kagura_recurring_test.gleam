@@ -176,3 +176,46 @@ pub fn recurring_direct_task_adaptive_drain_test() {
   recurring.stop_gracefully(r.data, 2000)
   memory.stop(store)
 }
+
+pub fn recurring_slot_retention_purges_only_own_task_test() {
+  let assert Ok(mem_started) = memory.start()
+  let store = mem_started.data
+  let b = memory.backend(store)
+  let assert Ok(tk) = kagura.new_task_key("own.task")
+  let assert Ok(other_tk) = kagura.new_task_key("other.task")
+  let assert Ok(n1) = kagura.new_node_id("pod-1")
+  let assert Ok(base_cfg) =
+    recurring.new_config(
+      task_key: tk,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  // Retention shorter than interval must be rejected.
+  assert recurring.with_slot_retention_seconds(base_cfg, 59)
+    == Error(recurring.InvalidSlotRetentionSeconds(59))
+  let assert Ok(cfg) = recurring.with_slot_retention_seconds(base_cfg, 120)
+
+  // Seed an old slot for both tasks at t=100.
+  let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(60), n1, ts(100))
+  let assert Ok(True) =
+    b.try_claim_recurring_slot(other_tk, ts(60), n1, ts(100))
+
+  let assert Ok(r) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(300) }),
+      config: cfg,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  // Winning slot at t=300 uses cutoff = 300 - 120 = 180, deleting own t=100 slot only.
+  assert recurring.trigger_sync(r.data, 2000) == Ok(True)
+  // Own old slot at t=60 is gone (can be re-claimed), while other task's slot remains.
+  assert b.try_claim_recurring_slot(tk, ts(60), n1, ts(300)) == Ok(True)
+  assert b.try_claim_recurring_slot(other_tk, ts(60), n1, ts(300)) == Ok(False)
+
+  recurring.stop_gracefully(r.data, 2000)
+  memory.stop(store)
+}

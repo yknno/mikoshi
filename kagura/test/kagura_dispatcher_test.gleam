@@ -2,7 +2,6 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
-import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
@@ -200,7 +199,7 @@ pub fn dispatcher_delivers_wakes_and_handles_corrupt_payload_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
-        purge_recurring_slots: fn(_, _) { Ok(0) },
+        purge_recurring_slots: fn(_, _, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -288,7 +287,7 @@ pub fn dispatcher_resolve_failure_does_not_overwrite_delivered_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
-        purge_recurring_slots: fn(_, _) { Ok(0) },
+        purge_recurring_slots: fn(_, _, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -436,7 +435,7 @@ pub fn dispatcher_lifeline_skips_reap_and_claim_when_externally_draining_test() 
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
-        purge_recurring_slots: fn(_, _) { Ok(0) },
+        purge_recurring_slots: fn(_, _, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -480,25 +479,21 @@ pub fn dispatcher_purges_its_own_topic_past_retention_test() {
   let b = memory.backend(store)
   let topic = make_topic("purge.mine", 3)
   let purges = process.new_subject()
-  // Wraps the real purge so the test sees each call; the first two report a
-  // busy lock and a remaining backlog, which must be followed up immediately.
+  // First chunk reports backlog (must follow up immediately); second reports
+  // PurgeLockBusy (with per-topic lock, must back off for purge_interval_ms).
   let script = process.new_subject()
-  process.send(script, backend.PurgeLockBusy)
   process.send(
     script,
     backend.PurgeCompleted(backend.PurgeCounts(500, 0, has_more: True)),
   )
-  process.send(
-    script,
-    backend.PurgeCompleted(backend.PurgeCounts(1, 0, has_more: False)),
-  )
+  process.send(script, backend.PurgeLockBusy)
   let assert Ok(cfg) =
     dispatcher.new_config(
       max_concurrency: 2,
       batch_size: 2,
       per_node_partition_cap: None,
       poll_interval_ms: 5000,
-      reap_interval_ms: 1000,
+      reap_interval_ms: 50,
       lease_seconds: 30,
       job_deadline_ms: 1000,
       kill_grace_ms: 200,
@@ -522,16 +517,23 @@ pub fn dispatcher_purges_its_own_topic_past_retention_test() {
       config: cfg,
       handler: fn(_, _) { kagura.Delivered },
     )
-  list.each([1, 2, 3], fn(_) {
-    let assert Ok(reply) = process.receive(me, within: 3000)
-    let assert Ok(outcome) = process.receive(script, within: 0)
-    process.send(reply, outcome)
-    // Cutoffs come from the topic's retention (60s finished, 600s failed).
-    assert process.receive(purges, within: 0)
-      == Ok(#(kagura.topic_name(topic), ts(9940), ts(9400)))
-  })
-  // Backlog is gone, so the next lifeline ticks leave the table alone.
-  assert process.receive(me, within: 1500) == Error(Nil)
+  // Chunk 1 blocks inside the purge worker; TriggerSync must still respond immediately!
+  let assert Ok(reply1) = process.receive(me, within: 1000)
+  dispatcher.trigger_sync(d.data, 200)
+  assert process.receive(purges, within: 0)
+    == Ok(#(kagura.topic_name(topic), ts(9940), ts(9400)))
+  let assert Ok(outcome1) = process.receive(script, within: 0)
+  process.send(reply1, outcome1)
+
+  // has_more: True -> follows up on the next lifeline tick with PurgeLockBusy.
+  let assert Ok(reply2) = process.receive(me, within: 1000)
+  assert process.receive(purges, within: 0)
+    == Ok(#(kagura.topic_name(topic), ts(9940), ts(9400)))
+  let assert Ok(outcome2) = process.receive(script, within: 0)
+  process.send(reply2, outcome2)
+
+  // PurgeLockBusy backs off for purge_interval_ms (must NOT spin every 50ms tick).
+  assert process.receive(me, within: 250) == Error(Nil)
   dispatcher.stop_gracefully(d.data, 2000)
   memory.stop(store)
 }

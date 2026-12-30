@@ -190,6 +190,10 @@ type Message {
   TriggerSync(reply: Subject(Nil))
   WorkerFinalized(pid: Pid, slot_id: Int)
   WorkerFinalizeFailed(pid: Pid, slot_id: Int, err: KaguraError)
+  PurgeFinished(
+    pid: Pid,
+    outcome: Result(backend.LeaderPurgeOutcome, KaguraError),
+  )
   JobHardTimedOut(pid: Pid, slot_id: Int)
   TrappedExit(ExitMessage)
   DrainRequested(reply: Option(Subject(Nil)))
@@ -216,6 +220,7 @@ type State(payload) {
     reap_timer: Option(Timer),
     error_backoff_ms: Int,
     next_purge_mono_ms: Int,
+    purge_in_flight: Option(Pid),
     in_flight: Dict(Pid, InFlightSlot),
   )
 }
@@ -262,6 +267,9 @@ pub fn start_with_drain_check(
       process.send_after(self_subject, config.poll_interval_ms, PollTick)
     let reap_timer =
       process.send_after(self_subject, config.reap_interval_ms, LifelineTick)
+    let jitter_window = int.max(1, int.min(config.reap_interval_ms, 5000))
+    let startup_jitter =
+      int.modulo(unique_int(), jitter_window) |> result.unwrap(0)
     let state =
       State(
         self_subject: self_subject,
@@ -281,7 +289,8 @@ pub fn start_with_drain_check(
         poll_timer: Some(poll_timer),
         reap_timer: Some(reap_timer),
         error_backoff_ms: 0,
-        next_purge_mono_ms: monotonic_ms(),
+        next_purge_mono_ms: monotonic_ms() + startup_jitter,
+        purge_in_flight: None,
         in_flight: dict.new(),
       )
     actor.initialised(state)
@@ -379,7 +388,7 @@ fn handle_message(
             }
           }
         False -> {
-          let after_reap = run_lifeline(next) |> purge_settled_if_due
+          let after_reap = run_lifeline(next) |> maybe_spawn_purge
           let reap_timer =
             process.send_after(
               after_reap.self_subject,
@@ -424,6 +433,30 @@ fn handle_message(
       // Do NOT overwrite a possibly-Delivered job; leave recovery to Lifeline.
       maybe_finish_drain_or_schedule_backoff(next)
     }
+    PurgeFinished(pid, outcome) ->
+      case state.purge_in_flight == Some(pid) {
+        False -> actor.continue(state)
+        True -> {
+          let mono = monotonic_ms()
+          // With per-topic advisory locks, PurgeLockBusy strictly means another
+          // pod is already purging this topic right now, so wait a full interval.
+          let next_purge = case outcome {
+            Ok(backend.PurgeCompleted(backend.PurgeCounts(has_more: True, ..))) ->
+              mono
+            _ -> mono + purge_interval_ms
+          }
+          let cleared =
+            State(
+              ..state,
+              purge_in_flight: None,
+              next_purge_mono_ms: next_purge,
+            )
+          case cleared.draining && all_work_done(cleared) {
+            True -> finish_stop(cleared)
+            False -> actor.continue(cleared)
+          }
+        }
+      }
     JobHardTimedOut(pid, slot_id) ->
       case dict.get(state.in_flight, pid) {
         Ok(slot) if slot.slot_id == slot_id -> {
@@ -442,22 +475,41 @@ fn handle_message(
       case state.parent_pid == Some(exit_msg.pid) {
         True -> begin_or_complete_drain(state, None)
         False ->
-          case dict.get(state.in_flight, exit_msg.pid) {
-            Error(Nil) -> actor.continue(state)
-            Ok(slot) -> {
-              let next = remove_slot(state, exit_msg.pid, slot)
-              let reason = case exit_msg.reason {
-                process.Normal -> "worker_exited_before_finalized"
-                process.Killed -> "worker_killed"
-                process.Abnormal(_) -> "worker_crashed_abnormally"
+          case state.purge_in_flight == Some(exit_msg.pid) {
+            True ->
+              case exit_msg.reason {
+                process.Normal -> actor.continue(state)
+                _ -> {
+                  let cleared =
+                    State(
+                      ..state,
+                      purge_in_flight: None,
+                      next_purge_mono_ms: monotonic_ms() + purge_interval_ms,
+                    )
+                  case cleared.draining && all_work_done(cleared) {
+                    True -> finish_stop(cleared)
+                    False -> actor.continue(cleared)
+                  }
+                }
               }
-              spawn_abnormal_fallback(
-                next,
-                slot.lease,
-                kagura.error_reason(reason),
-              )
-              maybe_finish_drain_or_poll(next)
-            }
+            False ->
+              case dict.get(state.in_flight, exit_msg.pid) {
+                Error(Nil) -> actor.continue(state)
+                Ok(slot) -> {
+                  let next = remove_slot(state, exit_msg.pid, slot)
+                  let reason = case exit_msg.reason {
+                    process.Normal -> "worker_exited_before_finalized"
+                    process.Killed -> "worker_killed"
+                    process.Abnormal(_) -> "worker_crashed_abnormally"
+                  }
+                  spawn_abnormal_fallback(
+                    next,
+                    slot.lease,
+                    kagura.error_reason(reason),
+                  )
+                  maybe_finish_drain_or_poll(next)
+                }
+              }
           }
       }
     DrainRequested(reply) -> begin_or_complete_drain(state, reply)
@@ -468,9 +520,27 @@ fn handle_message(
         let _ = exception.rescue(fn() { process.kill(pid) })
         Nil
       })
-      finish_stop(State(..state, in_flight: dict.new(), drain_timer: None))
+      case state.purge_in_flight {
+        Some(pid) -> {
+          let _ = exception.rescue(fn() { process.kill(pid) })
+          Nil
+        }
+        None -> Nil
+      }
+      finish_stop(
+        State(
+          ..state,
+          in_flight: dict.new(),
+          purge_in_flight: None,
+          drain_timer: None,
+        ),
+      )
     }
   }
+}
+
+fn all_work_done(state: State(payload)) -> Bool {
+  dict.size(state.in_flight) == 0 && option.is_none(state.purge_in_flight)
 }
 
 fn begin_or_complete_drain(
@@ -492,7 +562,7 @@ fn begin_or_complete_drain(
       poll_timer: None,
       reap_timer: None,
     )
-  case dict.size(next_state.in_flight) == 0 {
+  case all_work_done(next_state) {
     True -> finish_stop(next_state)
     False ->
       case next_state.drain_timer {
@@ -515,7 +585,7 @@ fn maybe_finish_drain_or_poll(
 ) -> actor.Next(State(payload), Message) {
   case state.draining {
     True ->
-      case dict.size(state.in_flight) == 0 {
+      case all_work_done(state) {
         True -> finish_stop(state)
         False -> actor.continue(state)
       }
@@ -532,7 +602,7 @@ fn maybe_finish_drain_or_schedule_backoff(
 ) -> actor.Next(State(payload), Message) {
   case state.draining {
     True ->
-      case dict.size(state.in_flight) == 0 {
+      case all_work_done(state) {
         True -> finish_stop(state)
         False -> actor.continue(state)
       }
@@ -572,32 +642,42 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
   }
 }
 
-/// Applies the topic's own retention policy, independently of claim backoff: a
-/// failed purge waits for the next interval and never slows down claiming.
-/// `PurgeLockBusy` may mean another topic holds the lock, so retry next tick.
-fn purge_settled_if_due(state: State(payload)) -> State(payload) {
-  let mono = monotonic_ms()
-  case mono >= state.next_purge_mono_ms {
-    False -> state
-    True -> {
-      let now = state.clock.now()
+/// Applies the topic's own retention policy asynchronously in a linked worker
+/// so slow database deletes never block `JobHardTimedOut` or graceful drain.
+fn maybe_spawn_purge(state: State(payload)) -> State(payload) {
+  case
+    state.draining
+    || state.external_is_draining()
+    || option.is_some(state.purge_in_flight)
+    || monotonic_ms() < state.next_purge_mono_ms
+  {
+    True -> state
+    False -> {
+      let self_subject = state.self_subject
+      let backend = state.backend
+      let topic_name = kagura.topic_name(state.topic)
       let retention = kagura.topic_retention(state.topic)
-      let outcome =
-        state.backend.purge_chunk(
-          kagura.topic_name(state.topic),
-          subtract_seconds_safe(
-            now,
-            kagura.retention_finished_seconds(retention),
-          ),
-          subtract_seconds_safe(now, kagura.retention_failed_seconds(retention)),
-          clamped_positive_limit(purge_chunk_limit),
-        )
-      let next_purge = case outcome {
-        Ok(backend.PurgeCompleted(backend.PurgeCounts(has_more: True, ..)))
-        | Ok(backend.PurgeLockBusy) -> mono
-        _ -> mono + purge_interval_ms
-      }
-      State(..state, next_purge_mono_ms: next_purge)
+      let clock = state.clock
+      let pid =
+        process.spawn(fn() {
+          let worker_self = process.self()
+          let now = clock.now()
+          let outcome =
+            backend.purge_chunk(
+              topic_name,
+              subtract_seconds_safe(
+                now,
+                kagura.retention_finished_seconds(retention),
+              ),
+              subtract_seconds_safe(
+                now,
+                kagura.retention_failed_seconds(retention),
+              ),
+              clamped_positive_limit(purge_chunk_limit),
+            )
+          process.send(self_subject, PurgeFinished(worker_self, outcome))
+        })
+      State(..state, purge_in_flight: Some(pid))
     }
   }
 }

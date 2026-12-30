@@ -2,6 +2,7 @@ import exception
 import gleam/erlang/process.{
   type ExitMessage, type Pid, type Subject, type Timer,
 }
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
@@ -16,6 +17,8 @@ import kagura/notifier.{type NotifierPort}
 import mikoshi_kernel.{type Timestamp}
 
 const actor_timeout_ms = 5000
+
+const slot_purge_chunk_limit = 500
 
 @external(erlang, "clock_ffi", "new_atomic_flag")
 fn new_atomic_flag() -> AtomicFlag
@@ -44,6 +47,7 @@ pub opaque type RecurringConfig {
     poll_interval_ms: Int,
     max_drain_iterations: Int,
     drain_timeout_ms: Int,
+    slot_retention_seconds: Int,
   )
 }
 
@@ -52,6 +56,7 @@ pub type RecurringConfigError {
   InvalidPollIntervalMs(Int)
   InvalidMaxDrainIterations(Int)
   InvalidDrainTimeoutMs(Int)
+  InvalidSlotRetentionSeconds(Int)
 }
 
 pub fn new_config(
@@ -80,6 +85,8 @@ pub fn new_config(
     True -> Ok(Nil)
     False -> Error(InvalidDrainTimeoutMs(drain_timeout_ms))
   })
+  let default_retention =
+    int.min(int.max(interval_seconds * 2, 86_400), kagura.max_delay_seconds)
   Ok(RecurringConfig(
     task_key: task_key,
     node_id: node_id,
@@ -87,7 +94,22 @@ pub fn new_config(
     poll_interval_ms: poll_interval_ms,
     max_drain_iterations: max_drain_iterations,
     drain_timeout_ms: drain_timeout_ms,
+    slot_retention_seconds: default_retention,
   ))
+}
+
+/// Sets how long claimed slots for this task are retained before being purged.
+/// Must be at least `interval_seconds` so an active slot is never deleted mid-run.
+pub fn with_slot_retention_seconds(
+  config: RecurringConfig,
+  seconds: Int,
+) -> Result(RecurringConfig, RecurringConfigError) {
+  case
+    seconds >= config.interval_seconds && seconds <= kagura.max_delay_seconds
+  {
+    True -> Ok(RecurringConfig(..config, slot_retention_seconds: seconds))
+    False -> Error(InvalidSlotRetentionSeconds(seconds))
+  }
 }
 
 pub opaque type RecurringTask {
@@ -390,8 +412,8 @@ fn execute_slot(
         False -> Ok(False)
         True -> {
           emit_committed_signal(notifier, first_signal)
-          case has_more {
-            False -> Ok(True)
+          let drain_res = case has_more {
+            False -> Ok(Nil)
             True ->
               drain_tx_iterations(
                 backend,
@@ -401,8 +423,9 @@ fn execute_slot(
                 draining_flag,
                 cfg.max_drain_iterations - 1,
               )
-              |> result.replace(True)
           }
+          purge_expired_slots(backend, cfg, clock, draining_flag)
+          result.replace(drain_res, True)
         }
       }
     }
@@ -415,15 +438,42 @@ fn execute_slot(
       ))
       case claimed {
         False -> Ok(False)
-        True ->
-          drain_direct_iterations(
-            clock,
-            task,
-            draining_flag,
-            cfg.max_drain_iterations,
-          )
-          |> result.replace(True)
+        True -> {
+          let drain_res =
+            drain_direct_iterations(
+              clock,
+              task,
+              draining_flag,
+              cfg.max_drain_iterations,
+            )
+          purge_expired_slots(backend, cfg, clock, draining_flag)
+          result.replace(drain_res, True)
+        }
       }
+    }
+  }
+}
+
+fn purge_expired_slots(
+  backend: KaguraBackend,
+  cfg: RecurringConfig,
+  clock: Clock,
+  draining_flag: AtomicFlag,
+) -> Nil {
+  case get_atomic_flag(draining_flag) {
+    True -> Nil
+    False -> {
+      let cutoff_secs =
+        int.max(
+          mikoshi_kernel.timestamp_to_unix_seconds(clock.now())
+            - cfg.slot_retention_seconds,
+          0,
+        )
+      let assert Ok(cutoff) =
+        mikoshi_kernel.timestamp_from_unix_seconds(cutoff_secs)
+      let assert Ok(limit) = kagura.new_positive_limit(slot_purge_chunk_limit)
+      let _ = backend.purge_recurring_slots(cfg.task_key, cutoff, limit)
+      Nil
     }
   }
 }

@@ -126,8 +126,8 @@ pub fn ddl_statements() -> List(String) {
         CHECK (claimed_at >= 0),
       PRIMARY KEY (task_key, slot_unix)
     )",
-    "CREATE INDEX IF NOT EXISTS kagura_recurring_slots_claimed_at_idx
-      ON kagura_recurring_slots (claimed_at ASC)",
+    "CREATE INDEX IF NOT EXISTS kagura_recurring_slots_task_claimed_at_idx
+      ON kagura_recurring_slots (task_key, claimed_at ASC)",
   ]
 }
 

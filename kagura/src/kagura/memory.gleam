@@ -723,6 +723,7 @@ fn purge_chunk_in_state(
 
 fn purge_recurring_slots_in_state(
   state: MemoryState,
+  task_key: TaskKey,
   cutoff: Timestamp,
   limit: PositiveLimit,
 ) -> #(MemoryState, Int) {
@@ -733,7 +734,8 @@ fn purge_recurring_slots_in_state(
     |> list.filter_map(fn(pair) {
       let #(key, slot) = pair
       case
-        mikoshi_kernel.timestamp_to_unix_seconds(slot.claimed_at) <= slot_cut
+        key.0 == task_key
+        && mikoshi_kernel.timestamp_to_unix_seconds(slot.claimed_at) <= slot_cut
       {
         True -> Ok(#(slot.claimed_at, key))
         False -> Error(Nil)
@@ -897,7 +899,12 @@ type Message {
     limit: PositiveLimit,
     reply: Subject(LeaderPurgeOutcome),
   )
-  PurgeSlots(cutoff: Timestamp, limit: PositiveLimit, reply: Subject(Int))
+  PurgeSlots(
+    task_key: TaskKey,
+    cutoff: Timestamp,
+    limit: PositiveLimit,
+    reply: Subject(Int),
+  )
   Inspect(
     topic: Option(TopicName),
     now: Timestamp,
@@ -1064,12 +1071,12 @@ fn driver(store: MemoryStore) -> BackendDriver {
         )),
       )
     },
-    purge_recurring_slots: fn(cutoff, limit) {
+    purge_recurring_slots: fn(task_key, cutoff, limit) {
       Ok(
         process.call(
           store.subject,
           waiting: actor_timeout_ms,
-          sending: PurgeSlots(cutoff, limit, _),
+          sending: PurgeSlots(task_key, cutoff, limit, _),
         ),
       )
     },
@@ -1215,7 +1222,7 @@ fn handle_message(
       case insert_batch_in_state(state.db, batch, now) {
         Ok(#(next_db, cnt)) -> {
           process.send(reply, Ok(cnt))
-          actor.continue(ActorState(version: state.version + 1, db: next_db))
+          actor.continue(next_actor_state(state, next_db, cnt > 0))
         }
         Error(err) -> {
           process.send(reply, Error(err))
@@ -1232,7 +1239,7 @@ fn handle_message(
           now,
         )
       process.send(reply, claimed)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, claimed))
     }
     Reap(topic, now, requeue_run_at, limit, reply) -> {
       let #(next_db, stats) =
@@ -1244,36 +1251,40 @@ fn handle_message(
           limit,
         )
       process.send(reply, stats)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(
+        state,
+        next_db,
+        stats.requeued > 0 || stats.failed > 0,
+      ))
     }
     Claim(query, reply) -> {
       let #(next_db, rows) = claim_due_in_state(state.db, query)
       process.send(reply, rows)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, rows != []))
     }
     Complete(job_id, lease_token, finished_at, reply) -> {
       let #(next_db, out) =
         complete_leased_in_state(state.db, job_id, lease_token, finished_at)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, out == Applied))
     }
     Release(job_id, lease_token, run_at, reason, reply) -> {
       let #(next_db, out) =
         release_leased_in_state(state.db, job_id, lease_token, run_at, reason)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, out == Applied))
     }
     Retry(job_id, lease_token, run_at, reason, reply) -> {
       let #(next_db, out) =
         retry_leased_in_state(state.db, job_id, lease_token, run_at, reason)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, out == Applied))
     }
     Fail(job_id, lease_token, failed_at, reason, reply) -> {
       let #(next_db, out) =
         fail_leased_in_state(state.db, job_id, lease_token, failed_at, reason)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, out == Applied))
     }
     ListFailed(topic, limit, cursor, reply) -> {
       process.send(reply, list_failed_in_state(state.db, topic, limit, cursor))
@@ -1282,24 +1293,32 @@ fn handle_message(
     Replay(job_ids, run_at, reply) -> {
       let #(next_db, out) = replay_failed_in_state(state.db, job_ids, run_at)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, out.0 > 0))
     }
     Discard(job_ids, reply) -> {
       let #(next_db, cnt) = discard_failed_in_state(state.db, job_ids)
       process.send(reply, cnt)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, cnt > 0))
     }
-    PurgeSlots(cutoff, limit, reply) -> {
+    PurgeSlots(task_key, cutoff, limit, reply) -> {
       let #(next_db, count) =
-        purge_recurring_slots_in_state(state.db, cutoff, limit)
+        purge_recurring_slots_in_state(state.db, task_key, cutoff, limit)
       process.send(reply, count)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      actor.continue(next_actor_state(state, next_db, count > 0))
     }
     Purge(topic, fin, fail, limit, reply) -> {
       let #(next_db, out) =
         purge_chunk_in_state(state.db, topic, fin, fail, limit)
       process.send(reply, out)
-      actor.continue(ActorState(version: state.version + 1, db: next_db))
+      let changed = case out {
+        PurgeCompleted(PurgeCounts(
+          finished_jobs_deleted: f,
+          failed_jobs_deleted: d,
+          ..,
+        )) -> f > 0 || d > 0
+        _ -> False
+      }
+      actor.continue(next_actor_state(state, next_db, changed))
     }
     Inspect(topic, now, reply) -> {
       process.send(reply, inspect_health_in_state(state.db, topic, now))
@@ -1309,5 +1328,16 @@ fn handle_message(
       process.send(reply, Nil)
       actor.stop()
     }
+  }
+}
+
+fn next_actor_state(
+  state: ActorState,
+  next_db: MemoryState,
+  changed: Bool,
+) -> ActorState {
+  case changed {
+    True -> ActorState(version: state.version + 1, db: next_db)
+    False -> state
   }
 }

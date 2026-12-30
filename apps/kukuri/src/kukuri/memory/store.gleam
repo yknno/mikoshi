@@ -274,15 +274,27 @@ fn commit_enqueues(
 ) -> Result(StagedSignal, StoreError) {
   case enqueues {
     [] -> Ok(kagura.no_signal())
-    _ ->
-      queue.run_tx(fn(tx) {
-        list.try_fold(enqueues, #(0, kagura.no_signal()), fn(acc, enqueue) {
-          use staged <- result.map(enqueue(tx))
-          #(acc.0 + 1, kagura.merge_staged_signals(acc.1, staged))
-        })
+    _ -> commit_enqueues_with_retry(queue, enqueues, 8)
+  }
+}
+
+fn commit_enqueues_with_retry(
+  queue: KaguraBackend,
+  enqueues: List(PendingEnqueue),
+  attempts_left: Int,
+) -> Result(StagedSignal, StoreError) {
+  case
+    queue.run_tx(fn(tx) {
+      list.try_fold(enqueues, #(0, kagura.no_signal()), fn(acc, enqueue) {
+        use staged <- result.map(enqueue(tx))
+        #(acc.0 + 1, kagura.merge_staged_signals(acc.1, staged))
       })
-      |> result.map(fn(committed) { committed.1 })
-      |> result.map_error(format_kagura_error)
+    })
+  {
+    Ok(committed) -> Ok(committed.1)
+    Error(kagura.BackendRetryable("memory_tx_conflict")) if attempts_left > 1 ->
+      commit_enqueues_with_retry(queue, enqueues, attempts_left - 1)
+    Error(err) -> Error(format_kagura_error(err))
   }
 }
 

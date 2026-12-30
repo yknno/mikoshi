@@ -424,7 +424,7 @@ pub fn resolution_plan_all_boundaries_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
-        purge_recurring_slots: fn(_, _) { Ok(0) },
+        purge_recurring_slots: fn(_, _, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
