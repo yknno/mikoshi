@@ -1,3 +1,4 @@
+import exception
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
@@ -8,11 +9,15 @@ import gleam/otp/actor
 import gleam/result
 import gleam/set
 import gleam/string
+import kagura.{type KaguraError, type StagedSignal, type TxPort, TxPort}
+import kagura/backend.{type KaguraBackend}
+import kagura/memory as kagura_memory
+import kagura/notifier.{type NotifierPort}
+import kukuri/port/bcl_topic
 import kukuri/port/store.{
-  type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
-  type StoreError, AbortedByCallback, BclDelivered, BclFailed, BclLeased,
-  BclOutboxRecord, BclPending, Conflict, NotFound, PurgeStats, Repositories,
-  Retryable, StorageFailure, Store, TransactionStoreError,
+  type PurgeStats, type Repositories, type Store, type StoreError,
+  AbortedByCallback, Conflict, NotFound, PurgeStats, Repositories, Retryable,
+  StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
@@ -38,10 +43,12 @@ pub type MemoryDb {
     consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
     refresh_tokens: Dict(RefreshTokenId, RefreshTokenRecord),
-    bcl_outbox: Dict(#(SessionId, ClientId), BclOutboxRecord),
-    bcl_order: List(#(SessionId, ClientId)),
   )
 }
+
+/// A validated `kagura` enqueue waiting for its transaction to commit.
+type PendingEnqueue =
+  fn(TxPort) -> Result(StagedSignal, KaguraError)
 
 type StoreMessage {
   ReadSnapshot(owner: Pid, reply: Subject(Result(MemoryDb, StoreError)))
@@ -54,7 +61,8 @@ type StoreMessage {
     owner: Pid,
     expected_version: Int,
     next_db: MemoryDb,
-    reply: Subject(Result(Nil, StoreError)),
+    enqueues: List(PendingEnqueue),
+    reply: Subject(Result(StagedSignal, StoreError)),
   )
 }
 
@@ -182,7 +190,8 @@ type WorkingMessage {
     updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
     reply: Subject(Result(Nil, StoreError)),
   )
-  FinishWorking(reply: Subject(#(Bool, MemoryDb)))
+  StageEnqueue(enqueue: PendingEnqueue, reply: Subject(Nil))
+  FinishWorking(reply: Subject(#(Bool, MemoryDb, List(PendingEnqueue))))
   StopWorking
 }
 
@@ -196,12 +205,11 @@ fn empty_db() -> MemoryDb {
     consents: dict.new(),
     grants: dict.new(),
     refresh_tokens: dict.new(),
-    bcl_outbox: dict.new(),
-    bcl_order: [],
   )
 }
 
 fn handle_store_message(
+  queue: KaguraBackend,
   state: #(Int, MemoryDb, List(Pid)),
   message: StoreMessage,
 ) -> actor.Next(#(Int, MemoryDb, List(Pid)), StoreMessage) {
@@ -243,30 +251,61 @@ fn handle_store_message(
       let next_owners = list.filter(owners, fn(pid) { pid != owner })
       actor.continue(#(version, db, next_owners))
     }
-    CommitSnapshot(owner:, expected_version:, next_db:, reply:) -> {
+    CommitSnapshot(owner:, expected_version:, next_db:, enqueues:, reply:) -> {
       let next_owners = list.filter(owners, fn(pid) { pid != owner })
-      case expected_version == version {
-        True -> {
-          process.send(reply, Ok(Nil))
-          actor.continue(#(version + 1, next_db, next_owners))
-        }
-        False -> {
-          process.send(
-            reply,
-            Error(Retryable("concurrent_transaction_conflict")),
-          )
-          actor.continue(#(version, db, next_owners))
-        }
+      // Enqueue first: if the queue refuses, nothing of the transaction stays.
+      // This actor serves no reads meanwhile, so nobody sees jobs without `next_db`.
+      let outcome = case expected_version == version {
+        True -> commit_enqueues(queue, enqueues)
+        False -> Error(Retryable("concurrent_transaction_conflict"))
+      }
+      process.send(reply, outcome)
+      case outcome {
+        Ok(_) -> actor.continue(#(version + 1, next_db, next_owners))
+        Error(_) -> actor.continue(#(version, db, next_owners))
       }
     }
   }
 }
 
+fn commit_enqueues(
+  queue: KaguraBackend,
+  enqueues: List(PendingEnqueue),
+) -> Result(StagedSignal, StoreError) {
+  case enqueues {
+    [] -> Ok(kagura.no_signal())
+    _ -> commit_enqueues_with_retry(queue, enqueues, 8)
+  }
+}
+
+fn commit_enqueues_with_retry(
+  queue: KaguraBackend,
+  enqueues: List(PendingEnqueue),
+  attempts_left: Int,
+) -> Result(StagedSignal, StoreError) {
+  case
+    queue.run_tx(fn(tx) {
+      list.try_fold(enqueues, #(0, kagura.no_signal()), fn(acc, enqueue) {
+        use staged <- result.map(enqueue(tx))
+        #(acc.0 + 1, kagura.merge_staged_signals(acc.1, staged))
+      })
+    })
+  {
+    Ok(committed) -> Ok(committed.1)
+    Error(kagura.BackendRetryable(_)) if attempts_left > 1 ->
+      commit_enqueues_with_retry(queue, enqueues, attempts_left - 1)
+    Error(err) -> Error(format_kagura_error(err))
+  }
+}
+
 fn handle_working_message(
-  state: #(Bool, MemoryDb, LockTracker),
+  state: #(Bool, MemoryDb, LockTracker, List(PendingEnqueue)),
   message: WorkingMessage,
-) -> actor.Next(#(Bool, MemoryDb, LockTracker), WorkingMessage) {
-  let #(dirty, db, tracker) = state
+) -> actor.Next(
+  #(Bool, MemoryDb, LockTracker, List(PendingEnqueue)),
+  WorkingMessage,
+) {
+  let #(dirty, db, tracker, staged) = state
   case message {
     ReadWorking(reply:) -> {
       process.send(reply, db)
@@ -276,7 +315,7 @@ fn handle_working_message(
       case updater(tracker) {
         Ok(next_tracker) -> {
           process.send(reply, Ok(Nil))
-          actor.continue(#(dirty, db, next_tracker))
+          actor.continue(#(dirty, db, next_tracker, staged))
         }
         Error(err) -> {
           process.send(reply, Error(err))
@@ -287,15 +326,19 @@ fn handle_working_message(
       case updater(db) {
         Ok(next_db) -> {
           process.send(reply, Ok(Nil))
-          actor.continue(#(True, next_db, tracker))
+          actor.continue(#(True, next_db, tracker, staged))
         }
         Error(err) -> {
           process.send(reply, Error(err))
           actor.continue(state)
         }
       }
+    StageEnqueue(enqueue:, reply:) -> {
+      process.send(reply, Nil)
+      actor.continue(#(True, db, tracker, [enqueue, ..staged]))
+    }
     FinishWorking(reply:) -> {
-      process.send(reply, #(dirty, db))
+      process.send(reply, #(dirty, db, list.reverse(staged)))
       actor.stop()
     }
     StopWorking -> actor.stop()
@@ -304,10 +347,6 @@ fn handle_working_message(
 
 fn lookup(dict_val: Dict(k, v), key: k) -> Result(Option(v), StoreError) {
   Ok(option.from_result(dict.get(dict_val, key)))
-}
-
-fn ordered_bcl_records(db: MemoryDb) -> List(BclOutboxRecord) {
-  list.filter_map(db.bcl_order, fn(key) { dict.get(db.bcl_outbox, key) })
 }
 
 fn close_rotated_successors(
@@ -343,28 +382,7 @@ fn do_purge_expired(
   db: MemoryDb,
   cutoff: Timestamp,
 ) -> #(MemoryDb, PurgeStats) {
-  // 1. Purge delivered BCL outbox jobs whose delivered_at <= cutoff.
-  let #(kept_bcl_entries, purged_bcl_count) =
-    list.fold(dict.to_list(db.bcl_outbox), #([], 0), fn(acc, entry) {
-      let #(kept, count) = acc
-      let #(_key, rec) = entry
-      let should_purge = case rec.state {
-        BclDelivered(delivered_at:) ->
-          mikoshi_kernel.timestamp_is_at_or_before(delivered_at, cutoff)
-        BclFailed(failed_at:) ->
-          mikoshi_kernel.timestamp_is_at_or_before(failed_at, cutoff)
-        BclPending(..) | BclLeased(..) -> False
-      }
-      case should_purge {
-        True -> #(kept, count + 1)
-        False -> #([entry, ..kept], count)
-      }
-    })
-  let next_bcl_outbox = dict.from_list(kept_bcl_entries)
-  let next_bcl_order =
-    list.filter(db.bcl_order, fn(k) { dict.has_key(next_bcl_outbox, k) })
-
-  // 2. Compute per-token base eligibility, then keep any token transitively
+  // 1. Compute per-token base eligibility, then keep any token transitively
   //    referenced via `Rotated(successor_id:)` from a kept token.
   //    (`Revoked(prior_successor_id:)` is audit history and never dereferenced.)
   let rt_entries = dict.to_list(db.refresh_tokens)
@@ -501,10 +519,7 @@ fn do_purge_expired(
     })
   let next_grants = dict.from_list(kept_grants)
 
-  // 5. Purge terminated or targetless expired sessions unreferenced by surviving BCL jobs, grants, or flows.
-  let surviving_bcl_session_ids =
-    dict.values(next_bcl_outbox)
-    |> list.fold(set.new(), fn(acc, rec) { set.insert(acc, rec.job.session_id) })
+  // 5. Purge terminated or targetless expired sessions unreferenced by surviving grants or flows.
   let surviving_grant_session_ids =
     dict.values(next_grants)
     |> list.fold(set.new(), fn(acc, g) {
@@ -537,7 +552,6 @@ fn do_purge_expired(
       }
       let eligible =
         status_eligible
-        && !set.contains(surviving_bcl_session_ids, sid)
         && !set.contains(surviving_grant_session_ids, sid)
         && !set.contains(surviving_flow_session_ids, sid)
       case eligible {
@@ -571,15 +585,13 @@ fn do_purge_expired(
       consents: next_consents,
       grants: next_grants,
       refresh_tokens: next_refresh_tokens,
-      bcl_outbox: next_bcl_outbox,
-      bcl_order: next_bcl_order,
     ),
     PurgeStats(
       flows_deleted: purged_flow_count,
       sessions_deleted: purged_session_count,
       grants_deleted: purged_grant_count,
       refresh_tokens_deleted: purged_rt_count,
-      bcl_jobs_deleted: purged_bcl_count,
+      bcl_jobs_deleted: 0,
       consents_deleted: purged_consent_count,
     ),
   )
@@ -589,152 +601,228 @@ fn do_purge_expired(
 /// Intended as a lightweight unit-test fake implementing the callback `Store` port;
 /// real row-level locking and concurrency guarantees are tested against PostgreSQL.
 pub fn new_store() -> Store {
+  new_store_with_kagura(notifier.noop_notifier()).0
+}
+
+/// Starts an isolated in-memory store together with `kagura`'s own in-memory
+/// queue. Enqueues are staged and handed to the queue only while committing, so
+/// rollbacks and conflicts leave no job behind; `CommittedSignal` follows commit.
+pub fn new_store_with_kagura(
+  notifier_port: NotifierPort,
+) -> #(Store, KaguraBackend) {
+  let assert Ok(queue_started) = kagura_memory.start()
+  let queue = kagura_memory.backend(queue_started.data)
+  #(new_store_with_queue(queue, notifier_port), queue)
+}
+
+/// Like `new_store_with_kagura`, but commits enqueues to the given `queue`.
+pub fn new_store_with_queue(
+  queue: KaguraBackend,
+  notifier_port: NotifierPort,
+) -> Store {
   let assert Ok(started) =
     actor.new(#(0, empty_db(), []))
-    |> actor.on_message(handle_store_message)
+    |> actor.on_message(fn(state, message) {
+      handle_store_message(queue, state, message)
+    })
     |> actor.start
   let store_subject = started.data
-  Store(
-    run_transaction: fn(callback) {
-      let caller_pid = process.self()
-      case
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          BeginSnapshot(owner: caller_pid, reply: r)
-        })
-      {
-        Error(err) -> Error(TransactionStoreError(err))
-        Ok(#(version, snapshot)) -> {
-          let assert Ok(working_started) =
-            actor.new(#(False, snapshot, empty_lock_tracker()))
-            |> actor.on_message(handle_working_message)
-            |> actor.start
-          let working_subject = working_started.data
-          let read = fn() {
-            actor.call(
-              working_subject,
-              waiting: actor_timeout_ms,
-              sending: ReadWorking,
-            )
-          }
-          let lock = fn(
-            updater: fn(LockTracker) -> Result(LockTracker, StoreError),
-          ) {
-            actor.call(
-              working_subject,
-              waiting: actor_timeout_ms,
-              sending: LockWorking(updater, _),
-            )
-          }
-          let write = fn(updater: fn(MemoryDb) -> MemoryDb) {
-            actor.call(
-              working_subject,
-              waiting: actor_timeout_ms,
-              sending: WriteWorking(fn(db) { Ok(updater(db)) }, _),
-            )
-          }
-          let try_write = fn(
-            updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
-          ) {
-            actor.call(
-              working_subject,
-              waiting: actor_timeout_ms,
-              sending: WriteWorking(updater, _),
-            )
-          }
-          let assert_writable = fn() { Ok(Nil) }
-          let repos = build_repos(read, lock, write, try_write, assert_writable)
-          // If `callback` exits abnormally, the linked working actor exits and
-          // `CommitSnapshot` is never sent, preserving committed state untouched.
-          case callback(repos) {
-            Ok(Nil) -> {
-              // Unlink before stopping so `trap_exits(True)` callers never receive
-              // a leaked `{'EXIT', Pid, normal}` message.
-              process.unlink(working_started.pid)
-              let #(dirty, final_db) =
-                actor.call(
-                  working_subject,
-                  waiting: actor_timeout_ms,
-                  sending: FinishWorking,
-                )
-              case dirty {
-                False -> {
-                  process.send(store_subject, ReleaseOwner(caller_pid))
-                  Ok(Nil)
+  let store =
+    Store(
+      run_transaction: fn(callback) {
+        kagura.run_transactional(
+          execute_tx: fn(body) {
+            let caller_pid = process.self()
+            case
+              actor.call(
+                store_subject,
+                waiting: actor_timeout_ms,
+                sending: fn(r) { BeginSnapshot(owner: caller_pid, reply: r) },
+              )
+            {
+              Error(err) -> Error(TransactionStoreError(err))
+              Ok(#(version, snapshot)) -> {
+                let assert Ok(working_started) =
+                  actor.new(#(False, snapshot, empty_lock_tracker(), []))
+                  |> actor.on_message(handle_working_message)
+                  |> actor.start
+                let working_subject = working_started.data
+                let read = fn() {
+                  actor.call(
+                    working_subject,
+                    waiting: actor_timeout_ms,
+                    sending: ReadWorking,
+                  )
                 }
-                True ->
-                  case
-                    actor.call(
-                      store_subject,
-                      waiting: actor_timeout_ms,
-                      sending: fn(r) {
-                        CommitSnapshot(
-                          owner: caller_pid,
-                          expected_version: version,
-                          next_db: final_db,
-                          reply: r,
-                        )
-                      },
-                    )
-                  {
-                    Ok(Nil) -> Ok(Nil)
-                    Error(err) -> Error(TransactionStoreError(err))
-                  }
+                let lock = fn(
+                  updater: fn(LockTracker) -> Result(LockTracker, StoreError),
+                ) {
+                  actor.call(
+                    working_subject,
+                    waiting: actor_timeout_ms,
+                    sending: LockWorking(updater, _),
+                  )
+                }
+                let write = fn(updater: fn(MemoryDb) -> MemoryDb) {
+                  actor.call(
+                    working_subject,
+                    waiting: actor_timeout_ms,
+                    sending: WriteWorking(fn(db) { Ok(updater(db)) }, _),
+                  )
+                }
+                let try_write = fn(
+                  updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
+                ) {
+                  actor.call(
+                    working_subject,
+                    waiting: actor_timeout_ms,
+                    sending: WriteWorking(updater, _),
+                  )
+                }
+                let stage_enqueue = fn(enqueue: PendingEnqueue) {
+                  actor.call(
+                    working_subject,
+                    waiting: actor_timeout_ms,
+                    sending: StageEnqueue(enqueue, _),
+                  )
+                }
+                let assert_writable = fn() { Ok(Nil) }
+                let repos =
+                  build_repos(
+                    read,
+                    lock,
+                    write,
+                    try_write,
+                    stage_enqueue,
+                    assert_writable,
+                  )
+                exception.defer(
+                  fn() {
+                    process.unlink(working_started.pid)
+                    process.send(working_subject, StopWorking)
+                    process.send(store_subject, ReleaseOwner(caller_pid))
+                  },
+                  fn() {
+                    // Unlink before stopping so `trap_exits(True)` callers never
+                    // receive a leaked `{'EXIT', Pid, normal}` message.
+                    case body(fn() { callback(repos) }) {
+                      Ok(#(Nil, _)) -> {
+                        process.unlink(working_started.pid)
+                        let #(dirty, final_db, enqueues) =
+                          actor.call(
+                            working_subject,
+                            waiting: actor_timeout_ms,
+                            sending: FinishWorking,
+                          )
+                        case dirty {
+                          False -> Ok(#(Nil, kagura.no_signal()))
+                          True ->
+                            case
+                              actor.call(
+                                store_subject,
+                                waiting: actor_timeout_ms,
+                                sending: fn(r) {
+                                  CommitSnapshot(
+                                    owner: caller_pid,
+                                    expected_version: version,
+                                    next_db: final_db,
+                                    enqueues: enqueues,
+                                    reply: r,
+                                  )
+                                },
+                              )
+                            {
+                              Ok(staged) -> Ok(#(Nil, staged))
+                              Error(err) -> Error(TransactionStoreError(err))
+                            }
+                        }
+                      }
+                      Error(err) -> Error(err)
+                    }
+                  },
+                )
               }
             }
-            Error(_) -> {
-              process.unlink(working_started.pid)
-              process.send(working_subject, StopWorking)
-              process.send(store_subject, ReleaseOwner(caller_pid))
-              Error(AbortedByCallback)
+          },
+          notify_committed: notifier_port.notify,
+          body: fn(run_cb) {
+            case run_cb() {
+              Ok(Nil) -> Ok(#(Nil, kagura.no_signal()))
+              Error(_) -> Error(AbortedByCallback)
+            }
+          },
+        )
+      },
+      run_read_transaction: fn(callback) {
+        let caller_pid = process.self()
+        case
+          actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
+            ReadSnapshot(owner: caller_pid, reply: r)
+          })
+        {
+          Error(err) -> Error(TransactionStoreError(err))
+          Ok(snapshot) -> {
+            let read = fn() { snapshot }
+            let no_lock = fn(
+              _updater: fn(LockTracker) -> Result(LockTracker, StoreError),
+            ) {
+              Ok(Nil)
+            }
+            let reject_write = fn(_updater: fn(MemoryDb) -> MemoryDb) {
+              Error(StorageFailure("write_not_allowed_in_read_transaction"))
+            }
+            let reject_try_write = fn(
+              _updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
+            ) {
+              Error(StorageFailure("write_not_allowed_in_read_transaction"))
+            }
+            let noop_stage = fn(_enqueue: PendingEnqueue) { Nil }
+            let assert_writable = fn() {
+              Error(StorageFailure("write_not_allowed_in_read_transaction"))
+            }
+            let repos =
+              build_repos(
+                read,
+                no_lock,
+                reject_write,
+                reject_try_write,
+                noop_stage,
+                assert_writable,
+              )
+            let result =
+              exception.defer(
+                fn() { process.send(store_subject, ReleaseOwner(caller_pid)) },
+                fn() { callback(repos) },
+              )
+            case result {
+              Ok(Nil) -> Ok(Nil)
+              Error(_) -> Error(AbortedByCallback)
             }
           }
         }
-      }
-    },
-    run_read_transaction: fn(callback) {
-      let caller_pid = process.self()
-      case
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          ReadSnapshot(owner: caller_pid, reply: r)
-        })
-      {
-        Error(err) -> Error(TransactionStoreError(err))
-        Ok(snapshot) -> {
-          let read = fn() { snapshot }
-          let no_lock = fn(
-            _updater: fn(LockTracker) -> Result(LockTracker, StoreError),
-          ) {
-            Ok(Nil)
-          }
-          let reject_write = fn(_updater: fn(MemoryDb) -> MemoryDb) {
-            Error(StorageFailure("write_not_allowed_in_read_transaction"))
-          }
-          let reject_try_write = fn(
-            _updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
-          ) {
-            Error(StorageFailure("write_not_allowed_in_read_transaction"))
-          }
-          let assert_writable = fn() {
-            Error(StorageFailure("write_not_allowed_in_read_transaction"))
-          }
-          let repos =
-            build_repos(
-              read,
-              no_lock,
-              reject_write,
-              reject_try_write,
-              assert_writable,
-            )
-          let result = callback(repos)
-          process.send(store_subject, ReleaseOwner(caller_pid))
-          case result {
-            Ok(Nil) -> Ok(Nil)
-            Error(_) -> Error(AbortedByCallback)
-          }
-        }
-      }
-    },
+      },
+    )
+  store
+}
+
+/// Accepts every batch without storing it, so running an enqueue against it only
+/// surfaces validation errors. The real insert happens at commit.
+fn validating_tx() -> TxPort {
+  TxPort(
+    insert_batch: fn(_, _) { Ok(0) },
+    try_claim_recurring_slot: fn(_, _, _, _) { Ok(False) },
   )
+}
+
+fn format_kagura_error(err: KaguraError) -> StoreError {
+  case err {
+    kagura.BackendRetryable(msg) -> Retryable(msg)
+    kagura.BackendFailure(msg) -> StorageFailure(msg)
+    kagura.CorruptPayload(msg) -> StorageFailure(msg)
+    kagura.InvalidKey(_) -> StorageFailure("invalid_bcl_key")
+    kagura.UnsupportedFutureSchemaVersion(..) ->
+      StorageFailure("unsupported_bcl_schema_version")
+  }
 }
 
 fn build_repos(
@@ -744,6 +832,7 @@ fn build_repos(
   write: fn(fn(MemoryDb) -> MemoryDb) -> Result(Nil, StoreError),
   try_write: fn(fn(MemoryDb) -> Result(MemoryDb, StoreError)) ->
     Result(Nil, StoreError),
+  stage_enqueue: fn(PendingEnqueue) -> Nil,
   assert_writable: fn() -> Result(Nil, StoreError),
 ) -> Repositories {
   let lock_rank = fn(rank: Int) { lock(fn(t) { advance_rank(t, rank) }) }
@@ -1252,291 +1341,19 @@ fn build_repos(
     enqueue_bcl_jobs: fn(jobs) {
       case jobs {
         [] -> Ok(Nil)
-        _ -> {
+        [first, ..] -> {
+          use _ <- result.try(assert_writable())
           use _ <- result.try(lock_rank(rank_bcl_outbox))
-          let sorted_jobs =
-            list.sort(jobs, fn(a, b) {
-              case
-                string.compare(
-                  mikoshi_kernel.session_id_to_string(a.session_id),
-                  mikoshi_kernel.session_id_to_string(b.session_id),
-                )
-              {
-                order.Eq ->
-                  string.compare(
-                    mikoshi_kernel.client_id_to_string(a.client_id),
-                    mikoshi_kernel.client_id_to_string(b.client_id),
-                  )
-                other -> other
-              }
-            })
-          try_write(fn(db) {
-            list.try_fold(sorted_jobs, db, fn(acc, job) {
-              let key = #(job.session_id, job.client_id)
-              case dict.has_key(acc.bcl_outbox, key) {
-                True -> Error(Conflict("duplicate_bcl_job"))
-                False -> {
-                  let rec =
-                    BclOutboxRecord(
-                      job: job,
-                      attempts: 0,
-                      lease_token: 0,
-                      last_error: None,
-                      state: BclPending(next_attempt_at: job.triggered_at),
-                    )
-                  Ok(
-                    MemoryDb(
-                      ..acc,
-                      bcl_outbox: dict.insert(acc.bcl_outbox, key, rec),
-                      bcl_order: list.append(acc.bcl_order, [key]),
-                    ),
-                  )
-                }
-              }
-            })
-          })
-        }
-      }
-    },
-    list_bcl_jobs: fn() { Ok(ordered_bcl_records(read())) },
-    list_due_bcl_jobs: fn(now, limit) {
-      Ok(select_due_bcl_records(read(), now, limit))
-    },
-    claim_due_bcl_jobs: fn(now, lease_until, limit) {
-      use _ <- result.try(assert_writable())
-      case mikoshi_kernel.timestamp_is_after(lease_until, now) {
-        False -> Error(StorageFailure("invalid_bcl_lease_until"))
-        True ->
-          case limit <= 0 {
-            True -> Ok([])
-            False -> {
-              use _ <- result.try(lock_rank(rank_bcl_outbox))
-              case select_due_bcl_records(read(), now, limit) {
-                [] -> Ok([])
-                _ -> {
-                  let result_box = process.new_subject()
-                  let res =
-                    try_write(fn(db) {
-                      let due = select_due_bcl_records(db, now, limit)
-                      let #(next_outbox, claimed_rev) =
-                        list.fold(due, #(db.bcl_outbox, []), fn(acc, rec) {
-                          let #(outbox_acc, claimed_acc) = acc
-                          let key = #(rec.job.session_id, rec.job.client_id)
-                          let next_token = rec.lease_token + 1
-                          let next_attempts = case rec.state {
-                            BclLeased(..) -> rec.attempts + 1
-                            BclPending(..) | BclDelivered(..) | BclFailed(..) ->
-                              rec.attempts
-                          }
-                          let leased =
-                            BclOutboxRecord(
-                              ..rec,
-                              attempts: next_attempts,
-                              lease_token: next_token,
-                              state: BclLeased(
-                                lease_until: lease_until,
-                                lease_token: next_token,
-                              ),
-                            )
-                          #(dict.insert(outbox_acc, key, leased), [
-                            leased,
-                            ..claimed_acc
-                          ])
-                        })
-                      process.send(result_box, list.reverse(claimed_rev))
-                      Ok(MemoryDb(..db, bcl_outbox: next_outbox))
-                    })
-                  case res, process.receive(result_box, within: 0) {
-                    Ok(Nil), Ok(claimed) -> Ok(claimed)
-                    Error(err), _ -> Error(err)
-                    Ok(Nil), Error(Nil) ->
-                      Error(StorageFailure("missing_claimed_bcl_jobs"))
-                  }
-                }
-              }
-            }
+          let enqueue = fn(tx) {
+            kagura.enqueue_all(tx, bcl_topic.topic(), jobs, first.triggered_at)
+            |> result.map(fn(enqueued) { enqueued.1 })
           }
-      }
-    },
-    complete_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      delivered_at,
-    ) {
-      use _ <- result.try(lock_rank(rank_bcl_outbox))
-      let key = #(session_id, client_id)
-      case dict.get(read().bcl_outbox, key), expected_lease_token {
-        Ok(BclOutboxRecord(state: BclDelivered(..), ..)), None -> Ok(Nil)
-        _, _ ->
-          try_write(fn(db) {
-            case dict.get(db.bcl_outbox, key) {
-              Error(_) -> Error(NotFound("bcl_job_not_found"))
-              Ok(rec) ->
-                case rec.state, expected_lease_token {
-                  BclDelivered(..), None -> Ok(db)
-                  BclDelivered(..), Some(_) ->
-                    Error(Conflict("bcl_job_already_delivered"))
-                  BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-                  BclPending(..), None -> {
-                    let updated =
-                      BclOutboxRecord(
-                        ..rec,
-                        state: BclDelivered(delivered_at: delivered_at),
-                      )
-                    Ok(
-                      MemoryDb(
-                        ..db,
-                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                      ),
-                    )
-                  }
-                  BclPending(..), Some(_) ->
-                    Error(Conflict("bcl_lease_mismatch"))
-                  BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
-                  BclLeased(lease_token: current_tok, ..), Some(tok)
-                    if tok == current_tok
-                  -> {
-                    let updated =
-                      BclOutboxRecord(
-                        ..rec,
-                        state: BclDelivered(delivered_at: delivered_at),
-                      )
-                    Ok(
-                      MemoryDb(
-                        ..db,
-                        bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                      ),
-                    )
-                  }
-                  BclLeased(..), Some(_) ->
-                    Error(Conflict("bcl_lease_mismatch"))
-                }
-            }
-          })
-      }
-    },
-    retry_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      retry_at,
-      error_message,
-    ) {
-      use _ <- result.try(lock_rank(rank_bcl_outbox))
-      try_write(fn(db) {
-        let key = #(session_id, client_id)
-        case dict.get(db.bcl_outbox, key) {
-          Error(_) -> Error(NotFound("bcl_job_not_found"))
-          Ok(rec) ->
-            case rec.state, expected_lease_token {
-              BclDelivered(..), _ ->
-                Error(Conflict("bcl_job_already_delivered"))
-              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-              BclPending(..), None -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    attempts: rec.attempts + 1,
-                    last_error: Some(error_message),
-                    state: BclPending(next_attempt_at: retry_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-              BclLeased(lease_token: current_tok, ..), Some(tok)
-                if tok == current_tok
-              -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    attempts: rec.attempts + 1,
-                    last_error: Some(error_message),
-                    state: BclPending(next_attempt_at: retry_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclLeased(..), None | BclLeased(..), Some(_) ->
-                Error(Conflict("bcl_lease_mismatch"))
-            }
-        }
-      })
-    },
-    fail_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      failed_at,
-      error_message,
-      count_attempt,
-    ) {
-      use _ <- result.try(lock_rank(rank_bcl_outbox))
-      let non_empty_error = case error_message {
-        "" -> "bcl_delivery_failed"
-        other -> other
-      }
-      try_write(fn(db) {
-        let key = #(session_id, client_id)
-        case dict.get(db.bcl_outbox, key) {
-          Error(_) -> Error(NotFound("bcl_job_not_found"))
-          Ok(rec) -> {
-            let next_attempts = case count_attempt {
-              True -> rec.attempts + 1
-              False -> rec.attempts
-            }
-            case rec.state, expected_lease_token {
-              BclDelivered(..), _ ->
-                Error(Conflict("bcl_job_already_delivered"))
-              BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-              BclPending(..), None -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    attempts: next_attempts,
-                    last_error: Some(non_empty_error),
-                    state: BclFailed(failed_at: failed_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-              BclLeased(lease_token: current_tok, ..), Some(tok)
-                if tok == current_tok
-              -> {
-                let updated =
-                  BclOutboxRecord(
-                    ..rec,
-                    attempts: next_attempts,
-                    last_error: Some(non_empty_error),
-                    state: BclFailed(failed_at: failed_at),
-                  )
-                Ok(
-                  MemoryDb(
-                    ..db,
-                    bcl_outbox: dict.insert(db.bcl_outbox, key, updated),
-                  ),
-                )
-              }
-              BclLeased(..), None | BclLeased(..), Some(_) ->
-                Error(Conflict("bcl_lease_mismatch"))
-            }
+          case enqueue(validating_tx()) {
+            Ok(_) -> Ok(stage_enqueue(enqueue))
+            Error(err) -> Error(format_kagura_error(err))
           }
         }
-      })
+      }
     },
     purge_expired: fn(cutoff) {
       use _ <- result.try(
@@ -1565,65 +1382,4 @@ fn build_repos(
       }
     },
   )
-}
-
-fn select_due_bcl_records(
-  db: MemoryDb,
-  now: Timestamp,
-  limit: Int,
-) -> List(BclOutboxRecord) {
-  case limit <= 0 {
-    True -> []
-    False ->
-      ordered_bcl_records(db)
-      |> list.filter(fn(rec) {
-        case rec.state {
-          BclPending(next_attempt_at:) ->
-            mikoshi_kernel.timestamp_is_at_or_before(next_attempt_at, now)
-          BclLeased(lease_until:, ..) ->
-            mikoshi_kernel.timestamp_is_at_or_before(lease_until, now)
-          BclDelivered(..) | BclFailed(..) -> False
-        }
-      })
-      |> list.sort(fn(a, b) {
-        let ta = bcl_due_at(a)
-        let tb = bcl_due_at(b)
-        case mikoshi_kernel.timestamp_compare(ta, tb) {
-          order.Eq ->
-            case
-              mikoshi_kernel.timestamp_compare(
-                a.job.triggered_at,
-                b.job.triggered_at,
-              )
-            {
-              order.Eq ->
-                case
-                  string.compare(
-                    mikoshi_kernel.session_id_to_string(a.job.session_id),
-                    mikoshi_kernel.session_id_to_string(b.job.session_id),
-                  )
-                {
-                  order.Eq ->
-                    string.compare(
-                      mikoshi_kernel.client_id_to_string(a.job.client_id),
-                      mikoshi_kernel.client_id_to_string(b.job.client_id),
-                    )
-                  other -> other
-                }
-              other -> other
-            }
-          other -> other
-        }
-      })
-      |> list.take(limit)
-  }
-}
-
-fn bcl_due_at(rec: BclOutboxRecord) -> Timestamp {
-  case rec.state {
-    BclPending(next_attempt_at:) -> next_attempt_at
-    BclLeased(lease_until:, ..) -> lease_until
-    BclDelivered(delivered_at:) -> delivered_at
-    BclFailed(failed_at:) -> failed_at
-  }
 }

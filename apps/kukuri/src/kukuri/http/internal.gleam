@@ -5,11 +5,15 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/http.{type Method, Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/notifier.{type NotifierPort}
 import kukuri/internal/http/wire
 import kukuri/port/authn
 import kukuri/usecase/admin_service
@@ -116,6 +120,7 @@ pub opaque type InternalConfig {
     max_body_bytes: Int,
     authenticate: fn(Deps, Request(String)) ->
       Result(List(InternalScope), InternalAuthError),
+    kagura_admin: Option(#(KaguraBackend, NotifierPort)),
   )
 }
 
@@ -157,6 +162,7 @@ pub fn new_bearer_config_with_limits(
     login_submission_mode: login_submission_mode,
     max_body_bytes: max_body_bytes,
     authenticate: authenticator,
+    kagura_admin: None,
   ))
 }
 
@@ -175,7 +181,18 @@ pub fn new_config_with_authenticator(
     login_submission_mode: login_submission_mode,
     max_body_bytes: max_body_bytes,
     authenticate: authenticate,
+    kagura_admin: None,
   ))
+}
+
+/// Enables `AdminControlScope`-protected `/internal/queue/*` endpoints backed
+/// by `backend` and `notifier`.
+pub fn with_kagura_admin(
+  config: InternalConfig,
+  backend: KaguraBackend,
+  notifier: NotifierPort,
+) -> InternalConfig {
+  InternalConfig(..config, kagura_admin: Some(#(backend, notifier)))
 }
 
 fn validate_max_body_bytes(
@@ -397,6 +414,30 @@ fn dispatch(
     ["internal", "subjects", "withdraw"] ->
       route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
         handle_withdraw_subject(deps, obj)
+      })
+    ["internal", "queue", "health"] ->
+      route_get(req, scopes, AdminControlScope, fn() {
+        require_kagura_admin(http_config, fn(backend, _notifier) {
+          handle_queue_health(deps, backend, req)
+        })
+      })
+    ["internal", "queue", "dlq"] ->
+      route_get(req, scopes, AdminControlScope, fn() {
+        require_kagura_admin(http_config, fn(backend, _notifier) {
+          handle_queue_dlq_list(backend, req)
+        })
+      })
+    ["internal", "queue", "dlq", "replay"] ->
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
+        require_kagura_admin(http_config, fn(backend, notifier) {
+          handle_queue_dlq_replay(deps, backend, notifier, obj)
+        })
+      })
+    ["internal", "queue", "dlq", "discard"] ->
+      route_post(http_config, req, scopes, AdminControlScope, fn(obj) {
+        require_kagura_admin(http_config, fn(backend, _notifier) {
+          handle_queue_dlq_discard(backend, obj)
+        })
       })
     _ -> not_found_or_forbidden(scopes)
   }
@@ -1461,6 +1502,292 @@ fn handle_withdraw_subject(
           #("bcl_jobs_enqueued", json.int(stats.bcl_jobs_enqueued)),
         ]),
       )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Queue administration endpoints (kagura)
+// ---------------------------------------------------------------------------
+
+fn require_kagura_admin(
+  http_config: InternalConfig,
+  next: fn(KaguraBackend, NotifierPort) -> Response(String),
+) -> Response(String) {
+  case http_config.kagura_admin {
+    None -> wire.not_found_json() |> wire.with_no_store
+    Some(#(backend, notifier)) -> next(backend, notifier)
+  }
+}
+
+fn handle_queue_health(
+  deps: Deps,
+  backend: KaguraBackend,
+  req: Request(String),
+) -> Response(String) {
+  let raw_query = option.unwrap(req.query, "")
+  use params <- try_resp(
+    wire.parse_params(raw_query, wire.max_query_bytes)
+    |> result.replace_error(error_json(
+      400,
+      "invalid_request",
+      "invalid query string",
+    )),
+  )
+  use _ <- try_resp(case list.any(params, fn(pair) { pair.0 != "topic" }) {
+    True ->
+      Error(error_json(400, "invalid_request", "unexpected query parameters"))
+    False -> Ok(Nil)
+  })
+  use topic_opt <- try_resp(parse_optional_topic_param(params))
+  case backend.inspect_health(topic_opt, deps.clock.now()) {
+    Error(err) -> kagura_error_response(err)
+    Ok(stats) ->
+      ok_json(
+        200,
+        json.object([
+          #("ready_total", json.int(stats.ready_total)),
+          #("ready_due", json.int(stats.ready_due)),
+          #("leased_active", json.int(stats.leased_active)),
+          #("leased_expired", json.int(stats.leased_expired)),
+          #("failed_dlq", json.int(stats.failed_dlq)),
+          #("max_due_lag_seconds", json.int(stats.max_due_lag_seconds)),
+        ]),
+      )
+  }
+}
+
+fn handle_queue_dlq_list(
+  backend: KaguraBackend,
+  req: Request(String),
+) -> Response(String) {
+  let raw_query = option.unwrap(req.query, "")
+  use params <- try_resp(
+    wire.parse_params(raw_query, wire.max_query_bytes)
+    |> result.replace_error(error_json(
+      400,
+      "invalid_request",
+      "invalid query string",
+    )),
+  )
+  let allowed = ["topic", "limit", "before_failed_at", "before_job_id"]
+  use _ <- try_resp(
+    case list.any(params, fn(pair) { !list.contains(allowed, pair.0) }) {
+      True ->
+        Error(error_json(400, "invalid_request", "unexpected query parameters"))
+      False -> Ok(Nil)
+    },
+  )
+  use topic_opt <- try_resp(parse_optional_topic_param(params))
+  use limit <- try_resp(parse_dlq_limit_param(params))
+  use cursor_opt <- try_resp(parse_dlq_cursor_params(params))
+  case backend.list_failed(topic_opt, limit, cursor_opt) {
+    Error(err) -> kagura_error_response(err)
+    Ok(items) ->
+      ok_json(
+        200,
+        json.object([
+          #(
+            "items",
+            json.array(items, fn(item) {
+              json.object([
+                #("job_id", json.int(kagura.job_id_to_int(item.job_id))),
+                #("topic", json.string(kagura.topic_name_to_string(item.topic))),
+                #("dedup_key", case item.dedup_key {
+                  None -> json.null()
+                  Some(dk) -> json.string(kagura.dedup_key_to_string(dk))
+                }),
+                #(
+                  "partition_key",
+                  json.string(kagura.partition_key_to_string(item.partition_key)),
+                ),
+                #("schema_version", json.int(item.schema_version)),
+                #("attempt", json.int(item.attempt)),
+                #("max_attempts", json.int(item.max_attempts)),
+                #(
+                  "failed_at",
+                  json.int(mikoshi_kernel.timestamp_to_unix_seconds(
+                    item.failed_at,
+                  )),
+                ),
+                #(
+                  "last_error",
+                  json.string(kagura.error_reason_to_string(item.last_error)),
+                ),
+              ])
+            }),
+          ),
+        ]),
+      )
+  }
+}
+
+fn handle_queue_dlq_replay(
+  deps: Deps,
+  backend: KaguraBackend,
+  notifier: NotifierPort,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["job_ids"]))
+  use job_ids <- try_resp(parse_job_ids_field(obj))
+  case
+    kagura.run_autocommit_notify(
+      execute: fn() { backend.replay_failed(job_ids, deps.clock.now()) },
+      notify_committed: notifier.notify,
+    )
+  {
+    Error(err) -> kagura_error_response(err)
+    Ok(count) -> ok_json(200, json.object([#("replayed", json.int(count))]))
+  }
+}
+
+fn handle_queue_dlq_discard(
+  backend: KaguraBackend,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["job_ids"]))
+  use job_ids <- try_resp(parse_job_ids_field(obj))
+  case backend.discard_failed(job_ids) {
+    Error(err) -> kagura_error_response(err)
+    Ok(count) -> ok_json(200, json.object([#("discarded", json.int(count))]))
+  }
+}
+
+fn parse_optional_topic_param(
+  params: List(#(String, String)),
+) -> Result(Option(kagura.TopicName), Response(String)) {
+  case wire.get_multi_param(params, "topic") {
+    [] -> Ok(None)
+    [raw] ->
+      kagura.new_topic_name(raw)
+      |> result.map(Some)
+      |> result.replace_error(error_json(
+        400,
+        "invalid_request",
+        "invalid topic",
+      ))
+    [_, _, ..] ->
+      Error(error_json(400, "invalid_request", "duplicate topic parameter"))
+  }
+}
+
+fn parse_dlq_limit_param(
+  params: List(#(String, String)),
+) -> Result(kagura.PositiveLimit, Response(String)) {
+  case wire.get_multi_param(params, "limit") {
+    [] -> {
+      let assert Ok(default_limit) = kagura.new_positive_limit(50)
+      Ok(default_limit)
+    }
+    [raw] ->
+      case int.parse(raw) {
+        Ok(n) if n >= 1 && n <= 100 ->
+          kagura.new_positive_limit(n)
+          |> result.replace_error(error_json(
+            400,
+            "invalid_request",
+            "invalid limit",
+          ))
+        _ -> Error(error_json(400, "invalid_request", "invalid limit"))
+      }
+    [_, _, ..] ->
+      Error(error_json(400, "invalid_request", "duplicate limit parameter"))
+  }
+}
+
+fn parse_dlq_cursor_params(
+  params: List(#(String, String)),
+) -> Result(Option(backend.FailedCursor), Response(String)) {
+  case
+    wire.get_multi_param(params, "before_failed_at"),
+    wire.get_multi_param(params, "before_job_id")
+  {
+    [], [] -> Ok(None)
+    [raw_ts], [raw_id] -> {
+      use ts_int <- result.try(
+        int.parse(raw_ts)
+        |> result.replace_error(error_json(
+          400,
+          "invalid_request",
+          "invalid before_failed_at",
+        )),
+      )
+      use ts <- result.try(parse_timestamp(ts_int))
+      use id_int <- result.try(
+        int.parse(raw_id)
+        |> result.replace_error(error_json(
+          400,
+          "invalid_request",
+          "invalid before_job_id",
+        )),
+      )
+      use job_id <- result.try(
+        kagura.new_job_id(id_int)
+        |> result.replace_error(error_json(
+          400,
+          "invalid_request",
+          "invalid before_job_id",
+        )),
+      )
+      Ok(
+        Some(backend.FailedCursor(before_failed_at: ts, before_job_id: job_id)),
+      )
+    }
+    _, _ ->
+      Error(error_json(
+        400,
+        "invalid_request",
+        "before_failed_at and before_job_id must both be provided exactly once",
+      ))
+  }
+}
+
+fn parse_job_ids_field(
+  obj: Dict(String, Dynamic),
+) -> Result(List(kagura.JobId), Response(String)) {
+  case dict.get(obj, "job_ids") {
+    Error(Nil) ->
+      Error(error_json(400, "invalid_request", "job_ids is required"))
+    Ok(val) ->
+      case decode.run(val, decode.list(decode.int)) {
+        Error(_) ->
+          Error(error_json(
+            400,
+            "invalid_request",
+            "job_ids must be a list of integers",
+          ))
+        Ok([]) ->
+          Error(error_json(400, "invalid_request", "job_ids must not be empty"))
+        Ok(raw_ids) ->
+          case list.length(raw_ids) <= max_list_items {
+            False ->
+              Error(error_json(
+                400,
+                "invalid_request",
+                "job_ids has too many items",
+              ))
+            True ->
+              list.try_map(raw_ids, fn(raw) {
+                kagura.new_job_id(raw)
+                |> result.replace_error(error_json(
+                  400,
+                  "invalid_request",
+                  "invalid job_id",
+                ))
+              })
+          }
+      }
+  }
+}
+
+fn kagura_error_response(err: kagura.KaguraError) -> Response(String) {
+  case err {
+    kagura.BackendRetryable(_) ->
+      error_json(
+        503,
+        "temporarily_unavailable",
+        "queue backend temporarily unavailable",
+      )
+    _ -> error_json(500, "server_error", "queue operation failed")
   }
 }
 

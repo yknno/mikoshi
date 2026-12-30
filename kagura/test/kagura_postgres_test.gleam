@@ -1,0 +1,445 @@
+import envoy
+import gleam/dict
+import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/int
+import gleam/json
+import gleam/list
+import gleam/option.{None, Some}
+import gleam/set
+import kagura
+import kagura/backend
+import kagura/notifier
+import kagura/postgres
+import kagura/postgres/schema
+import mikoshi_kernel
+import pog
+
+fn ts(n: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(t) = mikoshi_kernel.timestamp_from_unix_seconds(n)
+  t
+}
+
+fn with_pg(f: fn(pog.Connection) -> Nil) -> Nil {
+  case envoy.get("KAGURA_TEST_DATABASE_URL") {
+    Error(Nil) -> Nil
+    Ok(url) -> {
+      let assert Ok(direct_cfg) = notifier.direct_pg_config_from_url(url)
+      let pool_name = process.new_name("kagura_pg_test_pool")
+      let assert Ok(pog_cfg) =
+        notifier.pog_config_from_direct(pool_name, direct_cfg, 12)
+      let assert Ok(started) = pog.start(pog_cfg)
+      let conn = pog.named_connection(pool_name)
+      let assert Ok(Nil) = schema.migrate(conn)
+      let assert Ok(Nil) = schema.truncate_all(conn)
+      f(conn)
+      process.unlink(started.pid)
+      process.kill(started.pid)
+      Nil
+    }
+  }
+}
+
+fn make_topic(
+  name_str: String,
+  max_attempts: Int,
+  priority_val: Int,
+) -> kagura.Topic(#(String, String)) {
+  let assert Ok(name) = kagura.new_topic_name(name_str)
+  let assert Ok(budget) =
+    kagura.new_retry_budget(max_attempts: max_attempts, max_releases: 2)
+  let assert Ok(prio) = kagura.new_priority(priority_val)
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
+  kagura.new_topic(
+    name: name,
+    codec: kagura.codec_v1(
+      encode: fn(pair: #(String, String)) {
+        json.object([#("p", json.string(pair.0)), #("k", json.string(pair.1))])
+      },
+      decode: {
+        use p <- decode.field("p", decode.string)
+        use k <- decode.field("k", decode.string)
+        decode.success(#(p, k))
+      },
+    ),
+    budget: budget,
+    retention: retention,
+    priority: prio,
+    identify: fn(pair) {
+      let assert Ok(pk) = kagura.new_partition_key(pair.0)
+      let dk = case pair.1 {
+        "" -> None
+        s -> {
+          let assert Ok(d) = kagura.new_dedup_key(s)
+          Some(d)
+        }
+      }
+      Ok(kagura.job_identity(partition_key: pk, dedup_key: dk))
+    },
+  )
+}
+
+pub fn postgres_8_way_concurrent_claim_zero_duplicates_test() {
+  use conn <- with_pg
+  let b = postgres.new_backend(conn)
+  let topic = make_topic("pg.conc", 3, 0)
+  let tn = kagura.topic_name(topic)
+  let items =
+    range(1, 64)
+    |> list.map(fn(i) {
+      #("p" <> int.to_string(i % 4), "k-" <> int.to_string(i))
+    })
+  let assert Ok(#(inserted, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(receipt, sig)) =
+        kagura.enqueue_all(tx, topic, items, ts(100))
+      Ok(#(kagura.receipt_inserted_count(receipt), sig))
+    })
+  assert inserted == 64
+
+  let results = process.new_subject()
+  let assert Ok(lim8) = kagura.new_positive_limit(8)
+  list.each(range(1, 8), fn(_) {
+    let _ =
+      process.spawn(fn() {
+        let assert Ok(claimed) =
+          b.claim_due(backend.ClaimQuery(
+            topic: tn,
+            now: ts(100),
+            lease_until: ts(160),
+            limit: lim8,
+            active_partitions: dict.new(),
+            per_node_partition_cap: None,
+            max_supported_schema_version: 1,
+          ))
+        process.send(
+          results,
+          list.map(claimed, fn(e) {
+            kagura.job_id_to_int(backend.lease_job_id(e.lease))
+          }),
+        )
+      })
+  })
+  let all_ids = collect_lists(results, 8, [])
+  assert list.length(all_ids) == 64
+  assert set.size(set.from_list(all_ids)) == 64
+}
+
+pub fn postgres_lateral_fair_share_zero_starvation_test() {
+  use conn <- with_pg
+  let b = postgres.new_backend(conn)
+  let topic = make_topic("pg.fair", 3, 0)
+  let tn = kagura.topic_name(topic)
+  // Enqueue 12 jobs in ONE hot tenant "hot"
+  let items =
+    range(1, 12)
+    |> list.map(fn(i) { #("hot", "hk-" <> int.to_string(i)) })
+  let assert Ok(#(12, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(r, sig)) = kagura.enqueue_all(tx, topic, items, ts(100))
+      Ok(#(kagura.receipt_inserted_count(r), sig))
+    })
+
+  // 4 concurrent pods waking simultaneously with per_node_partition_cap = 2!
+  // With old WindowAgg CTE, pods 2..4 starved and got 0 jobs.
+  // With LATERAL ... FOR UPDATE SKIP LOCKED, all 4 pods MUST claim 2 distinct jobs each (= 8 total)!
+  let assert Ok(cap2) = kagura.new_positive_limit(2)
+  let assert Ok(lim4) = kagura.new_positive_limit(4)
+  let results = process.new_subject()
+  list.each(range(1, 4), fn(_) {
+    let _ =
+      process.spawn(fn() {
+        let assert Ok(claimed) =
+          b.claim_due(backend.ClaimQuery(
+            topic: tn,
+            now: ts(100),
+            lease_until: ts(160),
+            limit: lim4,
+            active_partitions: dict.new(),
+            per_node_partition_cap: Some(cap2),
+            max_supported_schema_version: 1,
+          ))
+        process.send(
+          results,
+          list.map(claimed, fn(e) {
+            kagura.job_id_to_int(backend.lease_job_id(e.lease))
+          }),
+        )
+      })
+  })
+  let all_ids = collect_lists(results, 4, [])
+  assert list.length(all_ids) == 8
+  assert set.size(set.from_list(all_ids)) == 8
+}
+
+pub fn postgres_dedup_null_delay_lifeline_dlq_cursor_purge_health_test() {
+  use conn <- with_pg
+  let b = postgres.new_backend(conn)
+  let topic = make_topic("pg.full", 2, 0)
+  let tn = kagura.topic_name(topic)
+  let backoff = backend.default_backoff_policy()
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok(lim1) = kagura.new_positive_limit(1)
+  let assert Ok(delay60) = kagura.delay_seconds(60)
+
+  // Immediate batch with duplicates + 2 NULL dedup keys
+  let assert Ok(#(4, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(r, sig)) =
+        kagura.enqueue_all(
+          tx,
+          topic,
+          [#("a", "k1"), #("a", "k1"), #("a", "k2"), #("b", ""), #("b", "")],
+          ts(100),
+        )
+      Ok(#(kagura.receipt_inserted_count(r), sig))
+    })
+
+  // Delayed job (run_at = 160) must NOT be claimed at ts(100)
+  let assert Ok(#(1, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(r, sig)) =
+        kagura.enqueue_delayed(tx, topic, #("b", "delayed"), ts(100), delay60)
+      Ok(#(kagura.receipt_inserted_count(r), sig))
+    })
+
+  // Health shows 5 ready_total, 4 ready_due
+  let assert Ok(h0) = b.inspect_health(Some(tn), ts(100))
+  assert h0.ready_total == 5
+  assert h0.ready_due == 4
+
+  let assert Ok(claimed) =
+    b.claim_due(backend.ClaimQuery(
+      topic: tn,
+      now: ts(100),
+      lease_until: ts(130),
+      limit: lim10,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: 1,
+    ))
+  assert list.length(claimed) == 4
+  let assert [e1, e2, e3, e4] = claimed
+
+  // Complete e1
+  assert b.resolve(backend.plan_handler_resolution(
+      e1.lease,
+      kagura.Delivered,
+      backoff,
+      ts(105),
+      0,
+    ))
+    == Ok(backend.Applied)
+  assert b.resolve(backend.plan_handler_resolution(
+      e1.lease,
+      kagura.Delivered,
+      backoff,
+      ts(105),
+      0,
+    ))
+    == Ok(backend.StaleLeaseIgnored)
+
+  // Retry e2 (attempt 1/2 -> ready with last_error "http_503")
+  assert b.resolve(backend.plan_handler_resolution(
+      e2.lease,
+      kagura.RetryableFailure(kagura.error_reason("http_503"), None),
+      backoff,
+      ts(105),
+      0,
+    ))
+    == Ok(backend.Applied)
+
+  // Permanent fail e3 & e4 into DLQ
+  assert b.resolve(backend.plan_handler_resolution(
+      e3.lease,
+      kagura.PermanentFailure(kagura.error_reason("http_400")),
+      backoff,
+      ts(106),
+      0,
+    ))
+    == Ok(backend.Applied)
+  assert b.resolve(backend.plan_handler_resolution(
+      e4.lease,
+      kagura.PermanentFailure(kagura.error_reason("http_410")),
+      backoff,
+      ts(107),
+      0,
+    ))
+    == Ok(backend.Applied)
+
+  // Keyset pagination on list_failed
+  let assert Ok([first_dlq]) = b.list_failed(Some(tn), lim1, None)
+  let assert Ok([second_dlq]) =
+    b.list_failed(
+      Some(tn),
+      lim1,
+      Some(backend.FailedCursor(first_dlq.failed_at, first_dlq.job_id)),
+    )
+  assert first_dlq.job_id != second_dlq.job_id
+
+  // Replay first_dlq clears last_error and returns topic name
+  let assert Ok(#(1, [replayed_topic])) =
+    b.replay_failed([first_dlq.job_id], ts(110))
+  assert replayed_topic == tn
+  let assert Ok([#(_)]) = case
+    pog.query("SELECT last_error FROM kagura_executions WHERE job_id = $1")
+    |> pog.parameter(pog.int(kagura.job_id_to_int(first_dlq.job_id)))
+    |> pog.returning(decode.at([0], decode.optional(decode.string)))
+    |> pog.execute(conn)
+  {
+    Ok(pog.Returned(rows: [None], ..)) -> Ok([#(Nil)])
+    other ->
+      panic as {
+        "expected NULL last_error, got: "
+        <> json.to_string(json.string(string_of(other)))
+      }
+  }
+
+  // Discard second_dlq
+  let assert Ok(1) = b.discard_failed([second_dlq.job_id])
+
+  // Re-claim e2 (attempt 2/2) and expire lease -> Lifeline overwrites last_error!
+  let assert Ok(reclaimed) =
+    b.claim_due(backend.ClaimQuery(
+      topic: tn,
+      now: ts(1000),
+      lease_until: ts(1030),
+      limit: lim10,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: 1,
+    ))
+  let assert Ok(e2_lease) =
+    list.find_map(reclaimed, fn(env) {
+      case backend.lease_job_id(env.lease) == backend.lease_job_id(e2.lease) {
+        True -> Ok(env.lease)
+        False -> Error(Nil)
+      }
+    })
+  assert backend.lease_attempt(e2_lease) == 2
+  let assert Ok(reap) = b.reap_expired_leases(tn, ts(1030), ts(1035), lim10)
+  assert reap.failed == 1
+  let assert Ok([expired_dlq]) = b.list_failed(Some(tn), lim10, None)
+  assert kagura.error_reason_to_string(expired_dlq.last_error)
+    == "lease_expired_max_attempts_reached"
+
+  // Chunked purge removes finished e1
+  let assert Ok(backend.PurgeCompleted(counts)) =
+    b.purge_chunk(kagura.topic_name(topic), ts(2000), ts(500), lim10)
+  assert counts.finished_jobs_deleted == 1
+
+  // Atomic recurring slot tx
+  let assert Ok(tk) = kagura.new_task_key("pg.rec")
+  let assert Ok(n1) = kagura.new_node_id("pod-1")
+  let assert Ok(#(True, False, _)) =
+    backend.run_recurring_tx(b, tk, ts(1000), n1, ts(1001), fn(tx, now) {
+      let assert Ok(#(_, sig)) =
+        kagura.enqueue(tx, topic, #("r", "slot-1"), now)
+      Ok(#(False, sig))
+    })
+  let assert Ok(#(False, False, _)) =
+    backend.run_recurring_tx(b, tk, ts(1000), n1, ts(1002), fn(_tx, _now) {
+      Ok(#(False, kagura.no_signal()))
+    })
+  Nil
+}
+
+fn collect_lists(
+  sub: process.Subject(List(Int)),
+  remaining: Int,
+  acc: List(Int),
+) -> List(Int) {
+  case remaining <= 0 {
+    True -> acc
+    False -> {
+      let assert Ok(batch) = process.receive(sub, within: 5000)
+      collect_lists(sub, remaining - 1, list.append(acc, batch))
+    }
+  }
+}
+
+fn string_of(x: a) -> String {
+  let _ = x
+  "unexpected"
+}
+
+fn range(from: Int, to: Int) -> List(Int) {
+  do_range(from, to, [])
+}
+
+fn do_range(cur: Int, to: Int, acc: List(Int)) -> List(Int) {
+  case cur > to {
+    True -> list.reverse(acc)
+    False -> do_range(cur + 1, to, [cur, ..acc])
+  }
+}
+
+pub fn postgres_purge_is_scoped_to_one_topic_test() {
+  use conn <- with_pg()
+  let b = postgres.new_backend(conn)
+
+  let mine = make_topic("iso.mine", 2, 100)
+  let other = make_topic("iso.other", 2, 100)
+  let assert Ok(lim) = kagura.new_positive_limit(10)
+  list.each([mine, other], fn(topic) {
+    let assert Ok(_) =
+      b.run_tx(fn(tx) {
+        let assert Ok(#(receipt, sig)) =
+          kagura.enqueue_all(
+            tx,
+            topic,
+            [#("p", "done"), #("p", "dead")],
+            ts(100),
+          )
+        Ok(#(kagura.receipt_inserted_count(receipt), sig))
+      })
+    let assert Ok([done, dead]) =
+      b.claim_due(backend.ClaimQuery(
+        topic: kagura.topic_name(topic),
+        now: ts(100),
+        lease_until: ts(130),
+        limit: lim,
+        active_partitions: dict.new(),
+        per_node_partition_cap: None,
+        max_supported_schema_version: 1,
+      ))
+    let settle = fn(env: backend.ClaimedEnvelope, outcome) {
+      let assert Ok(backend.Applied) =
+        b.resolve(backend.plan_handler_resolution(
+          env.lease,
+          outcome,
+          backend.default_backoff_policy(),
+          ts(110),
+          0,
+        ))
+      Nil
+    }
+    settle(done, kagura.Delivered)
+    settle(dead, kagura.PermanentFailure(reason: kagura.error_reason("x")))
+  })
+
+  // The cutoffs apply separately: here only the finished job is old enough.
+  let assert Ok(backend.PurgeCompleted(first)) =
+    b.purge_chunk(kagura.topic_name(mine), ts(110), ts(109), lim)
+  assert first == backend.PurgeCounts(1, 0, False)
+  let assert Ok(backend.PurgeCompleted(second)) =
+    b.purge_chunk(kagura.topic_name(mine), ts(500), ts(500), lim)
+  assert second == backend.PurgeCounts(0, 1, False)
+  // The other topic kept both of its settled jobs.
+  let assert Ok(backend.PurgeCompleted(rest)) =
+    b.purge_chunk(kagura.topic_name(other), ts(500), ts(500), lim)
+  assert rest == backend.PurgeCounts(1, 1, False)
+
+  let assert Ok(tk) = kagura.new_task_key("iso.rec")
+  let assert Ok(other_tk) = kagura.new_task_key("iso.rec.other")
+  let assert Ok(node) = kagura.new_node_id("pod-1")
+  let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(100), node, ts(100))
+  let assert Ok(True) =
+    b.try_claim_recurring_slot(other_tk, ts(100), node, ts(100))
+  assert b.purge_recurring_slots(tk, ts(99), lim) == Ok(0)
+  assert b.purge_recurring_slots(tk, ts(100), lim) == Ok(1)
+  // The other task's slot must remain intact.
+  assert b.purge_recurring_slots(other_tk, ts(100), lim) == Ok(1)
+  Nil
+}

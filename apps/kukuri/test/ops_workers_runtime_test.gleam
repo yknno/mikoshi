@@ -1,3 +1,4 @@
+import exception
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
@@ -9,8 +10,14 @@ import gleam/httpc
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
 import gleam/uri
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/dispatcher as kagura_dispatcher
+import kagura/memory as kagura_memory
+import kagura/notifier.{type NotifierPort}
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
@@ -20,6 +27,7 @@ import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
 import kukuri/port/bcl_client
+import kukuri/port/bcl_topic
 import kukuri/port/clock as port_clock
 import kukuri/port/id_token_claims
 import kukuri/port/store
@@ -133,6 +141,96 @@ fn make_env(
     )
   let ops_cfg = http_ops.new_config(issuer: issuer)
   #(deps, clock, pub_cfg, int_cfg, ops_cfg)
+}
+
+fn make_env_with_kagura(
+  issuer_raw: String,
+) -> #(
+  types.Deps,
+  KaguraBackend,
+  NotifierPort,
+  fake_clock.FakeClock,
+  http_public.PublicConfig,
+  http_internal.InternalConfig,
+  http_ops.OpsConfig,
+) {
+  let assert Ok(notif_started) = notifier.start_local_notifier()
+  let notif = notifier.local_port(notif_started.data)
+  let #(deps, kb, clock, pub_cfg, int_cfg, ops_cfg) =
+    make_env_with_notifier(issuer_raw, notif)
+  #(deps, kb, notif, clock, pub_cfg, int_cfg, ops_cfg)
+}
+
+fn make_env_with_notifier(
+  issuer_raw: String,
+  notif: NotifierPort,
+) -> #(
+  types.Deps,
+  KaguraBackend,
+  fake_clock.FakeClock,
+  http_public.PublicConfig,
+  http_internal.InternalConfig,
+  http_ops.OpsConfig,
+) {
+  let issuer = iss_uri(issuer_raw)
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let #(s, kb) = memory_store.new_store_with_kagura(notif)
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+      key_protector: kp,
+    )
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: issuer_raw <> "/consent",
+    )
+  let assert Ok(int_cfg) =
+    http_internal.new_bearer_config(
+      issuer: issuer,
+      login_submission_mode: http_internal.TrustedDirectOnly,
+      credentials: [
+        http_internal.BearerCredential(token: admin_token, scopes: [
+          http_internal.AdminControlScope,
+        ]),
+        http_internal.BearerCredential(token: login_token, scopes: [
+          http_internal.LoginCompletionScope,
+        ]),
+      ],
+    )
+  let ops_cfg = http_ops.new_config(issuer: issuer)
+  #(deps, kb, clock, pub_cfg, int_cfg, ops_cfg)
+}
+
+fn claim_bcl_envelopes(
+  kb: KaguraBackend,
+  now: mikoshi_kernel.Timestamp,
+  lease_seconds: Int,
+  limit: Int,
+) -> List(backend.ClaimedEnvelope) {
+  let topic = bcl_topic.topic()
+  let assert Ok(lease_until) =
+    mikoshi_kernel.timestamp_add_seconds(now, lease_seconds)
+  let assert Ok(lim) = kagura.new_positive_limit(limit)
+  let assert Ok(envs) =
+    kb.claim_due(backend.ClaimQuery(
+      topic: kagura.topic_name(topic),
+      now: now,
+      lease_until: lease_until,
+      limit: lim,
+      active_partitions: dict.new(),
+      per_node_partition_cap: None,
+      max_supported_schema_version: kagura.topic_current_schema_version(topic),
+    ))
+  envs
 }
 
 fn req_get(path: String, query: Option(String)) -> Request(String) {
@@ -541,8 +639,8 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
 // ---------------------------------------------------------------------------
 
 pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
-  let #(deps, clock, pub_cfg, _int_cfg, _ops_cfg) =
-    make_env("https://id.example.com")
+  let #(deps, kb, _notif, clock, pub_cfg, _int_cfg, _ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("bcl-w-k1"))
   let dns =
     bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
@@ -551,7 +649,6 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       poll_interval_ms: 50,
       batch_size: 10,
       lease_seconds: 10,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 20,
       request_timeout_ms: 2000,
@@ -642,7 +739,7 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
     })
 
   let assert Ok(tick1) =
-    bcl_worker.run_once(deps, worker_cfg, dns, matrix_transport)
+    bcl_worker.run_once(deps, kb, worker_cfg, dns, matrix_transport)
   assert tick1
     == bcl_worker.BclTickStats(
       claimed: 6,
@@ -678,71 +775,46 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
   let assert Ok([#(n, e)]) = json.parse(jwks_resp.body, using: ne_decoder)
   assert adapter.verify_rs256_jws(jwt, claims.LogoutTokenJwt, n, e)
 
-  // Inspect outbox states after tick 1
-  let assert Ok(records) = admin_service.list_bcl_outbox(deps)
-  let by_cid =
-    list.map(records, fn(r) {
-      #(mikoshi_kernel.client_id_to_string(r.job.client_id), r)
+  // Inspect DLQ after tick 1: c-302 and c-400 failed immediately.
+  let assert Ok(lim100) = kagura.new_positive_limit(100)
+  let assert Ok(failed1) =
+    kb.list_failed(Some(bcl_topic.topic_name()), lim100, None)
+  let failed_by_pk =
+    list.map(failed1, fn(f) {
+      #(
+        kagura.partition_key_to_string(f.partition_key),
+        kagura.error_reason_to_string(f.last_error),
+      )
     })
     |> dict.from_list
+  assert dict.get(failed_by_pk, "c-302") == Ok("redirect_not_allowed_http_302")
+  assert dict.get(failed_by_pk, "c-400") == Ok("http_400")
 
-  let assert Ok(r200) = dict.get(by_cid, "c-200")
-  let assert store.BclDelivered(..) = r200.state
-  let assert Ok(r204) = dict.get(by_cid, "c-204")
-  let assert store.BclDelivered(..) = r204.state
-  let assert Ok(r302) = dict.get(by_cid, "c-302")
-  let assert store.BclFailed(..) = r302.state
-  assert r302.last_error == Some("redirect_not_allowed_http_302")
-  let assert Ok(r400) = dict.get(by_cid, "c-400")
-  let assert store.BclFailed(..) = r400.state
-  assert r400.last_error == Some("http_400")
-  let assert Ok(r429) = dict.get(by_cid, "c-429")
-  assert r429.state == store.BclPending(next_attempt_at: ts(1_700_000_020))
-  let assert Ok(r503) = dict.get(by_cid, "c-503")
-  assert r503.state == store.BclPending(next_attempt_at: ts(1_700_000_005))
+  // Verify c-429 & c-503 remain ready (scheduled with backoff / capped Retry-After).
+  let assert Ok(health1) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health1.ready_total == 2
+  assert health1.ready_due == 0
+  assert health1.failed_dlq == 2
 
-  // Tick 2 at +5s: retries c-503 (attempts 1 -> 2, backoff 10s -> +15s)
-  let _ = fake_clock.advance_seconds(clock, 5)
-  let assert Ok(tick2) =
-    bcl_worker.run_once(deps, worker_cfg, dns, matrix_transport)
-  assert tick2
-    == bcl_worker.BclTickStats(
-      claimed: 1,
-      delivered: 0,
-      retried: 1,
-      failed: 0,
-      lease_conflicts: 0,
-    )
+  // Advance through retries until both c-429 and c-503 exhaust the topic budget.
+  let ok_complete_after_retry = fn() {
+    let _ = fake_clock.advance_seconds(clock, 25)
+    bcl_worker.run_once(deps, kb, worker_cfg, dns, matrix_transport)
+  }
+  let max_attempts =
+    kagura.budget_max_attempts(kagura.topic_retry_budget(bcl_topic.topic()))
+  list.each(list.repeat(Nil, max_attempts - 2), fn(_) {
+    let assert Ok(_) = ok_complete_after_retry()
+  })
+  let assert Ok(final_retry_tick) = ok_complete_after_retry()
+  assert final_retry_tick.failed == 2
+  let assert Ok(health_done) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health_done.ready_total == 0
+  assert health_done.failed_dlq == 4
 
-  // Tick 3 at +20s: c-429 & c-503 retry again; c-503 hits max_attempts=3 -> BclFailed
-  let _ = fake_clock.advance_seconds(clock, 15)
-  let assert Ok(tick3) =
-    bcl_worker.run_once(deps, worker_cfg, dns, matrix_transport)
-  assert tick3
-    == bcl_worker.BclTickStats(
-      claimed: 2,
-      delivered: 0,
-      retried: 1,
-      failed: 1,
-      lease_conflicts: 0,
-    )
-  let assert Ok(records3) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(r503_done) =
-    list.find(records3, fn(r) { r.job.client_id == cid("c-503") })
-  let assert store.BclFailed(..) = r503_done.state
-  assert r503_done.attempts == 3
-
-  // Resolve remaining c-429 job so the following sub-scenarios isolate 1 job each
-  let assert Ok(r429_done) =
-    list.find(records3, fn(r) { r.job.client_id == cid("c-429") })
-  let assert Ok(Nil) =
-    admin_service.complete_bcl_job(
-      deps,
-      r429_done.job.session_id,
-      r429_done.job.client_id,
-    )
-
-  // Crashed worker reclaim at attempts >= max_attempts immediately dead-letters
+  // Crashed worker reclaim at attempt >= max_attempts immediately dead-letters via lifeline reap
   let _ =
     seed_session_for_bcl(
       deps,
@@ -751,31 +823,26 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       bcl_uri("https://rpcrash.example.com/bcl"),
       deps.clock.now(),
     )
-  let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
+  list.each(list.repeat(Nil, max_attempts - 1), fn(_) {
+    let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
+    let _ = fake_clock.advance_seconds(clock, 10)
+    let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
+      kb.reap_expired_leases(
+        bcl_topic.topic_name(),
+        deps.clock.now(),
+        deps.clock.now(),
+        lim100,
+      )
+  })
+  let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
   let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let transport_never_called =
-    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      panic as "must not deliver when attempts >= max_attempts"
-    })
-  let assert Ok(crash_tick) =
-    bcl_worker.run_once(deps, worker_cfg, dns, transport_never_called)
-  assert crash_tick
-    == bcl_worker.BclTickStats(
-      claimed: 1,
-      delivered: 0,
-      retried: 0,
-      failed: 1,
-      lease_conflicts: 0,
+  let assert Ok(backend.ReapStats(requeued: 0, failed: 1)) =
+    kb.reap_expired_leases(
+      bcl_topic.topic_name(),
+      deps.clock.now(),
+      deps.clock.now(),
+      lim100,
     )
-  let assert Ok(records_crash) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(crash_done) =
-    list.find(records_crash, fn(r) { r.job.client_id == cid("c-crash") })
-  let assert store.BclFailed(..) = crash_done.state
-  assert crash_done.attempts == 3
 
   // Stale lease conflict during completion is counted cleanly without aborting batch
   let _ =
@@ -788,13 +855,20 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
     )
   let steal_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      // Simulate lease expiry & reclaim by another worker mid-flight
+      // Simulate lease expiry, reap & reclaim by another worker mid-flight
       let _ = fake_clock.advance_seconds(clock, 15)
-      let assert Ok([_]) = admin_service.claim_due_bcl_jobs(deps, 10, 10)
+      let assert Ok(_) =
+        kb.reap_expired_leases(
+          bcl_topic.topic_name(),
+          deps.clock.now(),
+          deps.clock.now(),
+          lim100,
+        )
+      let assert [_] = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
     })
   let assert Ok(stale_tick) =
-    bcl_worker.run_once(deps, worker_cfg, dns, steal_transport)
+    bcl_worker.run_once(deps, kb, worker_cfg, dns, steal_transport)
   assert stale_tick
     == bcl_worker.BclTickStats(
       claimed: 1,
@@ -806,8 +880,8 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
 }
 
 pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
-  let #(deps, _clock, _pub_cfg, _int_cfg, _ops_cfg) =
-    make_env("https://id.example.com")
+  let #(deps, kb, notif, _clock, _pub_cfg, _int_cfg, _ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("bcl-otp-k1"))
   let _ =
     seed_session_for_bcl(
@@ -830,21 +904,23 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
       poll_interval_ms: 20,
       batch_size: 5,
       lease_seconds: 10,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 2000,
       max_response_bytes: 4096,
     )
-  let assert Ok(started) = bcl_worker.start(deps, cfg, dns, transport)
+  let assert Ok(started) =
+    bcl_worker.start(deps, kb, notif, cfg, dns, transport)
   let worker = started.data
 
-  // Wait for periodic timer tick to deliver the job automatically
+  // Wait for periodic timer / wakeup to deliver the job automatically
   assert process.receive(delivered_box, within: 2000) == Ok(Nil)
 
-  // trigger_sync sees empty queue
-  let assert Ok(sync_stats) = bcl_worker.trigger_sync(worker, 2000)
-  assert sync_stats.claimed == 0
+  // trigger_sync completes cleanly with empty queue
+  bcl_worker.trigger_sync(worker, 2000)
+  let assert Ok(health) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health.ready_total == 0
 
   bcl_worker.stop(worker, 2000)
 }
@@ -854,8 +930,8 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
 // ---------------------------------------------------------------------------
 
 pub fn maintenance_worker_sweeps_then_purges_delivered_and_failed_bcl_test() {
-  let #(deps, clock, _pub_cfg, _int_cfg, _ops_cfg) =
-    make_env("https://id.example.com")
+  let #(deps, kb, _notif, clock, _pub_cfg, _int_cfg, _ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("maint-k1"))
   let now = deps.clock.now()
 
@@ -924,15 +1000,21 @@ pub fn maintenance_worker_sweeps_then_purges_delivered_and_failed_bcl_test() {
       }
     })
   let assert Ok(bcl_stats) =
-    bcl_worker.run_once(deps, bcl_worker.default_config(), dns, transport)
+    bcl_worker.run_once(deps, kb, bcl_worker.default_config(), dns, transport)
   assert bcl_stats.delivered == 1
   assert bcl_stats.failed == 1
 
-  // Advance past retention (60s): both delivered and failed BCL rows AND parent session are purged
+  // Advance past retention (60s): parent session purged by kukuri, finished+failed jobs purged by kagura
   let _ = fake_clock.advance_seconds(clock, 61)
   let assert Ok(m2) = maintenance_worker.run_once(deps, maint_cfg)
-  assert m2.purge.bcl_jobs_deleted == 2
+  assert m2.purge.bcl_jobs_deleted == 0
   assert m2.purge.sessions_deleted == 1
+  let assert Ok(lim100) = kagura.new_positive_limit(100)
+  let cutoff = deps.clock.now()
+  let assert Ok(backend.PurgeCompleted(k_purge)) =
+    kb.purge_chunk(bcl_topic.topic_name(), cutoff, cutoff, lim100)
+  assert k_purge.finished_jobs_deleted == 1
+  assert k_purge.failed_jobs_deleted == 1
 
   // Verify OTP actor start / trigger_sync / stop
   let assert Ok(started) = maintenance_worker.start(deps, maint_cfg)
@@ -1160,8 +1242,8 @@ fn httpc_get_with_query_and_cookie(
 }
 
 pub fn mist_server_live_e2e_and_payload_limit_test() {
-  let #(deps, _clock, pub_cfg, int_cfg, ops_cfg) =
-    make_env("https://id.example.com")
+  let #(deps, kb, _notif, _clock, pub_cfg, int_cfg, ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
   let combined =
     runtime.combine_http_handlers(
       deps: deps,
@@ -1384,7 +1466,7 @@ pub fn mist_server_live_e2e_and_payload_limit_test() {
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
     })
   let assert Ok(stats) =
-    bcl_worker.run_once(deps, bcl_worker.default_config(), dns, transport)
+    bcl_worker.run_once(deps, kb, bcl_worker.default_config(), dns, transport)
   assert stats.claimed == 1
   assert stats.delivered == 1
   let assert Ok(logout_jwt) = process.receive(bcl_jwt_box, within: 0)
@@ -1581,9 +1663,10 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
       None,
     )
 
-  // admin_service.fail_bcl_job sanitizes CRLF/control chars, truncates UTF-8 <= 512 bytes,
-  // and falls back to "bcl_delivery_failed" on control-only input.
-  let #(deps, _clock, _pub, _int, _ops) = make_env("https://id.example.com")
+  // kagura.error_reason sanitizes CRLF/control chars, truncates UTF-8 <= 4096 bytes,
+  // and falls back to non-empty reason on control-only input.
+  let #(deps, kb, _notif, _clock, _pub, _int, _ops) =
+    make_env_with_kagura("https://id.example.com")
   let now = deps.clock.now()
   let _ =
     seed_session_for_bcl(
@@ -1601,34 +1684,49 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
       bcl_uri("https://rp2.example.com/bcl"),
       now,
     )
-  let assert Ok(Nil) =
-    admin_service.fail_bcl_job(
-      deps,
-      sid("s-san-1"),
-      cid("c-san-1"),
-      "line1\r\nline2\t\u{0000}\u{007f}\u{008f}" <> string.repeat("あ", 200),
+  let envs_san = claim_bcl_envelopes(kb, now, 30, 10)
+  let assert [san_e1, san_e2] = envs_san
+  let reason1 =
+    kagura.error_reason(
+      "line1\r\nline2\t\u{0000}\u{007f}\u{008f}" <> string.repeat("あ", 1600),
     )
-  let assert Ok(Nil) =
-    admin_service.fail_bcl_job(
-      deps,
-      sid("s-san-2"),
-      cid("c-san-2"),
-      "\r\n\t\u{0000}\u{001b}\u{007f}\u{0090}",
-    )
-  let assert Ok(outbox) = admin_service.list_bcl_outbox(deps)
-  let assert Ok(r1) =
-    list.find(outbox, fn(r) { r.job.client_id == cid("c-san-1") })
-  let assert Some(err1) = r1.last_error
+  let reason2 = kagura.error_reason("\r\n\t\u{0000}\u{001b}\u{007f}\u{0090}")
+  let assert Ok(backend.Applied) =
+    kb.resolve(backend.plan_handler_resolution(
+      san_e1.lease,
+      kagura.PermanentFailure(reason1),
+      backend.default_backoff_policy(),
+      now,
+      0,
+    ))
+  let assert Ok(backend.Applied) =
+    kb.resolve(backend.plan_handler_resolution(
+      san_e2.lease,
+      kagura.PermanentFailure(reason2),
+      backend.default_backoff_policy(),
+      now,
+      0,
+    ))
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok(failed_san) =
+    kb.list_failed(Some(bcl_topic.topic_name()), lim10, None)
+  let assert Ok(f1) =
+    list.find(failed_san, fn(f) {
+      f.job_id == backend.lease_job_id(san_e1.lease)
+    })
+  let err1 = kagura.error_reason_to_string(f1.last_error)
   assert !string.contains(err1, "\r")
   assert !string.contains(err1, "\n")
   assert !string.contains(err1, "\t")
   assert !string.contains(err1, "\u{0000}")
   assert !string.contains(err1, "\u{007f}")
   assert !string.contains(err1, "\u{008f}")
-  assert bit_array.byte_size(<<err1:utf8>>) <= 512
-  let assert Ok(r2) =
-    list.find(outbox, fn(r) { r.job.client_id == cid("c-san-2") })
-  assert r2.last_error == Some("bcl_delivery_failed")
+  assert bit_array.byte_size(<<err1:utf8>>) <= 4096
+  let assert Ok(f2) =
+    list.find(failed_san, fn(f) {
+      f.job_id == backend.lease_job_id(san_e2.lease)
+    })
+  assert kagura.error_reason_to_string(f2.last_error) != ""
 }
 
 pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test() {
@@ -1638,7 +1736,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 50,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 5000,
@@ -1649,7 +1746,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 50,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 4999,
@@ -1660,7 +1756,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       poll_interval_ms: 9,
       batch_size: 5,
       lease_seconds: 5,
-      max_attempts: 3,
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 1000,
@@ -1686,8 +1781,8 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
     )
 
   // Permanent mint error (no keyring initialized) dead-letters immediately without burning retries
-  let #(deps_nokey, _clock_nk, _pub_nk, _int_nk, _ops_nk) =
-    make_env("https://id.example.com")
+  let #(deps_nokey, kb_nk, _notif_nk, _clock_nk, _pub_nk, _int_nk, _ops_nk) =
+    make_env_with_kagura("https://id.example.com")
   let _ =
     seed_session_for_bcl(
       deps_nokey,
@@ -1703,7 +1798,7 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
     })
   let assert Ok(mint_perm_stats) =
-    bcl_worker.run_once(deps_nokey, worker_cfg, dns, ok_transport)
+    bcl_worker.run_once(deps_nokey, kb_nk, worker_cfg, dns, ok_transport)
   assert mint_perm_stats
     == bcl_worker.BclTickStats(
       claimed: 1,
@@ -1712,14 +1807,16 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       failed: 1,
       lease_conflicts: 0,
     )
-  let assert Ok([perm_rec]) = admin_service.list_bcl_outbox(deps_nokey)
-  let assert store.BclFailed(..) = perm_rec.state
-  assert perm_rec.attempts == 1
-  assert perm_rec.last_error == Some("mint_logout_token_missing_dependency")
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok([perm_rec]) =
+    kb_nk.list_failed(Some(bcl_topic.topic_name()), lim10, None)
+  assert perm_rec.attempt == 1
+  assert kagura.error_reason_to_string(perm_rec.last_error)
+    == "mint_logout_token_missing_dependency"
 
-  // Transient DB error during mint on item 1 must NOT strand healthy sibling item 2
-  let #(deps_sib, _clock_sib, _pub_sib, _int_sib, _ops_sib) =
-    make_env("https://id.example.com")
+  // Transient DB error during mint on item 1 releases it back to ready without stranding item 2
+  let #(deps_sib, kb_sib, _notif_sib, _clock_sib, _pub_sib, _int_sib, _ops_sib) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps_sib, kid("sib-k1"))
   let now_sib = deps_sib.clock.now()
   let _ =
@@ -1754,20 +1851,22 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       },
     )
   let flaky_deps = types.Deps(..deps_sib, store: flaky_store)
-  assert bcl_worker.run_once(flaky_deps, worker_cfg, dns, ok_transport)
-    == Error(types.Storage(store.Retryable("transient_db")))
-  let assert Ok(sib_outbox) = admin_service.list_bcl_outbox(deps_sib)
-  let assert Ok(sib1) =
-    list.find(sib_outbox, fn(r) { r.job.client_id == cid("c-sib-1") })
-  let assert Ok(sib2) =
-    list.find(sib_outbox, fn(r) { r.job.client_id == cid("c-sib-2") })
-  let assert store.BclLeased(..) = sib1.state
-  assert sib1.attempts == 0
-  let assert store.BclDelivered(..) = sib2.state
+  assert bcl_worker.run_once(flaky_deps, kb_sib, worker_cfg, dns, ok_transport)
+    == Ok(bcl_worker.BclTickStats(
+      claimed: 2,
+      delivered: 1,
+      retried: 1,
+      failed: 0,
+      lease_conflicts: 0,
+    ))
+  let assert Ok(sib_health) =
+    kb_sib.inspect_health(Some(bcl_topic.topic_name()), now_sib)
+  assert sib_health.ready_total == 1
+  assert sib_health.failed_dlq == 0
 
-  // Leased complete_bcl_job on already-BclDelivered counts lease_conflicts instead of delivered
-  let #(deps_dup, clock_dup, _pub_dup, _int_dup, _ops_dup) =
-    make_env("https://id.example.com")
+  // Resolving against a job already completed by another worker counts lease_conflicts
+  let #(deps_dup, kb_dup, _notif_dup, clock_dup, _pub_dup, _int_dup, _ops_dup) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps_dup, kid("dup-k1"))
   let _ =
     seed_session_for_bcl(
@@ -1780,19 +1879,33 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
   let race_deliver_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       let _ = fake_clock.advance_seconds(clock_dup, 10)
-      let assert Ok([reclaimed]) =
-        admin_service.claim_due_bcl_jobs(deps_dup, 5, 5)
-      let assert Ok(Nil) =
-        admin_service.complete_leased_bcl_job(
-          deps_dup,
-          reclaimed.job.session_id,
-          reclaimed.job.client_id,
-          reclaimed.lease_token,
+      let assert Ok(_) =
+        kb_dup.reap_expired_leases(
+          bcl_topic.topic_name(),
+          deps_dup.clock.now(),
+          deps_dup.clock.now(),
+          lim10,
         )
+      let assert [reclaimed] =
+        claim_bcl_envelopes(kb_dup, deps_dup.clock.now(), 5, 5)
+      let assert Ok(backend.Applied) =
+        kb_dup.resolve(backend.plan_handler_resolution(
+          reclaimed.lease,
+          kagura.Delivered,
+          backend.default_backoff_policy(),
+          deps_dup.clock.now(),
+          0,
+        ))
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
     })
   let assert Ok(dup_stats) =
-    bcl_worker.run_once(deps_dup, worker_cfg, dns, race_deliver_transport)
+    bcl_worker.run_once(
+      deps_dup,
+      kb_dup,
+      worker_cfg,
+      dns,
+      race_deliver_transport,
+    )
   assert dup_stats
     == bcl_worker.BclTickStats(
       claimed: 1,
@@ -1803,8 +1916,8 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
     )
 
   // Non-blocking stop(): bcl_worker.stop returns promptly even while transport blocks
-  let #(deps_nb, _clock_nb, _pub_nb, _int_nb, _ops_nb) =
-    make_env("https://id.example.com")
+  let #(deps_nb, kb_nb, notif_nb, _clock_nb, _pub_nb, _int_nb, _ops_nb) =
+    make_env_with_kagura("https://id.example.com")
   let assert Ok(Nil) = admin_service.init_signing_key(deps_nb, kid("nb-k1"))
   let _ =
     seed_session_for_bcl(
@@ -1823,7 +1936,14 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
     })
   let assert Ok(nb_started) =
-    bcl_worker.start(deps_nb, worker_cfg, dns, blocking_transport)
+    bcl_worker.start(
+      deps_nb,
+      kb_nb,
+      notif_nb,
+      worker_cfg,
+      dns,
+      blocking_transport,
+    )
   let nb_worker = nb_started.data
   let assert Ok(release_box) = process.receive(entered_box, within: 2000)
   bcl_worker.stop(nb_worker, 200)
@@ -2010,4 +2130,687 @@ pub fn runtime_userinfo_claims_di_and_combined_handler_test() {
   assert response.get_header(tcp_head, "allow") == Ok("GET, POST")
   assert response.get_header(tcp_head, "vary") == Ok("Authorization")
   assert tcp_head.body == ""
+}
+
+// ---------------------------------------------------------------------------
+// 8. kagura v5.1 integration tests: rollback atomicity, budget, /readyz drain
+// ---------------------------------------------------------------------------
+
+pub fn memory_store_kagura_rollback_atomicity_and_local_notifier_test() {
+  let assert Ok(notif_started) = notifier.start_local_notifier()
+  let notif = notifier.local_port(notif_started.data)
+  let #(deps, kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notif)
+  let wake_subject = process.new_subject()
+  let sub_handle = notif.subscribe(bcl_topic.topic_name(), wake_subject)
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-atomicity")
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-atomic"),
+      oidc_sid: osid,
+      subject: sub("user-atomic"),
+      client_id: cid("c-atomic"),
+      logout_uri: bcl_uri("https://atomic.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+
+  // Rolled-back transaction must leave 0 jobs and emit 0 wakeup signals.
+  assert store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job])
+      Error(store.Conflict("force_rollback"))
+    })
+    == Error(store.Conflict("force_rollback"))
+  let assert Ok(h_after_rollback) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), now)
+  assert h_after_rollback.ready_total == 0
+  assert process.receive(wake_subject, within: 50) == Error(Nil)
+
+  // Committed transaction enqueues 1 job and emits WakeUp(bcl_topic).
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([job])
+    })
+  let assert Ok(h_after_commit) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), now)
+  assert h_after_commit.ready_total == 1
+  assert process.receive(wake_subject, within: 500)
+    == Ok(notifier.WakeUp(bcl_topic.topic_name()))
+
+  notif.unsubscribe(sub_handle)
+}
+
+pub fn memory_store_commits_enqueues_with_the_transaction_test() {
+  let #(deps, kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-commit")
+  let job = fn(client) {
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-commit"),
+      oidc_sid: osid,
+      subject: sub("user-commit"),
+      client_id: cid(client),
+      logout_uri: bcl_uri("https://commit.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  }
+  let enqueue = fn(client) {
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([job(client)])
+    })
+  }
+  let ready = fn() {
+    let assert Ok(health) = kb.inspect_health(Some(bcl_topic.topic_name()), now)
+    health.ready_total
+  }
+  let during = fn(work: fn() -> Nil) {
+    let done = process.new_subject()
+    let _ =
+      process.spawn(fn() {
+        work()
+        process.send(done, Nil)
+      })
+    let assert Ok(Nil) = process.receive(done, within: 2000)
+    Nil
+  }
+
+  // A transaction that loses the optimistic race leaves no job behind.
+  assert store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job("c-loser")])
+      during(fn() {
+        let assert Ok(Nil) = enqueue("c-winner")
+        Nil
+      })
+      Ok(Nil)
+    })
+    == Error(store.Retryable("concurrent_transaction_conflict"))
+  assert ready() == 1
+
+  // Uncommitted jobs are invisible, and queue activity alone is no conflict.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job("c-second")])
+      during(fn() {
+        let assert Ok(lim) = kagura.new_positive_limit(1)
+        let assert Ok(_) =
+          kb.reap_expired_leases(bcl_topic.topic_name(), now, now, lim)
+        assert ready() == 1
+      })
+      Ok(Nil)
+    })
+  assert ready() == 2
+
+  // Invalid keys are still reported by the enqueue itself, not at commit.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      assert repos.enqueue_bcl_jobs([job("bad\u{0000}cid")])
+        == Error(store.StorageFailure("invalid_bcl_key"))
+      Ok(Nil)
+    })
+  assert ready() == 2
+}
+
+pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
+  let dns_two =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      Ok(["93.184.216.34", "93.184.216.35"])
+    })
+  let seen_timeouts = process.new_subject()
+  let cancel_box = process.new_subject()
+  process.send(cancel_box, False)
+  let transport_fail_first =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      process.send(seen_timeouts, bcl_client.request_timeout_ms(req))
+      // Flip cancellation right after the first IP attempt so failover must stop.
+      let _ = process.receive(cancel_box, within: 0)
+      process.send(cancel_box, True)
+      Error(bcl_client.ConnectionFailed("boom"))
+    })
+  let outcome =
+    bcl_client.deliver_with_budget(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok-budget",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_two,
+      transport: transport_fail_first,
+      remaining_ms: fn() { 123 },
+      is_cancelled: fn() {
+        case process.receive(cancel_box, within: 0) {
+          Ok(flag) -> {
+            process.send(cancel_box, flag)
+            flag
+          }
+          Error(Nil) -> False
+        }
+      },
+      attempt: 1,
+      rotation_seed: 0,
+    )
+  assert outcome
+    == bcl_client.BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
+  // First attempt clamped timeout_ms from 5000 -> 123, and second IP was never tried.
+  assert process.receive(seen_timeouts, within: 0) == Ok(123)
+  assert process.receive(seen_timeouts, within: 0) == Error(Nil)
+
+  // Already-exhausted budget never invokes transport at all.
+  let never_called =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      panic as "must not call transport when remaining_ms <= 0"
+    })
+  assert bcl_client.deliver_with_budget(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok-budget",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_two,
+      transport: never_called,
+      remaining_ms: fn() { 0 },
+      is_cancelled: fn() { False },
+      attempt: 1,
+      rotation_seed: 0,
+    )
+    == bcl_client.BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
+}
+
+pub fn ops_readyz_returns_503_draining_with_drain_controller_test() {
+  let #(deps, _clock, _pub, _int, _ops) = make_env("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("drain-k1"))
+  let ctrl = runtime.new_drain_controller()
+  let ops_cfg =
+    http_ops.new_config_with_drain_check(
+      issuer: deps.config.issuer,
+      is_draining: fn() { runtime.is_draining(ctrl) },
+    )
+
+  let ready_resp = http_ops.handle(deps, ops_cfg, req_get("/readyz", None))
+  assert ready_resp.status == 200
+  assert decode_json_string_field(ready_resp.body, "status") == "ready"
+
+  runtime.begin_drain(ctrl)
+  assert runtime.is_draining(ctrl) == True
+  let draining_resp = http_ops.handle(deps, ops_cfg, req_get("/readyz", None))
+  assert draining_resp.status == 503
+  assert decode_json_string_field(draining_resp.body, "status") == "draining"
+}
+
+pub fn bcl_topic_nul_memory_panic_cleanup_test() {
+  let #(deps, kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rev-k1"))
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-rev")
+
+  // 1. bcl_topic rejects NUL bytes in client_id and session_id instead of hashing them.
+  let bad_cid_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-ok"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("bad\u{0000}cid"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let bad_sid_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("bad\u{0000}sid"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("c-ok"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Error(kagura.InvalidKey(_)) =
+    kb.run_tx(fn(tx) {
+      kagura.enqueue(tx, bcl_topic.topic(), bad_cid_job, now)
+      |> result.map(fn(p) { #(kagura.receipt_inserted_count(p.0), p.1) })
+    })
+  let assert Error(kagura.InvalidKey(_)) =
+    kb.run_tx(fn(tx) {
+      kagura.enqueue(tx, bcl_topic.topic(), bad_sid_job, now)
+      |> result.map(fn(p) { #(kagura.receipt_inserted_count(p.0), p.1) })
+    })
+
+  // 2. Panicking inside write/read transactions must propagate and release owner.
+  let assert Error(_) =
+    exception.rescue(fn() {
+      store.with_transaction(deps.store, fn(e) { e }, fn(_repos) {
+        panic as "write tx boom"
+      })
+    })
+  let assert Error(_) =
+    exception.rescue(fn() {
+      store.with_read_transaction(deps.store, fn(e) { e }, fn(_repos) {
+        panic as "read tx boom"
+      })
+    })
+  // Subsequent transaction from the same process must succeed cleanly.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(_repos) { Ok(Nil) })
+}
+
+pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
+  let #(deps, _kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("timeout-k1"))
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-timeout")
+  let assert Ok(worker_cfg) =
+    bcl_worker.new_config(
+      poll_interval_ms: 100,
+      batch_size: 2,
+      lease_seconds: 30,
+      base_backoff_seconds: 1,
+      max_backoff_seconds: 10,
+      request_timeout_ms: 2000,
+      max_response_bytes: 4096,
+    )
+  // The resolver shuffles its answers; .34 never responds, .35 is healthy.
+  let shuffled = process.new_subject()
+  process.send(shuffled, ["93.184.216.35", "93.184.216.34"])
+  process.send(shuffled, ["93.184.216.34", "93.184.216.35"])
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      let assert Ok(ips) = process.receive(shuffled, within: 0)
+      process.send(shuffled, ips)
+      Ok(ips)
+    })
+  let seen = process.new_subject()
+  let expired = process.new_subject()
+  let transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      let ip = mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req))
+      process.send(seen, ip)
+      case ip {
+        "93.184.216.34" -> {
+          process.send(expired, Nil)
+          Error(bcl_client.TransportTimeout)
+        }
+        _ ->
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      }
+    })
+  let ok_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-ok"),
+      oidc_sid: osid,
+      subject: sub("user-rev"),
+      client_id: cid("c-ok"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let assert Ok(jid) = kagura.new_job_id(1)
+  let assert Ok(pk) = kagura.new_partition_key("c-ok")
+  let claimed = fn(attempt) {
+    kagura.ClaimedJob(
+      job_id: jid,
+      dedup_key: None,
+      partition_key: pk,
+      schema_version: 1,
+      payload: ok_job,
+      created_at: now,
+      attempt: attempt,
+      max_attempts: 5,
+      releases: 0,
+      max_releases: 10,
+    )
+  }
+  let ctx = fn(draining) {
+    // The timed-out request consumes the whole job deadline.
+    kagura.new_job_context_with_clock(
+      timeout_ms: 2000,
+      now_mono_ms: fn() {
+        case process.receive(expired, within: 0) {
+          Ok(Nil) -> {
+            process.send(expired, Nil)
+            2000
+          }
+          Error(Nil) -> 0
+        }
+      },
+      is_draining: draining,
+    )
+  }
+  let run = fn(attempt, draining) {
+    bcl_worker.handle_bcl_job(
+      deps,
+      worker_cfg,
+      dns,
+      transport,
+      claimed(attempt),
+      ctx(draining),
+    )
+  }
+
+  // A timeout is a failed attempt (so it backs off), not a free release.
+  let assert kagura.RetryableFailure(reason, None) = run(1, fn() { False })
+  assert kagura.error_reason_to_string(reason) == "transport_timeout"
+  assert process.receive(seen, within: 0) == Ok("93.184.216.34")
+  assert process.receive(seen, within: 0) == Error(Nil)
+
+  // The next attempt starts at the other address and delivers.
+  let assert Ok(Nil) = process.receive(expired, within: 0)
+  assert run(2, fn() { False }) == kagura.Delivered
+  assert process.receive(seen, within: 0) == Ok("93.184.216.35")
+  assert process.receive(seen, within: 0) == Error(Nil)
+
+  // Shutdown is not the RP's fault, so it stays free of charge.
+  let assert kagura.Released(..) = run(1, fn() { True })
+  assert process.receive(seen, within: 0) == Error(Nil)
+}
+
+pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
+  let #(deps, kb, clock, _pub, _int, _ops) =
+    make_env_with_kagura_no_notifier("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rot-k1"))
+  let def_disp = bcl_worker.to_dispatcher_config(bcl_worker.default_config())
+  assert kagura_dispatcher.config_drain_timeout_ms(def_disp) >= 10_000
+
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-rot")
+  let ok_job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-rot"),
+      oidc_sid: osid,
+      subject: sub("user-rot"),
+      client_id: cid("c-rot"),
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  let worker_cfg = bcl_worker.default_config()
+
+  // 1. [RST, Blackhole, Healthy]: attempt 1 hits RST then Blackhole; attempt 2
+  // walks backward and delivers via Healthy instead of repeating Blackhole.
+  let dns_three =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      Ok(["93.184.216.10", "93.184.216.20", "93.184.216.30"])
+    })
+  let seen_ips = process.new_subject()
+  let transport_three =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      let ip = mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req))
+      process.send(seen_ips, ip)
+      case ip {
+        "93.184.216.10" -> Error(bcl_client.ConnectionFailed("rst"))
+        "93.184.216.20" -> Error(bcl_client.TransportTimeout)
+        _ ->
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      }
+    })
+  assert bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: transport_three,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 1,
+      rotation_seed: 0,
+    )
+    == bcl_client.BclDeliveryRetryable("transport_timeout", None)
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.10")
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.20")
+  assert bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: transport_three,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 2,
+      rotation_seed: 0,
+    )
+    == bcl_client.BclDeliverySucceeded(200)
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.30")
+
+  // Different rotation_seed values spread Attempt 1 across distinct IPs.
+  let capture_ip =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      process.send(
+        seen_ips,
+        mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req)),
+      )
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+  let _ =
+    bcl_client.deliver_with_budget(
+      logout_uri: ok_job.logout_uri,
+      logout_token: "tok-rot",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns_three,
+      transport: capture_ip,
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: 1,
+      rotation_seed: 1,
+    )
+  assert process.receive(seen_ips, within: 0) == Ok("93.184.216.20")
+
+  // 2. HTTP 429 Retry-After must be preserved even if PodDraining flips mid-request.
+  let drain = kagura.new_drain_flag()
+  let transport_429 =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      kagura.mark_draining(drain)
+      Ok(bcl_client.BclHttpResponse(
+        status: 429,
+        headers: [#("Retry-After", "120")],
+        body_bytes: 0,
+      ))
+    })
+  let assert Ok(jid) = kagura.new_job_id(1)
+  let assert Ok(pk) = kagura.new_partition_key("c-rot")
+  let claimed =
+    kagura.ClaimedJob(
+      job_id: jid,
+      dedup_key: None,
+      partition_key: pk,
+      schema_version: 1,
+      payload: ok_job,
+      created_at: now,
+      attempt: 1,
+      max_attempts: 5,
+      releases: 0,
+      max_releases: 10,
+    )
+  let ctx_429 =
+    kagura.new_job_context(timeout_ms: 5000, is_draining: fn() {
+      kagura.is_draining(drain)
+    })
+  let assert kagura.RetryableFailure(reason_429, Some(delay_429)) =
+    bcl_worker.handle_bcl_job(
+      deps,
+      worker_cfg,
+      dns_three,
+      transport_429,
+      claimed,
+      ctx_429,
+    )
+  assert kagura.error_reason_to_string(reason_429) == "http_429"
+  assert kagura.delay_to_seconds(delay_429) == 120
+
+  // 3. run_once must sample clock.now() AFTER handle_bcl_job so delivery latency
+  // does not shrink backoff (5s elapsed + 5s base backoff => not due at +9s).
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-clk"),
+      cid("c-clk"),
+      bcl_uri("https://clk.example.com/bcl"),
+      deps.clock.now(),
+    )
+  let slow_fail_transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      let _ = fake_clock.advance_seconds(clock, 5)
+      Ok(bcl_client.BclHttpResponse(
+        status: 503,
+        headers: [#("Retry-After", "10")],
+        body_bytes: 0,
+      ))
+    })
+  let assert Ok(s1) =
+    bcl_worker.run_once(deps, kb, worker_cfg, dns_three, slow_fail_transport)
+  assert s1.retried == 1
+  // Only 9s after completion (14s after start): Retry-After: 10 must keep it un-due!
+  let _ = fake_clock.advance_seconds(clock, 9)
+  let assert Ok(h_wait) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert h_wait.ready_due == 0
+  let _ = fake_clock.advance_seconds(clock, 1)
+  let assert Ok(h_due) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert h_due.ready_due == 1
+}
+
+pub fn bcl_retries_outlast_a_fifteen_minute_outage_test() {
+  let #(deps, kb, clock, _pub, _int, _ops) =
+    make_env_with_kagura_no_notifier("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("outage-k1"))
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-outage"),
+      cid("c-outage"),
+      bcl_uri("https://outage.example.com/bcl"),
+      deps.clock.now(),
+    )
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let respond = fn(status) {
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status:, headers: [], body_bytes: 0))
+    })
+  }
+  let tick = fn(status) {
+    let assert Ok(stats) =
+      bcl_worker.run_once(
+        deps,
+        kb,
+        bcl_worker.default_config(),
+        dns,
+        respond(status),
+      )
+    let _ = fake_clock.advance_seconds(clock, 5)
+    stats
+  }
+  // The RP answers 503 for 15 minutes, then recovers.
+  list.each(list.repeat(Nil, 15 * 60 / 5), fn(_) {
+    assert tick(503).failed == 0
+  })
+  let delivered =
+    list.fold(list.repeat(Nil, 300 / 5 + 1), 0, fn(acc, _) {
+      acc + tick(200).delivered
+    })
+  assert delivered == 1
+}
+
+pub fn bcl_dual_stack_prefers_ipv4_but_still_reaches_ipv6_test() {
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      Ok([
+        "2606:2800:220:1::1",
+        "93.184.216.34",
+        "2606:2800:220:1::2",
+        "93.184.216.35",
+      ])
+    })
+  // The family that is not `healthy_v6` silently drops every packet.
+  let deliver = fn(healthy_v6, seed, attempt) {
+    bcl_client.deliver_with_budget(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok-dual",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns,
+      transport: bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+        let is_v6 = mikoshi_kernel.public_ip_is_ipv6(bcl_client.pinned_ip(req))
+        case is_v6 == healthy_v6 {
+          True ->
+            Ok(bcl_client.BclHttpResponse(
+              status: 200,
+              headers: [],
+              body_bytes: 0,
+            ))
+          False -> Error(bcl_client.TransportTimeout)
+        }
+      }),
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: attempt,
+      rotation_seed: seed,
+    )
+  }
+  list.each([0, 1, 2, 3], fn(seed) {
+    assert deliver(False, seed, 1) == bcl_client.BclDeliverySucceeded(200)
+    assert deliver(True, seed, 1)
+      == bcl_client.BclDeliveryRetryable("transport_timeout", None)
+    assert deliver(True, seed, 3) == bcl_client.BclDeliverySucceeded(200)
+  })
+}
+
+pub fn memory_store_retries_any_retryable_queue_error_test() {
+  let assert Ok(queue_started) = kagura_memory.start()
+  let base = kagura_memory.backend(queue_started.data)
+  let errors = process.new_subject()
+  let queue =
+    backend.KaguraBackend(..base, run_tx: fn(body) {
+      case process.call(errors, waiting: 1000, sending: fn(reply) { reply }) {
+        Some(err) -> Error(err)
+        None -> base.run_tx(body)
+      }
+    })
+  let s = memory_store.new_store_with_queue(queue, notifier.noop_notifier())
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-retry")
+  let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1000)
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-retry"),
+      oidc_sid: osid,
+      subject: sub("user-retry"),
+      client_id: cid("c-retry"),
+      logout_uri: bcl_uri("https://retry.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  // Runs one enqueueing transaction while answering its commits from `script`.
+  let run = fn(script) {
+    let done = process.new_subject()
+    let _ =
+      process.spawn(fn() {
+        process.send(
+          done,
+          store.with_transaction(s, fn(e) { e }, fn(repos) {
+            repos.enqueue_bcl_jobs([job])
+          }),
+        )
+      })
+    list.each(script, fn(answer) {
+      let assert Ok(reply) = process.receive(errors, within: 1000)
+      process.send(reply, answer)
+    })
+    process.receive(done, within: 1000)
+  }
+
+  assert run([Some(kagura.BackendFailure("broken"))])
+    == Ok(Error(store.StorageFailure("broken")))
+  assert run([Some(kagura.BackendRetryable("any_reason")), None]) == Ok(Ok(Nil))
+  let assert Ok(health) = base.inspect_health(Some(bcl_topic.topic_name()), now)
+  assert health.ready_total == 1
+}
+
+fn make_env_with_kagura_no_notifier(issuer: String) {
+  let #(deps, kb, _notif, clock, pub_h, int_h, ops_h) =
+    make_env_with_kagura(issuer)
+  #(deps, kb, clock, pub_h, int_h, ops_h)
 }

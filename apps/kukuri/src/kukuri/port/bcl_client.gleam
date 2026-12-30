@@ -124,6 +124,7 @@ pub type BclPrepareError {
 
 pub type BclDeliveryOutcome {
   BclDeliverySucceeded(status: Int)
+  BclDeliveryCancelled(reason: String)
   BclDeliveryRetryable(reason: String, retry_after_seconds: Option(Int))
   BclDeliveryPermanentFailure(reason: String)
 }
@@ -265,15 +266,27 @@ fn resolve_and_validate_target(
               }
             }),
           )
-          Ok(#(list.reverse(validated_rev), lower, True, lower))
+          // Resolvers may shuffle answers; a stable order (IPv4 first) is what
+          // lets successive attempts walk through every address.
+          let #(v6, v4) =
+            validated_rev
+            |> list.sort(fn(a, b) {
+              string.compare(
+                mikoshi_kernel.public_ip_to_string(a),
+                mikoshi_kernel.public_ip_to_string(b),
+              )
+            })
+            |> list.partition(mikoshi_kernel.public_ip_is_ipv6)
+          let ordered = list.append(v4, v6)
+          Ok(#(ordered, lower, True, lower))
         }
       }
   }
 }
 
 /// Executes an R-15 SSRF-safe Back-Channel Logout delivery attempt, failing
-/// over across pre-validated pinned IPs on connection/timeout errors without
-/// ever re-resolving DNS or following redirects.
+/// over across pre-validated pinned IPs on connection errors without ever
+/// re-resolving DNS or following redirects. A timeout ends the attempt.
 pub fn deliver(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
@@ -282,80 +295,194 @@ pub fn deliver(
   dns dns: DnsResolverPort,
   transport transport: BclTransportPort,
 ) -> BclDeliveryOutcome {
-  case
-    prepare_pinned_requests(
-      logout_uri: logout_uri,
-      logout_token: logout_token,
-      timeout_ms: timeout_ms,
-      max_response_bytes: max_response_bytes,
-      dns: dns,
-    )
-  {
-    Error(InvalidLogoutUri) -> BclDeliveryPermanentFailure("invalid_logout_uri")
-    Error(InvalidLimits) -> BclDeliveryPermanentFailure("invalid_bcl_limits")
-    Error(EmptyLogoutToken) -> BclDeliveryPermanentFailure("empty_logout_token")
-    Error(DnsResolutionFailed(msg)) ->
-      BclDeliveryRetryable(
-        "dns_resolution_failed: " <> sanitize_reason_detail(msg),
-        None,
+  deliver_with_budget(
+    logout_uri: logout_uri,
+    logout_token: logout_token,
+    timeout_ms: timeout_ms,
+    max_response_bytes: max_response_bytes,
+    dns: dns,
+    transport: transport,
+    remaining_ms: fn() { timeout_ms },
+    is_cancelled: fn() { False },
+    attempt: 1,
+    rotation_seed: 0,
+  )
+}
+
+/// Budget- and cancellation-aware variant of `deliver` that clamps each
+/// pinned-IP request timeout to `remaining_ms()` and stops failover cleanly
+/// once cancelled or out of budget.
+///
+/// `attempt` (1-based) and `rotation_seed` (e.g. `job_id - 1`) pick the IP order.
+/// A timeout ends an attempt, so on dual-stack hosts IPv4 goes first: networks
+/// that silently drop IPv6 must not cost an attempt. Every third attempt puts
+/// IPv6 first instead, so an RP reachable only over IPv6 is still delivered to.
+pub fn deliver_with_budget(
+  logout_uri logout_uri: BackChannelLogoutUri,
+  logout_token logout_token: String,
+  timeout_ms timeout_ms: Int,
+  max_response_bytes max_response_bytes: Int,
+  dns dns: DnsResolverPort,
+  transport transport: BclTransportPort,
+  remaining_ms remaining_ms: fn() -> Int,
+  is_cancelled is_cancelled: fn() -> Bool,
+  attempt attempt: Int,
+  rotation_seed rotation_seed: Int,
+) -> BclDeliveryOutcome {
+  case is_cancelled() || remaining_ms() <= 0 {
+    True -> BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
+    False ->
+      case
+        prepare_pinned_requests(
+          logout_uri: logout_uri,
+          logout_token: logout_token,
+          timeout_ms: timeout_ms,
+          max_response_bytes: max_response_bytes,
+          dns: dns,
+        )
+      {
+        Error(InvalidLogoutUri) ->
+          BclDeliveryPermanentFailure("invalid_logout_uri")
+        Error(InvalidLimits) ->
+          BclDeliveryPermanentFailure("invalid_bcl_limits")
+        Error(EmptyLogoutToken) ->
+          BclDeliveryPermanentFailure("empty_logout_token")
+        Error(DnsResolutionFailed(msg)) ->
+          BclDeliveryRetryable(
+            "dns_resolution_failed: " <> sanitize_reason_detail(msg),
+            None,
+          )
+        Error(EmptyDnsResult) -> BclDeliveryRetryable("dns_empty_result", None)
+        Error(TooManyDnsAddresses(n)) ->
+          BclDeliveryRetryable(
+            "dns_too_many_addresses_" <> int.to_string(n),
+            None,
+          )
+        Error(ResolvedInvalidIp(raw)) ->
+          BclDeliveryRetryable(
+            "dns_invalid_ip: " <> sanitize_reason_detail(raw),
+            None,
+          )
+        Error(ResolvedNonPublicIp(raw)) ->
+          BclDeliveryRetryable(
+            "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw),
+            None,
+          )
+        Ok(requests) ->
+          attempt_pinned_requests(
+            order_for_attempt(requests, rotation_seed, attempt),
+            transport,
+            remaining_ms,
+            is_cancelled,
+          )
+      }
+  }
+}
+
+fn order_for_attempt(
+  requests: List(PinnedBclRequest),
+  rotation_seed: Int,
+  attempt: Int,
+) -> List(PinnedBclRequest) {
+  let att = int.max(attempt, 1)
+  let #(v6, v4) =
+    list.partition(requests, fn(req) {
+      mikoshi_kernel.public_ip_is_ipv6(req.pinned_ip)
+    })
+  let v6_leads = att / 3
+  case v4, v6 {
+    [], only | only, [] -> walk_from_seed(only, rotation_seed, att)
+    _, _ if att % 3 == 0 ->
+      list.append(
+        walk_from_seed(v6, rotation_seed, v6_leads),
+        walk_from_seed(v4, rotation_seed, att),
       )
-    Error(EmptyDnsResult) -> BclDeliveryRetryable("dns_empty_result", None)
-    Error(TooManyDnsAddresses(n)) ->
-      BclDeliveryRetryable("dns_too_many_addresses_" <> int.to_string(n), None)
-    Error(ResolvedInvalidIp(raw)) ->
-      BclDeliveryRetryable(
-        "dns_invalid_ip: " <> sanitize_reason_detail(raw),
-        None,
+    _, _ ->
+      list.append(
+        walk_from_seed(v4, rotation_seed, att - v6_leads),
+        walk_from_seed(v6, rotation_seed, att),
       )
-    Error(ResolvedNonPublicIp(raw)) ->
-      BclDeliveryRetryable(
-        "ssrf_blocked_non_public_ip: " <> sanitize_reason_detail(raw),
-        None,
-      )
-    Ok(requests) -> attempt_pinned_requests(requests, transport)
+  }
+}
+
+/// Odd attempts walk forward from `seed + k`, even attempts walk backward from
+/// `seed - k`, so a fast RST followed by a blackholed IP still reaches a healthy
+/// IP on attempt 2 while spreading attempt 1 traffic across all addresses.
+fn walk_from_seed(items: List(a), rotation_seed: Int, attempt: Int) -> List(a) {
+  let att = int.max(attempt, 1)
+  let seed = int.max(rotation_seed, 0)
+  case att % 2 == 1 {
+    True -> rotate(items, seed + { att - 1 } / 2)
+    False -> list.reverse(rotate(items, seed - { att - 2 } / 2))
+  }
+}
+
+fn rotate(items: List(a), by: Int) -> List(a) {
+  let len = list.length(items)
+  case len <= 1 {
+    True -> items
+    False -> {
+      let offset = int.modulo(by, len) |> result.unwrap(0)
+      let #(front, back) = list.split(items, offset)
+      list.append(back, front)
+    }
   }
 }
 
 fn attempt_pinned_requests(
   requests: List(PinnedBclRequest),
   transport: BclTransportPort,
+  remaining_ms: fn() -> Int,
+  is_cancelled: fn() -> Bool,
 ) -> BclDeliveryOutcome {
   case requests {
     [] -> BclDeliveryRetryable("no_pinned_addresses", None)
-    [req, ..rest] ->
-      case transport.send_pinned_https(req) {
-        Ok(resp) -> classify_response(resp, req.max_response_bytes)
-        Error(RedirectBlocked(code)) ->
-          BclDeliveryPermanentFailure(
-            "redirect_blocked_http_" <> int.to_string(code),
-          )
-        Error(ResponseTooLarge) ->
-          BclDeliveryRetryable("response_too_large", None)
-        Error(ConnectionFailed(msg)) ->
-          case rest {
-            [] ->
+    [req, ..rest] -> {
+      let rem = remaining_ms()
+      case is_cancelled() || rem <= 0 {
+        True -> BclDeliveryCancelled("delivery_cancelled_or_deadline_expired")
+        False -> {
+          let bounded_req =
+            PinnedBclRequest(..req, timeout_ms: int.min(req.timeout_ms, rem))
+          case transport.send_pinned_https(bounded_req) {
+            Ok(resp) -> classify_response(resp, bounded_req.max_response_bytes)
+            Error(RedirectBlocked(code)) ->
+              BclDeliveryPermanentFailure(
+                "redirect_blocked_http_" <> int.to_string(code),
+              )
+            Error(ResponseTooLarge) ->
+              BclDeliveryRetryable("response_too_large", None)
+            Error(ConnectionFailed(msg)) ->
+              case rest {
+                [] ->
+                  BclDeliveryRetryable(
+                    "connection_failed: " <> sanitize_reason_detail(msg),
+                    None,
+                  )
+                _ ->
+                  attempt_pinned_requests(
+                    rest,
+                    transport,
+                    remaining_ms,
+                    is_cancelled,
+                  )
+              }
+            Error(TransportTimeout) ->
+              BclDeliveryRetryable("transport_timeout", None)
+            Error(TlsVerificationFailed(msg)) ->
               BclDeliveryRetryable(
-                "connection_failed: " <> sanitize_reason_detail(msg),
+                "tls_verification_failed: " <> sanitize_reason_detail(msg),
                 None,
               )
-            _ -> attempt_pinned_requests(rest, transport)
+            Error(ProtocolError(msg)) ->
+              BclDeliveryRetryable(
+                "protocol_error: " <> sanitize_reason_detail(msg),
+                None,
+              )
           }
-        Error(TransportTimeout) ->
-          case rest {
-            [] -> BclDeliveryRetryable("transport_timeout", None)
-            _ -> attempt_pinned_requests(rest, transport)
-          }
-        Error(TlsVerificationFailed(msg)) ->
-          BclDeliveryRetryable(
-            "tls_verification_failed: " <> sanitize_reason_detail(msg),
-            None,
-          )
-        Error(ProtocolError(msg)) ->
-          BclDeliveryRetryable(
-            "protocol_error: " <> sanitize_reason_detail(msg),
-            None,
-          )
+        }
       }
+    }
   }
 }
 

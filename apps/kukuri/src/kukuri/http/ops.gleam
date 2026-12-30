@@ -10,16 +10,23 @@ import mikoshi_kernel.{type IssuerUri}
 
 /// Configuration for the operational liveness/readiness HTTP adapter (`kukuri/http/ops`).
 pub opaque type OpsConfig {
-  OpsConfig(issuer: IssuerUri)
+  OpsConfig(issuer: IssuerUri, is_draining: fn() -> Bool)
 }
 
 pub fn new_config(issuer issuer: IssuerUri) -> OpsConfig {
-  OpsConfig(issuer: issuer)
+  OpsConfig(issuer: issuer, is_draining: fn() { False })
+}
+
+pub fn new_config_with_drain_check(
+  issuer issuer: IssuerUri,
+  is_draining is_draining: fn() -> Bool,
+) -> OpsConfig {
+  OpsConfig(issuer: issuer, is_draining: is_draining)
 }
 
 /// Pure `gleam_http` handler serving `GET /healthz` (liveness) and
-/// `GET /readyz` (readiness: valid config, reachable DB read-only tx, active
-/// signing key, and wrapped private key present).
+/// `GET /readyz` (readiness: not draining, valid config, reachable DB read-only
+/// tx, active signing key, and wrapped private key present).
 /// Never echoes internal error details or key IDs.
 pub fn handle(
   deps: Deps,
@@ -52,19 +59,28 @@ pub fn handle(
           })
         Ok(["readyz"]) ->
           handle_probe_request(req, fn() {
-            case admin_service.check_readiness(deps) {
-              Ok(_) ->
-                wire.json_response(
-                  200,
-                  json.object([#("status", json.string("ready"))]),
-                )
-                |> wire.with_no_store
-              Error(_) ->
+            case ops_config.is_draining() {
+              True ->
                 wire.json_response(
                   503,
-                  json.object([#("status", json.string("not_ready"))]),
+                  json.object([#("status", json.string("draining"))]),
                 )
                 |> wire.with_no_store
+              False ->
+                case admin_service.check_readiness(deps) {
+                  Ok(_) ->
+                    wire.json_response(
+                      200,
+                      json.object([#("status", json.string("ready"))]),
+                    )
+                    |> wire.with_no_store
+                  Error(_) ->
+                    wire.json_response(
+                      503,
+                      json.object([#("status", json.string("not_ready"))]),
+                    )
+                    |> wire.with_no_store
+                }
             }
           })
         Ok(_) -> wire.not_found_json()

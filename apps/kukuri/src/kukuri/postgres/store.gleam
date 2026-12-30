@@ -1,20 +1,21 @@
 import exception
 import gleam/dynamic/decode
-import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/order
-import gleam/otp/actor
 import gleam/result
 import gleam/set
 import gleam/string
 import gleam/uri
+import kagura
+import kagura/notifier.{type NotifierPort}
+import kagura/postgres as kagura_pg
 import kukuri/internal/postgres/codec
+import kukuri/port/bcl_topic
 import kukuri/port/store.{
-  type BclOutboxRecord, type PurgeStats, type Repositories, type Store,
-  type StoreError, type TxAbort, type TxError, AbortedByCallback, BclDelivered,
-  BclFailed, BclLeased, BclPending, Conflict, NotFound, PurgeStats, Repositories,
+  type PurgeStats, type Repositories, type Store, type StoreError, type TxAbort,
+  type TxError, AbortedByCallback, Conflict, NotFound, PurgeStats, Repositories,
   Retryable, StorageFailure, Store, TransactionStoreError,
 }
 import kukuri_client.{type Client}
@@ -41,33 +42,22 @@ const read_only_error_msg = "write_not_allowed_in_read_transaction"
 
 const reentrant_error_msg = "reentrant_transaction_not_supported"
 
-type GuardMessage {
-  AcquireOwner(owner: Pid, reply: Subject(Result(Nil, StoreError)))
-  ReleaseOwner(owner: Pid)
-}
+const purge_advisory_lock_class = 1_801_545_586
 
-fn handle_guard_message(
-  owners: List(Pid),
-  msg: GuardMessage,
-) -> actor.Next(List(Pid), GuardMessage) {
-  case msg {
-    AcquireOwner(owner:, reply:) -> {
-      let live = list.filter(owners, process.is_alive)
-      case list.contains(live, owner) {
-        True -> {
-          process.send(reply, Error(StorageFailure(reentrant_error_msg)))
-          actor.continue(live)
-        }
-        False -> {
-          process.send(reply, Ok(Nil))
-          actor.continue([owner, ..live])
-        }
-      }
-    }
-    ReleaseOwner(owner:) ->
-      actor.continue(list.filter(owners, fn(pid) { pid != owner }))
-  }
-}
+const purge_advisory_lock_obj = 2
+
+const purge_chunk_limit = 500
+
+type StoreGuardRef
+
+@external(erlang, "reentrancy_ffi", "new_ref")
+fn new_guard_ref() -> StoreGuardRef
+
+@external(erlang, "reentrancy_ffi", "acquire")
+fn acquire_guard(ref: StoreGuardRef) -> Bool
+
+@external(erlang, "reentrancy_ffi", "release")
+fn release_guard(ref: StoreGuardRef) -> Nil
 
 /// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone,
 /// tuple row decoding (`rows_as_map: False`), strict query parameter validation,
@@ -356,7 +346,24 @@ fn wait_until_ready_loop(
 /// Creates a PostgreSQL-backed `Store` with default transient retry limit (3)
 /// for SQLSTATE `40001` (`serialization_failure`) and `40P01` (`deadlock_detected`).
 pub fn new_store(conn: pog.Connection) -> Store {
-  new_store_with_retry_limit(conn, default_max_transient_retries)
+  new_store_with_retry_limit_and_notifier(
+    conn,
+    default_max_transient_retries,
+    notifier.noop_notifier(),
+  )
+}
+
+/// Creates a PostgreSQL-backed `Store` emitting post-commit wakeup signals to
+/// `notifier_port` whenever a transaction enqueues `kagura` BCL jobs.
+pub fn new_store_with_notifier(
+  conn: pog.Connection,
+  notifier_port: NotifierPort,
+) -> Store {
+  new_store_with_retry_limit_and_notifier(
+    conn,
+    default_max_transient_retries,
+    notifier_port,
+  )
 }
 
 /// Creates a PostgreSQL-backed `Store` with an explicit transient retry limit
@@ -365,45 +372,45 @@ pub fn new_store_with_retry_limit(
   conn: pog.Connection,
   max_transient_retries: Int,
 ) -> Store {
-  let assert Ok(guard_started) =
-    actor.new([])
-    |> actor.on_message(handle_guard_message)
-    |> actor.start
-  let guard = guard_started.data
+  new_store_with_retry_limit_and_notifier(
+    conn,
+    max_transient_retries,
+    notifier.noop_notifier(),
+  )
+}
+
+/// Creates a PostgreSQL-backed `Store` with an explicit transient retry limit
+/// and a post-commit `NotifierPort`.
+pub fn new_store_with_retry_limit_and_notifier(
+  conn: pog.Connection,
+  max_transient_retries: Int,
+  notifier_port: NotifierPort,
+) -> Store {
+  let guard_ref = new_guard_ref()
   let retry_limit = int.max(max_transient_retries, 0)
 
   Store(
     run_transaction: fn(callback) {
-      let caller = process.self()
-      case
-        actor.call(guard, waiting: 5000, sending: fn(r) {
-          AcquireOwner(owner: caller, reply: r)
-        })
-      {
-        Error(err) -> Error(TransactionStoreError(err))
-        Ok(Nil) -> {
-          use <- exception.defer(fn() {
-            process.send(guard, ReleaseOwner(caller))
-          })
-          run_write_tx_with_retry(conn, callback, 1, retry_limit)
+      case acquire_guard(guard_ref) {
+        False ->
+          Error(TransactionStoreError(StorageFailure(reentrant_error_msg)))
+        True -> {
+          use <- exception.defer(fn() { release_guard(guard_ref) })
+          run_write_tx_with_retry(conn, callback, notifier_port, 1, retry_limit)
         }
       }
     },
     run_read_transaction: fn(callback) {
-      let caller = process.self()
-      case
-        actor.call(guard, waiting: 5000, sending: fn(r) {
-          AcquireOwner(owner: caller, reply: r)
-        })
-      {
-        Error(err) -> Error(TransactionStoreError(err))
-        Ok(Nil) -> {
-          use <- exception.defer(fn() {
-            process.send(guard, ReleaseOwner(caller))
-          })
+      case acquire_guard(guard_ref) {
+        False ->
+          Error(TransactionStoreError(StorageFailure(reentrant_error_msg)))
+        True -> {
+          use <- exception.defer(fn() { release_guard(guard_ref) })
           let transient_box = process.new_subject()
+          let staged_box = process.new_subject()
           use <- exception.defer(fn() {
             let _ = drain_last_reason(transient_box, None)
+            let _ = drain_staged_signals(staged_box, kagura.no_signal())
             Nil
           })
           let res =
@@ -416,7 +423,8 @@ pub fn new_store_with_retry_limit(
               {
                 Error(err) -> Error(map_tx_setup_error(err))
                 Ok(_) -> {
-                  let repos = build_repos(tx_conn, True, transient_box)
+                  let repos =
+                    build_repos(tx_conn, True, transient_box, staged_box)
                   case callback(repos) {
                     Ok(Nil) -> Ok(Nil)
                     Error(_) -> Error(TxCallbackAbort)
@@ -447,31 +455,57 @@ type InternalTxAbort {
 fn run_write_tx_with_retry(
   conn: pog.Connection,
   callback: fn(Repositories) -> Result(Nil, TxAbort),
+  notifier_port: NotifierPort,
   attempt: Int,
   retries_left: Int,
 ) -> Result(Nil, TxError) {
   let transient_box = process.new_subject()
+  let staged_box = process.new_subject()
   use <- exception.defer(fn() {
     let _ = drain_last_reason(transient_box, None)
+    let _ = drain_staged_signals(staged_box, kagura.no_signal())
     Nil
   })
   let res =
     pog.transaction(conn, fn(tx_conn) {
-      let repos = build_repos(tx_conn, False, transient_box)
+      let repos = build_repos(tx_conn, False, transient_box, staged_box)
       callback(repos) |> result.replace_error(TxCallbackAbort)
     })
   let recorded_transient = drain_last_reason(transient_box, None)
+  let staged_signal = drain_staged_signals(staged_box, kagura.no_signal())
   case res {
     Ok(Nil) ->
       case recorded_transient {
         Some(reason) ->
-          retry_or_fail(conn, callback, attempt, retries_left, reason)
-        None -> Ok(Nil)
+          retry_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
+        None -> {
+          let _ =
+            kagura.run_transactional(
+              execute_tx: fn(body) { body(Nil) },
+              notify_committed: notifier_port.notify,
+              body: fn(_) { Ok(#(Nil, staged_signal)) },
+            )
+          Ok(Nil)
+        }
       }
     Error(pog.TransactionRolledBack(TxCallbackAbort)) ->
       case recorded_transient {
         Some(reason) ->
-          retry_or_fail(conn, callback, attempt, retries_left, reason)
+          retry_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
         None -> Error(AbortedByCallback)
       }
     Error(pog.TransactionRolledBack(TxSetupError(err))) ->
@@ -479,7 +513,14 @@ fn run_write_tx_with_retry(
     Error(pog.TransactionQueryError(err)) ->
       case transient_reason(err) |> option.or(recorded_transient) {
         Some(reason) ->
-          retry_or_fail(conn, callback, attempt, retries_left, reason)
+          retry_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
         None ->
           Error(TransactionStoreError(map_query_error(err, transient_box)))
       }
@@ -489,6 +530,7 @@ fn run_write_tx_with_retry(
 fn retry_or_fail(
   conn: pog.Connection,
   callback: fn(Repositories) -> Result(Nil, TxAbort),
+  notifier_port: NotifierPort,
   attempt: Int,
   retries_left: Int,
   reason: String,
@@ -496,9 +538,26 @@ fn retry_or_fail(
   case retries_left > 0 {
     True -> {
       process.sleep(retry_backoff_step_ms * attempt)
-      run_write_tx_with_retry(conn, callback, attempt + 1, retries_left - 1)
+      run_write_tx_with_retry(
+        conn,
+        callback,
+        notifier_port,
+        attempt + 1,
+        retries_left - 1,
+      )
     }
     False -> Error(TransactionStoreError(Retryable(reason)))
+  }
+}
+
+fn drain_staged_signals(
+  box: Subject(kagura.StagedSignal),
+  acc: kagura.StagedSignal,
+) -> kagura.StagedSignal {
+  case process.receive(box, within: 0) {
+    Ok(next) ->
+      drain_staged_signals(box, kagura.merge_staged_signals(acc, next))
+    Error(Nil) -> acc
   }
 }
 
@@ -561,8 +620,7 @@ fn map_insert_error(
         | "grants_pkey"
         | "refresh_tokens_pkey"
         | "private_keys_pkey"
-        | "keyring_meta_pkey"
-        | "bcl_outbox_pkey" -> Conflict(dup_label)
+        | "keyring_meta_pkey" -> Conflict(dup_label)
         _ -> map_query_error(err, transient_box)
       }
     _ -> map_query_error(err, transient_box)
@@ -570,18 +628,12 @@ fn map_insert_error(
 }
 
 type SavepointId {
-  SavepointBclEnqueue
   SavepointKeyringInit
   SavepointKeyringUpdate
 }
 
 fn savepoint_sqls(id: SavepointId) -> #(String, String, String) {
   case id {
-    SavepointBclEnqueue -> #(
-      "SAVEPOINT kukuri_bcl_enq",
-      "RELEASE SAVEPOINT kukuri_bcl_enq",
-      "ROLLBACK TO SAVEPOINT kukuri_bcl_enq",
-    )
     SavepointKeyringInit -> #(
       "SAVEPOINT kukuri_kr_init",
       "RELEASE SAVEPOINT kukuri_kr_init",
@@ -655,6 +707,7 @@ fn build_repos(
   conn: pog.Connection,
   is_read_only: Bool,
   transient_box: Subject(String),
+  staged_box: Subject(kagura.StagedSignal),
 ) -> Repositories {
   let exec_err = fn(err) { map_query_error(err, transient_box) }
   let for_update = case is_read_only {
@@ -1143,119 +1196,14 @@ fn build_repos(
       update_refresh_token_row(conn, rt, transient_box)
     },
     // -----------------------------------------------------------------------
-    // BCL Outbox (rank 7)
+    // BCL Outbox (rank 7; backed by kagura)
     // -----------------------------------------------------------------------
     enqueue_bcl_jobs: fn(jobs) {
       use _ <- result.try(ensure_writable(is_read_only))
-      enqueue_bcl_jobs_atomic(conn, jobs, transient_box)
-    },
-    list_bcl_jobs: fn() {
-      let sql = bcl_select_sql() <> " ORDER BY inserted_seq ASC"
-      case
-        pog.query(sql)
-        |> pog.returning(codec.bcl_outbox_row_decoder())
-        |> pog.execute(conn)
-      {
-        Ok(pog.Returned(rows:, ..)) ->
-          list.try_map(rows, codec.hydrate_bcl_outbox)
-        Error(err) -> Error(exec_err(err))
-      }
-    },
-    list_due_bcl_jobs: fn(now, limit) {
-      case limit <= 0 {
-        True -> Ok([])
-        False -> {
-          let sql =
-            bcl_select_sql()
-            <> " WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $2::integer"
-          case
-            pog.query(sql)
-            |> pog.parameter(pog.int(codec.ts_to_int(now)))
-            |> pog.parameter(pog.int(limit))
-            |> pog.returning(codec.bcl_outbox_row_decoder())
-            |> pog.execute(conn)
-          {
-            Ok(pog.Returned(rows:, ..)) ->
-              list.try_map(rows, codec.hydrate_bcl_outbox)
-            Error(err) -> Error(exec_err(err))
-          }
-        }
-      }
-    },
-    claim_due_bcl_jobs: fn(now, lease_until, limit) {
-      use _ <- result.try(ensure_writable(is_read_only))
-      case mikoshi_kernel.timestamp_is_after(lease_until, now) {
-        False -> Error(StorageFailure("invalid_bcl_lease_until"))
-        True ->
-          case limit <= 0 {
-            True -> Ok([])
-            False ->
-              claim_due_bcl_jobs_sql(
-                conn,
-                now,
-                lease_until,
-                limit,
-                transient_box,
-              )
-          }
-      }
-    },
-    complete_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      delivered_at,
-    ) {
-      use _ <- result.try(ensure_writable(is_read_only))
-      complete_bcl_job_sql(
-        conn,
-        session_id,
-        client_id,
-        expected_lease_token,
-        delivered_at,
-        transient_box,
-      )
-    },
-    retry_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      retry_at,
-      error_message,
-    ) {
-      use _ <- result.try(ensure_writable(is_read_only))
-      retry_bcl_job_sql(
-        conn,
-        session_id,
-        client_id,
-        expected_lease_token,
-        retry_at,
-        error_message,
-        transient_box,
-      )
-    },
-    fail_bcl_job: fn(
-      session_id,
-      client_id,
-      expected_lease_token,
-      failed_at,
-      error_message,
-      count_attempt,
-    ) {
-      use _ <- result.try(ensure_writable(is_read_only))
-      fail_bcl_job_sql(
-        conn,
-        session_id,
-        client_id,
-        expected_lease_token,
-        failed_at,
-        error_message,
-        count_attempt,
-        transient_box,
-      )
+      enqueue_bcl_jobs_kagura(conn, jobs, transient_box, staged_box)
     },
     // -----------------------------------------------------------------------
-    // GC / Purge (6-step child-to-parent order, FK-safe)
+    // GC / Purge (5-step child-to-parent order, advisory lock + chunked LIMIT)
     // -----------------------------------------------------------------------
     purge_expired: fn(cutoff) {
       use _ <- result.try(ensure_writable(is_read_only))
@@ -2083,244 +2031,33 @@ fn update_refresh_token_row(
   }
 }
 
-fn bcl_select_sql() -> String {
-  "SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at FROM bcl_outbox"
-}
-
-fn enqueue_bcl_jobs_atomic(
+fn enqueue_bcl_jobs_kagura(
   conn: pog.Connection,
   jobs: List(BackChannelLogoutJob),
   transient_box: Subject(String),
+  staged_box: Subject(kagura.StagedSignal),
 ) -> Result(Nil, StoreError) {
   case jobs {
     [] -> Ok(Nil)
-    _ -> {
-      // Check in-batch duplicate `(session_id, client_id)` before touching SQL.
-      let seen =
-        list.try_fold(jobs, set.new(), fn(acc, job) {
-          let key = #(job.session_id, job.client_id)
-          case set.contains(acc, key) {
-            True -> Error(Conflict("duplicate_bcl_job"))
-            False -> Ok(set.insert(acc, key))
-          }
+    [first, ..] -> {
+      let kagura_tx =
+        kagura_pg.tx_port_with_transient_hook(conn, fn(reason) {
+          process.send(transient_box, reason)
         })
-      use _ <- result.try(seen)
-      // Insert in deterministic COLLATE "C" primary-key order to avoid
-      // opposite-order deadlocks across concurrent enqueue batches.
-      let sorted_jobs =
-        list.sort(jobs, fn(a, b) {
-          case
-            string.compare(
-              mikoshi_kernel.session_id_to_string(a.session_id),
-              mikoshi_kernel.session_id_to_string(b.session_id),
-            )
-          {
-            order.Eq ->
-              string.compare(
-                mikoshi_kernel.client_id_to_string(a.client_id),
-                mikoshi_kernel.client_id_to_string(b.client_id),
-              )
-            other -> other
-          }
-        })
-      use sub_box <- with_savepoint(conn, SavepointBclEnqueue, transient_box)
-      let insert_sql =
-        "INSERT INTO bcl_outbox (session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at) VALUES ($1, $2, $3, $4, $5, $6::bigint, $7, 0, 0, NULL, 'pending', $6::bigint, NULL, NULL, NULL) ON CONFLICT (session_id, client_id) DO NOTHING"
-      list.try_each(sorted_jobs, fn(job) {
-        case
-          pog.query(insert_sql)
-          |> pog.parameter(
-            pog.text(mikoshi_kernel.session_id_to_string(job.session_id)),
-          )
-          |> pog.parameter(
-            pog.text(kukuri_session.oidc_sid_to_string(job.oidc_sid)),
-          )
-          |> pog.parameter(
-            pog.text(mikoshi_kernel.subject_to_string(job.subject)),
-          )
-          |> pog.parameter(
-            pog.text(mikoshi_kernel.client_id_to_string(job.client_id)),
-          )
-          |> pog.parameter(
-            pog.text(mikoshi_kernel.backchannel_logout_uri_to_string(
-              job.logout_uri,
-            )),
-          )
-          |> pog.parameter(pog.int(codec.ts_to_int(job.triggered_at)))
-          |> pog.parameter(
-            pog.text(codec.termination_reason_to_string(job.reason)),
-          )
-          |> pog.execute(conn)
-        {
-          Ok(pog.Returned(count: 0, ..)) -> Error(Conflict("duplicate_bcl_job"))
-          Ok(_) -> Ok(Nil)
-          Error(err) ->
-            Error(map_insert_error(err, "duplicate_bcl_job", sub_box))
+      let now = first.triggered_at
+      case kagura.enqueue_all(kagura_tx, bcl_topic.topic(), jobs, now) {
+        Ok(#(_receipt, staged)) -> {
+          process.send(staged_box, staged)
+          Ok(Nil)
         }
-      })
-    }
-  }
-}
-
-fn claim_due_bcl_jobs_sql(
-  conn: pog.Connection,
-  now: Timestamp,
-  lease_until: Timestamp,
-  limit: Int,
-  transient_box: Subject(String),
-) -> Result(List(BclOutboxRecord), StoreError) {
-  let sql =
-    "WITH due AS (SELECT session_id, client_id, COALESCE(next_attempt_at, lease_until) AS due_at, triggered_at FROM bcl_outbox WHERE state IN ('pending', 'leased') AND COALESCE(next_attempt_at, lease_until) <= $1::bigint ORDER BY COALESCE(next_attempt_at, lease_until) ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED), updated AS (UPDATE bcl_outbox b SET state = 'leased', attempts = CASE WHEN b.state = 'leased' THEN b.attempts + 1 ELSE b.attempts END, lease_token = b.lease_token + 1, next_attempt_at = NULL, lease_until = $2::bigint, failed_at = NULL FROM due WHERE b.session_id = due.session_id AND b.client_id = due.client_id RETURNING b.session_id, b.oidc_sid, b.subject, b.client_id, b.logout_uri, b.triggered_at, b.reason, b.attempts, b.lease_token, b.last_error, b.state, b.next_attempt_at, b.lease_until, b.delivered_at, b.failed_at, due.due_at) SELECT session_id, oidc_sid, subject, client_id, logout_uri, triggered_at, reason, attempts, lease_token, last_error, state, next_attempt_at, lease_until, delivered_at, failed_at FROM updated ORDER BY due_at ASC, triggered_at ASC, session_id COLLATE \"C\" ASC, client_id COLLATE \"C\" ASC"
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.int(codec.ts_to_int(now)))
-    |> pog.parameter(pog.int(codec.ts_to_int(lease_until)))
-    |> pog.parameter(pog.int(limit))
-    |> pog.returning(codec.bcl_outbox_row_decoder())
-    |> pog.execute(conn)
-  {
-    Ok(pog.Returned(rows:, ..)) -> list.try_map(rows, codec.hydrate_bcl_outbox)
-    Error(err) -> Error(map_query_error(err, transient_box))
-  }
-}
-
-fn lock_bcl_job(
-  conn: pog.Connection,
-  session_id: mikoshi_kernel.SessionId,
-  client_id: mikoshi_kernel.ClientId,
-  transient_box: Subject(String),
-) -> Result(BclOutboxRecord, StoreError) {
-  let sql =
-    bcl_select_sql() <> " WHERE session_id = $1 AND client_id = $2 FOR UPDATE"
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
-    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
-    |> pog.returning(codec.bcl_outbox_row_decoder())
-    |> pog.execute(conn)
-  {
-    Ok(pog.Returned(rows: [], ..)) -> Error(NotFound("bcl_job_not_found"))
-    Ok(pog.Returned(rows: [row, ..], ..)) -> codec.hydrate_bcl_outbox(row)
-    Error(err) -> Error(map_query_error(err, transient_box))
-  }
-}
-
-fn complete_bcl_job_sql(
-  conn: pog.Connection,
-  session_id: mikoshi_kernel.SessionId,
-  client_id: mikoshi_kernel.ClientId,
-  expected_lease_token: Option(Int),
-  delivered_at: Timestamp,
-  transient_box: Subject(String),
-) -> Result(Nil, StoreError) {
-  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
-  let should_update = case rec.state, expected_lease_token {
-    BclDelivered(..), None -> Ok(False)
-    BclDelivered(..), Some(_) -> Error(Conflict("bcl_job_already_delivered"))
-    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-    BclPending(..), None -> Ok(True)
-    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-    BclLeased(..), None -> Error(Conflict("bcl_lease_mismatch"))
-    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(True)
-    BclLeased(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-  }
-  use do_update <- result.try(should_update)
-  case do_update {
-    False -> Ok(Nil)
-    True ->
-      case
-        pog.query(
-          "UPDATE bcl_outbox SET state = 'delivered', next_attempt_at = NULL, lease_until = NULL, delivered_at = $3::bigint, failed_at = NULL WHERE session_id = $1 AND client_id = $2",
-        )
-        |> pog.parameter(
-          pog.text(mikoshi_kernel.session_id_to_string(session_id)),
-        )
-        |> pog.parameter(
-          pog.text(mikoshi_kernel.client_id_to_string(client_id)),
-        )
-        |> pog.parameter(pog.int(codec.ts_to_int(delivered_at)))
-        |> pog.execute(conn)
-      {
-        Ok(_) -> Ok(Nil)
-        Error(err) -> Error(map_query_error(err, transient_box))
+        Error(kagura.BackendRetryable(msg)) -> Error(Retryable(msg))
+        Error(kagura.BackendFailure(msg)) -> Error(StorageFailure(msg))
+        Error(kagura.CorruptPayload(msg)) -> Error(StorageFailure(msg))
+        Error(kagura.InvalidKey(_)) -> Error(StorageFailure("invalid_bcl_key"))
+        Error(kagura.UnsupportedFutureSchemaVersion(..)) ->
+          Error(StorageFailure("unsupported_bcl_schema_version"))
       }
-  }
-}
-
-fn retry_bcl_job_sql(
-  conn: pog.Connection,
-  session_id: mikoshi_kernel.SessionId,
-  client_id: mikoshi_kernel.ClientId,
-  expected_lease_token: Option(Int),
-  retry_at: Timestamp,
-  error_message: String,
-  transient_box: Subject(String),
-) -> Result(Nil, StoreError) {
-  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
-  use _ <- result.try(case rec.state, expected_lease_token {
-    BclDelivered(..), _ -> Error(Conflict("bcl_job_already_delivered"))
-    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-    BclPending(..), None -> Ok(Nil)
-    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(Nil)
-    BclLeased(..), None | BclLeased(..), Some(_) ->
-      Error(Conflict("bcl_lease_mismatch"))
-  })
-  case
-    pog.query(
-      "UPDATE bcl_outbox SET state = 'pending', attempts = attempts + 1, last_error = $4, next_attempt_at = $3::bigint, lease_until = NULL, delivered_at = NULL, failed_at = NULL WHERE session_id = $1 AND client_id = $2",
-    )
-    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
-    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
-    |> pog.parameter(pog.int(codec.ts_to_int(retry_at)))
-    |> pog.parameter(pog.text(error_message))
-    |> pog.execute(conn)
-  {
-    Ok(_) -> Ok(Nil)
-    Error(err) -> Error(map_query_error(err, transient_box))
-  }
-}
-
-fn fail_bcl_job_sql(
-  conn: pog.Connection,
-  session_id: mikoshi_kernel.SessionId,
-  client_id: mikoshi_kernel.ClientId,
-  expected_lease_token: Option(Int),
-  failed_at: Timestamp,
-  error_message: String,
-  count_attempt: Bool,
-  transient_box: Subject(String),
-) -> Result(Nil, StoreError) {
-  use rec <- result.try(lock_bcl_job(conn, session_id, client_id, transient_box))
-  use _ <- result.try(case rec.state, expected_lease_token {
-    BclDelivered(..), _ -> Error(Conflict("bcl_job_already_delivered"))
-    BclFailed(..), _ -> Error(Conflict("bcl_job_already_failed"))
-    BclPending(..), None -> Ok(Nil)
-    BclPending(..), Some(_) -> Error(Conflict("bcl_lease_mismatch"))
-    BclLeased(lease_token: cur, ..), Some(tok) if tok == cur -> Ok(Nil)
-    BclLeased(..), None | BclLeased(..), Some(_) ->
-      Error(Conflict("bcl_lease_mismatch"))
-  })
-  let non_empty_error = case error_message {
-    "" -> "bcl_delivery_failed"
-    other -> other
-  }
-  let sql = case count_attempt {
-    True ->
-      "UPDATE bcl_outbox SET state = 'failed', attempts = attempts + 1, last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2"
-    False ->
-      "UPDATE bcl_outbox SET state = 'failed', last_error = $4, next_attempt_at = NULL, lease_until = NULL, delivered_at = NULL, failed_at = $3::bigint WHERE session_id = $1 AND client_id = $2"
-  }
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.text(mikoshi_kernel.session_id_to_string(session_id)))
-    |> pog.parameter(pog.text(mikoshi_kernel.client_id_to_string(client_id)))
-    |> pog.parameter(pog.int(codec.ts_to_int(failed_at)))
-    |> pog.parameter(pog.text(non_empty_error))
-    |> pog.execute(conn)
-  {
-    Ok(_) -> Ok(Nil)
-    Error(err) -> Error(map_query_error(err, transient_box))
+    }
   }
 }
 
@@ -2329,22 +2066,62 @@ fn do_purge_expired(
   cutoff: Timestamp,
   transient_box: Subject(String),
 ) -> Result(PurgeStats, StoreError) {
-  let cutoff_int = codec.ts_to_int(cutoff)
-  let exec_count = fn(sql: String) {
+  // Acquire distinct kukuri purge advisory lock (1801545586, 2) so concurrent
+  // purge runs never pile up; kagura uses (1801545586, 1).
+  use acquired <- result.try(
     case
-      pog.query(sql) |> pog.parameter(pog.int(cutoff_int)) |> pog.execute(conn)
+      pog.query("SELECT pg_try_advisory_xact_lock($1::integer, $2::integer)")
+      |> pog.parameter(pog.int(purge_advisory_lock_class))
+      |> pog.parameter(pog.int(purge_advisory_lock_obj))
+      |> pog.returning(decode.at([0], decode.bool))
+      |> pog.execute(conn)
+    {
+      Ok(pog.Returned(rows: [True, ..], ..)) -> Ok(True)
+      Ok(_) -> Ok(False)
+      Error(err) -> Error(map_query_error(err, transient_box))
+    },
+  )
+  case acquired {
+    False ->
+      Ok(PurgeStats(
+        flows_deleted: 0,
+        sessions_deleted: 0,
+        grants_deleted: 0,
+        refresh_tokens_deleted: 0,
+        bcl_jobs_deleted: 0,
+        consents_deleted: 0,
+      ))
+    True -> {
+      let cutoff_int = codec.ts_to_int(cutoff)
+      purge_expired_chunks_loop(
+        conn,
+        cutoff_int,
+        transient_box,
+        PurgeStats(0, 0, 0, 0, 0, 0),
+      )
+    }
+  }
+}
+
+fn purge_expired_chunks_loop(
+  conn: pog.Connection,
+  cutoff_int: Int,
+  transient_box: Subject(String),
+  acc: PurgeStats,
+) -> Result(PurgeStats, StoreError) {
+  let exec_chunk = fn(sql: String) {
+    case
+      pog.query(sql)
+      |> pog.parameter(pog.int(cutoff_int))
+      |> pog.parameter(pog.int(purge_chunk_limit))
+      |> pog.execute(conn)
     {
       Ok(pog.Returned(count:, ..)) -> Ok(count)
       Error(err) -> Error(map_query_error(err, transient_box))
     }
   }
 
-  // 1. Delete delivered or terminally failed BCL outbox rows at or before cutoff.
-  use bcl_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT session_id, client_id FROM bcl_outbox WHERE (state = 'delivered' AND delivered_at <= $1::bigint) OR (state = 'failed' AND failed_at <= $1::bigint) FOR UPDATE SKIP LOCKED) DELETE FROM bcl_outbox b USING to_delete d WHERE b.session_id = d.session_id AND b.client_id = d.client_id",
-  ))
-
-  // 2a. Delete eligible refresh tokens predecessor/referencer-first so
+  // 1a. Delete eligible refresh tokens leaf-first in bounded chunks so
   //     ON DELETE RESTRICT on successor_id never rejects multi-hop expired chains.
   use rt_deleted <- result.try(purge_refresh_tokens_leaf_loop(
     conn,
@@ -2353,50 +2130,63 @@ fn do_purge_expired(
     transient_box,
   ))
 
-  // 2b. Scrub rotation_salt on surviving rotated tokens past max grace using
-  //     deterministic order, a sargable predicate, and SKIP LOCKED.
-  use _ <- result.try(
+  // 1b. Scrub rotation_salt on surviving rotated tokens past max grace.
+  use scrub_count <- result.try(
     case
       pog.query(
-        "WITH to_scrub AS (SELECT id FROM refresh_tokens WHERE state = 'rotated' AND rotation_salt IS NOT NULL AND rotated_at < ($1::bigint - $2::bigint) ORDER BY id COLLATE \"C\" ASC FOR UPDATE SKIP LOCKED) UPDATE refresh_tokens rt SET rotation_salt = NULL FROM to_scrub s WHERE rt.id = s.id",
+        "WITH to_scrub AS (SELECT id FROM refresh_tokens WHERE state = 'rotated' AND rotation_salt IS NOT NULL AND rotated_at < ($1::bigint - $2::bigint) ORDER BY id COLLATE \"C\" ASC LIMIT $3::integer FOR UPDATE SKIP LOCKED) UPDATE refresh_tokens rt SET rotation_salt = NULL FROM to_scrub s WHERE rt.id = s.id",
       )
       |> pog.parameter(pog.int(cutoff_int))
       |> pog.parameter(pog.int(refresh.max_grace_period_seconds))
+      |> pog.parameter(pog.int(purge_chunk_limit))
       |> pog.execute(conn)
     {
-      Ok(_) -> Ok(Nil)
+      Ok(pog.Returned(count:, ..)) -> Ok(count)
       Error(err) -> Error(map_query_error(err, transient_box))
     },
   )
 
-  // 3. Delete expired/terminated flows while retaining CodeConsumed tombstones for active grants (R-29).
-  use flows_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT f.id FROM flows f LEFT JOIN grants g ON g.id = f.consumed_grant_id WHERE (f.flow_state <> 'flow_terminated' AND f.expires_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason <> 'code_consumed' AND f.terminated_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason = 'code_consumed' AND f.terminated_at <= $1::bigint AND (g.id IS NULL OR g.status <> 'active')) FOR UPDATE OF f SKIP LOCKED) DELETE FROM flows f USING to_delete d WHERE f.id = d.id",
+  // 2. Delete expired/terminated flows while retaining CodeConsumed tombstones for active grants (R-29).
+  use flows_deleted <- result.try(exec_chunk(
+    "WITH to_delete AS (SELECT f.id FROM flows f LEFT JOIN grants g ON g.id = f.consumed_grant_id WHERE (f.flow_state <> 'flow_terminated' AND f.expires_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason <> 'code_consumed' AND f.terminated_at <= $1::bigint) OR (f.flow_state = 'flow_terminated' AND f.termination_reason = 'code_consumed' AND f.terminated_at <= $1::bigint AND (g.id IS NULL OR g.status <> 'active')) LIMIT $2::integer FOR UPDATE OF f SKIP LOCKED) DELETE FROM flows f USING to_delete d WHERE f.id = d.id",
   ))
 
-  // 4. Delete revoked grants at or before cutoff unreferenced by surviving refresh tokens or flows.
-  use grants_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT g.id FROM grants g WHERE g.status = 'revoked' AND g.revoked_at <= $1::bigint AND NOT EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.grant_id = g.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.consumed_grant_id = g.id) FOR UPDATE OF g SKIP LOCKED) DELETE FROM grants g USING to_delete d WHERE g.id = d.id",
+  // 3. Delete revoked grants at or before cutoff unreferenced by surviving refresh tokens or flows.
+  use grants_deleted <- result.try(exec_chunk(
+    "WITH to_delete AS (SELECT g.id FROM grants g WHERE g.status = 'revoked' AND g.revoked_at <= $1::bigint AND NOT EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.grant_id = g.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.consumed_grant_id = g.id) LIMIT $2::integer FOR UPDATE OF g SKIP LOCKED) DELETE FROM grants g USING to_delete d WHERE g.id = d.id",
   ))
 
-  // 5. Delete terminated or targetless expired sessions unreferenced by surviving BCL/grants/flows.
-  use sessions_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT s.id FROM sessions s WHERE ((s.status = 'terminated' AND s.terminated_at <= $1::bigint) OR (s.status = 'active' AND s.effective_expires_at <= $1::bigint AND jsonb_array_length(s.bcl_targets_json) = 0)) AND NOT EXISTS (SELECT 1 FROM bcl_outbox b WHERE b.session_id = s.id) AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.session_id = s.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.session_id = s.id) FOR UPDATE OF s SKIP LOCKED) DELETE FROM sessions s USING to_delete d WHERE s.id = d.id",
+  // 4. Delete terminated or targetless expired sessions unreferenced by surviving grants/flows.
+  //    (kagura_jobs holds self-contained payloads with no FK to sessions.)
+  use sessions_deleted <- result.try(exec_chunk(
+    "WITH to_delete AS (SELECT s.id FROM sessions s WHERE ((s.status = 'terminated' AND s.terminated_at <= $1::bigint) OR (s.status = 'active' AND s.effective_expires_at <= $1::bigint AND jsonb_array_length(s.bcl_targets_json) = 0)) AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.session_id = s.id) AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.session_id = s.id) LIMIT $2::integer FOR UPDATE OF s SKIP LOCKED) DELETE FROM sessions s USING to_delete d WHERE s.id = d.id",
   ))
 
-  // 6. Delete expired consents whose expires_at <= cutoff.
-  use consents_deleted <- result.try(exec_count(
-    "WITH to_delete AS (SELECT subject, client_id FROM consents WHERE expires_at IS NOT NULL AND expires_at <= $1::bigint FOR UPDATE SKIP LOCKED) DELETE FROM consents c USING to_delete d WHERE c.subject = d.subject AND c.client_id = d.client_id",
+  // 5. Delete expired consents whose expires_at <= cutoff.
+  use consents_deleted <- result.try(exec_chunk(
+    "WITH to_delete AS (SELECT subject, client_id FROM consents WHERE expires_at IS NOT NULL AND expires_at <= $1::bigint LIMIT $2::integer FOR UPDATE SKIP LOCKED) DELETE FROM consents c USING to_delete d WHERE c.subject = d.subject AND c.client_id = d.client_id",
   ))
 
-  Ok(PurgeStats(
-    flows_deleted: flows_deleted,
-    sessions_deleted: sessions_deleted,
-    grants_deleted: grants_deleted,
-    refresh_tokens_deleted: rt_deleted,
-    bcl_jobs_deleted: bcl_deleted,
-    consents_deleted: consents_deleted,
-  ))
+  let next_acc =
+    PurgeStats(
+      flows_deleted: acc.flows_deleted + flows_deleted,
+      sessions_deleted: acc.sessions_deleted + sessions_deleted,
+      grants_deleted: acc.grants_deleted + grants_deleted,
+      refresh_tokens_deleted: acc.refresh_tokens_deleted + rt_deleted,
+      bcl_jobs_deleted: 0,
+      consents_deleted: acc.consents_deleted + consents_deleted,
+    )
+  let any_full =
+    rt_deleted >= purge_chunk_limit
+    || scrub_count >= purge_chunk_limit
+    || flows_deleted >= purge_chunk_limit
+    || grants_deleted >= purge_chunk_limit
+    || sessions_deleted >= purge_chunk_limit
+    || consents_deleted >= purge_chunk_limit
+  case any_full {
+    True -> purge_expired_chunks_loop(conn, cutoff_int, transient_box, next_acc)
+    False -> Ok(next_acc)
+  }
 }
 
 fn purge_refresh_tokens_leaf_loop(
@@ -2406,9 +2196,12 @@ fn purge_refresh_tokens_leaf_loop(
   transient_box: Subject(String),
 ) -> Result(Int, StoreError) {
   let sql =
-    "WITH RECURSIVE base_kept AS (SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt LEFT JOIN grants g ON g.id = rt.grant_id WHERE NOT (rt.absolute_expires_at <= $1::bigint OR (rt.state = 'revoked' AND rt.revoked_at <= $1::bigint AND (g.id IS NULL OR (g.status = 'revoked' AND g.revoked_at <= $1::bigint))))), kept AS (SELECT id, state, successor_id FROM base_kept UNION SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt JOIN kept k ON k.state = 'rotated' AND k.successor_id = rt.id), to_delete AS (SELECT rt.id FROM refresh_tokens rt WHERE NOT EXISTS (SELECT 1 FROM kept k WHERE k.id = rt.id) AND NOT EXISTS (SELECT 1 FROM refresh_tokens parent WHERE parent.successor_id = rt.id) ORDER BY rt.id COLLATE \"C\" ASC FOR UPDATE OF rt SKIP LOCKED) DELETE FROM refresh_tokens rt USING to_delete d WHERE rt.id = d.id"
+    "WITH RECURSIVE base_kept AS (SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt LEFT JOIN grants g ON g.id = rt.grant_id WHERE NOT (rt.absolute_expires_at <= $1::bigint OR (rt.state = 'revoked' AND rt.revoked_at <= $1::bigint AND (g.id IS NULL OR (g.status = 'revoked' AND g.revoked_at <= $1::bigint))))), kept AS (SELECT id, state, successor_id FROM base_kept UNION SELECT rt.id, rt.state, rt.successor_id FROM refresh_tokens rt JOIN kept k ON k.state = 'rotated' AND k.successor_id = rt.id), to_delete AS (SELECT rt.id FROM refresh_tokens rt WHERE NOT EXISTS (SELECT 1 FROM kept k WHERE k.id = rt.id) AND NOT EXISTS (SELECT 1 FROM refresh_tokens parent WHERE parent.successor_id = rt.id) ORDER BY rt.id COLLATE \"C\" ASC LIMIT $2::integer FOR UPDATE OF rt SKIP LOCKED) DELETE FROM refresh_tokens rt USING to_delete d WHERE rt.id = d.id"
   case
-    pog.query(sql) |> pog.parameter(pog.int(cutoff_int)) |> pog.execute(conn)
+    pog.query(sql)
+    |> pog.parameter(pog.int(cutoff_int))
+    |> pog.parameter(pog.int(purge_chunk_limit))
+    |> pog.execute(conn)
   {
     Ok(pog.Returned(count: 0, ..)) -> Ok(acc)
     Ok(pog.Returned(count:, ..)) ->

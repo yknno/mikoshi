@@ -15,6 +15,7 @@ gleam_stdlib = ">= 1.0.0 and < 2.0.0"
 gleam_json = ">= 2.0.0 and < 4.0.0"
 mikoshi_kernel = { path = "../../kernel" }
 mikoshi_contracts = { path = "../../contracts" }
+kagura = { path = "../../kagura" }
 kukuri_keyring = { path = "../../domains/keyring" }
 kukuri_client = { path = "../../domains/client" }
 kukuri_session = { path = "../../domains/session" }
