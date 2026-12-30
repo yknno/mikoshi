@@ -726,3 +726,19 @@ pub fn bcl_https_live_udp_dns_no_4_slot_starvation_and_asymmetric_v4_wait_test()
 
   ffi_stop_mock_dns_server(dns_srv)
 }
+
+pub fn bcl_https_live_udp_dns_waits_for_answers_slower_than_one_second_test() {
+  let dns_srv = ffi_start_mock_dns_server()
+
+  // An uncached recursive lookup can take over a second. It must not fail while
+  // most of the delivery deadline is still left.
+  assert bcl_https.resolve_host_with_nameserver(
+      "slow-recursive.example.test",
+      5000,
+      "127.0.0.1",
+      server_port(dns_srv),
+    )
+    == Ok(["93.184.216.34"])
+
+  ffi_stop_mock_dns_server(dns_srv)
+}
