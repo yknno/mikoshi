@@ -6,6 +6,8 @@
          stop_tls_server/1,
          start_tcp_stall_server/0,
          stop_tcp_server/1,
+         start_mock_dns_server/0,
+         stop_mock_dns_server/1,
          unused_loopback_port/0]).
 
 %% Generates an ephemeral self-signed CA and a leaf certificate signed by that CA
@@ -195,6 +197,105 @@ start_tcp_stall_server() ->
 
 stop_tcp_server({_Port, ListenSock}) ->
     try gen_tcp:close(ListenSock) catch _:_ -> ok end,
+    nil.
+
+%% Starts an ephemeral local UDP DNS server on 127.0.0.1:0 supporting:
+%%   - blackhole-*.example.test: drop all A/AAAA packets
+%%   - healthy.example.test: immediate A 93.184.216.34, NODATA AAAA
+%%   - v4only-drop-v6.example.test: immediate A 93.184.216.34, drop AAAA
+%%   - slow-v4.example.test: immediate AAAA 2606:2800:220:1::1, delayed A (220ms)
+start_mock_dns_server() ->
+    {ok, Sock} = gen_udp:open(0, [
+        binary,
+        {ip, {127, 0, 0, 1}},
+        {active, false},
+        {reuseaddr, true}
+    ]),
+    {ok, Port} = inet:port(Sock),
+    _Pid = spawn(fun() -> mock_dns_loop(Sock) end),
+    {Port, Sock}.
+
+mock_dns_loop(Sock) ->
+    case gen_udp:recv(Sock, 0) of
+        {ok, {FromIp, FromPort, Packet}} ->
+            handle_mock_dns_packet(Sock, FromIp, FromPort, Packet),
+            mock_dns_loop(Sock);
+        {error, closed} ->
+            ok;
+        {error, _} ->
+            ok
+    end.
+
+handle_mock_dns_packet(Sock, FromIp, FromPort, Packet) ->
+    case inet_dns:decode(Packet) of
+        {ok, Msg} ->
+            Hdr = inet_dns:msg(Msg, header),
+            Id = inet_dns:header(Hdr, id),
+            case inet_dns:msg(Msg, qdlist) of
+                [Q | _] ->
+                    DomainRaw = inet_dns:dns_query(Q, domain),
+                    Domain = string:lowercase(string:trim(DomainRaw, trailing, ".")),
+                    QType = inet_dns:dns_query(Q, type),
+                    case {Domain, QType} of
+                        {"healthy.example.test", a} ->
+                            send_dns_reply(Sock, FromIp, FromPort, Id, Q, [
+                                make_a_rr(DomainRaw, {93, 184, 216, 34})
+                            ]);
+                        {"healthy.example.test", aaaa} ->
+                            send_dns_reply(Sock, FromIp, FromPort, Id, Q, []);
+                        {"v4only-drop-v6.example.test", a} ->
+                            send_dns_reply(Sock, FromIp, FromPort, Id, Q, [
+                                make_a_rr(DomainRaw, {93, 184, 216, 34})
+                            ]);
+                        {"v4only-drop-v6.example.test", aaaa} ->
+                            ok;
+                        {"slow-v4.example.test", aaaa} ->
+                            send_dns_reply(Sock, FromIp, FromPort, Id, Q, [
+                                make_aaaa_rr(DomainRaw, {16#2606, 16#2800, 16#220, 1, 0, 0, 0, 1})
+                            ]);
+                        {"slow-v4.example.test", a} ->
+                            spawn(fun() ->
+                                timer:sleep(220),
+                                send_dns_reply(Sock, FromIp, FromPort, Id, Q, [
+                                    make_a_rr(DomainRaw, {93, 184, 216, 34})
+                                ])
+                            end);
+                        _ ->
+                            %% blackhole-*.example.test and unknown names drop silently.
+                            ok
+                    end;
+                _ ->
+                    ok
+            end;
+        _ ->
+            ok
+    end.
+
+make_a_rr(Domain, IpTuple) ->
+    inet_dns:make_rr([{domain, Domain}, {type, a}, {class, in}, {ttl, 60}, {data, IpTuple}]).
+
+make_aaaa_rr(Domain, IpTuple) ->
+    inet_dns:make_rr([{domain, Domain}, {type, aaaa}, {class, in}, {ttl, 60}, {data, IpTuple}]).
+
+send_dns_reply(Sock, FromIp, FromPort, Id, Q, Answers) ->
+    ReplyHdr = inet_dns:make_header([
+        {id, Id},
+        {qr, true},
+        {opcode, query},
+        {aa, true},
+        {rd, true},
+        {ra, true},
+        {rcode, 0}
+    ]),
+    ReplyMsg = inet_dns:make_msg([
+        {header, ReplyHdr},
+        {qdlist, [Q]},
+        {anlist, Answers}
+    ]),
+    try gen_udp:send(Sock, FromIp, FromPort, inet_dns:encode(ReplyMsg)) catch _:_ -> ok end.
+
+stop_mock_dns_server({_Port, Sock}) ->
+    try gen_udp:close(Sock) catch _:_ -> ok end,
     nil.
 
 unused_loopback_port() ->

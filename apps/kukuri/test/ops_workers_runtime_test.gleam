@@ -503,7 +503,7 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
   let recording_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       process.send(calls_box, req)
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
 
   // Mixed public + link-local metadata IP rejects ENTIRE resolution before transport
@@ -516,7 +516,6 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
       logout_uri: target,
       logout_token: "tok.a.b",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: poisoned_dns,
     )
   let outcome =
@@ -524,7 +523,6 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
       logout_uri: target,
       logout_token: "tok.a.b",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: poisoned_dns,
       transport: recording_transport,
     )
@@ -544,7 +542,6 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
         logout_uri: target,
         logout_token: "tok.a.b",
         timeout_ms: 5000,
-        max_response_bytes: 4096,
         dns: bad_dns,
       )
   })
@@ -575,15 +572,13 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
       ))
       case ip_str == "93.184.216.34" {
         True -> Error(bcl_client.ConnectionFailed("refused"))
-        False ->
-          Ok(bcl_client.BclHttpResponse(status: 204, headers: [], body_bytes: 0))
+        False -> Ok(bcl_client.BclHttpResponse(status: 204, headers: []))
       }
     })
   assert bcl_client.deliver(
       logout_uri: target,
       logout_token: "tok+a/b=c",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dual_dns,
       transport: failover_transport,
     )
@@ -631,7 +626,6 @@ pub fn bcl_client_ssrf_defense_and_multi_ip_failover_test() {
       logout_uri: target,
       logout_token: "tok.a.b",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: many_dns,
     )
 }
@@ -654,7 +648,6 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       base_backoff_seconds: 5,
       max_backoff_seconds: 20,
       request_timeout_ms: 2000,
-      max_response_bytes: 4096,
     )
 
   // Seed jobs for 200, 204, 302 (redirect), 400 (permanent), 429 (clamped Retry-After), 503 (backoff -> failed)
@@ -717,26 +710,25 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
             string.split_once(bcl_client.request_body(req), "=")
           let assert Ok(jwt) = uri.percent_decode(raw_tok.1)
           process.send(captured_200_jwt, jwt)
-          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
         }
         "rp204.example.com" ->
-          Ok(bcl_client.BclHttpResponse(status: 204, headers: [], body_bytes: 0))
+          Ok(bcl_client.BclHttpResponse(status: 204, headers: []))
         "rp302.example.com" ->
-          Ok(bcl_client.BclHttpResponse(
-            status: 302,
-            headers: [#("location", "https://evil.example.com/steal")],
-            body_bytes: 0,
-          ))
+          Ok(
+            bcl_client.BclHttpResponse(status: 302, headers: [
+              #("location", "https://evil.example.com/steal"),
+            ]),
+          )
         "rp400.example.com" ->
-          Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
+          Ok(bcl_client.BclHttpResponse(status: 400, headers: []))
         "rp429.example.com" ->
-          Ok(bcl_client.BclHttpResponse(
-            status: 429,
-            headers: [#("Retry-After", "999999")],
-            body_bytes: 0,
-          ))
-        _ ->
-          Ok(bcl_client.BclHttpResponse(status: 503, headers: [], body_bytes: 0))
+          Ok(
+            bcl_client.BclHttpResponse(status: 429, headers: [
+              #("Retry-After", "999999"),
+            ]),
+          )
+        _ -> Ok(bcl_client.BclHttpResponse(status: 503, headers: []))
       }
     })
 
@@ -867,7 +859,7 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
           lim100,
         )
       let assert [_] = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(stale_tick) =
     bcl_worker.run_once(deps, kb, worker_cfg, dns, steal_transport)
@@ -899,7 +891,7 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       process.send(delivered_box, Nil)
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(cfg) =
     bcl_worker.new_config(
@@ -909,7 +901,6 @@ pub fn bcl_worker_otp_actor_periodic_and_clean_stop_test() {
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 2000,
-      max_response_bytes: 4096,
     )
   let assert Ok(started) =
     bcl_worker.start(deps, kb, notif, cfg, dns, transport)
@@ -996,9 +987,8 @@ pub fn maintenance_worker_sweeps_then_purges_delivered_and_failed_bcl_test() {
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       case bcl_client.tls_server_name(req) {
         "ok.example.com" ->
-          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
-        _ ->
-          Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
+        _ -> Ok(bcl_client.BclHttpResponse(status: 400, headers: []))
       }
     })
   let assert Ok(bcl_stats) =
@@ -1465,7 +1455,7 @@ pub fn mist_server_live_e2e_and_payload_limit_test() {
       let assert Ok(pair) = string.split_once(bcl_client.request_body(req), "=")
       let assert Ok(jwt) = uri.percent_decode(pair.1)
       process.send(bcl_jwt_box, jwt)
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(stats) =
     bcl_worker.run_once(deps, kb, bcl_worker.default_config(), dns, transport)
@@ -1554,7 +1544,6 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
       logout_uri: bcl_uri("https://93.184.216.34/bcl"),
       logout_token: "tok-v4",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: panic_dns,
     )
   assert !bcl_client.tls_server_is_dns_name(v4_req)
@@ -1568,7 +1557,6 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
       ),
       logout_token: "tok-v6",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: panic_dns,
     )
   assert !bcl_client.tls_server_is_dns_name(v6_req)
@@ -1582,17 +1570,16 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
   // 503 respects single Retry-After header
   let t_503 =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(
-        status: 503,
-        headers: [#("Retry-After", "42")],
-        body_bytes: 0,
-      ))
+      Ok(
+        bcl_client.BclHttpResponse(status: 503, headers: [
+          #("Retry-After", "42"),
+        ]),
+      )
     })
   assert bcl_client.deliver(
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: ok_dns,
       transport: t_503,
     )
@@ -1601,17 +1588,17 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
   // Duplicate Retry-After headers are rejected (None)
   let t_dup_ra =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(
-        status: 429,
-        headers: [#("retry-after", "10"), #("Retry-After", "99")],
-        body_bytes: 0,
-      ))
+      Ok(
+        bcl_client.BclHttpResponse(status: 429, headers: [
+          #("retry-after", "10"),
+          #("Retry-After", "99"),
+        ]),
+      )
     })
   assert bcl_client.deliver(
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: ok_dns,
       transport: t_dup_ra,
     )
@@ -1620,32 +1607,16 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
   // 501 is a permanent failure
   let t_501 =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(status: 501, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 501, headers: []))
     })
   assert bcl_client.deliver(
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: ok_dns,
       transport: t_501,
     )
     == bcl_client.BclDeliveryPermanentFailure("http_501")
-
-  // Negative body_bytes is treated as response_too_large
-  let t_neg =
-    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: -1))
-    })
-  assert bcl_client.deliver(
-      logout_uri: bcl_uri("https://rp.example.com/bcl"),
-      logout_token: "tok",
-      timeout_ms: 2000,
-      max_response_bytes: 4096,
-      dns: ok_dns,
-      transport: t_neg,
-    )
-    == bcl_client.BclDeliveryRetryable("response_too_large", None)
 
   // Control chars stripped from bcl_client error details
   let t_crlf =
@@ -1656,7 +1627,6 @@ pub fn bcl_client_ip_literals_503_retry_after_501_and_sanitization_test() {
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok",
       timeout_ms: 2000,
-      max_response_bytes: 4096,
       dns: ok_dns,
       transport: t_crlf,
     )
@@ -1741,7 +1711,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 5000,
-      max_response_bytes: 4096,
     )
   let assert Ok(worker_cfg) =
     bcl_worker.new_config(
@@ -1751,7 +1720,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 4999,
-      max_response_bytes: 4096,
     )
   let assert Error(bcl_worker.InvalidPollIntervalMs(9)) =
     bcl_worker.new_config(
@@ -1761,7 +1729,6 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       base_backoff_seconds: 5,
       max_backoff_seconds: 60,
       request_timeout_ms: 1000,
-      max_response_bytes: 4096,
     )
   let assert Error(maintenance_worker.InvalidPollIntervalMs(9)) =
     maintenance_worker.new_config(
@@ -1797,7 +1764,7 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
     bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let ok_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(mint_perm_stats) =
     bcl_worker.run_once(deps_nokey, kb_nk, worker_cfg, dns, ok_transport)
@@ -1898,7 +1865,7 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
           deps_dup.clock.now(),
           0,
         ))
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(dup_stats) =
     bcl_worker.run_once(
@@ -1935,7 +1902,7 @@ pub fn worker_configs_mint_errors_delivered_conflict_and_nonblocking_stop_test()
       let my_release = process.new_subject()
       process.send(entered_box, my_release)
       let _ = process.receive(my_release, within: 5000)
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let assert Ok(nb_started) =
     bcl_worker.start(
@@ -2276,7 +2243,6 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok-budget",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns_two,
       transport: transport_fail_first,
       remaining_ms: fn() { 123 },
@@ -2307,7 +2273,6 @@ pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok-budget",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns_two,
       transport: never_called,
       remaining_ms: fn() { 0 },
@@ -2410,7 +2375,6 @@ pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
       base_backoff_seconds: 1,
       max_backoff_seconds: 10,
       request_timeout_ms: 2000,
-      max_response_bytes: 4096,
     )
   // The resolver shuffles its answers; .34 never responds, .35 is healthy.
   let shuffled = process.new_subject()
@@ -2433,8 +2397,7 @@ pub fn bcl_timeout_costs_an_attempt_and_moves_to_the_next_ip_test() {
           process.send(expired, Nil)
           Error(bcl_client.TransportTimeout)
         }
-        _ ->
-          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+        _ -> Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
       }
     })
   let ok_job =
@@ -2542,15 +2505,13 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
       case ip {
         "93.184.216.10" -> Error(bcl_client.ConnectionFailed("rst"))
         "93.184.216.20" -> Error(bcl_client.TransportTimeout)
-        _ ->
-          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+        _ -> Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
       }
     })
   assert bcl_client.deliver_with_budget(
       logout_uri: ok_job.logout_uri,
       logout_token: "tok-rot",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns_three,
       transport: transport_three,
       remaining_ms: fn() { 5000 },
@@ -2565,7 +2526,6 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
       logout_uri: ok_job.logout_uri,
       logout_token: "tok-rot",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns_three,
       transport: transport_three,
       remaining_ms: fn() { 5000 },
@@ -2583,14 +2543,13 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
         seen_ips,
         mikoshi_kernel.public_ip_to_string(bcl_client.pinned_ip(req)),
       )
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
   let _ =
     bcl_client.deliver_with_budget(
       logout_uri: ok_job.logout_uri,
       logout_token: "tok-rot",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns_three,
       transport: capture_ip,
       remaining_ms: fn() { 5000 },
@@ -2605,11 +2564,11 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
   let transport_429 =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       kagura.mark_draining(drain)
-      Ok(bcl_client.BclHttpResponse(
-        status: 429,
-        headers: [#("Retry-After", "120")],
-        body_bytes: 0,
-      ))
+      Ok(
+        bcl_client.BclHttpResponse(status: 429, headers: [
+          #("Retry-After", "120"),
+        ]),
+      )
     })
   let assert Ok(jid) = kagura.new_job_id(1)
   let assert Ok(pk) = kagura.new_partition_key("c-rot")
@@ -2655,11 +2614,11 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
   let slow_fail_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       let _ = fake_clock.advance_seconds(clock, 5)
-      Ok(bcl_client.BclHttpResponse(
-        status: 503,
-        headers: [#("Retry-After", "10")],
-        body_bytes: 0,
-      ))
+      Ok(
+        bcl_client.BclHttpResponse(status: 503, headers: [
+          #("Retry-After", "10"),
+        ]),
+      )
     })
   let assert Ok(s1) =
     bcl_worker.run_once(deps, kb, worker_cfg, dns_three, slow_fail_transport)
@@ -2691,7 +2650,7 @@ pub fn bcl_retries_outlast_a_fifteen_minute_outage_test() {
     bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Ok(["93.184.216.34"]) })
   let respond = fn(status) {
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(bcl_client.BclHttpResponse(status:, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status:, headers: []))
     })
   }
   let tick = fn(status) {
@@ -2733,17 +2692,11 @@ pub fn bcl_dual_stack_prefers_ipv4_but_still_reaches_ipv6_test() {
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok-dual",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns,
       transport: bcl_client.BclTransportPort(send_pinned_https: fn(req) {
         let is_v6 = mikoshi_kernel.public_ip_is_ipv6(bcl_client.pinned_ip(req))
         case is_v6 == healthy_v6 {
-          True ->
-            Ok(bcl_client.BclHttpResponse(
-              status: 200,
-              headers: [],
-              body_bytes: 0,
-            ))
+          True -> Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
           False -> Error(bcl_client.TransportTimeout)
         }
       }),
@@ -2835,7 +2788,6 @@ pub fn bcl_client_rejects_control_del_non_ascii_and_oversized_tokens_test() {
         logout_uri: target,
         logout_token: tok,
         timeout_ms: 5000,
-        max_response_bytes: 4096,
         dns: dns,
       )
       == Error(bcl_client.EmptyLogoutToken)
@@ -2845,7 +2797,6 @@ pub fn bcl_client_rejects_control_del_non_ascii_and_oversized_tokens_test() {
       logout_uri: target,
       logout_token: string.repeat("a", 8192),
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: dns,
     )
   Nil
@@ -2980,7 +2931,6 @@ pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
       base_backoff_seconds: 1,
       max_backoff_seconds: 10,
       request_timeout_ms: 2000,
-      max_response_bytes: 4096,
     )
   let assert Ok(maint_cfg) =
     maintenance_worker.new_config(
@@ -2996,7 +2946,7 @@ pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       process.send(delivered, bcl_client.tls_server_name(req))
-      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
     })
 
   // Seed session 1 already past its idle timeout so maintenance sweeps it once started.

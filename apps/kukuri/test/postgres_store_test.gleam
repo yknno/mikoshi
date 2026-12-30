@@ -3869,9 +3869,8 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
     bcl_client.BclTransportPort(send_pinned_https: fn(req) {
       case bcl_client.tls_server_name(req) {
         "ok.example.com" ->
-          Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
-        _ ->
-          Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
+          Ok(bcl_client.BclHttpResponse(status: 200, headers: []))
+        _ -> Ok(bcl_client.BclHttpResponse(status: 400, headers: []))
       }
     })
   let kb = kagura_pg.new_backend(conn)

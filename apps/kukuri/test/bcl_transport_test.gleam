@@ -18,6 +18,8 @@ type RawTlsServer
 
 type RawTcpServer
 
+type RawDnsServer
+
 @external(erlang, "bcl_tls_test_ffi", "generate_cert_bundle")
 fn generate_cert_bundle(
   san: String,
@@ -45,6 +47,12 @@ fn ffi_start_tcp_stall_server() -> RawTcpServer
 
 @external(erlang, "bcl_tls_test_ffi", "stop_tcp_server")
 fn ffi_stop_tcp_server(server: RawTcpServer) -> Nil
+
+@external(erlang, "bcl_tls_test_ffi", "start_mock_dns_server")
+fn ffi_start_mock_dns_server() -> RawDnsServer
+
+@external(erlang, "bcl_tls_test_ffi", "stop_mock_dns_server")
+fn ffi_stop_mock_dns_server(server: RawDnsServer) -> Nil
 
 @external(erlang, "bcl_tls_test_ffi", "unused_loopback_port")
 fn unused_loopback_port() -> Int
@@ -176,7 +184,6 @@ pub fn bcl_https_from_pinned_request_preserves_all_fields_test() {
       logout_uri: bcl_uri("https://rp.example.com:8443/bcl?k=v"),
       logout_token: "tok.dns.1",
       timeout_ms: 4321,
-      max_response_bytes: 4096,
       dns: dns,
     )
   let dns_raw = bcl_https.from_pinned_request(dns_pinned)
@@ -206,7 +213,6 @@ pub fn bcl_https_from_pinned_request_preserves_all_fields_test() {
       logout_uri: bcl_uri("https://93.184.216.34/bcl"),
       logout_token: "tok.v4.1",
       timeout_ms: 3000,
-      max_response_bytes: 4096,
       dns: panic_dns,
     )
   let v4_raw = bcl_https.from_pinned_request(v4_pinned)
@@ -224,7 +230,6 @@ pub fn bcl_https_from_pinned_request_preserves_all_fields_test() {
       logout_uri: bcl_uri("https://[2606:2800:220:1::1]:8443/logout"),
       logout_token: "tok.v6.1",
       timeout_ms: 2500,
-      max_response_bytes: 4096,
       dns: panic_dns,
     )
   let v6_raw = bcl_https.from_pinned_request(v6_pinned)
@@ -242,13 +247,14 @@ pub fn bcl_https_from_pinned_request_preserves_all_fields_test() {
 // ---------------------------------------------------------------------------
 
 pub fn bcl_https_parallel_dns_and_budget_clamping_test() {
-  // 1. IPv4 fast + IPv6 hangs 5s -> returns IPv4 within grace window (< 400ms).
+  // 1. IPv4 fast + IPv6 hangs 5s -> returns IPv4 within v6_grace_ms (< 400ms).
   let t0 = monotonic_ms()
   let res_v4_wins =
     bcl_https.resolve_dual_stack_with(
       "rp.example.com",
       2000,
       80,
+      500,
       fn(_, _) { Ok(["93.184.216.34"]) },
       fn(_, _) {
         process.sleep(5000)
@@ -259,23 +265,39 @@ pub fn bcl_https_parallel_dns_and_budget_clamping_test() {
   assert res_v4_wins == Ok(["93.184.216.34"])
   assert elapsed_v4_wins < 400
 
-  // 2. IPv4 nxdomain + IPv6 fast -> returns IPv6.
+  // 2. IPv6 fast + IPv4 arrives at 180ms (> v6_grace_ms=80, < v4_grace_ms=500) -> keeps IPv4 first!
+  assert bcl_https.resolve_dual_stack_with(
+      "slow-v4.example.com",
+      2000,
+      80,
+      500,
+      fn(_, _) {
+        process.sleep(180)
+        Ok(["93.184.216.34"])
+      },
+      fn(_, _) { Ok(["2606:2800:220:1::1"]) },
+    )
+    == Ok(["93.184.216.34", "2606:2800:220:1::1"])
+
+  // 3. IPv4 nxdomain + IPv6 fast -> returns IPv6.
   assert bcl_https.resolve_dual_stack_with(
       "v6only.example.com",
       1000,
       80,
+      500,
       fn(_, _) { Error("nxdomain") },
       fn(_, _) { Ok(["2606:2800:220:1::1"]) },
     )
     == Ok(["2606:2800:220:1::1"])
 
-  // 3. Both hang -> returns Error("timeout") within deadline, NOT nxdomain.
+  // 4. Both hang -> returns Error("timeout") within deadline, NOT nxdomain.
   let t1 = monotonic_ms()
   let res_both_hang =
     bcl_https.resolve_dual_stack_with(
       "hang.example.com",
       150,
       50,
+      80,
       fn(_, _) {
         process.sleep(5000)
         Error("timeout")
@@ -288,11 +310,12 @@ pub fn bcl_https_parallel_dns_and_budget_clamping_test() {
   assert res_both_hang == Error("timeout")
   assert monotonic_ms() - t1 < 500
 
-  // 4. IPv4 nxdomain + IPv6 hangs -> returns Error("timeout"), NOT nxdomain.
+  // 5. IPv4 nxdomain + IPv6 hangs -> returns Error("timeout"), NOT nxdomain.
   assert bcl_https.resolve_dual_stack_with(
       "v6hang.example.com",
       150,
       50,
+      80,
       fn(_, _) { Error("nxdomain") },
       fn(_, _) {
         process.sleep(5000)
@@ -301,11 +324,12 @@ pub fn bcl_https_parallel_dns_and_budget_clamping_test() {
     )
     == Error("timeout")
 
-  // 5. Dual-stack both fast -> deduplicated IPv4 then IPv6.
+  // 6. Dual-stack both fast -> deduplicated IPv4 then IPv6.
   assert bcl_https.resolve_dual_stack_with(
       "dual.example.com",
       1000,
       100,
+      500,
       fn(_, _) { Ok(["93.184.216.34", "93.184.216.34"]) },
       fn(_, _) { Ok(["2606:2800:220:1::1", "2606:2800:220:1::1"]) },
     )
@@ -320,13 +344,12 @@ pub fn bcl_https_parallel_dns_and_budget_clamping_test() {
     })
   let ok_transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-      Ok(BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+      Ok(BclHttpResponse(status: 200, headers: []))
     })
   assert bcl_client.deliver_with_budget(
       logout_uri: bcl_uri("https://rp.example.com/bcl"),
       logout_token: "tok.clamp.1",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: clamping_dns,
       transport: ok_transport,
       remaining_ms: fn() { 321 },
@@ -348,27 +371,24 @@ pub fn bcl_https_response_head_parser_1xx_and_large_bodies_test() {
     "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nX-Test:  hello \r\n\r\n"
     <> string.repeat("x", 5000)
   assert bcl_https.parse_response_from_chunks(byte_by_byte(r200_big))
-    == Ok(BclHttpResponse(
-      status: 200,
-      headers: [#("content-length", "5000"), #("x-test", "hello")],
-      body_bytes: 0,
-    ))
+    == Ok(
+      BclHttpResponse(status: 200, headers: [
+        #("content-length", "5000"),
+        #("x-test", "hello"),
+      ]),
+    )
 
   // 400 with 5000-byte body returns 400 cleanly (never ResponseTooLarge).
   let r400_big =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 5000\r\n\r\n"
     <> string.repeat("e", 5000)
   assert bcl_https.parse_response_from_chunks([<<r400_big:utf8>>])
-    == Ok(BclHttpResponse(
-      status: 400,
-      headers: [#("content-length", "5000")],
-      body_bytes: 0,
-    ))
+    == Ok(BclHttpResponse(status: 400, headers: [#("content-length", "5000")]))
 
   // 204 No Content
   let r204 = "HTTP/1.1 204 No Content\r\n\r\n"
   assert bcl_https.parse_response_from_chunks([<<r204:utf8>>])
-    == Ok(BclHttpResponse(status: 204, headers: [], body_bytes: 0))
+    == Ok(BclHttpResponse(status: 204, headers: []))
 
   // 302 Redirect blocked immediately
   let r302 = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/x\r\n\r\n"
@@ -381,11 +401,7 @@ pub fn bcl_https_response_head_parser_1xx_and_large_bodies_test() {
     <> "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
     <> "HTTP/1.1 200 OK\r\nRetry-After: 0\r\n\r\nignored"
   assert bcl_https.parse_response_from_chunks(byte_by_byte(r103_200))
-    == Ok(BclHttpResponse(
-      status: 200,
-      headers: [#("retry-after", "0")],
-      body_bytes: 0,
-    ))
+    == Ok(BclHttpResponse(status: 200, headers: [#("retry-after", "0")]))
 
   // 101 Switching Protocols rejected
   assert bcl_https.parse_response_from_chunks([
@@ -404,14 +420,12 @@ pub fn bcl_https_response_head_parser_1xx_and_large_bodies_test() {
   let r429 =
     "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nTransfer-Encoding: chunked\r\n\r\n"
   assert bcl_https.parse_response_from_chunks([<<r429:utf8>>])
-    == Ok(BclHttpResponse(
-      status: 429,
-      headers: [
+    == Ok(
+      BclHttpResponse(status: 429, headers: [
         #("retry-after", "45"),
         #("transfer-encoding", "chunked"),
-      ],
-      body_bytes: 0,
-    ))
+      ]),
+    )
 
   // obs-fold rejected
   assert bcl_https.parse_response_from_chunks([
@@ -451,11 +465,7 @@ pub fn bcl_https_live_tls_dns_sni_and_ip_san_verification_test() {
       [ca_der],
     )
   assert res1
-    == Ok(BclHttpResponse(
-      status: 200,
-      headers: [#("content-length", "2")],
-      body_bytes: 0,
-    ))
+    == Ok(BclHttpResponse(status: 200, headers: [#("content-length", "2")]))
   let assert Ok(#(Some("rp.example.test"), received_bytes)) =
     ffi_await_request(srv1, 2000)
   let assert Ok(received_str) = bit_array.to_string(received_bytes)
@@ -479,7 +489,7 @@ pub fn bcl_https_live_tls_dns_sni_and_ip_san_verification_test() {
       raw_req(server_port(srv2), "127.0.0.1", False, "/bcl", 3000),
       [ca_der],
     )
-  assert res2 == Ok(BclHttpResponse(status: 204, headers: [], body_bytes: 0))
+  assert res2 == Ok(BclHttpResponse(status: 204, headers: []))
   let assert Ok(#(None, _)) = ffi_await_request(srv2, 2000)
   ffi_stop_tls_server(srv2)
 
@@ -535,11 +545,7 @@ pub fn bcl_https_live_tls_103_large_bodies_redirect_timeout_and_stall_test() {
       raw_req(server_port(srv1), "rp.example.test", True, "/bcl", 3000),
       [ca_der],
     )
-    == Ok(BclHttpResponse(
-      status: 200,
-      headers: [#("content-length", "5000")],
-      body_bytes: 0,
-    ))
+    == Ok(BclHttpResponse(status: 200, headers: [#("content-length", "5000")]))
   let _ = ffi_await_request(srv1, 1000)
   ffi_stop_tls_server(srv1)
 
@@ -562,7 +568,6 @@ pub fn bcl_https_live_tls_103_large_bodies_redirect_timeout_and_stall_test() {
       logout_uri: bcl_uri("https://rp.example.test/bcl"),
       logout_token: "tok.400.big",
       timeout_ms: 3000,
-      max_response_bytes: 4096,
       dns: dns,
       transport: bcl_client.BclTransportPort(send_pinned_https: fn(_) {
         Ok(live_400)
@@ -582,11 +587,7 @@ pub fn bcl_https_live_tls_103_large_bodies_redirect_timeout_and_stall_test() {
       raw_req(server_port(srv3), "rp.example.test", True, "/bcl", 3000),
       [ca_der],
     )
-    == Ok(BclHttpResponse(
-      status: 200,
-      headers: [#("content-length", "2")],
-      body_bytes: 0,
-    ))
+    == Ok(BclHttpResponse(status: 200, headers: [#("content-length", "2")]))
   let _ = ffi_await_request(srv3, 1000)
   ffi_stop_tls_server(srv3)
 
@@ -666,7 +667,62 @@ pub fn bcl_transport_public_facade_and_ssrf_defense_test() {
       logout_uri: bcl_uri("https://rebind.example.com/bcl"),
       logout_token: "tok.a.b",
       timeout_ms: 5000,
-      max_response_bytes: 4096,
       dns: rebinding_dns,
     )
+}
+
+pub fn bcl_https_live_udp_dns_no_4_slot_starvation_and_asymmetric_v4_wait_test() {
+  let dns_srv = ffi_start_mock_dns_server()
+  let ns_port = server_port(dns_srv)
+
+  // 1. Fire 8 concurrent blackhole lookups (> 4-worker inet_gethost_native pool limit).
+  list.each([1, 2, 3, 4, 5, 6, 7, 8], fn(i) {
+    let host = "blackhole-" <> int.to_string(i) <> ".example.test"
+    let _ =
+      process.spawn_unlinked(fn() {
+        let _ =
+          bcl_https.resolve_host_with_nameserver(
+            host,
+            2000,
+            "127.0.0.1",
+            ns_port,
+          )
+        Nil
+      })
+    Nil
+  })
+  process.sleep(30)
+
+  // Unrelated healthy RP must still resolve immediately without waiting for blackholes.
+  let t0 = monotonic_ms()
+  assert bcl_https.resolve_host_with_nameserver(
+      "healthy.example.test",
+      1000,
+      "127.0.0.1",
+      ns_port,
+    )
+    == Ok(["93.184.216.34"])
+  assert monotonic_ms() - t0 < 300
+
+  // 2. IPv4 replies immediately while AAAA is dropped -> returns IPv4 within v6 grace window.
+  let t1 = monotonic_ms()
+  assert bcl_https.resolve_host_with_nameserver(
+      "v4only-drop-v6.example.test",
+      2000,
+      "127.0.0.1",
+      ns_port,
+    )
+    == Ok(["93.184.216.34"])
+  assert monotonic_ms() - t1 < 400
+
+  // 3. IPv6 replies immediately while IPv4 replies 220ms later -> keeps IPv4 (ordered first)!
+  assert bcl_https.resolve_host_with_nameserver(
+      "slow-v4.example.test",
+      2000,
+      "127.0.0.1",
+      ns_port,
+    )
+    == Ok(["93.184.216.34", "2606:2800:220:1::1"])
+
+  ffi_stop_mock_dns_server(dns_srv)
 }

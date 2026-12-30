@@ -11,8 +11,6 @@ pub const max_resolved_ips = 8
 
 pub const default_timeout_ms = 5000
 
-pub const default_max_response_bytes = 4096
-
 const max_retry_after_seconds = 86_400
 
 /// DNS resolution port injected into outbound Back-Channel Logout delivery.
@@ -35,7 +33,6 @@ pub opaque type PinnedBclRequest {
     headers: List(#(String, String)),
     body: String,
     timeout_ms: Int,
-    max_response_bytes: Int,
   )
 }
 
@@ -75,28 +72,19 @@ pub fn request_timeout_ms(req: PinnedBclRequest) -> Int {
   req.timeout_ms
 }
 
-pub fn request_max_response_bytes(req: PinnedBclRequest) -> Int {
-  req.max_response_bytes
-}
-
 /// Back-Channel Logout delivery NEVER follows HTTP redirects (R-15).
 pub fn request_follow_redirects(_req: PinnedBclRequest) -> Bool {
   False
 }
 
 pub type BclHttpResponse {
-  BclHttpResponse(
-    status: Int,
-    headers: List(#(String, String)),
-    body_bytes: Int,
-  )
+  BclHttpResponse(status: Int, headers: List(#(String, String)))
 }
 
 pub type BclTransportError {
   TransportTimeout
   TlsVerificationFailed(String)
   ConnectionFailed(String)
-  ResponseTooLarge
   RedirectBlocked(Int)
   ProtocolError(String)
 }
@@ -137,14 +125,13 @@ pub fn prepare_pinned_requests(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
   timeout_ms timeout_ms: Int,
-  max_response_bytes max_response_bytes: Int,
   dns dns: DnsResolverPort,
 ) -> Result(List(PinnedBclRequest), BclPrepareError) {
   use _ <- result.try(case is_valid_token(logout_token) {
     True -> Ok(Nil)
     False -> Error(EmptyLogoutToken)
   })
-  use _ <- result.try(case timeout_ms > 0 && max_response_bytes > 0 {
+  use _ <- result.try(case timeout_ms > 0 {
     True -> Ok(Nil)
     False -> Error(InvalidLimits)
   })
@@ -201,7 +188,6 @@ pub fn prepare_pinned_requests(
         headers: headers,
         body: body,
         timeout_ms: timeout_ms,
-        max_response_bytes: max_response_bytes,
       )
     }),
   )
@@ -293,7 +279,6 @@ pub fn deliver(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
   timeout_ms timeout_ms: Int,
-  max_response_bytes max_response_bytes: Int,
   dns dns: DnsResolverPort,
   transport transport: BclTransportPort,
 ) -> BclDeliveryOutcome {
@@ -301,7 +286,6 @@ pub fn deliver(
     logout_uri: logout_uri,
     logout_token: logout_token,
     timeout_ms: timeout_ms,
-    max_response_bytes: max_response_bytes,
     dns: dns,
     transport: transport,
     remaining_ms: fn() { timeout_ms },
@@ -323,7 +307,6 @@ pub fn deliver_with_budget(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
   timeout_ms timeout_ms: Int,
-  max_response_bytes max_response_bytes: Int,
   dns dns: DnsResolverPort,
   transport transport: BclTransportPort,
   remaining_ms remaining_ms: fn() -> Int,
@@ -340,7 +323,6 @@ pub fn deliver_with_budget(
           logout_uri: logout_uri,
           logout_token: logout_token,
           timeout_ms: int.min(timeout_ms, rem),
-          max_response_bytes: max_response_bytes,
           dns: dns,
         )
       {
@@ -448,13 +430,11 @@ fn attempt_pinned_requests(
           let bounded_req =
             PinnedBclRequest(..req, timeout_ms: int.min(req.timeout_ms, rem))
           case transport.send_pinned_https(bounded_req) {
-            Ok(resp) -> classify_response(resp, bounded_req.max_response_bytes)
+            Ok(resp) -> classify_response(resp)
             Error(RedirectBlocked(code)) ->
               BclDeliveryPermanentFailure(
                 "redirect_blocked_http_" <> int.to_string(code),
               )
-            Error(ResponseTooLarge) ->
-              BclDeliveryRetryable("response_too_large", None)
             Error(ConnectionFailed(msg)) ->
               case rest {
                 [] ->
@@ -489,34 +469,24 @@ fn attempt_pinned_requests(
   }
 }
 
-fn classify_response(
-  resp: BclHttpResponse,
-  max_response_bytes: Int,
-) -> BclDeliveryOutcome {
-  case resp.body_bytes < 0 || resp.body_bytes > max_response_bytes {
-    True -> BclDeliveryRetryable("response_too_large", None)
-    False ->
-      case resp.status {
-        200 | 204 -> BclDeliverySucceeded(resp.status)
-        s if s >= 300 && s <= 399 ->
-          BclDeliveryPermanentFailure(
-            "redirect_not_allowed_http_" <> int.to_string(s),
-          )
-        408 | 429 | 503 ->
-          BclDeliveryRetryable(
-            "http_" <> int.to_string(resp.status),
-            parse_retry_after_seconds(resp.headers),
-          )
-        501 -> BclDeliveryPermanentFailure("http_501")
-        s if s >= 400 && s <= 499 ->
-          BclDeliveryPermanentFailure("http_" <> int.to_string(s))
-        s if s >= 500 && s <= 599 ->
-          BclDeliveryRetryable("http_" <> int.to_string(s), None)
-        s ->
-          BclDeliveryPermanentFailure(
-            "invalid_http_status_" <> int.to_string(s),
-          )
-      }
+fn classify_response(resp: BclHttpResponse) -> BclDeliveryOutcome {
+  case resp.status {
+    200 | 204 -> BclDeliverySucceeded(resp.status)
+    s if s >= 300 && s <= 399 ->
+      BclDeliveryPermanentFailure(
+        "redirect_not_allowed_http_" <> int.to_string(s),
+      )
+    408 | 429 | 503 ->
+      BclDeliveryRetryable(
+        "http_" <> int.to_string(resp.status),
+        parse_retry_after_seconds(resp.headers),
+      )
+    501 -> BclDeliveryPermanentFailure("http_501")
+    s if s >= 400 && s <= 499 ->
+      BclDeliveryPermanentFailure("http_" <> int.to_string(s))
+    s if s >= 500 && s <= 599 ->
+      BclDeliveryRetryable("http_" <> int.to_string(s), None)
+    s -> BclDeliveryPermanentFailure("invalid_http_status_" <> int.to_string(s))
   }
 }
 

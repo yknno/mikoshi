@@ -66,6 +66,22 @@ fn ffi_getaddrs_v6(
   timeout_ms: Int,
 ) -> Result(List(String), String)
 
+@external(erlang, "bcl_https_ffi", "resolve_v4_with_nameserver")
+fn ffi_resolve_v4_ns(
+  host: String,
+  timeout_ms: Int,
+  ns_ip: String,
+  ns_port: Int,
+) -> Result(List(String), String)
+
+@external(erlang, "bcl_https_ffi", "resolve_v6_with_nameserver")
+fn ffi_resolve_v6_ns(
+  host: String,
+  timeout_ms: Int,
+  ns_ip: String,
+  ns_port: Int,
+) -> Result(List(String), String)
+
 @external(erlang, "bcl_https_ffi", "system_cacerts")
 fn ffi_system_cacerts() -> Result(List(BitArray), String)
 
@@ -115,6 +131,10 @@ pub fn system_cacerts() -> Result(List(BitArray), String) {
   ffi_system_cacerts()
 }
 
+fn default_v4_grace_ms(timeout_ms: Int) -> Int {
+  int.min(timeout_ms / 2, 1500)
+}
+
 pub fn resolve_host(
   host: String,
   timeout_ms: Int,
@@ -123,8 +143,25 @@ pub fn resolve_host(
     host,
     timeout_ms,
     default_dns_grace_ms,
+    default_v4_grace_ms(timeout_ms),
     ffi_getaddrs_v4,
     ffi_getaddrs_v6,
+  )
+}
+
+pub fn resolve_host_with_nameserver(
+  host: String,
+  timeout_ms: Int,
+  ns_ip: String,
+  ns_port: Int,
+) -> Result(List(String), String) {
+  resolve_dual_stack_with(
+    host,
+    timeout_ms,
+    default_dns_grace_ms,
+    default_v4_grace_ms(timeout_ms),
+    fn(h, t) { ffi_resolve_v4_ns(h, t, ns_ip, ns_port) },
+    fn(h, t) { ffi_resolve_v6_ns(h, t, ns_ip, ns_port) },
   )
 }
 
@@ -134,13 +171,15 @@ type DnsLookupMsg {
 }
 
 /// Resolves IPv4 and IPv6 in parallel within `timeout_ms`.
-/// Once one family returns non-empty addresses, waits at most `grace_ms` (clamped
-/// to the remaining deadline) for the other family so a silent/hanging IPv6 DNS
-/// never starves IPv4 delivery.
+/// When IPv4 returns first, waits at most `v6_grace_ms` for IPv6 so a silent
+/// IPv6 DNS never stalls delivery. When IPv6 returns first, waits up to
+/// `v4_grace_ms` (clamped to remaining deadline) so a slower IPv4 answer is
+/// kept instead of discarded.
 pub fn resolve_dual_stack_with(
   host: String,
   timeout_ms: Int,
-  grace_ms: Int,
+  v6_grace_ms: Int,
+  v4_grace_ms: Int,
   lookup_v4: fn(String, Int) -> Result(List(String), String),
   lookup_v6: fn(String, Int) -> Result(List(String), String),
 ) -> Result(List(String), String) {
@@ -172,9 +211,13 @@ pub fn resolve_dual_stack_with(
               }
               case first_res {
                 Ok([_, ..] as ips1) -> {
+                  let grace = case first_is_v4 {
+                    True -> v6_grace_ms
+                    False -> v4_grace_ms
+                  }
                   let second_wait =
                     int.min(
-                      int.max(grace_ms, 0),
+                      int.max(grace, 0),
                       int.max(remaining_ms(deadline_ms), 0),
                     )
                   case process.receive(reply, within: second_wait) {
@@ -515,12 +558,7 @@ fn read_next_header_block(
                         )
                     }
                   s if s >= 300 && s <= 399 -> Error(RedirectBlocked(s))
-                  s ->
-                    Ok(BclHttpResponse(
-                      status: s,
-                      headers: headers,
-                      body_bytes: 0,
-                    ))
+                  s -> Ok(BclHttpResponse(status: s, headers: headers))
                 }
               }
             }

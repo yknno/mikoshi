@@ -2,6 +2,8 @@
 
 -export([getaddrs_v4/2,
          getaddrs_v6/2,
+         resolve_v4_with_nameserver/4,
+         resolve_v6_with_nameserver/4,
          system_cacerts/0,
          connect/6,
          send/2,
@@ -10,12 +12,29 @@
          monotonic_ms/0]).
 
 getaddrs_v4(HostBin, TimeoutMs) ->
-    getaddrs_family(HostBin, inet, TimeoutMs).
+    resolve_family(HostBin, inet, a, TimeoutMs, default).
 
 getaddrs_v6(HostBin, TimeoutMs) ->
-    getaddrs_family(HostBin, inet6, TimeoutMs).
+    resolve_family(HostBin, inet6, aaaa, TimeoutMs, default).
 
-getaddrs_family(HostBin, Family, TimeoutMs)
+resolve_v4_with_nameserver(HostBin, TimeoutMs, NsIpBin, NsPort) ->
+    resolve_with_ns(HostBin, inet, a, TimeoutMs, NsIpBin, NsPort).
+
+resolve_v6_with_nameserver(HostBin, TimeoutMs, NsIpBin, NsPort) ->
+    resolve_with_ns(HostBin, inet6, aaaa, TimeoutMs, NsIpBin, NsPort).
+
+resolve_with_ns(HostBin, Family, RrType, TimeoutMs, NsIpBin, NsPort)
+  when is_binary(NsIpBin), is_integer(NsPort), NsPort >= 1, NsPort =< 65535 ->
+    case inet:parse_strict_address(binary_to_list(NsIpBin)) of
+        {ok, NsTuple} ->
+            resolve_family(HostBin, Family, RrType, TimeoutMs, {ns, NsTuple, NsPort});
+        {error, _} ->
+            {error, <<"invalid_nameserver">>}
+    end;
+resolve_with_ns(_, _, _, _, _, _) ->
+    {error, <<"invalid_nameserver">>}.
+
+resolve_family(HostBin, Family, RrType, TimeoutMs, CustomNs)
   when is_binary(HostBin), is_integer(TimeoutMs) ->
     case is_valid_host_bin(HostBin) of
         false ->
@@ -26,23 +45,68 @@ getaddrs_family(HostBin, Family, TimeoutMs)
                     {error, <<"timeout">>};
                 false ->
                     HostStr = binary_to_list(HostBin),
-                    try inet:getaddrs(HostStr, Family, TimeoutMs) of
-                        {ok, Addrs} when is_list(Addrs) ->
-                            {ok, dedup([ip_to_bin(A) || A <- Addrs], [])};
-                        {error, timeout} ->
-                            {error, <<"timeout">>};
-                        {error, nxdomain} ->
-                            {error, <<"nxdomain">>};
-                        {error, Reason} ->
-                            {error, format_reason(Reason)}
-                    catch
-                        Class:Reason ->
-                            {error, format_reason({Class, Reason})}
+                    case CustomNs of
+                        default ->
+                            case lookup_hosts_file(HostStr, Family) of
+                                {ok, HostIps} ->
+                                    {ok, HostIps};
+                                none ->
+                                    query_inet_res(HostStr, RrType, TimeoutMs, [])
+                            end;
+                        {ns, NsTuple, NsPort} ->
+                            query_inet_res(
+                              HostStr,
+                              RrType,
+                              TimeoutMs,
+                              [{nameservers, [{NsTuple, NsPort}]}]
+                            )
                     end
             end
     end;
-getaddrs_family(_, _, _) ->
+resolve_family(_, _, _, _, _) ->
     {error, <<"invalid_hostname">>}.
+
+lookup_hosts_file(HostStr, Family) ->
+    try inet_hosts:gethostbyname(HostStr, Family) of
+        {ok, {hostent, _, _, Family, _, Addrs}} when is_list(Addrs), Addrs =/= [] ->
+            {ok, dedup([ip_to_bin(A) || A <- Addrs], [])};
+        _ ->
+            none
+    catch
+        _:_ ->
+            none
+    end.
+
+query_inet_res(HostStr, RrType, TimeoutMs, ExtraOpts) ->
+    FqdnStr = case lists:member($., HostStr) andalso lists:last(HostStr) =/= $. of
+        true -> HostStr ++ ".";
+        false -> HostStr
+    end,
+    PerTry = max(100, min(TimeoutMs, 1000)),
+    Opts = [{retry, 2}, {timeout, PerTry} | ExtraOpts],
+    try inet_res:resolve(FqdnStr, in, RrType, Opts, TimeoutMs) of
+        {ok, DnsRec} ->
+            AnList = inet_dns:msg(DnsRec, anlist),
+            Ips = [
+                ip_to_bin(inet_dns:rr(RR, data))
+                || RR <- AnList,
+                   inet_dns:rr(RR, type) =:= RrType
+            ],
+            {ok, dedup(Ips, [])};
+        {error, timeout} ->
+            {error, <<"timeout">>};
+        {error, nxdomain} ->
+            {error, <<"nxdomain">>};
+        {error, {nxdomain, _}} ->
+            {error, <<"nxdomain">>};
+        {error, {Reason, _}} ->
+            {error, format_reason(Reason)};
+        {error, Reason} ->
+            {error, format_reason(Reason)}
+    catch
+        Class:Reason ->
+            {error, format_reason({Class, Reason})}
+    end.
 
 system_cacerts() ->
     try public_key:cacerts_get() of
