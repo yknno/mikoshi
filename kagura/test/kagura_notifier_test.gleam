@@ -6,6 +6,7 @@ import gleam/otp/actor
 import gleam/string
 import kagura
 import kagura/notifier
+import kagura_test_support
 import pog
 
 fn emit_topic(
@@ -145,7 +146,7 @@ pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
       port.unsubscribe(sub)
       notifier.stop_postgres_notifier(pg_notifier_started.data)
 
-      // Killing a second PgNotifier abruptly (bypassing stop_postgres_notifier)
+      // Shutting down a second PgNotifier abruptly (bypassing stop_postgres_notifier)
       // must terminate its linked pg_listener and close the direct PG connection.
       let crash_cfg =
         notifier.direct_pg_with_app_name(
@@ -155,8 +156,7 @@ pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
       let assert Ok(crash_started) =
         notifier.start_postgres_notifier(crash_cfg, pool_conn)
       process.sleep(200)
-      process.unlink(crash_started.pid)
-      process.kill(crash_started.pid)
+      kagura_test_support.shutdown(crash_started.pid)
       process.sleep(250)
       let assert Ok(returned) =
         pog.query(
@@ -166,8 +166,7 @@ pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
         |> pog.execute(pool_conn)
       assert returned.rows == [0]
 
-      process.unlink(pool_started.pid)
-      process.kill(pool_started.pid)
+      kagura_test_support.shutdown(pool_started.pid)
     }
   }
 }
