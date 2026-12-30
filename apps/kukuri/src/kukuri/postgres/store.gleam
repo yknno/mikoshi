@@ -587,7 +587,7 @@ fn enqueue_rerun_reason(reason: kagura_pg.TransientReason) -> Option(String) {
     kagura_pg.SerializationFailure -> Some("serialization_failure")
     kagura_pg.DeadlockDetected -> Some("deadlock_detected")
     kagura_pg.TransientSqlState(_)
-    | kagura_pg.QueryTimedOut
+    | kagura_pg.QueryTimeout
     | kagura_pg.ConnectionUnavailable -> None
   }
 }

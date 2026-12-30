@@ -24,7 +24,7 @@ pub type TransientReason {
   SerializationFailure
   DeadlockDetected
   TransientSqlState(code: String)
-  QueryTimedOut
+  QueryTimeout
   ConnectionUnavailable
 }
 
@@ -1191,7 +1191,7 @@ fn map_query_error(
       BackendRetryable("pg_transient:" <> err.code)
     }
     pog.QueryTimeout -> {
-      on_transient(QueryTimedOut)
+      on_transient(QueryTimeout)
       BackendRetryable("query_timeout")
     }
     pog.ConnectionUnavailable -> {

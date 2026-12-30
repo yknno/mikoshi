@@ -4528,17 +4528,20 @@ pub fn postgres_store_does_not_rerun_transaction_after_enqueue_timeout_test() {
   let blocker_pid = wait_for_kagura_jobs_lock(conn, 100)
 
   let runs = process.new_subject()
-  let outcome =
+  let outcome = {
+    use <- exception.defer(fn() {
+      let _ =
+        pog.query("SELECT pg_cancel_backend($1::integer)")
+        |> pog.parameter(pog.int(blocker_pid))
+        |> pog.execute(conn)
+      let _ = process.receive(blocker_done, within: 5000)
+      Nil
+    })
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       process.send(runs, Nil)
       repos.enqueue_bcl_jobs([job])
     })
-
-  let assert Ok(_) =
-    pog.query("SELECT pg_cancel_backend($1::integer)")
-    |> pog.parameter(pog.int(blocker_pid))
-    |> pog.execute(conn)
-  let assert Ok(Nil) = process.receive(blocker_done, within: 5000)
+  }
 
   assert outcome == Error(store.Retryable("query_timeout"))
   assert process.receive(runs, within: 0) == Ok(Nil)
