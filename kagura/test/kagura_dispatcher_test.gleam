@@ -2,6 +2,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
@@ -21,6 +22,8 @@ fn make_topic(name_str: String, max_attempts: Int) -> kagura.Topic(String) {
   let assert Ok(name) = kagura.new_topic_name(name_str)
   let assert Ok(budget) =
     kagura.new_retry_budget(max_attempts: max_attempts, max_releases: 2)
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
   kagura.new_topic(
     name: name,
     codec: kagura.codec_v1(
@@ -28,6 +31,7 @@ fn make_topic(name_str: String, max_attempts: Int) -> kagura.Topic(String) {
       decode: decode.at(["msg"], decode.string),
     ),
     budget: budget,
+    retention: retention,
     priority: kagura.default_priority(),
     identify: fn(s) {
       let assert Ok(pk) = kagura.new_partition_key("tenant")
@@ -196,6 +200,7 @@ pub fn dispatcher_delivers_wakes_and_handles_corrupt_payload_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
+        purge_recurring_slots: fn(_, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -283,6 +288,7 @@ pub fn dispatcher_resolve_failure_does_not_overwrite_delivered_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
+        purge_recurring_slots: fn(_, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -430,6 +436,7 @@ pub fn dispatcher_lifeline_skips_reap_and_claim_when_externally_draining_test() 
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
+        purge_recurring_slots: fn(_, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -465,4 +472,66 @@ pub fn dispatcher_lifeline_skips_reap_and_claim_when_externally_draining_test() 
   // Several reap intervals must pass with zero reap or claim calls while draining.
   assert process.receive(events, within: 120) == Error(Nil)
   dispatcher.stop_gracefully(d_started.data, 2000)
+}
+
+pub fn dispatcher_purges_its_own_topic_past_retention_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let topic = make_topic("purge.mine", 3)
+  let purges = process.new_subject()
+  // Wraps the real purge so the test sees each call; the first two report a
+  // busy lock and a remaining backlog, which must be followed up immediately.
+  let script = process.new_subject()
+  process.send(script, backend.PurgeLockBusy)
+  process.send(
+    script,
+    backend.PurgeCompleted(backend.PurgeCounts(500, 0, has_more: True)),
+  )
+  process.send(
+    script,
+    backend.PurgeCompleted(backend.PurgeCounts(1, 0, has_more: False)),
+  )
+  let assert Ok(cfg) =
+    dispatcher.new_config(
+      max_concurrency: 2,
+      batch_size: 2,
+      per_node_partition_cap: None,
+      poll_interval_ms: 5000,
+      reap_interval_ms: 1000,
+      lease_seconds: 30,
+      job_deadline_ms: 1000,
+      kill_grace_ms: 200,
+      finalize_budget_ms: 300,
+      max_clock_skew_ms: 1000,
+      drain_timeout_ms: 2000,
+      backoff: backend.default_backoff_policy(),
+    )
+  let me = process.new_subject()
+  let spy =
+    backend.KaguraBackend(..b, purge_chunk: fn(name, finished, failed, _limit) {
+      process.send(purges, #(name, finished, failed))
+      Ok(process.call(me, waiting: 1000, sending: fn(reply) { reply }))
+    })
+  let assert Ok(d) =
+    dispatcher.start(
+      topic: topic,
+      backend: spy,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(10_000) }),
+      config: cfg,
+      handler: fn(_, _) { kagura.Delivered },
+    )
+  list.each([1, 2, 3], fn(_) {
+    let assert Ok(reply) = process.receive(me, within: 3000)
+    let assert Ok(outcome) = process.receive(script, within: 0)
+    process.send(reply, outcome)
+    // Cutoffs come from the topic's retention (60s finished, 600s failed).
+    assert process.receive(purges, within: 0)
+      == Ok(#(kagura.topic_name(topic), ts(9940), ts(9400)))
+  })
+  // Backlog is gone, so the next lifeline ticks leave the table alone.
+  assert process.receive(me, within: 1500) == Error(Nil)
+  dispatcher.stop_gracefully(d.data, 2000)
+  memory.stop(store)
 }

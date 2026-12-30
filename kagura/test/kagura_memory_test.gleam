@@ -47,10 +47,13 @@ fn make_topic(
       )
     False -> c1
   }
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
   kagura.new_topic(
     name: name,
     codec: codec,
     budget: budget,
+    retention: retention,
     priority: kagura.default_priority(),
     identify: fn(pair) {
       let assert Ok(pk) = kagura.new_partition_key(pair.0)
@@ -220,7 +223,7 @@ pub fn memory_lifeline_dlq_replay_clears_error_and_purge_test() {
 
   // Chunked purge removes finished j2 with has_more check
   let assert Ok(backend.PurgeCompleted(counts)) =
-    b.purge_chunk(ts(200), ts(200), ts(200), lim1)
+    b.purge_chunk(kagura.topic_name(topic), ts(200), ts(200), lim1)
   assert counts.finished_jobs_deleted == 1
 
   // Rollback inside run_tx preserves state untouched
@@ -269,4 +272,68 @@ pub fn memory_recurring_slot_atomic_tx_test() {
     })
 
   memory.stop(store)
+}
+
+pub fn memory_purge_is_scoped_to_one_topic_test() {
+  let assert Ok(started) = memory.start()
+  let b = memory.backend(started.data)
+
+  let mine = make_topic("iso.mine", 1, 2)
+  let other = make_topic("iso.other", 1, 2)
+  let assert Ok(lim) = kagura.new_positive_limit(10)
+  list.each([mine, other], fn(topic) {
+    let assert Ok(_) =
+      b.run_tx(fn(tx) {
+        let assert Ok(#(receipt, sig)) =
+          kagura.enqueue_all(
+            tx,
+            topic,
+            [#("p", "done"), #("p", "dead")],
+            ts(100),
+          )
+        Ok(#(kagura.receipt_inserted_count(receipt), sig))
+      })
+    let assert Ok([done, dead]) =
+      b.claim_due(backend.ClaimQuery(
+        topic: kagura.topic_name(topic),
+        now: ts(100),
+        lease_until: ts(130),
+        limit: lim,
+        active_partitions: dict.new(),
+        per_node_partition_cap: None,
+        max_supported_schema_version: 1,
+      ))
+    let settle = fn(env: backend.ClaimedEnvelope, outcome) {
+      let assert Ok(backend.Applied) =
+        b.resolve(backend.plan_handler_resolution(
+          env.lease,
+          outcome,
+          backend.default_backoff_policy(),
+          ts(110),
+          0,
+        ))
+      Nil
+    }
+    settle(done, kagura.Delivered)
+    settle(dead, kagura.PermanentFailure(reason: kagura.error_reason("x")))
+  })
+
+  // The cutoffs apply separately: here only the finished job is old enough.
+  let assert Ok(backend.PurgeCompleted(first)) =
+    b.purge_chunk(kagura.topic_name(mine), ts(110), ts(109), lim)
+  assert first == backend.PurgeCounts(1, 0, False)
+  let assert Ok(backend.PurgeCompleted(second)) =
+    b.purge_chunk(kagura.topic_name(mine), ts(500), ts(500), lim)
+  assert second == backend.PurgeCounts(0, 1, False)
+  // The other topic kept both of its settled jobs.
+  let assert Ok(backend.PurgeCompleted(rest)) =
+    b.purge_chunk(kagura.topic_name(other), ts(500), ts(500), lim)
+  assert rest == backend.PurgeCounts(1, 1, False)
+
+  let assert Ok(tk) = kagura.new_task_key("iso.rec")
+  let assert Ok(node) = kagura.new_node_id("pod-1")
+  let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(100), node, ts(100))
+  assert b.purge_recurring_slots(ts(99), lim) == Ok(0)
+  assert b.purge_recurring_slots(ts(100), lim) == Ok(1)
+  memory.stop(started.data)
 }

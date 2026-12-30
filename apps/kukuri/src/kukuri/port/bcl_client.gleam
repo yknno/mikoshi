@@ -265,15 +265,27 @@ fn resolve_and_validate_target(
               }
             }),
           )
-          Ok(#(list.reverse(validated_rev), lower, True, lower))
+          // Resolvers may shuffle answers; a stable order (IPv4 first) is what
+          // lets successive attempts walk through every address.
+          let #(v6, v4) =
+            validated_rev
+            |> list.sort(fn(a, b) {
+              string.compare(
+                mikoshi_kernel.public_ip_to_string(a),
+                mikoshi_kernel.public_ip_to_string(b),
+              )
+            })
+            |> list.partition(mikoshi_kernel.public_ip_is_ipv6)
+          let ordered = list.append(v4, v6)
+          Ok(#(ordered, lower, True, lower))
         }
       }
   }
 }
 
 /// Executes an R-15 SSRF-safe Back-Channel Logout delivery attempt, failing
-/// over across pre-validated pinned IPs on connection/timeout errors without
-/// ever re-resolving DNS or following redirects.
+/// over across pre-validated pinned IPs on connection errors without ever
+/// re-resolving DNS or following redirects. A timeout ends the attempt.
 pub fn deliver(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
@@ -291,12 +303,16 @@ pub fn deliver(
     transport: transport,
     remaining_ms: fn() { timeout_ms },
     is_cancelled: fn() { False },
+    attempt: 1,
   )
 }
 
 /// Budget- and cancellation-aware variant of `deliver` that clamps each
 /// pinned-IP request timeout to `remaining_ms()` and stops failover cleanly
 /// once cancelled or out of budget.
+///
+/// `attempt` (1-based) picks which resolved IP goes first, so when one IP times
+/// out and uses up the attempt, the caller's next retry starts at the next IP.
 pub fn deliver_with_budget(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
@@ -306,6 +322,7 @@ pub fn deliver_with_budget(
   transport transport: BclTransportPort,
   remaining_ms remaining_ms: fn() -> Int,
   is_cancelled is_cancelled: fn() -> Bool,
+  attempt attempt: Int,
 ) -> BclDeliveryOutcome {
   case is_cancelled() || remaining_ms() <= 0 {
     True -> BclDeliveryRetryable("delivery_cancelled_or_deadline_expired", None)
@@ -348,13 +365,20 @@ pub fn deliver_with_budget(
           )
         Ok(requests) ->
           attempt_pinned_requests(
-            requests,
+            rotate(requests, attempt - 1),
             transport,
             remaining_ms,
             is_cancelled,
           )
       }
   }
+}
+
+fn rotate(items: List(a), by: Int) -> List(a) {
+  let offset =
+    int.modulo(by, int.max(list.length(items), 1)) |> result.unwrap(0)
+  let #(front, back) = list.split(items, offset)
+  list.append(back, front)
 }
 
 fn attempt_pinned_requests(
@@ -397,16 +421,7 @@ fn attempt_pinned_requests(
                   )
               }
             Error(TransportTimeout) ->
-              case rest {
-                [] -> BclDeliveryRetryable("transport_timeout", None)
-                _ ->
-                  attempt_pinned_requests(
-                    rest,
-                    transport,
-                    remaining_ms,
-                    is_cancelled,
-                  )
-              }
+              BclDeliveryRetryable("transport_timeout", None)
             Error(TlsVerificationFailed(msg)) ->
               BclDeliveryRetryable(
                 "tls_verification_failed: " <> sanitize_reason_detail(msg),

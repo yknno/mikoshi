@@ -18,6 +18,8 @@ fn make_topic() -> kagura.Topic(String) {
   let assert Ok(name) = kagura.new_topic_name("rec.jobs")
   let assert Ok(budget) =
     kagura.new_retry_budget(max_attempts: 3, max_releases: 2)
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
   kagura.new_topic(
     name: name,
     codec: kagura.codec_v1(
@@ -25,6 +27,7 @@ fn make_topic() -> kagura.Topic(String) {
       decode: decode.at(["id"], decode.string),
     ),
     budget: budget,
+    retention: retention,
     priority: kagura.default_priority(),
     identify: fn(s) {
       let assert Ok(pk) = kagura.new_partition_key("p")

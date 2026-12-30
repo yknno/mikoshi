@@ -123,12 +123,13 @@ type StoreMessage {
     reply: Subject(Bool),
   )
   KaguraPurge(
+    topic: TopicName,
     finished_cutoff: Timestamp,
     failed_cutoff: Timestamp,
-    slot_cutoff: Timestamp,
     limit: PositiveLimit,
     reply: Subject(LeaderPurgeOutcome),
   )
+  KaguraPurgeSlots(cutoff: Timestamp, limit: PositiveLimit, reply: Subject(Int))
   KaguraInspect(
     topic: Option(TopicName),
     now: Timestamp,
@@ -432,16 +433,22 @@ fn handle_store_message(
       process.send(reply, claimed)
       actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
     }
-    KaguraPurge(finished_cutoff:, failed_cutoff:, slot_cutoff:, limit:, reply:) -> {
+    KaguraPurge(topic:, finished_cutoff:, failed_cutoff:, limit:, reply:) -> {
       let #(next_k, outcome) =
         kagura_memory.purge_chunk_in_state(
           db.kagura,
+          topic,
           finished_cutoff,
           failed_cutoff,
-          slot_cutoff,
           limit,
         )
       process.send(reply, outcome)
+      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
+    }
+    KaguraPurgeSlots(cutoff:, limit:, reply:) -> {
+      let #(next_k, count) =
+        kagura_memory.purge_recurring_slots_in_state(db.kagura, cutoff, limit)
+      process.send(reply, count)
       actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
     }
     KaguraInspect(topic:, now:, reply:) -> {
@@ -1029,10 +1036,17 @@ fn build_kagura_driver(store_subject: Subject(StoreMessage)) -> BackendDriver {
       )
     },
     run_tx: fn(body) { kagura_run_tx(store_subject, body) },
-    purge_chunk: fn(fin, fail, slot, limit) {
+    purge_chunk: fn(topic, fin, fail, limit) {
       Ok(
         actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraPurge(fin, fail, slot, limit, r)
+          KaguraPurge(topic, fin, fail, limit, r)
+        }),
+      )
+    },
+    purge_recurring_slots: fn(cutoff, limit) {
+      Ok(
+        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
+          KaguraPurgeSlots(cutoff, limit, r)
         }),
       )
     },

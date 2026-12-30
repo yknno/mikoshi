@@ -5431,7 +5431,12 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
     })
   let assert Ok(purge_lim) = kagura.new_positive_limit(100)
   let assert Ok(backend.PurgeCompleted(early_k_purge)) =
-    kb.purge_chunk(early_cutoff, early_cutoff, early_cutoff, purge_lim)
+    kb.purge_chunk(
+      bcl_topic.topic_name(),
+      early_cutoff,
+      early_cutoff,
+      purge_lim,
+    )
   assert early_k_purge.finished_jobs_deleted == 0
 
   // At cutoff >= delivered_at (while start_pub_sso AwaitingExternalConsent is still unexpired),
@@ -5442,7 +5447,7 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
   assert stats.bcl_jobs_deleted == 0
   assert stats.flows_deleted >= 1
   let assert Ok(backend.PurgeCompleted(k_purge)) =
-    kb.purge_chunk(cutoff, cutoff, cutoff, purge_lim)
+    kb.purge_chunk(bcl_topic.topic_name(), cutoff, cutoff, purge_lim)
   assert k_purge.finished_jobs_deleted == 1
 
   let assert Ok(Nil) =

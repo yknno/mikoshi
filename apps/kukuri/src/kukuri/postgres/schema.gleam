@@ -392,10 +392,7 @@ pub fn ddl_statements() -> List(String) {
     "CREATE INDEX IF NOT EXISTS refresh_tokens_abs_exp_idx ON refresh_tokens (absolute_expires_at)",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_revoked_at_idx ON refresh_tokens (revoked_at) WHERE state = 'revoked'",
     "CREATE INDEX IF NOT EXISTS refresh_tokens_rotation_salt_idx ON refresh_tokens (rotated_at) WHERE state = 'rotated' AND rotation_salt IS NOT NULL",
-    // 7. bcl_outbox was replaced by kagura. Drop it: its ON DELETE RESTRICT
-    //    foreign keys would otherwise make purge_expired roll back forever.
-    "DROP TABLE IF EXISTS bcl_outbox",
-    // 8. keyring_meta & keyring_keys (rank 8)
+    // 7. keyring_meta & keyring_keys (rank 8)
     "CREATE TABLE IF NOT EXISTS keyring_meta (
       id BOOLEAN PRIMARY KEY CHECK (id = TRUE),
       updated_at BIGINT NOT NULL DEFAULT 0 CHECK (updated_at >= 0)

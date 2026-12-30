@@ -25,7 +25,6 @@ pub opaque type BclWorkerConfig {
     poll_interval_ms: Int,
     batch_size: Int,
     lease_seconds: Int,
-    max_attempts: Int,
     base_backoff_seconds: Int,
     max_backoff_seconds: Int,
     request_timeout_ms: Int,
@@ -37,7 +36,6 @@ pub type BclWorkerConfigError {
   InvalidPollIntervalMs(Int)
   InvalidBatchSize(Int)
   InvalidLeaseSeconds(Int)
-  InvalidMaxAttempts(Int)
   InvalidBackoffRange(base_seconds: Int, max_seconds: Int)
   InvalidRequestTimeoutMs(timeout_ms: Int, max_allowed_ms: Int)
   InvalidMaxResponseBytes(Int)
@@ -48,7 +46,6 @@ pub fn default_config() -> BclWorkerConfig {
     poll_interval_ms: 1000,
     batch_size: 10,
     lease_seconds: 60,
-    max_attempts: 5,
     base_backoff_seconds: 5,
     max_backoff_seconds: 300,
     request_timeout_ms: bcl_client.default_timeout_ms,
@@ -60,7 +57,6 @@ pub fn new_config(
   poll_interval_ms poll_interval_ms: Int,
   batch_size batch_size: Int,
   lease_seconds lease_seconds: Int,
-  max_attempts max_attempts: Int,
   base_backoff_seconds base_backoff_seconds: Int,
   max_backoff_seconds max_backoff_seconds: Int,
   request_timeout_ms request_timeout_ms: Int,
@@ -78,12 +74,6 @@ pub fn new_config(
     True -> Ok(Nil)
     False -> Error(InvalidLeaseSeconds(lease_seconds))
   })
-  use _ <- result.try(
-    case max_attempts >= 1 && max_attempts <= bcl_topic.max_attempts_ceiling {
-      True -> Ok(Nil)
-      False -> Error(InvalidMaxAttempts(max_attempts))
-    },
-  )
   use _ <- result.try(
     case
       base_backoff_seconds >= 1 && max_backoff_seconds >= base_backoff_seconds
@@ -118,7 +108,6 @@ pub fn new_config(
     poll_interval_ms: poll_interval_ms,
     batch_size: batch_size,
     lease_seconds: lease_seconds,
-    max_attempts: max_attempts,
     base_backoff_seconds: base_backoff_seconds,
     max_backoff_seconds: max_backoff_seconds,
     request_timeout_ms: request_timeout_ms,
@@ -169,21 +158,11 @@ fn double_clamped(current: Int, cap: Int, remaining_steps: Int) -> Int {
   }
 }
 
-type LeaseBudget {
-  LeaseBudget(
-    kill_grace_ms: Int,
-    finalize_budget_ms: Int,
-    max_clock_skew_ms: Int,
-    /// Lease time left for handlers once the reserves above are set aside.
-    handler_ms: Int,
-    /// Whole-job deadline: long enough for DNS plus a full
-    /// `request_timeout_ms` per resolved IP, capped at `handler_ms`. Always
-    /// `>= request_timeout_ms`.
-    job_deadline_ms: Int,
-  )
-}
-
-fn lease_budget(config: BclWorkerConfig) -> LeaseBudget {
+/// Translates a validated `BclWorkerConfig` into a `kagura/dispatcher.DispatcherConfig`
+/// while preserving `lease_ms >= job_deadline_ms + kill_grace_ms + finalize_budget_ms + 2 * max_clock_skew_ms`.
+pub fn to_dispatcher_config(
+  config: BclWorkerConfig,
+) -> dispatcher.DispatcherConfig {
   let lease_ms = config.lease_seconds * 1000
   let headroom = lease_ms - config.request_timeout_ms
   let #(kill_grace_ms, finalize_budget_ms, max_clock_skew_ms) = case
@@ -196,26 +175,6 @@ fn lease_budget(config: BclWorkerConfig) -> LeaseBudget {
       #(kill, finalize, 0)
     }
   }
-  let handler_ms =
-    lease_ms - kill_grace_ms - finalize_budget_ms - 2 * max_clock_skew_ms
-  LeaseBudget(
-    kill_grace_ms: kill_grace_ms,
-    finalize_budget_ms: finalize_budget_ms,
-    max_clock_skew_ms: max_clock_skew_ms,
-    handler_ms: handler_ms,
-    job_deadline_ms: int.min(
-      handler_ms,
-      config.request_timeout_ms * { bcl_client.max_resolved_ips + 1 },
-    ),
-  )
-}
-
-/// Translates a validated `BclWorkerConfig` into a `kagura/dispatcher.DispatcherConfig`
-/// while preserving `lease_ms >= job_deadline_ms + kill_grace_ms + finalize_budget_ms + 2 * max_clock_skew_ms`.
-pub fn to_dispatcher_config(
-  config: BclWorkerConfig,
-) -> dispatcher.DispatcherConfig {
-  let budget = lease_budget(config)
   let max_concurrency = int.min(config.batch_size, 16)
   let assert Ok(partition_cap) =
     kagura.new_positive_limit(int.min(4, max_concurrency))
@@ -239,10 +198,10 @@ pub fn to_dispatcher_config(
       poll_interval_ms: config.poll_interval_ms,
       reap_interval_ms: reap_interval_ms,
       lease_seconds: config.lease_seconds,
-      job_deadline_ms: budget.job_deadline_ms,
-      kill_grace_ms: budget.kill_grace_ms,
-      finalize_budget_ms: budget.finalize_budget_ms,
-      max_clock_skew_ms: budget.max_clock_skew_ms,
+      job_deadline_ms: config.request_timeout_ms,
+      kill_grace_ms: kill_grace_ms,
+      finalize_budget_ms: finalize_budget_ms,
+      max_clock_skew_ms: max_clock_skew_ms,
       drain_timeout_ms: drain_timeout_ms,
       backoff: backoff,
     )
@@ -271,21 +230,18 @@ pub fn handle_bcl_job(
   claimed: kagura.ClaimedJob(BackChannelLogoutJob),
   ctx: kagura.JobContext,
 ) -> kagura.HandlerOutcome {
-  let exhausted = claimed.attempt > config.max_attempts
-  case exhausted, kagura.is_cancel_requested(ctx) {
-    // Earlier attempts crashed or were killed before the handler could count
-    // them against `config.max_attempts`; dead-letter without sending again.
-    True, _ ->
-      kagura.PermanentFailure(reason: kagura.error_reason(
-        "bcl_max_attempts_exceeded",
-      ))
-    // Nothing was sent yet, so hand the job back without consuming an attempt.
-    False, True ->
+  case kagura.check_active(ctx) {
+    Error(kagura.PodDraining) ->
       kagura.Released(
         delay: kagura.zero_delay(),
         reason: kagura.error_reason("bcl_job_cancelled"),
       )
-    False, False ->
+    Error(kagura.DeadlineExpired) ->
+      kagura.RetryableFailure(
+        reason: kagura.error_reason("bcl_job_deadline_expired"),
+        retry_after: None,
+      )
+    Ok(Nil) ->
       case admin_service.mint_backchannel_logout_token(deps, claimed.payload) {
         Error(types.Storage(store.Retryable(_)))
         | Error(types.Storage(store.StorageFailure(_))) -> {
@@ -316,7 +272,8 @@ pub fn handle_bcl_job(
               dns: dns,
               transport: transport,
               remaining_ms: fn() { kagura.remaining_ms(ctx) },
-              is_cancelled: fn() { kagura.is_cancel_requested(ctx) },
+              is_cancelled: fn() { result.is_error(kagura.check_active(ctx)) },
+              attempt: claimed.attempt,
             )
           {
             BclDeliverySucceeded(_) -> kagura.Delivered
@@ -329,29 +286,17 @@ pub fn handle_bcl_job(
                     delay: kagura.zero_delay(),
                     reason: kagura.error_reason(reason),
                   )
-                // An expired deadline means the RP was too slow: it must consume
-                // an attempt and back off like any other delivery failure.
                 Error(kagura.DeadlineExpired) | Ok(Nil) ->
-                  case claimed.attempt >= config.max_attempts {
-                    True ->
-                      kagura.PermanentFailure(reason: kagura.error_reason(
-                        reason,
+                  kagura.RetryableFailure(
+                    reason: kagura.error_reason(reason),
+                    retry_after: option.map(retry_after, fn(s) {
+                      kagura.delay_seconds(int.max(
+                        0,
+                        int.min(s, kagura.max_delay_seconds),
                       ))
-                    False -> {
-                      let delay_opt =
-                        option.map(retry_after, fn(s) {
-                          kagura.delay_seconds(int.max(
-                            0,
-                            int.min(s, kagura.max_delay_seconds),
-                          ))
-                          |> result.unwrap(kagura.zero_delay())
-                        })
-                      kagura.RetryableFailure(
-                        reason: kagura.error_reason(reason),
-                        retry_after: delay_opt,
-                      )
-                    }
-                  }
+                      |> result.unwrap(kagura.zero_delay())
+                    }),
+                  )
               }
           }
       }
@@ -416,12 +361,6 @@ pub fn run_once(
   use claimed <- result.try(
     kagura_backend.claim_due(query) |> result.map_error(map_kagura_error),
   )
-  // Jobs run sequentially under leases taken together, so they share the lease.
-  let batch_ctx =
-    kagura.new_job_context(
-      timeout_ms: lease_budget(config).handler_ms,
-      is_draining: fn() { False },
-    )
   let initial =
     BclTickStats(
       claimed: list.length(claimed),
@@ -442,7 +381,6 @@ pub fn run_once(
           backoff,
           dns,
           transport,
-          batch_ctx,
           env,
           stats,
         )
@@ -469,7 +407,6 @@ fn process_envelope(
   backoff: backend.BackoffPolicy,
   dns: DnsResolverPort,
   transport: BclTransportPort,
-  batch_ctx: kagura.JobContext,
   env: backend.ClaimedEnvelope,
   stats: BclTickStats,
 ) -> Result(BclTickStats, UsecaseError) {
@@ -503,10 +440,7 @@ fn process_envelope(
         )
       let ctx =
         kagura.new_job_context(
-          timeout_ms: int.min(
-            lease_budget(config).job_deadline_ms,
-            kagura.remaining_ms(batch_ctx),
-          ),
+          timeout_ms: config.request_timeout_ms,
           is_draining: fn() { False },
         )
       let outcome = handle_bcl_job(deps, config, dns, transport, job, ctx)

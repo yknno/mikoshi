@@ -133,11 +133,14 @@ pub fn payload_codec_evolution_test() {
   let assert Ok(name) = kagura.new_topic_name("email.send")
   let assert Ok(budget) =
     kagura.new_retry_budget(max_attempts: 3, max_releases: 2)
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
   let topic =
     kagura.new_topic(
       name: name,
       codec: codec_v2,
       budget: budget,
+      retention: retention,
       priority: kagura.default_priority(),
       identify: fn(s) {
         let assert Ok(pk) = kagura.new_partition_key("p")
@@ -162,6 +165,8 @@ fn make_string_topic() -> kagura.Topic(String) {
   let assert Ok(name) = kagura.new_topic_name("test.jobs")
   let assert Ok(budget) =
     kagura.new_retry_budget(max_attempts: 3, max_releases: 2)
+  let assert Ok(retention) =
+    kagura.new_retention(finished_seconds: 60, failed_seconds: 600)
   kagura.new_topic(
     name: name,
     codec: kagura.codec_v1(
@@ -169,6 +174,7 @@ fn make_string_topic() -> kagura.Topic(String) {
       decode: decode.at(["msg"], decode.string),
     ),
     budget: budget,
+    retention: retention,
     priority: kagura.default_priority(),
     identify: fn(s) {
       let assert Ok(pk) = kagura.new_partition_key("tenant")
@@ -322,7 +328,6 @@ pub fn job_context_negative_monotonic_and_drain_test() {
       is_draining: fn() { False },
     )
   assert kagura.remaining_ms(ctx) == 500
-  assert kagura.is_cancel_requested(ctx) == False
   assert kagura.check_active(ctx) == Ok(Nil)
 
   let draining_ctx =
@@ -331,7 +336,6 @@ pub fn job_context_negative_monotonic_and_drain_test() {
       now_mono_ms: fn() { -10_000 },
       is_draining: fn() { True },
     )
-  assert kagura.is_cancel_requested(draining_ctx) == True
   assert kagura.check_active(draining_ctx) == Error(kagura.PodDraining)
 
   let expired_ctx =
@@ -420,6 +424,7 @@ pub fn resolution_plan_all_boundaries_test() {
         try_claim_recurring_slot: fn(_, _, _, _) { Ok(True) },
         run_tx: fn(_) { Error(kagura.BackendFailure("unused")) },
         purge_chunk: fn(_, _, _, _) { Ok(backend.PurgeLockBusy) },
+        purge_recurring_slots: fn(_, _) { Ok(0) },
         inspect_health: fn(_, _) {
           Ok(backend.QueueHealthStats(0, 0, 0, 0, 0, 0))
         },
@@ -540,4 +545,16 @@ pub fn resolution_plan_all_boundaries_test() {
   assert b1.resolve(p7) == Ok(backend.Applied)
   assert process.receive(resolved, within: 0)
     == Ok(#("fail", jid, 7, ts(25), "bad_json"))
+}
+
+pub fn retention_bounds_test() {
+  let assert Ok(r) =
+    kagura.new_retention(finished_seconds: 0, failed_seconds: 600)
+  assert kagura.retention_finished_seconds(r) == 0
+  assert kagura.retention_failed_seconds(r) == 600
+  assert kagura.new_retention(finished_seconds: -1, failed_seconds: 1)
+    == Error(kagura.InvalidRetention(-1, 1))
+  let over = kagura.max_delay_seconds + 1
+  assert kagura.new_retention(finished_seconds: 1, failed_seconds: over)
+    == Error(kagura.InvalidRetention(1, over))
 }

@@ -29,6 +29,12 @@ const min_db_error_backoff_ms = 100
 
 const resolve_retry_sleep_ms = 25
 
+/// How often a dispatcher looks for settled jobs past its topic's retention.
+/// While a backlog remains it continues on every lifeline tick instead.
+const purge_interval_ms = 60_000
+
+const purge_chunk_limit = 500
+
 @external(erlang, "clock_ffi", "new_atomic_flag")
 fn new_atomic_flag() -> AtomicFlag
 
@@ -209,6 +215,7 @@ type State(payload) {
     poll_timer: Option(Timer),
     reap_timer: Option(Timer),
     error_backoff_ms: Int,
+    next_purge_mono_ms: Int,
     in_flight: Dict(Pid, InFlightSlot),
   )
 }
@@ -274,6 +281,7 @@ pub fn start_with_drain_check(
         poll_timer: Some(poll_timer),
         reap_timer: Some(reap_timer),
         error_backoff_ms: 0,
+        next_purge_mono_ms: monotonic_ms(),
         in_flight: dict.new(),
       )
     actor.initialised(state)
@@ -371,7 +379,7 @@ fn handle_message(
             }
           }
         False -> {
-          let after_reap = run_lifeline(next)
+          let after_reap = run_lifeline(next) |> purge_settled_if_due
           let reap_timer =
             process.send_after(
               after_reap.self_subject,
@@ -561,6 +569,36 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
         False -> State(..state, error_backoff_ms: 0)
       }
     Error(_) -> increase_error_backoff(state)
+  }
+}
+
+/// Applies the topic's own retention policy, independently of claim backoff: a
+/// failed purge waits for the next interval and never slows down claiming.
+/// `PurgeLockBusy` may mean another topic holds the lock, so retry next tick.
+fn purge_settled_if_due(state: State(payload)) -> State(payload) {
+  let mono = monotonic_ms()
+  case mono >= state.next_purge_mono_ms {
+    False -> state
+    True -> {
+      let now = state.clock.now()
+      let retention = kagura.topic_retention(state.topic)
+      let outcome =
+        state.backend.purge_chunk(
+          kagura.topic_name(state.topic),
+          subtract_seconds_safe(
+            now,
+            kagura.retention_finished_seconds(retention),
+          ),
+          subtract_seconds_safe(now, kagura.retention_failed_seconds(retention)),
+          clamped_positive_limit(purge_chunk_limit),
+        )
+      let next_purge = case outcome {
+        Ok(backend.PurgeCompleted(backend.PurgeCounts(has_more: True, ..)))
+        | Ok(backend.PurgeLockBusy) -> mono
+        _ -> mono + purge_interval_ms
+      }
+      State(..state, next_purge_mono_ms: next_purge)
+    }
   }
 }
 
@@ -826,6 +864,12 @@ fn clamped_positive_limit(n: Int) -> PositiveLimit {
   let safe = int.min(int.max(n, 1), kagura.max_positive_limit)
   let assert Ok(lim) = kagura.new_positive_limit(safe)
   lim
+}
+
+fn subtract_seconds_safe(base: Timestamp, delta: Int) -> Timestamp {
+  let secs = int.max(mikoshi_kernel.timestamp_to_unix_seconds(base) - delta, 0)
+  let assert Ok(ts) = mikoshi_kernel.timestamp_from_unix_seconds(secs)
+  ts
 }
 
 fn add_seconds_safe(base: Timestamp, delta: Int) -> Timestamp {
