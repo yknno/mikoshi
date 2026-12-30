@@ -28,7 +28,6 @@ pub opaque type BclWorkerConfig {
     base_backoff_seconds: Int,
     max_backoff_seconds: Int,
     request_timeout_ms: Int,
-    max_response_bytes: Int,
   )
 }
 
@@ -38,7 +37,6 @@ pub type BclWorkerConfigError {
   InvalidLeaseSeconds(Int)
   InvalidBackoffRange(base_seconds: Int, max_seconds: Int)
   InvalidRequestTimeoutMs(timeout_ms: Int, max_allowed_ms: Int)
-  InvalidMaxResponseBytes(Int)
 }
 
 pub fn default_config() -> BclWorkerConfig {
@@ -49,7 +47,6 @@ pub fn default_config() -> BclWorkerConfig {
     base_backoff_seconds: 5,
     max_backoff_seconds: 300,
     request_timeout_ms: bcl_client.default_timeout_ms,
-    max_response_bytes: bcl_client.default_max_response_bytes,
   )
 }
 
@@ -60,7 +57,6 @@ pub fn new_config(
   base_backoff_seconds base_backoff_seconds: Int,
   max_backoff_seconds max_backoff_seconds: Int,
   request_timeout_ms request_timeout_ms: Int,
-  max_response_bytes max_response_bytes: Int,
 ) -> Result(BclWorkerConfig, BclWorkerConfigError) {
   use _ <- result.try(case poll_interval_ms >= 10 {
     True -> Ok(Nil)
@@ -98,12 +94,6 @@ pub fn new_config(
         ))
     },
   )
-  use _ <- result.try(
-    case max_response_bytes >= 256 && max_response_bytes <= 65_536 {
-      True -> Ok(Nil)
-      False -> Error(InvalidMaxResponseBytes(max_response_bytes))
-    },
-  )
   Ok(BclWorkerConfig(
     poll_interval_ms: poll_interval_ms,
     batch_size: batch_size,
@@ -111,7 +101,6 @@ pub fn new_config(
     base_backoff_seconds: base_backoff_seconds,
     max_backoff_seconds: max_backoff_seconds,
     request_timeout_ms: request_timeout_ms,
-    max_response_bytes: max_response_bytes,
   ))
 }
 
@@ -274,7 +263,6 @@ pub fn handle_bcl_job(
               logout_uri: claimed.payload.logout_uri,
               logout_token: jwt,
               timeout_ms: config.request_timeout_ms,
-              max_response_bytes: config.max_response_bytes,
               dns: dns,
               transport: transport,
               remaining_ms: fn() { kagura.remaining_ms(ctx) },
