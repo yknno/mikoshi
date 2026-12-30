@@ -59,16 +59,22 @@ fn acquire_guard(ref: StoreGuardRef) -> Bool
 @external(erlang, "reentrancy_ffi", "release")
 fn release_guard(ref: StoreGuardRef) -> Nil
 
-/// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone,
-/// tuple row decoding (`rows_as_map: False`), strict query parameter validation,
-/// IPv6 and percent-decoding support, and secure TLS defaults
-/// (`SslVerified` for remote hosts; `SslDisabled` allowed only on loopback).
-/// Never echoes the input URL or credentials in error strings.
-pub fn config_from_url(
-  pool_name: process.Name(pog.Message),
+type ParsedDatabaseUrl {
+  ParsedDatabaseUrl(
+    host: String,
+    port: Int,
+    database: String,
+    user: String,
+    password: Option(String),
+    ssl: pog.Ssl,
+    ip_version: pog.IpVersion,
+    app_name: Option(String),
+  )
+}
+
+fn parse_database_url(
   database_url: String,
-  pool_size: Int,
-) -> Result(pog.Config, String) {
+) -> Result(ParsedDatabaseUrl, String) {
   case string.contains(database_url, "#") {
     True -> Error("invalid_database_url")
     False -> {
@@ -107,30 +113,55 @@ pub fn config_from_url(
         query_params,
         is_loopback,
       ))
-      let safe_size = int.max(pool_size, 1)
-      let base_cfg =
-        pog.default_config(pool_name)
-        |> pog.host(host)
-        |> pog.port(port)
-        |> pog.database(database)
-        |> pog.user(user)
-        |> pog.password(password)
-        |> pog.ssl(ssl)
-        |> pog.ip_version(ip_version)
-        |> pog.pool_size(safe_size)
-        |> pog.rows_as_map(False)
-        |> pog.connection_parameter(name: "timezone", value: "UTC")
-      Ok(case app_name {
-        Some(name) ->
-          pog.connection_parameter(
-            base_cfg,
-            name: "application_name",
-            value: name,
-          )
-        None -> base_cfg
-      })
+      Ok(ParsedDatabaseUrl(
+        host: host,
+        port: port,
+        database: database,
+        user: user,
+        password: password,
+        ssl: ssl,
+        ip_version: ip_version,
+        app_name: app_name,
+      ))
     }
   }
+}
+
+/// Validates a PostgreSQL URL without allocating a `process.Name` atom or
+/// constructing a `pog.Config`. Never echoes the input URL or credentials.
+pub fn validate_database_url(database_url: String) -> Result(Nil, String) {
+  parse_database_url(database_url) |> result.map(fn(_) { Nil })
+}
+
+/// Parses a PostgreSQL URL into a `pog.Config` with UTC session timezone,
+/// tuple row decoding (`rows_as_map: False`), strict query parameter validation,
+/// IPv6 and percent-decoding support, and secure TLS defaults
+/// (`SslVerified` for remote hosts; `SslDisabled` allowed only on loopback).
+/// Never echoes the input URL or credentials in error strings.
+pub fn config_from_url(
+  pool_name: process.Name(pog.Message),
+  database_url: String,
+  pool_size: Int,
+) -> Result(pog.Config, String) {
+  use parsed <- result.try(parse_database_url(database_url))
+  let safe_size = int.max(pool_size, 1)
+  let base_cfg =
+    pog.default_config(pool_name)
+    |> pog.host(parsed.host)
+    |> pog.port(parsed.port)
+    |> pog.database(parsed.database)
+    |> pog.user(parsed.user)
+    |> pog.password(parsed.password)
+    |> pog.ssl(parsed.ssl)
+    |> pog.ip_version(parsed.ip_version)
+    |> pog.pool_size(safe_size)
+    |> pog.rows_as_map(False)
+    |> pog.connection_parameter(name: "timezone", value: "UTC")
+  Ok(case parsed.app_name {
+    Some(name) ->
+      pog.connection_parameter(base_cfg, name: "application_name", value: name)
+    None -> base_cfg
+  })
 }
 
 fn parse_url_query(

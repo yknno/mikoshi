@@ -37,7 +37,11 @@ const listen_wait_timeout_ms = 5000
 
 const cleanup_timeout_ms = 5000
 
+const notifier_kill_timeout_ms = 2000
+
 type SignalRef
+
+type OnceFlag
 
 @external(erlang, "os_signal_ffi", "install")
 fn os_signal_install(target: Pid) -> Result(SignalRef, String)
@@ -45,11 +49,29 @@ fn os_signal_install(target: Pid) -> Result(SignalRef, String)
 @external(erlang, "os_signal_ffi", "uninstall")
 fn os_signal_uninstall(ref: SignalRef) -> Nil
 
+@external(erlang, "os_signal_ffi", "set_trap_exits")
+fn set_trap_exits(enabled: Bool) -> Bool
+
 @external(erlang, "os_signal_ffi", "match_signal_msg")
 fn match_signal_msg(msg: Dynamic, ref: SignalRef) -> Result(String, Nil)
 
 @external(erlang, "os_signal_ffi", "stop_supervisor")
 fn stop_supervisor_ffi(pid: Pid, timeout_ms: Int) -> Nil
+
+@external(erlang, "os_signal_ffi", "kill_and_wait")
+fn kill_and_wait_ffi(pid: Pid, timeout_ms: Int) -> Nil
+
+@external(erlang, "os_signal_ffi", "drain_exit")
+fn drain_exit_ffi(pid: Pid) -> Nil
+
+@external(erlang, "os_signal_ffi", "new_once_flag")
+fn new_once_flag() -> OnceFlag
+
+@external(erlang, "os_signal_ffi", "claim_once")
+fn claim_once(flag: OnceFlag) -> Bool
+
+@external(erlang, "os_signal_ffi", "is_process_alive")
+fn is_process_alive_ffi(pid: Pid) -> Bool
 
 pub type AppPorts {
   AppPorts(
@@ -70,8 +92,8 @@ pub type ListenerPorts {
 }
 
 type ManagedNotifier {
-  ManagedPostgres(PostgresNotifier)
-  ManagedLocal(LocalNotifier)
+  ManagedPostgres(PostgresNotifier, Pid)
+  ManagedLocal(LocalNotifier, Pid)
   ManagedNoop
 }
 
@@ -99,6 +121,8 @@ pub type AppStartError {
   InvalidKeyId(String)
   BootstrapKeyFailed(UsecaseError)
   TransportInitFailed(String)
+  UnsupportedStandaloneLoginMode
+  UnexpectedStartupPanic(String)
 }
 
 pub fn listener_ports(app: RunningApp) -> ListenerPorts {
@@ -111,6 +135,10 @@ pub fn drain_controller(app: RunningApp) -> DrainController {
 
 pub fn deps(app: RunningApp) -> Deps {
   app.deps
+}
+
+pub fn runtime_supervisor_pid(app: RunningApp) -> Pid {
+  app.runtime_sup_pid
 }
 
 pub fn default_production_ports() -> Result(AppPorts, AppStartError) {
@@ -127,16 +155,63 @@ pub fn default_production_ports() -> Result(AppPorts, AppStartError) {
   ))
 }
 
+/// Builds standalone CLI `AppPorts` for `cfg`. Fails closed when the `internal`
+/// role uses `SignedAssertionOnly`, because the standalone binary does not wire
+/// a signature-verifying `AuthnPort`. Only loads OS CA certs when `bcl_worker`
+/// is enabled.
+pub fn default_production_ports_for_config(
+  cfg: AppConfig,
+) -> Result(AppPorts, AppStartError) {
+  use _ <- result.try(case cfg.internal_role {
+    Some(int_role) ->
+      case int_role.login_submission_mode {
+        http_internal.SignedAssertionOnly ->
+          Error(UnsupportedStandaloneLoginMode)
+        http_internal.TrustedDirectOnly -> Ok(Nil)
+      }
+    None -> Ok(Nil)
+  })
+  use bcl_t <- result.try(case cfg.bcl_worker {
+    Some(_) ->
+      bcl_transport.erlang_https_transport()
+      |> result.map_error(TransportInitFailed)
+    None ->
+      Ok(
+        bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+          Error(bcl_client.ConnectionFailed("bcl_worker_disabled"))
+        }),
+      )
+  })
+  Ok(AppPorts(
+    authn: authn.trusted_in_process_authn(),
+    id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+    userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
+    dns: bcl_transport.erlang_dns_resolver(),
+    bcl_transport: bcl_t,
+  ))
+}
+
 pub fn start(
   cfg: AppConfig,
   ports: AppPorts,
 ) -> Result(RunningApp, AppStartError) {
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
   use #(pg_sup_pid, conn) <- result.try(start_pg_pool(cfg.database))
-  case start_with_pg(cfg, ports, pg_sup_pid, conn) {
-    Ok(running) -> Ok(running)
-    Error(err) -> {
+  case exception.rescue(fn() { start_with_pg(cfg, ports, pg_sup_pid, conn) }) {
+    Ok(Ok(running)) -> Ok(running)
+    Ok(Error(err)) -> {
       stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+      drain_exit_ffi(pg_sup_pid)
       Error(err)
+    }
+    Error(_) -> {
+      stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+      drain_exit_ffi(pg_sup_pid)
+      Error(UnexpectedStartupPanic("startup_panicked"))
     }
   }
 }
@@ -161,19 +236,25 @@ fn start_with_pg(
     conn,
   ))
   case
-    start_with_notifier(
-      cfg,
-      ports,
-      pg_sup_pid,
-      conn,
-      managed_notifier,
-      notifier_port,
-    )
+    exception.rescue(fn() {
+      start_with_notifier(
+        cfg,
+        ports,
+        pg_sup_pid,
+        conn,
+        managed_notifier,
+        notifier_port,
+      )
+    })
   {
-    Ok(running) -> Ok(running)
-    Error(err) -> {
+    Ok(Ok(running)) -> Ok(running)
+    Ok(Error(err)) -> {
       stop_managed_notifier(managed_notifier)
       Error(err)
+    }
+    Error(_) -> {
+      stop_managed_notifier(managed_notifier)
+      Error(UnexpectedStartupPanic("startup_panicked"))
     }
   }
 }
@@ -205,12 +286,19 @@ fn start_with_notifier(
   let internal_port_box = process.new_subject()
   let ops_port_box = process.new_subject()
 
+  let public_once = new_once_flag()
+  let internal_once = new_once_flag()
+  let ops_once = new_once_flag()
+
   let public_listener = case cfg.public_role {
     None -> None
     Some(role) ->
       Some(#(
         http_server.with_on_listen(role.bind, fn(port, _scheme, _addr) {
-          process.send(public_port_box, port)
+          case claim_once(public_once) {
+            True -> process.send(public_port_box, port)
+            False -> Nil
+          }
         }),
         role.config,
       ))
@@ -220,7 +308,10 @@ fn start_with_notifier(
     Some(role) ->
       Some(#(
         http_server.with_on_listen(role.bind, fn(port, _scheme, _addr) {
-          process.send(internal_port_box, port)
+          case claim_once(internal_once) {
+            True -> process.send(internal_port_box, port)
+            False -> Nil
+          }
         }),
         http_internal.with_kagura_admin(
           role.config,
@@ -234,7 +325,10 @@ fn start_with_notifier(
     Some(role) ->
       Some(#(
         http_server.with_on_listen(role.bind, fn(port, _scheme, _addr) {
-          process.send(ops_port_box, port)
+          case claim_once(ops_once) {
+            True -> process.send(ops_port_box, port)
+            False -> Nil
+          }
         }),
         http_ops.new_config_with_drain_check(
           issuer: cfg.usecase_config.issuer,
@@ -273,16 +367,26 @@ fn start_with_notifier(
       maintenance_worker: maint_role,
     )
 
-  use started_res <- result.try(
-    runtime.start_supervised(app_deps, roles)
-    |> result.map_error(InvalidTopology),
-  )
-  use started <- result.try(
-    started_res
-    |> result.map_error(fn(err) {
-      RuntimeStartFailed(format_actor_start_error(err))
-    }),
-  )
+  let drain_port_boxes = fn() {
+    drain_subject(public_port_box)
+    drain_subject(internal_port_box)
+    drain_subject(ops_port_box)
+  }
+
+  use started_res <- result.try(case runtime.start_supervised(app_deps, roles) {
+    Ok(res) -> Ok(res)
+    Error(err) -> {
+      drain_port_boxes()
+      Error(InvalidTopology(err))
+    }
+  })
+  use started <- result.try(case started_res {
+    Ok(s) -> Ok(s)
+    Error(err) -> {
+      drain_port_boxes()
+      Error(RuntimeStartFailed(format_actor_start_error(err)))
+    }
+  })
   let runtime_sup_pid = started.pid
 
   case
@@ -307,8 +411,17 @@ fn start_with_notifier(
       ))
     Error(err) -> {
       stop_supervisor_cleanly(runtime_sup_pid, cleanup_timeout_ms)
+      drain_exit_ffi(runtime_sup_pid)
+      drain_port_boxes()
       Error(err)
     }
+  }
+}
+
+fn drain_subject(box: Subject(a)) -> Nil {
+  case process.receive(box, within: 0) {
+    Ok(_) -> drain_subject(box)
+    Error(Nil) -> Nil
   }
 }
 
@@ -390,7 +503,10 @@ fn start_notifier(
           NotifierStartFailed(format_actor_start_error(err))
         }),
       )
-      Ok(#(ManagedLocal(started.data), notifier.local_port(started.data)))
+      Ok(#(
+        ManagedLocal(started.data, started.pid),
+        notifier.local_port(started.data),
+      ))
     }
     PostgresNotifierMode -> {
       use direct_cfg <- result.try(
@@ -403,20 +519,34 @@ fn start_notifier(
           NotifierStartFailed(format_actor_start_error(err))
         }),
       )
-      Ok(#(ManagedPostgres(started.data), notifier.postgres_port(started.data)))
+      Ok(#(
+        ManagedPostgres(started.data, started.pid),
+        notifier.postgres_port(started.data),
+      ))
     }
   }
 }
 
 fn stop_managed_notifier(managed: ManagedNotifier) -> Nil {
-  let _ = case managed {
-    ManagedNoop -> Ok(Nil)
-    ManagedLocal(n) ->
-      exception.rescue(fn() { notifier.stop_local_notifier(n) })
-    ManagedPostgres(n) ->
-      exception.rescue(fn() { notifier.stop_postgres_notifier(n) })
+  case managed {
+    ManagedNoop -> Nil
+    ManagedLocal(n, pid) -> {
+      let _ = exception.rescue(fn() { notifier.stop_local_notifier(n) })
+      case is_process_alive_ffi(pid) {
+        True -> kill_and_wait_ffi(pid, notifier_kill_timeout_ms)
+        False -> Nil
+      }
+      drain_exit_ffi(pid)
+    }
+    ManagedPostgres(n, pid) -> {
+      let _ = exception.rescue(fn() { notifier.stop_postgres_notifier(n) })
+      case is_process_alive_ffi(pid) {
+        True -> kill_and_wait_ffi(pid, notifier_kill_timeout_ms)
+        False -> Nil
+      }
+      drain_exit_ffi(pid)
+    }
   }
-  Nil
 }
 
 pub fn shutdown(running: RunningApp) -> Nil {
@@ -432,6 +562,11 @@ pub fn shutdown_with_options(
   drain_grace_ms: Int,
   timeout_ms: Int,
 ) -> Nil {
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
   runtime.begin_drain(running.drain_controller)
   case drain_grace_ms > 0 {
     True -> process.sleep(drain_grace_ms)
@@ -439,8 +574,10 @@ pub fn shutdown_with_options(
   }
   let safe_timeout = int.max(timeout_ms, 100)
   stop_supervisor_cleanly(running.runtime_sup_pid, safe_timeout)
+  drain_exit_ffi(running.runtime_sup_pid)
   stop_managed_notifier(running.notifier)
   stop_supervisor_cleanly(running.pg_sup_pid, safe_timeout)
+  drain_exit_ffi(running.pg_sup_pid)
 }
 
 fn stop_supervisor_cleanly(pid: Pid, timeout_ms: Int) -> Nil {
@@ -451,6 +588,7 @@ type AwaitEvent {
   OsSignal(String)
   IgnoredSignal
   SupervisorDown
+  NotifierDown
 }
 
 pub fn await_shutdown(running: RunningApp) -> Result(String, String) {
@@ -461,18 +599,42 @@ pub fn await_shutdown_with_ready_hook(
   running: RunningApp,
   on_ready: fn() -> Nil,
 ) -> Result(String, String) {
-  use ref <- result.try(os_signal_install(process.self()))
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  use ref <- result.try(case os_signal_install(process.self()) {
+    Ok(r) -> Ok(r)
+    Error(err) -> {
+      shutdown_with_options(
+        running,
+        0,
+        running.shutdown_config.shutdown_timeout_ms,
+      )
+      Error(err)
+    }
+  })
   use <- exception.defer(fn() { os_signal_uninstall(ref) })
 
   let runtime_mon = process.monitor(running.runtime_sup_pid)
   let pg_mon = process.monitor(running.pg_sup_pid)
+  let notifier_mon = case running.notifier {
+    ManagedNoop -> None
+    ManagedLocal(_, pid) -> Some(process.monitor(pid))
+    ManagedPostgres(_, pid) -> Some(process.monitor(pid))
+  }
   use <- exception.defer(fn() {
     process.demonitor_process(runtime_mon)
     process.demonitor_process(pg_mon)
+    case notifier_mon {
+      None -> Nil
+      Some(m) -> process.demonitor_process(m)
+    }
   })
 
   let signal_tag = atom.create("kukuri_os_signal")
-  let sel =
+  let base_sel =
     process.new_selector()
     |> process.select_record(tag: signal_tag, fields: 2, mapping: fn(msg) {
       case match_signal_msg(msg, ref) {
@@ -482,6 +644,11 @@ pub fn await_shutdown_with_ready_hook(
     })
     |> process.select_specific_monitor(runtime_mon, fn(_) { SupervisorDown })
     |> process.select_specific_monitor(pg_mon, fn(_) { SupervisorDown })
+  let sel = case notifier_mon {
+    None -> base_sel
+    Some(m) ->
+      process.select_specific_monitor(base_sel, m, fn(_) { NotifierDown })
+  }
 
   on_ready()
   await_shutdown_loop(running, sel)
@@ -505,16 +672,31 @@ fn await_shutdown_loop(
       )
       Error("supervisor_exited_unexpectedly")
     }
+    NotifierDown -> {
+      shutdown_with_options(
+        running,
+        0,
+        running.shutdown_config.shutdown_timeout_ms,
+      )
+      Error("notifier_exited_unexpectedly")
+    }
   }
 }
 
 pub fn run_migrations(db: DatabaseConfig) -> Result(Nil, AppStartError) {
-  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(db))
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  let single_conn_db = config.DatabaseConfig(..db, pool_size: 1)
+  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(single_conn_db))
   use <- exception.defer(fn() {
     stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+    drain_exit_ffi(pg_sup_pid)
   })
   use _ <- result.try(
-    pg_store.wait_until_ready(conn, db.connect_timeout_ms)
+    pg_store.wait_until_ready(conn, single_conn_db.connect_timeout_ms)
     |> result.map_error(DatabaseNotReady),
   )
   pg_schema.migrate(conn) |> result.map_error(MigrationFailed)
@@ -528,12 +710,19 @@ pub fn run_bootstrap_key(
     mikoshi_kernel.new_key_id(key_id_raw)
     |> result.map_error(fn(_) { InvalidKeyId("invalid key_id") }),
   )
-  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(cfg.database))
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  let single_conn_db = config.DatabaseConfig(..cfg.database, pool_size: 1)
+  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(single_conn_db))
   use <- exception.defer(fn() {
     stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+    drain_exit_ffi(pg_sup_pid)
   })
   use _ <- result.try(
-    pg_store.wait_until_ready(conn, cfg.database.connect_timeout_ms)
+    pg_store.wait_until_ready(conn, single_conn_db.connect_timeout_ms)
     |> result.map_error(DatabaseNotReady),
   )
   let app_store = pg_store.new_store(conn)
@@ -573,5 +762,8 @@ pub fn format_start_error(err: AppStartError) -> String {
     InvalidKeyId(reason) -> "invalid key id: " <> reason
     BootstrapKeyFailed(e) -> "bootstrap key failed: " <> string.inspect(e)
     TransportInitFailed(reason) -> "bcl transport init failed: " <> reason
+    UnsupportedStandaloneLoginMode ->
+      "KUKURI_INTERNAL_LOGIN_MODE=signed_assertion requires injecting a signature-verifying AuthnPort via app.start(cfg, ports); for trusted standalone deployments behind mTLS/VPC, explicitly set KUKURI_INTERNAL_LOGIN_MODE=trusted_direct"
+    UnexpectedStartupPanic(reason) -> "unexpected startup error: " <> reason
   }
 }

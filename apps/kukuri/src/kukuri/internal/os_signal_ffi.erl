@@ -9,12 +9,16 @@
     has_default_signal_handler/0,
     has_kukuri_signal_handler/0,
     get_plain_args/0,
-    write_stderr/1,
     halt_with_code/1,
     default_node_id_raw/0,
     set_trap_exits/1,
     match_signal_msg/2,
-    stop_supervisor/2
+    stop_supervisor/2,
+    kill_and_wait/2,
+    drain_exit/1,
+    new_once_flag/0,
+    claim_once/1,
+    is_process_alive/1
 ]).
 
 -export([
@@ -26,81 +30,112 @@
     code_change/3
 ]).
 
+-define(LOCK_TABLE, kukuri_signal_lock_ets).
+-define(LOCK_MAX_RETRIES, 200).
+
 -spec install(pid()) -> {ok, reference()} | {error, binary()}.
 install(TargetPid) when is_pid(TargetPid) ->
-    try
-        case has_kukuri_signal_handler() of
-            true ->
-                {error, <<"signal_handler_already_installed">>};
-            false ->
-                try
-                    ok = os:set_signal(sigterm, handle),
-                    ok = os:set_signal(sigint, handle)
-                catch
-                    _:_ -> ok
-                end,
-                Ref = make_ref(),
-                Res =
-                    case has_default_signal_handler() of
-                        true ->
-                            gen_event:swap_handler(
-                                erl_signal_server,
-                                {erl_signal_handler, swap},
-                                {?MODULE, {TargetPid, Ref}}
-                            );
-                        false ->
-                            gen_event:add_handler(
-                                erl_signal_server,
-                                ?MODULE,
-                                {TargetPid, Ref}
-                            )
+    with_signal_lock(fun() ->
+        try
+            case has_kukuri_signal_handler() of
+                true ->
+                    {error, <<"signal_handler_already_installed">>};
+                false ->
+                    try
+                        ok = os:set_signal(sigterm, handle)
+                    catch
+                        _:_ -> ok
                     end,
-                case Res of
-                    ok ->
-                        {ok, Ref};
-                    {error, Reason} ->
-                        {error, format_reason(Reason)};
-                    {'EXIT', Reason} ->
-                        {error, format_reason(Reason)}
-                end
+                    Ref = make_ref(),
+                    Res =
+                        case has_default_signal_handler() of
+                            true ->
+                                gen_event:swap_handler(
+                                    erl_signal_server,
+                                    {erl_signal_handler, swap},
+                                    {?MODULE, {TargetPid, Ref}}
+                                );
+                            false ->
+                                gen_event:add_handler(
+                                    erl_signal_server,
+                                    ?MODULE,
+                                    {TargetPid, Ref}
+                                )
+                        end,
+                    case Res of
+                        ok ->
+                            {ok, Ref};
+                        {error, Reason} ->
+                            {error, format_reason(Reason)};
+                        {'EXIT', Reason} ->
+                            {error, format_reason(Reason)}
+                    end
+            end
+        catch
+            _:CatchReason ->
+                {error, format_reason(CatchReason)}
         end
-    catch
-        _:CatchReason ->
-            {error, format_reason(CatchReason)}
-    end.
+    end).
 
 -spec uninstall(reference()) -> nil.
 uninstall(Ref) ->
-    try
-        case has_kukuri_signal_handler() of
-            false ->
-                nil;
-            true ->
-                case gen_event:call(erl_signal_server, ?MODULE, {check_ref, Ref}) of
-                    {true, true} ->
-                        _ = gen_event:swap_handler(
-                            erl_signal_server,
-                            {?MODULE, swap},
-                            {erl_signal_handler, []}
-                        ),
-                        nil;
-                    {true, false} ->
-                        _ = gen_event:delete_handler(erl_signal_server, ?MODULE, stop),
-                        nil;
-                    _ ->
-                        nil
-                end
+    Res = with_signal_lock(fun() ->
+        try
+            case has_kukuri_signal_handler() of
+                false ->
+                    nil;
+                true ->
+                    case gen_event:call(erl_signal_server, ?MODULE, {check_ref, Ref}) of
+                        {true, true} ->
+                            _ = gen_event:swap_handler(
+                                erl_signal_server,
+                                {?MODULE, swap},
+                                {erl_signal_handler, []}
+                            ),
+                            nil;
+                        {true, false} ->
+                            _ = gen_event:delete_handler(erl_signal_server, ?MODULE, stop),
+                            nil;
+                        _ ->
+                            nil
+                    end
+            end
+        catch
+            _:_ -> nil
         end
-    catch
-        _:_ -> nil
+    end),
+    case Res of
+        nil -> nil;
+        _ -> nil
+    end.
+
+with_signal_lock(Fun) ->
+    with_signal_lock(Fun, ?LOCK_MAX_RETRIES).
+
+with_signal_lock(_Fun, 0) ->
+    {error, <<"signal_lock_timeout">>};
+with_signal_lock(Fun, Retries) ->
+    LockTab =
+        try ets:new(?LOCK_TABLE, [named_table, public]) of
+            T -> {ok, T}
+        catch
+            error:badarg -> busy
+        end,
+    case LockTab of
+        {ok, Tab} ->
+            try
+                Fun()
+            after
+                try ets:delete(Tab) catch _:_ -> ok end
+            end;
+        busy ->
+            timer:sleep(1),
+            with_signal_lock(Fun, Retries - 1)
     end.
 
 -spec notify_signal_for_test(binary()) -> nil.
 notify_signal_for_test(<<"sigterm">>) ->
     gen_event:notify(erl_signal_server, sigterm),
-    nil;
-notify_signal_for_test(<<"sigint">>) ->
-    gen_event:notify(erl_signal_server, sigint),
     nil;
 notify_signal_for_test(_) ->
     nil.
@@ -127,16 +162,11 @@ get_plain_args() ->
         fun(Arg) ->
             case unicode:characters_to_binary(Arg) of
                 Bin when is_binary(Bin) -> Bin;
-                _ -> iolist_to_binary(Arg)
+                _ -> <<>>
             end
         end,
         init:get_plain_arguments()
     ).
-
--spec write_stderr(binary()) -> nil.
-write_stderr(Bin) when is_binary(Bin) ->
-    io:put_chars(standard_error, [Bin, $\n]),
-    nil.
 
 -spec halt_with_code(integer()) -> no_return().
 halt_with_code(Code) when is_integer(Code) ->
@@ -176,23 +206,72 @@ match_signal_msg(_, _) ->
 
 -spec stop_supervisor(pid(), pos_integer()) -> nil.
 stop_supervisor(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
+    MonRef = erlang:monitor(process, Pid),
     PrevTrap = erlang:process_flag(trap_exit, true),
     try
-        gen_server:stop(Pid, shutdown, max(100, TimeoutMs))
-    catch
-        exit:noproc ->
-            ok;
-        exit:_ ->
-            try erlang:exit(Pid, kill) catch _:_ -> ok end,
-            ok
+        try
+            gen_server:stop(Pid, shutdown, max(100, TimeoutMs))
+        catch
+            exit:noproc ->
+                ok;
+            exit:_ ->
+                try erlang:exit(Pid, kill) catch _:_ -> ok end,
+                receive
+                    {'DOWN', MonRef, process, Pid, _} -> ok
+                after 2000 -> ok
+                end
+        end
     after
-        receive
-            {'EXIT', Pid, _} -> ok
-        after 50 -> ok
-        end,
+        erlang:demonitor(MonRef, [flush]),
+        drain_exit_raw(Pid),
         erlang:process_flag(trap_exit, PrevTrap)
     end,
     nil.
+
+-spec kill_and_wait(pid(), pos_integer()) -> nil.
+kill_and_wait(Pid, TimeoutMs) when is_pid(Pid), is_integer(TimeoutMs) ->
+    MonRef = erlang:monitor(process, Pid),
+    PrevTrap = erlang:process_flag(trap_exit, true),
+    try
+        case erlang:is_process_alive(Pid) of
+            false ->
+                ok;
+            true ->
+                try erlang:exit(Pid, kill) catch _:_ -> ok end,
+                receive
+                    {'DOWN', MonRef, process, Pid, _} -> ok
+                after max(100, TimeoutMs) -> ok
+                end
+        end
+    after
+        erlang:demonitor(MonRef, [flush]),
+        drain_exit_raw(Pid),
+        erlang:process_flag(trap_exit, PrevTrap)
+    end,
+    nil.
+
+-spec drain_exit(pid()) -> nil.
+drain_exit(Pid) when is_pid(Pid) ->
+    drain_exit_raw(Pid),
+    nil.
+
+drain_exit_raw(Pid) ->
+    receive
+        {'EXIT', Pid, _} -> ok
+    after 0 -> ok
+    end.
+
+-spec new_once_flag() -> atomics:atomics_ref().
+new_once_flag() ->
+    atomics:new(1, []).
+
+-spec claim_once(atomics:atomics_ref()) -> boolean().
+claim_once(Ref) ->
+    atomics:compare_exchange(Ref, 1, 0, 1) =:= ok.
+
+-spec is_process_alive(pid()) -> boolean().
+is_process_alive(Pid) when is_pid(Pid) ->
+    erlang:is_process_alive(Pid).
 
 sanitize_node_segment(Str) ->
     lists:filter(
@@ -207,17 +286,40 @@ sanitize_node_segment(Str) ->
 
 %% gen_event callbacks
 
-init({{TargetPid, Ref}, _TermResult}) ->
-    {ok, Prev} = erl_signal_handler:init([]),
+watch_target(TargetPid, Ref) ->
+    MonRef = erlang:monitor(process, TargetPid),
+    receive
+        {'DOWN', MonRef, process, TargetPid, _} ->
+            _ = uninstall(Ref),
+            ok;
+        {stop_watch, Ref} ->
+            erlang:demonitor(MonRef, [flush]),
+            ok
+    end.
+
+init({{TargetPid, Ref}, TermResult}) ->
+    WatcherPid = spawn(fun() -> watch_target(TargetPid, Ref) end),
+    HadDefault = (TermResult =:= ok),
+    Prev =
+        case HadDefault of
+            true ->
+                {ok, P} = erl_signal_handler:init([]),
+                P;
+            false ->
+                #{}
+        end,
     {ok, #{
         target => TargetPid,
+        watcher => WatcherPid,
         ref => Ref,
-        had_default => true,
+        had_default => HadDefault,
         prev => Prev
     }};
 init({TargetPid, Ref}) ->
+    WatcherPid = spawn(fun() -> watch_target(TargetPid, Ref) end),
     {ok, #{
         target => TargetPid,
+        watcher => WatcherPid,
         ref => Ref,
         had_default => false,
         prev => #{}
@@ -225,9 +327,6 @@ init({TargetPid, Ref}) ->
 
 handle_event(sigterm, State = #{target := Pid, ref := Ref}) ->
     Pid ! {kukuri_os_signal, Ref, <<"sigterm">>},
-    {ok, State};
-handle_event(sigint, State = #{target := Pid, ref := Ref}) ->
-    Pid ! {kukuri_os_signal, Ref, <<"sigint">>},
     {ok, State};
 handle_event(Other, State = #{had_default := true, prev := Prev}) ->
     try erl_signal_handler:handle_event(Other, Prev) of
@@ -247,6 +346,9 @@ handle_call(_Request, State) ->
 handle_info(_Info, State) ->
     {ok, State}.
 
+terminate(_Args, #{watcher := WatcherPid, ref := Ref}) ->
+    try WatcherPid ! {stop_watch, Ref} catch _:_ -> ok end,
+    ok;
 terminate(_Args, _State) ->
     ok.
 

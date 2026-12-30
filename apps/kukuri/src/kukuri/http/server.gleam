@@ -82,7 +82,11 @@ pub fn with_on_listen(
   config: BindConfig,
   on_listen: fn(Int, http.Scheme, mist.IpAddress) -> Nil,
 ) -> BindConfig {
-  BindConfig(..config, on_listen: on_listen)
+  let prev = config.on_listen
+  BindConfig(..config, on_listen: fn(port, scheme, addr) {
+    prev(port, scheme, addr)
+    on_listen(port, scheme, addr)
+  })
 }
 
 fn is_valid_interface(interface: String) -> Bool {

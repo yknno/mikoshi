@@ -1,6 +1,5 @@
 import envoy
 import gleam/bit_array
-import gleam/erlang/process
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -18,6 +17,7 @@ import kukuri/runtime
 import kukuri/usecase/types
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
+import kukuri_grant/refresh
 import mikoshi_kernel.{type IssuerUri}
 
 const default_roles_csv = "public,internal,ops,bcl_worker,maintenance_worker"
@@ -42,7 +42,7 @@ const default_ops_max_body_bytes = 4096
 
 const default_shutdown_drain_ms = 5000
 
-const default_shutdown_timeout_ms = 15_000
+const default_shutdown_timeout_ms = 30_000
 
 @external(erlang, "os_signal_ffi", "default_node_id_raw")
 fn default_node_id_raw() -> String
@@ -253,7 +253,7 @@ fn lookup_required(
   name: String,
 ) -> Result(String, ConfigLoadError) {
   case lookup(name) {
-    Error(Nil) | Ok("") -> Error(MissingEnvVar(name))
+    Error(Nil) -> Error(MissingEnvVar(name))
     Ok(raw) ->
       case string.trim(raw) == "" {
         True -> Error(InvalidEnvVar(name, "must not be blank"))
@@ -420,7 +420,7 @@ fn parse_usecase_config(
     "KUKURI_REFRESH_GRACE_SECONDS",
     d.refresh_grace_seconds,
     0,
-    300,
+    refresh.max_grace_period_seconds,
   ))
   use client_rot <- result.try(parse_optional_positive_int(
     lookup,
@@ -470,77 +470,65 @@ fn parse_usecase_config(
 fn parse_roles(
   lookup: fn(String) -> Result(String, Nil),
 ) -> Result(RoleSet, ConfigLoadError) {
-  let raw = case lookup("KUKURI_ROLES") {
-    Error(Nil) | Ok("") -> default_roles_csv
-    Ok(v) -> v
-  }
+  use raw <- result.try(case lookup("KUKURI_ROLES") {
+    Error(Nil) -> Ok(default_roles_csv)
+    Ok(v) ->
+      case string.trim(v) == "" {
+        True -> Error(InvalidEnvVar("KUKURI_ROLES", "must not be blank"))
+        False -> Ok(v)
+      }
+  })
   let parts = string.split(raw, ",")
-  use acc <- result.try(
-    list.try_fold(
-      parts,
-      RoleSet(
-        public: False,
-        internal: False,
-        ops: False,
-        bcl_worker: False,
-        maintenance_worker: False,
-      ),
-      fn(set, part) {
-        let name = string.lowercase(string.trim(part))
-        case name {
-          "" ->
-            Error(InvalidEnvVar("KUKURI_ROLES", "must not contain empty items"))
-          "public" ->
-            case set.public {
-              True ->
-                Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: public"))
-              False -> Ok(RoleSet(..set, public: True))
-            }
-          "internal" ->
-            case set.internal {
-              True ->
-                Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: internal"))
-              False -> Ok(RoleSet(..set, internal: True))
-            }
-          "ops" ->
-            case set.ops {
-              True ->
-                Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: ops"))
-              False -> Ok(RoleSet(..set, ops: True))
-            }
-          "bcl_worker" ->
-            case set.bcl_worker {
-              True ->
-                Error(InvalidEnvVar(
-                  "KUKURI_ROLES",
-                  "duplicate role: bcl_worker",
-                ))
-              False -> Ok(RoleSet(..set, bcl_worker: True))
-            }
-          "maintenance_worker" ->
-            case set.maintenance_worker {
-              True ->
-                Error(InvalidEnvVar(
-                  "KUKURI_ROLES",
-                  "duplicate role: maintenance_worker",
-                ))
-              False -> Ok(RoleSet(..set, maintenance_worker: True))
-            }
-          _ -> Error(InvalidEnvVar("KUKURI_ROLES", "unknown role: " <> name))
-        }
-      },
+  list.try_fold(
+    parts,
+    RoleSet(
+      public: False,
+      internal: False,
+      ops: False,
+      bcl_worker: False,
+      maintenance_worker: False,
     ),
+    fn(set, part) {
+      let name = string.lowercase(string.trim(part))
+      case name {
+        "" ->
+          Error(InvalidEnvVar("KUKURI_ROLES", "must not contain empty items"))
+        "public" ->
+          case set.public {
+            True ->
+              Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: public"))
+            False -> Ok(RoleSet(..set, public: True))
+          }
+        "internal" ->
+          case set.internal {
+            True ->
+              Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: internal"))
+            False -> Ok(RoleSet(..set, internal: True))
+          }
+        "ops" ->
+          case set.ops {
+            True -> Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: ops"))
+            False -> Ok(RoleSet(..set, ops: True))
+          }
+        "bcl_worker" ->
+          case set.bcl_worker {
+            True ->
+              Error(InvalidEnvVar("KUKURI_ROLES", "duplicate role: bcl_worker"))
+            False -> Ok(RoleSet(..set, bcl_worker: True))
+          }
+        "maintenance_worker" ->
+          case set.maintenance_worker {
+            True ->
+              Error(InvalidEnvVar(
+                "KUKURI_ROLES",
+                "duplicate role: maintenance_worker",
+              ))
+            False -> Ok(RoleSet(..set, maintenance_worker: True))
+          }
+        _ -> Error(InvalidEnvVar("KUKURI_ROLES", "unknown role: " <> name))
+      }
+    },
   )
-  case
-    acc.public
-    || acc.internal
-    || acc.ops
-    || acc.bcl_worker
-    || acc.maintenance_worker
-  {
-    True -> Ok(acc)
-    False -> Error(InvalidTopology(runtime.EmptyRuntimeTopology))
-  }
 }
 
 fn parse_notifier_mode(
@@ -567,14 +555,14 @@ fn parse_database_config(
   notifier_mode: NotifierMode,
 ) -> Result(DatabaseConfig, ConfigLoadError) {
   use database_url <- result.try(case lookup("KUKURI_DATABASE_URL") {
-    Ok(v) if v != "" ->
+    Ok(v) ->
       case string.trim(v) == "" {
         True -> Error(InvalidEnvVar("KUKURI_DATABASE_URL", "must not be blank"))
         False -> Ok(v)
       }
-    _ ->
+    Error(Nil) ->
       case lookup("DATABASE_URL") {
-        Error(Nil) | Ok("") -> Error(MissingEnvVar("KUKURI_DATABASE_URL"))
+        Error(Nil) -> Error(MissingEnvVar("KUKURI_DATABASE_URL"))
         Ok(v) ->
           case string.trim(v) == "" {
             True -> Error(InvalidEnvVar("DATABASE_URL", "must not be blank"))
@@ -602,11 +590,7 @@ fn parse_database_config(
     False,
   ))
   use _ <- result.try(
-    pg_store.config_from_url(
-      process.new_name("kukuri_config_check"),
-      database_url,
-      pool_size,
-    )
+    pg_store.validate_database_url(database_url)
     |> result.map_error(InvalidDatabaseUrl),
   )
   use _ <- result.try(case notifier_mode {
@@ -624,19 +608,54 @@ fn parse_database_config(
   ))
 }
 
+fn is_base64url_unpadded_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<b, rest:bits>>
+      if { b >= 0x41 && b <= 0x5a }
+      || { b >= 0x61 && b <= 0x7a }
+      || { b >= 0x30 && b <= 0x39 }
+      || b == 0x2d
+      || b == 0x5f
+    -> is_base64url_unpadded_bytes(rest)
+    _ -> False
+  }
+}
+
 fn parse_base64url_32_bytes(
   name: String,
   raw: String,
 ) -> Result(BitArray, ConfigLoadError) {
   let trimmed = string.trim(raw)
-  case adapter.base64url_decode(trimmed) {
-    Ok(bytes) ->
-      case bit_array.byte_size(bytes) == 32 {
-        True -> Ok(bytes)
-        False -> Error(InvalidEnvVar(name, "must decode to exactly 32 bytes"))
+  case
+    bit_array.byte_size(<<trimmed:utf8>>) == 43
+    && is_base64url_unpadded_bytes(<<trimmed:utf8>>)
+  {
+    False ->
+      Error(InvalidEnvVar(
+        name,
+        "must be canonical unpadded base64url (43 chars / 32 bytes)",
+      ))
+    True ->
+      case adapter.base64url_decode(trimmed) {
+        Ok(bytes) ->
+          case
+            bit_array.byte_size(bytes) == 32
+            && adapter.base64url_encode(bytes) == trimmed
+          {
+            True -> Ok(bytes)
+            False ->
+              Error(InvalidEnvVar(
+                name,
+                "must be canonical unpadded base64url encoding of 32 bytes",
+              ))
+          }
+        Error(Nil) ->
+          Error(InvalidEnvVar(
+            name,
+            "must be canonical unpadded base64url encoding of 32 bytes",
+          ))
       }
-    Error(Nil) ->
-      Error(InvalidEnvVar(name, "must be valid base64url (32 bytes)"))
   }
 }
 
@@ -672,11 +691,27 @@ fn parse_secrets(
         })
     },
   )
+  use _ <- result.try(
+    adapter.crypto_with_pepper_ring(current, previous)
+    |> result.map_error(fn(reason) {
+      let var_name = case previous {
+        [] -> "KUKURI_CLIENT_SECRET_PEPPER"
+        _ -> "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS"
+      }
+      InvalidEnvVar(var_name, reason)
+    }),
+  )
   use kek_raw <- result.try(lookup_required(lookup, "KUKURI_KEY_ENCRYPTION_KEY"))
   use kek <- result.try(parse_base64url_32_bytes(
     "KUKURI_KEY_ENCRYPTION_KEY",
     kek_raw,
   ))
+  use _ <- result.try(
+    adapter.jwe_aes256_gcm_key_protector(kek)
+    |> result.map_error(fn(reason) {
+      InvalidEnvVar("KUKURI_KEY_ENCRYPTION_KEY", reason)
+    }),
+  )
   Ok(runtime.PepperedSecrets(
     current_client_secret_pepper: current,
     previous_client_secret_peppers: previous,
@@ -706,6 +741,7 @@ fn parse_bind_config(
   default_port: Int,
   max_body_var: String,
   default_max_body: Int,
+  min_max_body: Int,
 ) -> Result(#(http_server.BindConfig, Int), ConfigLoadError) {
   let host =
     lookup_optional_non_empty(lookup, host_var)
@@ -721,7 +757,7 @@ fn parse_bind_config(
     lookup,
     max_body_var,
     default_max_body,
-    1,
+    min_max_body,
     65_536,
   ))
   use bind <- result.try(
@@ -749,6 +785,7 @@ fn parse_public_role(
     default_public_port,
     "KUKURI_PUBLIC_MAX_BODY_BYTES",
     http_public.default_max_body_bytes,
+    1,
   ))
   use login_ui_url <- result.try(lookup_required(lookup, "KUKURI_LOGIN_UI_URL"))
   use consent_ui_url <- result.try(lookup_required(
@@ -846,16 +883,21 @@ fn parse_internal_role(
     default_internal_port,
     "KUKURI_INTERNAL_MAX_BODY_BYTES",
     http_internal.default_max_body_bytes,
+    256,
   ))
   use login_mode <- result.try(
     case lookup_optional_non_empty(lookup, "KUKURI_INTERNAL_LOGIN_MODE") {
-      None | Some("signed_assertion") -> Ok(http_internal.SignedAssertionOnly)
-      Some("trusted_direct") -> Ok(http_internal.TrustedDirectOnly)
-      Some(_) ->
-        Error(InvalidEnvVar(
-          "KUKURI_INTERNAL_LOGIN_MODE",
-          "must be signed_assertion or trusted_direct",
-        ))
+      None -> Ok(http_internal.SignedAssertionOnly)
+      Some(raw) ->
+        case string.lowercase(raw) {
+          "signed_assertion" -> Ok(http_internal.SignedAssertionOnly)
+          "trusted_direct" -> Ok(http_internal.TrustedDirectOnly)
+          _ ->
+            Error(InvalidEnvVar(
+              "KUKURI_INTERNAL_LOGIN_MODE",
+              "must be signed_assertion or trusted_direct",
+            ))
+        }
     },
   )
   use admin_tokens <- result.try(parse_token_list(
@@ -895,6 +937,7 @@ fn parse_ops_role(
     default_ops_port,
     "KUKURI_OPS_MAX_BODY_BYTES",
     default_ops_max_body_bytes,
+    1,
   ))
   Ok(OpsRoleConfig(bind: bind))
 }
@@ -1014,6 +1057,15 @@ pub fn format_error(err: ConfigLoadError) -> String {
 }
 
 pub fn format_summary(cfg: AppConfig) -> String {
+  format_summary_with_ports(cfg, None, None, None)
+}
+
+pub fn format_summary_with_ports(
+  cfg: AppConfig,
+  public_port: Option(Int),
+  internal_port: Option(Int),
+  ops_port: Option(Int),
+) -> String {
   let notifier_label = case cfg.notifier_mode {
     PostgresNotifierMode -> "postgres"
     LocalNotifierMode -> "local"
@@ -1022,17 +1074,21 @@ pub fn format_summary(cfg: AppConfig) -> String {
   let roles =
     []
     |> append_role(cfg.public_role, fn(r: PublicRoleConfig) {
-      "public(" <> format_bind(r.bind) <> ")"
+      "public(" <> format_bind(r.bind, public_port) <> ")"
     })
     |> append_role(cfg.internal_role, fn(r: InternalRoleConfig) {
       let mode = case r.login_submission_mode {
         http_internal.SignedAssertionOnly -> "signed_assertion"
         http_internal.TrustedDirectOnly -> "trusted_direct"
       }
-      "internal(" <> format_bind(r.bind) <> ", login_mode=" <> mode <> ")"
+      "internal("
+      <> format_bind(r.bind, internal_port)
+      <> ", login_mode="
+      <> mode
+      <> ")"
     })
     |> append_role(cfg.ops_role, fn(r: OpsRoleConfig) {
-      "ops(" <> format_bind(r.bind) <> ")"
+      "ops(" <> format_bind(r.bind, ops_port) <> ")"
     })
     |> append_role(cfg.bcl_worker, fn(_) { "bcl_worker" })
     |> append_role(cfg.maintenance_worker, fn(_) { "maintenance_worker" })
@@ -1065,10 +1121,12 @@ fn append_role(
   }
 }
 
-fn format_bind(bind: http_server.BindConfig) -> String {
-  http_server.bind_interface(bind)
-  <> ":"
-  <> int.to_string(http_server.bind_port(bind))
+fn format_bind(
+  bind: http_server.BindConfig,
+  actual_port: Option(Int),
+) -> String {
+  let port = option.unwrap(actual_port, http_server.bind_port(bind))
+  http_server.bind_interface(bind) <> ":" <> int.to_string(port)
 }
 
 fn bool_to_string(b: Bool) -> String {

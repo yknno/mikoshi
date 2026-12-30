@@ -1,12 +1,10 @@
 import gleam/io
+import gleam/string
 import kukuri/app
 import kukuri/config
 
 @external(erlang, "os_signal_ffi", "get_plain_args")
 fn get_plain_args() -> List(String)
-
-@external(erlang, "os_signal_ffi", "write_stderr")
-fn write_stderr(msg: String) -> Nil
 
 @external(erlang, "os_signal_ffi", "halt_with_code")
 fn halt_with_code(code: Int) -> Nil
@@ -22,13 +20,25 @@ pub type CliCommand {
 pub fn parse_command(args: List(String)) -> Result(CliCommand, String) {
   case args {
     [] | ["serve"] -> Ok(ServeCommand)
+    ["serve", ..] -> Error("unexpected arguments for serve")
     ["migrate"] -> Ok(MigrateCommand)
+    ["migrate", ..] -> Error("unexpected arguments for migrate")
     ["check-config"] -> Ok(CheckConfigCommand)
-    ["bootstrap-key", key_id] if key_id != "" ->
-      Ok(BootstrapKeyCommand(key_id: key_id))
+    ["check-config", ..] -> Error("unexpected arguments for check-config")
+    ["bootstrap-key", "--help"] | ["bootstrap-key", "-h"] -> Ok(HelpCommand)
+    ["bootstrap-key", key_id] ->
+      case string.trim(key_id) {
+        "" -> Error("bootstrap-key <key_id> must not be empty")
+        trimmed ->
+          case string.starts_with(trimmed, "-") {
+            True -> Error("bootstrap-key <key_id> must not start with '-'")
+            False -> Ok(BootstrapKeyCommand(key_id: key_id))
+          }
+      }
     ["bootstrap-key"] -> Error("bootstrap-key requires a <key_id> argument")
-    ["bootstrap-key", _] -> Error("bootstrap-key <key_id> must not be empty")
+    ["bootstrap-key", _, ..] -> Error("unexpected arguments for bootstrap-key")
     ["--help"] | ["-h"] | ["help"] -> Ok(HelpCommand)
+    ["help", ..] -> Error("unexpected arguments for help")
     [other, ..] -> Error("unknown command: " <> other)
   }
 }
@@ -46,8 +56,8 @@ pub fn usage_text() -> String {
 pub fn main() -> Nil {
   case parse_command(get_plain_args()) {
     Error(msg) -> {
-      write_stderr("error: " <> msg)
-      write_stderr(usage_text())
+      io.println_error("error: " <> msg)
+      io.println_error(usage_text())
       halt_with_code(2)
     }
     Ok(HelpCommand) -> {
@@ -61,14 +71,14 @@ pub fn main() -> Nil {
           halt_with_code(0)
         }
         Error(err) -> {
-          write_stderr("error: " <> config.format_error(err))
+          io.println_error("error: " <> config.format_error(err))
           halt_with_code(1)
         }
       }
     Ok(MigrateCommand) ->
       case config.load_database_config_from_env() {
         Error(err) -> {
-          write_stderr("error: " <> config.format_error(err))
+          io.println_error("error: " <> config.format_error(err))
           halt_with_code(1)
         }
         Ok(db_cfg) ->
@@ -78,7 +88,7 @@ pub fn main() -> Nil {
               halt_with_code(0)
             }
             Error(err) -> {
-              write_stderr("error: " <> app.format_start_error(err))
+              io.println_error("error: " <> app.format_start_error(err))
               halt_with_code(1)
             }
           }
@@ -86,7 +96,7 @@ pub fn main() -> Nil {
     Ok(BootstrapKeyCommand(key_id)) ->
       case config.load_bootstrap_key_config_from_env() {
         Error(err) -> {
-          write_stderr("error: " <> config.format_error(err))
+          io.println_error("error: " <> config.format_error(err))
           halt_with_code(1)
         }
         Ok(cfg) ->
@@ -96,7 +106,7 @@ pub fn main() -> Nil {
               halt_with_code(0)
             }
             Error(err) -> {
-              write_stderr("error: " <> app.format_start_error(err))
+              io.println_error("error: " <> app.format_start_error(err))
               halt_with_code(1)
             }
           }
@@ -104,30 +114,42 @@ pub fn main() -> Nil {
     Ok(ServeCommand) ->
       case config.load_from_env() {
         Error(err) -> {
-          write_stderr("error: " <> config.format_error(err))
+          io.println_error("error: " <> config.format_error(err))
           halt_with_code(1)
         }
         Ok(cfg) ->
-          case app.default_production_ports() {
+          case app.default_production_ports_for_config(cfg) {
             Error(err) -> {
-              write_stderr("error: " <> app.format_start_error(err))
+              io.println_error("error: " <> app.format_start_error(err))
               halt_with_code(1)
             }
             Ok(ports) ->
               case app.start(cfg, ports) {
                 Error(err) -> {
-                  write_stderr("error: " <> app.format_start_error(err))
+                  io.println_error("error: " <> app.format_start_error(err))
                   halt_with_code(1)
                 }
                 Ok(running) -> {
-                  io.println("serving " <> config.format_summary(cfg))
-                  case app.await_shutdown(running) {
+                  let bound = app.listener_ports(running)
+                  case
+                    app.await_shutdown_with_ready_hook(running, fn() {
+                      io.println(
+                        "serving "
+                        <> config.format_summary_with_ports(
+                          cfg,
+                          bound.public_port,
+                          bound.internal_port,
+                          bound.ops_port,
+                        ),
+                      )
+                    })
+                  {
                     Ok(sig_name) -> {
                       io.println("shutdown complete signal=" <> sig_name)
                       halt_with_code(0)
                     }
                     Error(reason) -> {
-                      write_stderr("error: " <> reason)
+                      io.println_error("error: " <> reason)
                       halt_with_code(1)
                     }
                   }

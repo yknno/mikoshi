@@ -5,6 +5,7 @@ import gleam/erlang/process
 import gleam/http.{Get}
 import gleam/http/request
 import gleam/httpc
+import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor
 import gleam/result
@@ -14,10 +15,17 @@ import kukuri/app
 import kukuri/config
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
+import kukuri/http/server as http_server
+import kukuri/internal/http/wire
 import kukuri/postgres/schema as pg_schema
 import kukuri/postgres/store as pg_store
 import kukuri/runtime
 import pog
+
+type SignalRef
+
+@external(erlang, "os_signal_ffi", "install")
+fn os_signal_install(target: process.Pid) -> Result(SignalRef, String)
 
 @external(erlang, "os_signal_ffi", "notify_signal_for_test")
 fn notify_signal_for_test(sig: String) -> Nil
@@ -30,6 +38,17 @@ fn has_kukuri_signal_handler() -> Bool
 
 @external(erlang, "os_signal_ffi", "stop_supervisor")
 fn stop_supervisor_ffi(pid: process.Pid, timeout_ms: Int) -> Nil
+
+@external(erlang, "os_signal_ffi", "is_process_alive")
+fn is_process_alive_ffi(pid: process.Pid) -> Bool
+
+type LoggerLevel
+
+@external(erlang, "app_test_ffi", "silence_logger_level")
+fn silence_logger_level() -> LoggerLevel
+
+@external(erlang, "app_test_ffi", "restore_logger_level")
+fn restore_logger_level(level: LoggerLevel) -> Nil
 
 fn test_database_url() -> String {
   envoy.get("KUKURI_TEST_DATABASE_URL")
@@ -109,7 +128,7 @@ fn reset_test_db() -> Nil {
   Nil
 }
 
-fn httpc_get(port: Int, path: String, auth_token: Option(String)) {
+fn httpc_get_result(port: Int, path: String, auth_token: Option(String)) {
   let base_req =
     request.new()
     |> request.set_method(Get)
@@ -121,8 +140,23 @@ fn httpc_get(port: Int, path: String, auth_token: Option(String)) {
     None -> base_req
     Some(tok) -> request.set_header(base_req, "authorization", "Bearer " <> tok)
   }
-  let assert Ok(resp) = httpc.send(req)
+  httpc.send(req)
+}
+
+fn httpc_get(port: Int, path: String, auth_token: Option(String)) {
+  let assert Ok(resp) = httpc_get_result(port, path, auth_token)
   resp
+}
+
+fn poll_for_draining(port: Int, remaining_ms: Int) -> Bool {
+  case httpc_get_result(port, "/readyz", None) {
+    Ok(resp) if resp.status == 503 -> string.contains(resp.body, "\"draining\"")
+    _ if remaining_ms > 0 -> {
+      process.sleep(20)
+      poll_for_draining(port, remaining_ms - 20)
+    }
+    _ -> False
+  }
 }
 
 pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
@@ -130,6 +164,7 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   let env = base_valid_env()
   let assert Ok(cfg) = config.from_lookup(map_lookup(env))
   assert cfg.notifier_mode == config.PostgresNotifierMode
+  assert cfg.shutdown.shutdown_timeout_ms == 30_000
   assert option.is_some(cfg.public_role)
   assert option.is_some(cfg.internal_role)
   assert option.is_some(cfg.ops_role)
@@ -138,11 +173,28 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   let summary = config.format_summary(cfg)
   assert string.contains(summary, "issuer=https://id.example.com")
   assert string.contains(summary, "notifier=postgres")
+  assert string.contains(summary, "shutdown_timeout_ms=30000")
   assert !string.contains(summary, b64_32(0x11))
   assert !string.contains(summary, b64_32(0x22))
   assert !string.contains(summary, "admin-tok-0123456789abcdef0123456789abcdef")
   assert !string.contains(summary, "login-tok-0123456789abcdef0123456789abcdef")
   assert !string.contains(summary, test_database_url())
+
+  let bound_summary =
+    config.format_summary_with_ports(
+      cfg,
+      Some(18_080),
+      Some(18_081),
+      Some(19_090),
+    )
+  assert string.contains(bound_summary, "public(127.0.0.1:18080)")
+  assert string.contains(bound_summary, "internal(127.0.0.1:18081")
+  assert string.contains(bound_summary, "ops(127.0.0.1:19090)")
+
+  // Standalone default ports reject default SignedAssertionOnly.
+  assert result.is_error(app.default_production_ports_for_config(cfg))
+  let assert Error(app.UnsupportedStandaloneLoginMode) =
+    app.default_production_ports_for_config(cfg)
 
   // 2. Split-role config omits UI URLs and internal tokens cleanly.
   let split_env =
@@ -160,6 +212,7 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert option.is_some(split_cfg.ops_role)
   assert option.is_some(split_cfg.bcl_worker)
   assert option.is_some(split_cfg.maintenance_worker)
+  assert result.is_ok(app.default_production_ports_for_config(split_cfg))
 
   // 3. Shared token across admin and login lists merges scopes without duplicate error.
   let shared_tok = "shared-tok-0123456789abcdef0123456789abcdef"
@@ -167,10 +220,11 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
     env
     |> with_override("KUKURI_INTERNAL_ADMIN_TOKENS", shared_tok)
     |> with_override("KUKURI_INTERNAL_LOGIN_TOKENS", shared_tok)
-    |> with_override("KUKURI_INTERNAL_LOGIN_MODE", "trusted_direct")
+    |> with_override("KUKURI_INTERNAL_LOGIN_MODE", "TRUSTED_DIRECT")
   let assert Ok(merged_cfg) = config.from_lookup(map_lookup(merged_env))
   let assert Some(int_role) = merged_cfg.internal_role
   assert int_role.login_submission_mode == http_internal.TrustedDirectOnly
+  assert result.is_ok(app.default_production_ports_for_config(merged_cfg))
 
   // Intra-list duplicate token is rejected.
   let dup_env =
@@ -182,11 +236,23 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   assert config.from_lookup(map_lookup(dup_env))
     == Error(config.InvalidInternalConfig(http_internal.DuplicateBearerToken))
 
-  // 4. Missing required env vars fail closed.
+  // 4. Missing required env vars & empty string fail closed (no silent fallback).
   assert config.from_lookup(map_lookup(without_key(env, "KUKURI_ISSUER")))
     == Error(config.MissingEnvVar("KUKURI_ISSUER"))
   assert config.from_lookup(map_lookup(without_key(env, "KUKURI_DATABASE_URL")))
     == Error(config.MissingEnvVar("KUKURI_DATABASE_URL"))
+  let empty_db_with_fallback =
+    env
+    |> with_override("KUKURI_DATABASE_URL", "")
+    |> with_override("DATABASE_URL", test_database_url())
+  assert config.from_lookup(map_lookup(empty_db_with_fallback))
+    == Error(config.InvalidEnvVar("KUKURI_DATABASE_URL", "must not be blank"))
+  assert config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_DATABASE_URL", "   ")),
+    )
+    == Error(config.InvalidEnvVar("KUKURI_DATABASE_URL", "must not be blank"))
+  assert config.from_lookup(map_lookup(with_override(env, "KUKURI_ROLES", "")))
+    == Error(config.InvalidEnvVar("KUKURI_ROLES", "must not be blank"))
   assert config.from_lookup(
       map_lookup(without_key(env, "KUKURI_CLIENT_SECRET_PEPPER")),
     )
@@ -201,32 +267,103 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   let bad_pepper_msg = config.format_error(bad_pepper_err)
   assert !string.contains(bad_pepper_msg, secret_sentinel)
 
+  // Strict canonical base64url rejects padding, standard +//, and whitespace.
+  let padded_pepper = b64_32(0x11) <> "="
+  let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_CLIENT_SECRET_PEPPER",
+        padded_pepper,
+      )),
+    )
+  let bad_chars_pepper = string.repeat("+", 43)
+  let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_CLIENT_SECRET_PEPPER",
+        bad_chars_pepper,
+      )),
+    )
+  let space_pepper =
+    string.slice(b64_32(0x11), 0, 10)
+    <> " "
+    <> string.slice(b64_32(0x11), 11, 32)
+  let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
+    config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_CLIENT_SECRET_PEPPER", space_pepper)),
+    )
+
+  // Pepper ring duplicates and >4 previous peppers fail in config.from_lookup.
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+    _,
+  )) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+        b64_32(0x11),
+      )),
+    )
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+    _,
+  )) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+        b64_32(0x31) <> "," <> b64_32(0x31),
+      )),
+    )
+  let five_peppers =
+    string.join(
+      [b64_32(0x31), b64_32(0x32), b64_32(0x33), b64_32(0x34), b64_32(0x35)],
+      ",",
+    )
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+    _,
+  )) =
+    config.from_lookup(
+      map_lookup(with_override(
+        env,
+        "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+        five_peppers,
+      )),
+    )
+
   // Valid base64url but wrong length (16 bytes) rejected.
   let short_pepper =
     adapter.base64url_encode(<<
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11,
-      12,
-      13,
-      14,
-      15,
-      16,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     >>)
   let assert Error(config.InvalidEnvVar("KUKURI_CLIENT_SECRET_PEPPER", _)) =
     config.from_lookup(
       map_lookup(with_override(env, "KUKURI_CLIENT_SECRET_PEPPER", short_pepper)),
     )
 
-  // 6. Invalid TTL rejected.
+  // 6. Accurate bounds messages for internal max body and refresh grace.
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_INTERNAL_MAX_BODY_BYTES",
+    msg_mb,
+  )) =
+    config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_INTERNAL_MAX_BODY_BYTES", "100")),
+    )
+  assert string.contains(msg_mb, "256")
+  assert string.contains(msg_mb, "65536")
+
+  let assert Error(config.InvalidEnvVar("KUKURI_REFRESH_GRACE_SECONDS", msg_rg)) =
+    config.from_lookup(
+      map_lookup(with_override(env, "KUKURI_REFRESH_GRACE_SECONDS", "61")),
+    )
+  assert string.contains(msg_rg, "0")
+  assert string.contains(msg_rg, "60")
+
+  // Invalid TTL rejected.
   let assert Error(config.InvalidUsecaseConfig(_)) =
     config.from_lookup(
       map_lookup(with_override(env, "KUKURI_SESSION_IDLE_TTL_SECONDS", "999999")),
@@ -255,16 +392,33 @@ pub fn config_from_lookup_defaults_validation_and_secret_redaction_test() {
   // 9. CLI command parser.
   assert kukuri.parse_command([]) == Ok(kukuri.ServeCommand)
   assert kukuri.parse_command(["serve"]) == Ok(kukuri.ServeCommand)
+  assert kukuri.parse_command(["serve", "--extra"])
+    == Error("unexpected arguments for serve")
   assert kukuri.parse_command(["migrate"]) == Ok(kukuri.MigrateCommand)
+  assert kukuri.parse_command(["migrate", "--dry-run"])
+    == Error("unexpected arguments for migrate")
   assert kukuri.parse_command(["check-config"]) == Ok(kukuri.CheckConfigCommand)
+  assert kukuri.parse_command(["check-config", "extra"])
+    == Error("unexpected arguments for check-config")
   assert kukuri.parse_command(["bootstrap-key", "k1"])
     == Ok(kukuri.BootstrapKeyCommand("k1"))
+  assert kukuri.parse_command(["bootstrap-key", "--help"])
+    == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["bootstrap-key", "-h"]) == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["bootstrap-key", "-flag"])
+    == Error("bootstrap-key <key_id> must not start with '-'")
+  assert kukuri.parse_command(["bootstrap-key", "   "])
+    == Error("bootstrap-key <key_id> must not be empty")
+  assert kukuri.parse_command(["bootstrap-key", "k1", "extra"])
+    == Error("unexpected arguments for bootstrap-key")
   assert kukuri.parse_command(["--help"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["-h"]) == Ok(kukuri.HelpCommand)
   assert kukuri.parse_command(["help"]) == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["help", "extra"])
+    == Error("unexpected arguments for help")
   assert result.is_error(kukuri.parse_command(["bootstrap-key"]))
   assert result.is_error(kukuri.parse_command(["bootstrap-key", ""]))
-  assert result.is_error(kukuri.parse_command(["bogus"]))
+  assert kukuri.parse_command(["bogus"]) == Error("unknown command: bogus")
 }
 
 pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
@@ -272,13 +426,14 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
   let admin_tok = "admin-tok-0123456789abcdef0123456789abcdef"
   let env =
     base_valid_env()
+    |> with_override("KUKURI_INTERNAL_LOGIN_MODE", "trusted_direct")
     |> with_override("KUKURI_PUBLIC_PORT", "0")
     |> with_override("KUKURI_INTERNAL_PORT", "0")
     |> with_override("KUKURI_OPS_PORT", "0")
     |> with_override("KUKURI_BCL_POLL_INTERVAL_MS", "50")
     |> with_override("KUKURI_MAINTENANCE_POLL_INTERVAL_MS", "50")
-    |> with_override("KUKURI_SHUTDOWN_DRAIN_MS", "250")
-    |> with_override("KUKURI_SHUTDOWN_TIMEOUT_MS", "5000")
+    |> with_override("KUKURI_SHUTDOWN_DRAIN_MS", "1000")
+    |> with_override("KUKURI_SHUTDOWN_TIMEOUT_MS", "10000")
     |> with_override("KUKURI_DB_AUTO_MIGRATE", "true")
     |> with_override("KUKURI_NODE_ID", "app-e2e-node-1")
 
@@ -289,11 +444,11 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
   let assert Ok(Nil) = app.run_bootstrap_key(boot_cfg, "app-e2e-k1")
 
   let assert Ok(app_cfg) = config.from_lookup(map_lookup(env))
-  let assert Ok(ports) = app.default_production_ports()
+  let assert Ok(ports) = app.default_production_ports_for_config(app_cfg)
 
   let ready_box = process.new_subject()
   let done_box = process.new_subject()
-  let _ =
+  let owner_pid =
     process.spawn_unlinked(fn() {
       let assert Ok(running) = app.start(app_cfg, ports)
       let bound = app.listener_ports(running)
@@ -303,6 +458,18 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
         })
       process.send(done_box, res)
     })
+  let owner_mon = process.monitor(owner_pid)
+  use <- exception.defer(fn() {
+    process.demonitor_process(owner_mon)
+    case is_process_alive_ffi(owner_pid) && has_kukuri_signal_handler() {
+      True -> {
+        notify_signal_for_test("sigterm")
+        let _ = process.receive(done_box, within: 5000)
+        Nil
+      }
+      False -> Nil
+    }
+  })
 
   let assert Ok(bound) = process.receive(ready_box, within: 5000)
   let assert Some(pub_port) = bound.public_port
@@ -328,12 +495,10 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
   assert has_kukuri_signal_handler()
 
   notify_signal_for_test("sigterm")
-
-  // During drain grace window, /readyz should switch to 503 draining.
-  process.sleep(40)
-  let drain_resp = httpc_get(ops_port, "/readyz", None)
-  assert drain_resp.status == 503
-  assert string.contains(drain_resp.body, "\"draining\"")
+  // Poll /readyz until it flips to 503 draining within the 1000ms grace window.
+  assert poll_for_draining(ops_port, 600)
+  // Double-SIGTERM during drain must not kill the VM or corrupt handler restore.
+  notify_signal_for_test("sigterm")
 
   assert process.receive(done_box, within: 5000) == Ok(Ok("sigterm"))
   assert has_default_signal_handler()
@@ -341,11 +506,12 @@ pub fn app_postgres_live_lifecycle_and_sigterm_graceful_shutdown_test() {
 }
 
 pub fn app_start_failure_cleans_up_resources_without_crash_report_test() {
-  // Force DepsBuildFailed AFTER pg_sup starts, wait_until_ready succeeds, and
+  // 1. Force DepsBuildFailed AFTER pg_sup starts, wait_until_ready succeeds, and
   // PostgresNotifier starts so both notifier and pg_sup cleanup paths execute.
   let env =
     base_valid_env()
     |> with_override("KUKURI_NOTIFIER_MODE", "postgres")
+    |> with_override("KUKURI_INTERNAL_LOGIN_MODE", "trusted_direct")
     |> with_override("KUKURI_PUBLIC_PORT", "0")
     |> with_override("KUKURI_INTERNAL_PORT", "0")
     |> with_override("KUKURI_OPS_PORT", "0")
@@ -358,7 +524,87 @@ pub fn app_start_failure_cleans_up_resources_without_crash_report_test() {
         current_client_secret_pepper: <<>>,
       ),
     )
-  let assert Ok(ports) = app.default_production_ports()
+  let assert Ok(ports) = app.default_production_ports_for_config(base_cfg)
   let assert Error(app.DepsBuildFailed(runtime.InvalidClientSecretPepper(_))) =
     app.start(bad_cfg, ports)
+
+  // 2. Force eaddrinuse during runtime.start_supervised by occupying the ops port.
+  let port_box = process.new_subject()
+  let assert Ok(occupy_bind) =
+    http_server.new_bind_config(
+      interface: "127.0.0.1",
+      port: 0,
+      max_body_bytes: 1024,
+      on_listen: Some(fn(p, _scheme, _addr) { process.send(port_box, p) }),
+    )
+  let assert Ok(occupier) =
+    http_server.start(occupy_bind, fn(_) { wire.not_found_json() })
+  use <- exception.defer(fn() { stop_supervisor_ffi(occupier.pid, 5000) })
+  let assert Ok(occupied_port) = process.receive(port_box, within: 5000)
+
+  let conflict_env =
+    env
+    |> with_override("KUKURI_ROLES", "ops")
+    |> with_override("KUKURI_OPS_PORT", int.to_string(occupied_port))
+  let assert Ok(conflict_cfg) = config.from_lookup(map_lookup(conflict_env))
+  let assert Ok(conflict_ports) =
+    app.default_production_ports_for_config(conflict_cfg)
+  let conflict_result = {
+    let prev_level = silence_logger_level()
+    use <- exception.defer(fn() { restore_logger_level(prev_level) })
+    app.start(conflict_cfg, conflict_ports)
+  }
+  let assert Error(app.RuntimeStartFailed(_)) = conflict_result
+}
+
+pub fn app_supervisor_down_and_dead_caller_signal_restore_test() {
+  // 1. SupervisorDown during await_shutdown does not kill the caller, cleans up
+  // remaining resources, and restores erl_signal_handler.
+  let env =
+    base_valid_env()
+    |> with_override("KUKURI_ROLES", "ops")
+    |> with_override("KUKURI_NOTIFIER_MODE", "postgres")
+    |> with_override("KUKURI_OPS_PORT", "0")
+    |> with_override("KUKURI_SHUTDOWN_DRAIN_MS", "500")
+    |> with_override("KUKURI_SHUTDOWN_TIMEOUT_MS", "5000")
+  let assert Ok(app_cfg) = config.from_lookup(map_lookup(env))
+  let assert Ok(ports) = app.default_production_ports_for_config(app_cfg)
+
+  let sup_box = process.new_subject()
+  let done_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let assert Ok(running) = app.start(app_cfg, ports)
+      let sup_pid = app.runtime_supervisor_pid(running)
+      let res =
+        app.await_shutdown_with_ready_hook(running, fn() {
+          process.send(sup_box, sup_pid)
+        })
+      process.send(done_box, res)
+    })
+
+  let assert Ok(runtime_sup_pid) = process.receive(sup_box, within: 5000)
+  assert has_kukuri_signal_handler()
+  stop_supervisor_ffi(runtime_sup_pid, 5000)
+
+  assert process.receive(done_box, within: 5000)
+    == Ok(Error("supervisor_exited_unexpectedly"))
+  assert has_default_signal_handler()
+  assert !has_kukuri_signal_handler()
+
+  // 2. If a caller holding os_signal_ffi dies abruptly, the handler auto-restores
+  // erl_signal_handler via TargetPid monitor.
+  let installed_box = process.new_subject()
+  let victim =
+    process.spawn_unlinked(fn() {
+      let res = os_signal_install(process.self())
+      process.send(installed_box, res)
+      process.sleep_forever()
+    })
+  let assert Ok(Ok(_ref)) = process.receive(installed_box, within: 2000)
+  assert has_kukuri_signal_handler()
+  process.kill(victim)
+  process.sleep(50)
+  assert has_default_signal_handler()
+  assert !has_kukuri_signal_handler()
 }
