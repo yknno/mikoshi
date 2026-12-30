@@ -3264,6 +3264,287 @@ pub fn internal_queue_admin_routes_auth_pagination_and_replay_wakeup_test() {
   notif.unsubscribe(sub_handle)
 }
 
+pub fn internal_login_extend_and_cancel_routes_test() {
+  let #(deps, clock, trusted_cfg, pub_cfg) =
+    make_env("https://id.example.com", http_internal.TrustedDirectOnly)
+  let signed_cfg =
+    default_internal_cfg(
+      iss_uri("https://id.example.com"),
+      http_internal.SignedAssertionOnly,
+    )
+
+  // Setup keyring + public client via internal routes.
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/keyring/init",
+        json.object([#("key_id", json.string("ext-k1"))]),
+        Some(admin_token),
+      ),
+    ).status
+    == 201
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/clients/public",
+        json.object([
+          #("client_id", json.string("pub-int-login")),
+          #(
+            "redirect_uris",
+            json.array(["https://spa.example.com/cb"], json.string),
+          ),
+          #("allowed_scopes", json.array(["openid"], json.string)),
+          #("allowed_resources", json.array([], json.string)),
+        ]),
+        Some(admin_token),
+      ),
+    ).status
+    == 201
+
+  let start_flow = fn(state_val: String) {
+    let r =
+      http_public.handle(
+        deps,
+        pub_cfg,
+        request.new()
+          |> request.set_method(Get)
+          |> request.set_scheme(http.Https)
+          |> request.set_host("id.example.com")
+          |> request.set_path("/oauth/authorize")
+          |> fn(req) {
+            request.Request(
+              ..req,
+              query: Some(
+                uri.query_to_string([
+                  #("response_type", "code"),
+                  #("client_id", "pub-int-login"),
+                  #("redirect_uri", "https://spa.example.com/cb"),
+                  #("scope", "openid"),
+                  #("code_challenge", pkce_challenge(pkce_verifier)),
+                  #("code_challenge_method", "S256"),
+                  #("state", state_val),
+                ]),
+              ),
+            )
+          },
+      )
+    query_param(parse_location_uri(r), "flow_id")
+  }
+
+  // Auth, scope, method, and payload validation across both routes.
+  list.each(["/internal/login/extend", "/internal/login/cancel"], fn(path) {
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("flow-x"))]),
+          None,
+        ),
+      ).status
+      == 401
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("flow-x"))]),
+          Some("invalid-token-0123456789abcdef0123456789"),
+        ),
+      ).status
+      == 401
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("flow-x"))]),
+          Some(admin_token),
+        ),
+      ).status
+      == 403
+    let m_resp =
+      http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_get(path, None, Some(login_token)),
+      )
+    assert m_resp.status == 405
+    assert response.get_header(m_resp, "allow") == Ok("POST")
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([
+            #("flow_id", json.string("flow-x")),
+            #("extra", json.string("nope")),
+          ]),
+          Some(login_token),
+        ),
+      ).status
+      == 400
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(path, json.object([]), Some(login_token)),
+      ).status
+      == 400
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("bad\nflow"))]),
+          Some(login_token),
+        ),
+      ).status
+      == 400
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("flow-x"))]),
+          Some(login_token),
+        )
+          |> fn(r) { request.Request(..r, query: Some("a=1")) },
+      ).status
+      == 400
+    assert http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string("flow-missing"))]),
+          Some(login_token),
+        ),
+      ).status
+      == 404
+  })
+
+  // SignedAssertionOnly mode: extend & cancel both succeed.
+  let fid1 = start_flow("st-signed")
+  let _ = fake_clock.advance_seconds(clock, 100)
+  let ext1 =
+    http_internal.handle(
+      deps,
+      signed_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid1))]),
+        Some(login_token),
+      ),
+    )
+  assert ext1.status == 200
+  assert json_string_field(ext1.body, "flow_id") == fid1
+  assert json_int_field(ext1.body, "remaining_seconds") > 0
+  let cancel1 =
+    http_internal.handle(
+      deps,
+      signed_cfg,
+      req_post_json(
+        "/internal/login/cancel",
+        json.object([#("flow_id", json.string(fid1))]),
+        Some(login_token),
+      ),
+    )
+  assert cancel1.status == 200
+  assert json_string_field(cancel1.body, "flow_id") == fid1
+  let assert Ok(cancel1_uri) =
+    uri.parse(json_string_field(cancel1.body, "redirect_to"))
+  assert query_param(cancel1_uri, "error") == "access_denied"
+  assert query_param(cancel1_uri, "error_description") == "access denied"
+  assert query_param(cancel1_uri, "state") == "st-signed"
+  assert query_param(cancel1_uri, "iss") == "https://id.example.com"
+  // Cancelling again -> 409 conflict.
+  assert http_internal.handle(
+      deps,
+      signed_cfg,
+      req_post_json(
+        "/internal/login/cancel",
+        json.object([#("flow_id", json.string(fid1))]),
+        Some(login_token),
+      ),
+    ).status
+    == 409
+  // Completing a cancelled flow -> 409 conflict.
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/complete",
+        json.object([
+          #("flow_id", json.string(fid1)),
+          #("subject", json.string("user-1")),
+          #("authenticated_at", json.int(1_700_000_100)),
+          #("amr", json.array(["pwd"], json.string)),
+        ]),
+        Some(login_token),
+      ),
+    ).status
+    == 409
+
+  // TrustedDirectOnly mode: extend respects max_flow_lifetime_seconds cap, rejects completed/expired.
+  let fid2 = start_flow("st-trusted")
+  let _ = fake_clock.advance_seconds(clock, 200)
+  let ext2 =
+    http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid2))]),
+        Some(login_token),
+      ),
+    )
+  assert ext2.status == 200
+  assert json_int_field(ext2.body, "expires_at")
+    <= 1_700_000_100 + deps.config.max_flow_lifetime_seconds
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/complete",
+        json.object([
+          #("flow_id", json.string(fid2)),
+          #("subject", json.string("user-2")),
+          #("authenticated_at", json.int(1_700_000_300)),
+          #("amr", json.array(["pwd"], json.string)),
+        ]),
+        Some(login_token),
+      ),
+    ).status
+    == 200
+  // After complete_external_login (LoginCompletedPendingReturn) -> 409.
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid2))]),
+        Some(login_token),
+      ),
+    ).status
+    == 409
+
+  // Expired flow -> 400 on extend.
+  let fid3 = start_flow("st-exp")
+  let _ = fake_clock.advance_seconds(clock, deps.config.login_ttl_seconds + 1)
+  assert http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid3))]),
+        Some(login_token),
+      ),
+    ).status
+    == 400
+}
+
 fn mikoshi_kernel_osid(raw: String) {
   kukuri_session_new_oidc_sid(raw)
 }

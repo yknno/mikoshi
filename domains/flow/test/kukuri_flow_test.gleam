@@ -2988,3 +2988,104 @@ pub fn fulfill_flow_termination_propagates_persist_error_and_exposes_id_test() {
     })
     == Error("persist_flow_failed")
 }
+
+pub fn external_login_extend_and_cancel_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("flow-ext-s2s")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(awaiting) =
+    kukuri_flow.start_authorization_from_par(
+      staged,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+
+  // extend_external_login_deadline rejects non-positive extension_seconds.
+  assert kukuri_flow.extend_external_login_deadline(awaiting, ts(1020), 0, 600)
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+  assert kukuri_flow.extend_external_login_deadline(
+      awaiting,
+      ts(1020),
+      -10,
+      600,
+    )
+    == Error(kukuri_flow.InvalidTtlSeconds(-10))
+
+  // Extends deadline in AwaitingExternalLogin and caps at created_at + max_flow_lifetime_seconds.
+  let assert Ok(#(ext1, exp1)) =
+    kukuri_flow.extend_external_login_deadline(awaiting, ts(1200), 300, 600)
+  assert exp1 == ts(1500)
+  let assert Ok(#(ext2, exp2)) =
+    kukuri_flow.extend_external_login_deadline(ext1, ts(1400), 300, 600)
+  assert exp2 == ts(1600)
+
+  // Rejects expired flow.
+  assert kukuri_flow.extend_external_login_deadline(ext2, ts(1600), 300, 900)
+    == Error(kukuri_flow.FlowIsExpired)
+  assert kukuri_flow.cancel_external_login(ext2, ts(1600))
+    == Error(kukuri_flow.FlowIsExpired)
+
+  // cancel_external_login transitions AwaitingExternalLogin -> FlowTerminated(Cancelled).
+  let assert Ok(cancelled) =
+    kukuri_flow.cancel_external_login(awaiting, ts(1050))
+  assert kukuri_flow.flow_state(cancelled)
+    == kukuri_flow.FlowTerminated(ts(1050), kukuri_flow.Cancelled)
+
+  // Rejects non-AwaitingExternalLogin states (ParStaged, LoginCompletedPendingReturn,
+  // AwaitingExternalConsent, FlowTerminated).
+  let assert Ok(completed) =
+    kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-s2s"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      completed,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-s2s"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  let consenting = decision.flow
+
+  list.each([staged, completed, consenting, cancelled], fn(non_login_flow) {
+    let expected_actual = case kukuri_flow.flow_state(non_login_flow) {
+      kukuri_flow.ParStaged(..) -> kukuri_flow.ParStagedState
+      kukuri_flow.LoginCompletedPendingReturn(..) ->
+        kukuri_flow.LoginCompletedPendingReturnState
+      kukuri_flow.AwaitingExternalConsent(..) ->
+        kukuri_flow.AwaitingExternalConsentState
+      _ -> kukuri_flow.FlowTerminatedState
+    }
+    assert kukuri_flow.extend_external_login_deadline(
+        non_login_flow,
+        ts(1035),
+        300,
+        600,
+      )
+      == Error(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.AwaitingExternalLoginState,
+        actual: expected_actual,
+      ))
+    assert kukuri_flow.cancel_external_login(non_login_flow, ts(1035))
+      == Error(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.AwaitingExternalLoginState,
+        actual: expected_actual,
+      ))
+  })
+}

@@ -3881,3 +3881,1183 @@ pub fn http_public_userinfo_e2e_and_rfc6750_test() {
   assert r_503_store.status == 503
   assert response.get_header(r_503_store, "www-authenticate") == Error(Nil)
 }
+
+// ---------------------------------------------------------------------------
+// Track 1C: Cross-origin login_ui_url, extend cookie clearing, error matrices
+// ---------------------------------------------------------------------------
+
+pub fn http_public_cross_origin_login_ui_browser_flow_test() {
+  let issuer = iss_uri("https://id.example.com")
+  let #(deps, clock, _default_cfg) = make_env("https://id.example.com")
+  let assert Ok(cfg) =
+    http_public.new_config(
+      issuer: issuer,
+      login_ui_url: "https://login.example.com/sign-in",
+      consent_ui_url: "https://id.example.com/ui/consent",
+    )
+  register_pub_client(deps, "pub-xo", ["https://spa.example.com/cb"])
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  let start_flow = fn(
+    pkce_ver: String,
+    state_val: String,
+    extra_headers: List(#(String, String)),
+  ) {
+    let base =
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("response_type", "code"),
+            #("client_id", "pub-xo"),
+            #("redirect_uri", "https://spa.example.com/cb"),
+            #("scope", "openid items:read"),
+            #("resource", "https://api-a.example.com"),
+            #("code_challenge", pkce_challenge(pkce_ver)),
+            #("code_challenge_method", "S256"),
+            #("state", state_val),
+          ]),
+        ),
+      )
+    let req =
+      list.fold(extra_headers, base, fn(r, h) {
+        request.set_header(r, h.0, h.1)
+      })
+    http_public.handle(deps, cfg, req)
+  }
+
+  // Flow 1: authorize redirects to cross-origin login_ui_url with __Host- flow cookie & Vary: Cookie.
+  let auth1 =
+    start_flow("pkce-xo-1-0123456789abcdef0123456789ABCDEFGH", "st-xo-1", [])
+  let loc1 = parse_location_uri(auth1)
+  assert loc1.scheme == Some("https")
+  assert loc1.host == Some("login.example.com")
+  assert loc1.path == "/sign-in"
+  assert response.get_header(auth1, "vary") == Ok("Cookie")
+  let fid1 = query_param(loc1, "flow_id")
+  let assert Ok(fc1_name) = credential.flow_browser_cookie_name(fid(fid1))
+  let fc1_line = find_set_cookie_line(auth1, fc1_name)
+  assert_host_cookie_attrs(fc1_line)
+  let fc1_pair = extract_cookie_pair(auth1, fc1_name)
+
+  // Cross-origin browser POSTs to /oauth/login/extend and /oauth/login/cancel are rejected (403).
+  list.each(["same-site", "cross-site"], fn(fetch_site) {
+    let ext_blocked =
+      http_public.handle(
+        deps,
+        cfg,
+        req_post_json(
+          "/oauth/login/extend",
+          json.object([#("flow_id", json.string(fid1))]),
+        )
+          |> request.set_header("origin", "https://login.example.com")
+          |> request.set_header("sec-fetch-site", fetch_site)
+          |> request.set_header("cookie", fc1_pair),
+      )
+    assert ext_blocked.status == 403
+    assert decode_json_string_field(ext_blocked.body, "error")
+      == "access_denied"
+    assert response.get_header(ext_blocked, "vary") == Ok("Cookie")
+
+    let cancel_blocked =
+      http_public.handle(
+        deps,
+        cfg,
+        req_post_json(
+          "/oauth/login/cancel",
+          json.object([#("flow_id", json.string(fid1))]),
+        )
+          |> request.set_header("origin", "https://login.example.com")
+          |> request.set_header("sec-fetch-site", fetch_site)
+          |> request.set_header("cookie", fc1_pair),
+      )
+    assert cancel_blocked.status == 403
+    assert decode_json_string_field(cancel_blocked.body, "error")
+      == "access_denied"
+    assert response.get_header(cancel_blocked, "vary") == Ok("Cookie")
+  })
+
+  // Flow stays alive; server-to-server extend_external_login_ttl succeeds.
+  let _ = fake_clock.advance_seconds(clock, 120)
+  let assert Ok(ext_s2s) =
+    authorize_service.extend_external_login_ttl(deps, fid(fid1))
+  assert ext_s2s.remaining_seconds > 120
+
+  // Top-level cross-site GET /oauth/login/callback succeeds with SameSite=Lax flow cookie.
+  let assert Ok(l1) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(fid1),
+      authn.TrustedDirectLogin(
+        subject: sub("user-xo-1"),
+        authenticated_at: ts(1_700_000_120),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let cb1 =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #("verifier", credential.login_verifier_to_string(l1.verifier)),
+          ]),
+        ),
+      )
+        |> request.set_header("sec-fetch-site", "cross-site")
+        |> request.set_header("cookie", fc1_pair),
+    )
+  let cb1_loc = parse_location_uri(cb1)
+  assert cb1_loc.host == Some("id.example.com")
+  assert cb1_loc.path == "/ui/consent"
+  assert response.get_header(cb1, "vary") == Ok("Cookie")
+  let csrf1 = fragment_param(cb1_loc, "csrf_token")
+  let sess1_pair = extract_cookie_pair(cb1, credential.session_cookie_name)
+
+  // Consent UI on same origin rejects cross-site/same-site, accepts same-origin.
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/consent", Some(uri.query_to_string([#("flow_id", fid1)])))
+        |> request.set_header("sec-fetch-site", "cross-site")
+        |> request.set_header("cookie", fc1_pair <> "; " <> sess1_pair),
+    ).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/consent", Some(uri.query_to_string([#("flow_id", fid1)])))
+        |> request.set_header("sec-fetch-site", "same-site")
+        |> request.set_header("cookie", fc1_pair <> "; " <> sess1_pair),
+    ).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/consent", Some(uri.query_to_string([#("flow_id", fid1)])))
+        |> request.set_header("sec-fetch-site", "same-origin")
+        |> request.set_header("cookie", fc1_pair <> "; " <> sess1_pair),
+    ).status
+    == 200
+  let approve1 =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/consent/approve",
+        json.object([
+          #("flow_id", json.string(fid1)),
+          #("csrf_token", json.string(csrf1)),
+        ]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("sec-fetch-site", "same-origin")
+        |> request.set_header("cookie", fc1_pair <> "; " <> sess1_pair),
+    )
+  assert approve1.status == 200
+
+  // Flow 2: same-site top-level GET /oauth/login/callback also succeeds.
+  let auth2 =
+    start_flow("pkce-xo-2-0123456789abcdef0123456789ABCDEFGH", "st-xo-2", [])
+  let fid2 = query_param(parse_location_uri(auth2), "flow_id")
+  let assert Ok(fc2_name) = credential.flow_browser_cookie_name(fid(fid2))
+  let fc2_pair = extract_cookie_pair(auth2, fc2_name)
+  let assert Ok(l2) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(fid2),
+      authn.TrustedDirectLogin(
+        subject: sub("user-xo-2"),
+        authenticated_at: ts(1_700_000_120),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let cb2 =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #("verifier", credential.login_verifier_to_string(l2.verifier)),
+          ]),
+        ),
+      )
+        |> request.set_header("sec-fetch-site", "same-site")
+        |> request.set_header("cookie", fc2_pair),
+    )
+  let cb2_loc = parse_location_uri(cb2)
+  assert cb2_loc.host == Some("id.example.com")
+  assert cb2_loc.path == "/ui/consent"
+  assert response.get_header(cb2, "vary") == Ok("Cookie")
+
+  // Flow 3: GET /oauth/authorize with expired session cookie redirects to cross-origin login UI
+  // AND emits BOTH Set-Cookie for the new flow cookie and Max-Age=0 clear for the dead session cookie.
+  let _ = fake_clock.advance_seconds(clock, 3700)
+  let auth3 =
+    start_flow("pkce-xo-3-0123456789abcdef0123456789ABCDEFGH", "st-xo-3", [
+      #("cookie", sess1_pair),
+    ])
+  let loc3 = parse_location_uri(auth3)
+  assert loc3.host == Some("login.example.com")
+  let fid3 = query_param(loc3, "flow_id")
+  let assert Ok(fc3_name) = credential.flow_browser_cookie_name(fid(fid3))
+  assert_host_cookie_attrs(find_set_cookie_line(auth3, fc3_name))
+  assert string.contains(
+    find_set_cookie_line(auth3, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+}
+
+pub fn http_public_extend_and_login_callback_error_cookie_matrix_test() {
+  let #(deps, clock, cfg) = make_env("https://id.example.com")
+  register_pub_client(deps, "pub-ec", ["https://spa.example.com/cb"])
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  let start_flow = fn(pkce_ver: String, state_val: String) {
+    let r =
+      http_public.handle(
+        deps,
+        cfg,
+        req_get(
+          "/oauth/authorize",
+          Some(
+            uri.query_to_string([
+              #("response_type", "code"),
+              #("client_id", "pub-ec"),
+              #("redirect_uri", "https://spa.example.com/cb"),
+              #("scope", "openid items:read"),
+              #("resource", "https://api-a.example.com"),
+              #("code_challenge", pkce_challenge(pkce_ver)),
+              #("code_challenge_method", "S256"),
+              #("state", state_val),
+            ]),
+          ),
+        ),
+      )
+    let fid_str = query_param(parse_location_uri(r), "flow_id")
+    let assert Ok(fc_name) = credential.flow_browser_cookie_name(fid(fid_str))
+    #(fid_str, fc_name, extract_cookie_pair(r, fc_name))
+  }
+
+  let complete_to_consent = fn(pkce_ver: String, subject_str: String) {
+    let #(fid_s, fc_name, fc_pair) = start_flow(pkce_ver, "st-ec")
+    let assert Ok(l) =
+      authorize_service.complete_external_login(
+        deps,
+        fid(fid_s),
+        authn.TrustedDirectLogin(
+          subject: sub(subject_str),
+          authenticated_at: fake_clock.as_clock(clock).now(),
+          amr: ["pwd"],
+          acr: None,
+          claim_material: empty_mat,
+        ),
+      )
+    let cb =
+      http_public.handle(
+        deps,
+        cfg,
+        req_get(
+          "/oauth/login/callback",
+          Some(
+            uri.query_to_string([
+              #("verifier", credential.login_verifier_to_string(l.verifier)),
+            ]),
+          ),
+        )
+          |> request.set_header("cookie", fc_pair),
+      )
+    let sess_pair = extract_cookie_pair(cb, credential.session_cookie_name)
+    #(fid_s, fc_name, fc_pair, sess_pair)
+  }
+
+  // 1. POST /oauth/login/extend on expired flow -> 400 + clears flow cookie.
+  let #(fid1, fc1_name, fc1_pair) =
+    start_flow("pkce-ec-1-0123456789abcdef0123456789ABCDEFGH", "st-1")
+  let _ = fake_clock.advance_seconds(clock, deps.config.login_ttl_seconds + 1)
+  let ext_login_exp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/login/extend",
+        json.object([#("flow_id", json.string(fid1))]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc1_pair),
+    )
+  assert ext_login_exp.status == 400
+  assert decode_json_string_field(ext_login_exp.body, "error")
+    == "invalid_request"
+  assert string.contains(
+    find_set_cookie_line(ext_login_exp, fc1_name),
+    "Max-Age=0",
+  )
+
+  // 2. POST /oauth/login/cancel form mode (303 access_denied) + expired form/JSON modes.
+  let #(fid2, fc2_name, fc2_pair) =
+    start_flow("pkce-ec-2-0123456789abcdef0123456789ABCDEFGH", "st-cancel-form")
+  let cancel_form =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/login/cancel", [#("flow_id", fid2)])
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc2_pair),
+    )
+  let cancel_loc = parse_location_uri(cancel_form)
+  assert query_param(cancel_loc, "error") == "access_denied"
+  assert query_param(cancel_loc, "state") == "st-cancel-form"
+  assert query_param(cancel_loc, "iss") == "https://id.example.com"
+  assert string.contains(
+    find_set_cookie_line(cancel_form, fc2_name),
+    "Max-Age=0",
+  )
+
+  let #(fid3, fc3_name, fc3_pair) =
+    start_flow("pkce-ec-3-0123456789abcdef0123456789ABCDEFGH", "st-cancel-exp")
+  let _ = fake_clock.advance_seconds(clock, deps.config.login_ttl_seconds + 1)
+  let cancel_exp_form =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/login/cancel", [#("flow_id", fid3)])
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc3_pair),
+    )
+  assert query_param(parse_location_uri(cancel_exp_form), "error")
+    == "invalid_request"
+  assert string.contains(
+    find_set_cookie_line(cancel_exp_form, fc3_name),
+    "Max-Age=0",
+  )
+  let cancel_exp_json =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/login/cancel",
+        json.object([#("flow_id", json.string(fid3))]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc3_pair),
+    )
+  assert cancel_exp_json.status == 400
+  assert string.contains(cancel_exp_json.body, "redirect_to")
+  assert string.contains(
+    find_set_cookie_line(cancel_exp_json, fc3_name),
+    "Max-Age=0",
+  )
+
+  // 3. POST /oauth/consent/extend on expired session -> 401 + clears session cookie.
+  let #(fid4, _fc4_name, fc4_pair, sess4_pair) =
+    complete_to_consent(
+      "pkce-ec-4-0123456789abcdef0123456789ABCDEFGH",
+      "user-ec-4",
+    )
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.session_idle_ttl_seconds + 1)
+  let ext_consent_sess_exp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/consent/extend",
+        json.object([#("flow_id", json.string(fid4))]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc4_pair <> "; " <> sess4_pair),
+    )
+  assert ext_consent_sess_exp.status == 401
+  assert decode_json_string_field(ext_consent_sess_exp.body, "error")
+    == "login_required"
+  assert string.contains(
+    find_set_cookie_line(ext_consent_sess_exp, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+
+  // 4. POST /oauth/consent/extend on expired flow (with active session) -> 400 + clears flow cookie.
+  let #(fid5, fc5_name, fc5_pair, sess5_pair) =
+    complete_to_consent(
+      "pkce-ec-5-0123456789abcdef0123456789ABCDEFGH",
+      "user-ec-5",
+    )
+  // Keep session alive while advancing past consent TTL (default 900s).
+  let _ = fake_clock.advance_seconds(clock, 400)
+  let _ =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/consent", Some(uri.query_to_string([#("flow_id", fid5)])))
+        |> request.set_header("cookie", fc5_pair <> "; " <> sess5_pair),
+    )
+  let _ = fake_clock.advance_seconds(clock, 501)
+  let ext_consent_flow_exp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/consent/extend",
+        json.object([#("flow_id", json.string(fid5))]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc5_pair <> "; " <> sess5_pair),
+    )
+  assert ext_consent_flow_exp.status == 400
+  assert decode_json_string_field(ext_consent_flow_exp.body, "error")
+    == "invalid_request"
+  assert string.contains(
+    find_set_cookie_line(ext_consent_flow_exp, fc5_name),
+    "Max-Age=0",
+  )
+
+  // 5. GET /oauth/login/callback error matrix.
+  assert http_public.handle(deps, cfg, req_get("/oauth/login/callback", None)).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", Some("verifier=abc&extra=1")),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", Some("verifier=%ZZ")),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", Some("verifier=not-a-valid-verifier")),
+    ).status
+    == 400
+
+  let #(fid6, fc6_name, fc6_pair) =
+    start_flow("pkce-ec-6-0123456789abcdef0123456789ABCDEFGH", "st-cb-6")
+  let assert Ok(l6) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(fid6),
+      authn.TrustedDirectLogin(
+        subject: sub("user-ec-6"),
+        authenticated_at: fake_clock.as_clock(clock).now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let v6_str = credential.login_verifier_to_string(l6.verifier)
+  let cb_q = Some(uri.query_to_string([#("verifier", v6_str)]))
+  // Missing, wrong, and duplicate flow cookie -> 403 without terminating flow.
+  assert http_public.handle(deps, cfg, req_get("/oauth/login/callback", cb_q)).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", cb_q)
+        |> request.set_header("cookie", fc6_name <> "=wrong"),
+    ).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", cb_q)
+        |> request.set_header("cookie", fc6_pair <> "; " <> fc6_pair),
+    ).status
+    == 403
+
+  // Wrong verifier secret -> direct JSON error (no Location) + terminates flow + clears flow cookie.
+  let assert Ok(wrong_v6) =
+    credential.new_login_verifier(
+      fid(fid6),
+      "wrong-verifier-secret-0123456789abcdef012345",
+    )
+  let bad_ver_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #("verifier", credential.login_verifier_to_string(wrong_v6)),
+          ]),
+        ),
+      )
+        |> request.set_header("cookie", fc6_pair),
+    )
+  assert bad_ver_resp.status == 400
+  assert response.get_header(bad_ver_resp, "location") == Error(Nil)
+  assert string.contains(
+    find_set_cookie_line(bad_ver_resp, fc6_name),
+    "Max-Age=0",
+  )
+  // Valid verifier afterwards fails with 403 (anti-oracle LoginCsrfMismatch) because flow was terminated.
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get("/oauth/login/callback", cb_q)
+        |> request.set_header("cookie", fc6_pair),
+    ).status
+    == 403
+
+  // Expired verifier -> direct JSON error (no Location) + terminates flow + clears flow cookie.
+  let #(fid7, fc7_name, fc7_pair) =
+    start_flow("pkce-ec-7-0123456789abcdef0123456789ABCDEFGH", "st-cb-7")
+  let assert Ok(l7) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(fid7),
+      authn.TrustedDirectLogin(
+        subject: sub("user-ec-7"),
+        authenticated_at: fake_clock.as_clock(clock).now(),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let _ = fake_clock.advance_seconds(clock, 121)
+  let exp_ver_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #("verifier", credential.login_verifier_to_string(l7.verifier)),
+          ]),
+        ),
+      )
+        |> request.set_header("cookie", fc7_pair),
+    )
+  assert exp_ver_resp.status == 400
+  assert response.get_header(exp_ver_resp, "location") == Error(Nil)
+  assert string.contains(
+    find_set_cookie_line(exp_ver_resp, fc7_name),
+    "Max-Age=0",
+  )
+}
+
+pub fn http_public_exhaustive_endpoint_error_matrix_test() {
+  let #(deps, clock, cfg) = make_env("https://id.example.com")
+  let conf_secret =
+    register_conf_client(deps, "conf-em", ["https://app.example.com/cb"])
+  register_pub_client(deps, "pub-em", ["https://spa.example.com/cb"])
+  let chal = pkce_challenge("pkce-em-0123456789abcdef0123456789ABCDEFGH")
+  let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+
+  // --- GET /oauth/authorize error matrix ---
+  // Confidential client without PAR -> direct 400 JSON (no Location).
+  let conf_no_par =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("response_type", "code"),
+            #("client_id", "conf-em"),
+            #("redirect_uri", "https://app.example.com/cb"),
+            #("scope", "openid"),
+            #("code_challenge", chal),
+            #("code_challenge_method", "S256"),
+          ]),
+        ),
+      ),
+    )
+  assert conf_no_par.status == 400
+  assert response.get_header(conf_no_par, "location") == Error(Nil)
+
+  // PAR authorize: extra param, missing client_id, wrong client_id, unknown request_uri.
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("client_id", "conf-em"),
+            #("request_uri", "urn:ietf:params:oauth:request_uri:x"),
+            #("scope", "openid"),
+          ]),
+        ),
+      ),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("request_uri", "urn:ietf:params:oauth:request_uri:x"),
+          ]),
+        ),
+      ),
+    ).status
+    == 400
+  let par_ok =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "conf-em"),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("response_type", "code"),
+        #("scope", "openid"),
+        #("code_challenge", chal),
+        #("code_challenge_method", "S256"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    )
+  assert par_ok.status == 201
+  let par_uri = decode_json_string_field(par_ok.body, "request_uri")
+  // Wrong client_id -> direct 400 JSON (no Location), clears malformed session cookie if sent.
+  let par_wrong_cid =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("client_id", "pub-em"),
+            #("request_uri", par_uri),
+          ]),
+        ),
+      )
+        |> request.set_header(
+          "cookie",
+          credential.session_cookie_name <> "=not-valid",
+        ),
+    )
+  assert par_wrong_cid.status == 400
+  assert response.get_header(par_wrong_cid, "location") == Error(Nil)
+  assert string.contains(
+    find_set_cookie_line(par_wrong_cid, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+
+  // Public authorize: unknown client / unregistered redirect_uri -> direct 400 JSON.
+  list.each(
+    [
+      #("unknown-em", "https://spa.example.com/cb"),
+      #("pub-em", "https://evil.example.com/cb"),
+    ],
+    fn(pair) {
+      let r =
+        http_public.handle(
+          deps,
+          cfg,
+          req_get(
+            "/oauth/authorize",
+            Some(
+              uri.query_to_string([
+                #("response_type", "code"),
+                #("client_id", pair.0),
+                #("redirect_uri", pair.1),
+                #("scope", "openid"),
+                #("code_challenge", chal),
+                #("code_challenge_method", "S256"),
+              ]),
+            ),
+          ),
+        )
+      assert r.status == 400
+      assert response.get_header(r, "location") == Error(Nil)
+    },
+  )
+
+  // Public authorize: disallowed scope -> 303 invalid_scope; disallowed resource -> 303 invalid_request.
+  let bad_scope_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("response_type", "code"),
+            #("client_id", "pub-em"),
+            #("redirect_uri", "https://spa.example.com/cb"),
+            #("scope", "openid admin:write"),
+            #("code_challenge", chal),
+            #("code_challenge_method", "S256"),
+            #("state", "st-scope"),
+          ]),
+        ),
+      ),
+    )
+  let bad_scope_loc = parse_location_uri(bad_scope_resp)
+  assert query_param(bad_scope_loc, "error") == "invalid_scope"
+  assert query_param(bad_scope_loc, "state") == "st-scope"
+  assert query_param(bad_scope_loc, "iss") == "https://id.example.com"
+
+  let bad_res_resp =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("response_type", "code"),
+            #("client_id", "pub-em"),
+            #("redirect_uri", "https://spa.example.com/cb"),
+            #("scope", "openid items:read"),
+            #("resource", "https://forbidden.example.com"),
+            #("code_challenge", chal),
+            #("code_challenge_method", "S256"),
+            #("state", "st-res"),
+          ]),
+        ),
+      ),
+    )
+  let bad_res_loc = parse_location_uri(bad_res_resp)
+  assert query_param(bad_res_loc, "error") == "invalid_request"
+  assert query_param(bad_res_loc, "state") == "st-res"
+  assert query_param(bad_res_loc, "iss") == "https://id.example.com"
+
+  // --- Consent endpoint error matrix ---
+  let auth_c =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/authorize",
+        Some(
+          uri.query_to_string([
+            #("response_type", "code"),
+            #("client_id", "pub-em"),
+            #("redirect_uri", "https://spa.example.com/cb"),
+            #("scope", "openid items:read"),
+            #("resource", "https://api-a.example.com"),
+            #("code_challenge", chal),
+            #("code_challenge_method", "S256"),
+            #("state", "st-c"),
+          ]),
+        ),
+      ),
+    )
+  let fid_c = query_param(parse_location_uri(auth_c), "flow_id")
+  let assert Ok(fc_c_name) = credential.flow_browser_cookie_name(fid(fid_c))
+  let fc_c_pair = extract_cookie_pair(auth_c, fc_c_name)
+  let assert Ok(l_c) =
+    authorize_service.complete_external_login(
+      deps,
+      fid(fid_c),
+      authn.TrustedDirectLogin(
+        subject: sub("user-em-c"),
+        authenticated_at: ts(1_700_000_000),
+        amr: ["pwd"],
+        acr: None,
+        claim_material: empty_mat,
+      ),
+    )
+  let cb_c =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/login/callback",
+        Some(
+          uri.query_to_string([
+            #("verifier", credential.login_verifier_to_string(l_c.verifier)),
+          ]),
+        ),
+      )
+        |> request.set_header("cookie", fc_c_pair),
+    )
+  let csrf_c = fragment_param(parse_location_uri(cb_c), "csrf_token")
+  let sess_c_pair = extract_cookie_pair(cb_c, credential.session_cookie_name)
+
+  // GET /oauth/consent: missing session cookie -> 401 (no Set-Cookie); malformed/dup -> 401 + clear.
+  let c_no_sess =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/consent",
+        Some(uri.query_to_string([#("flow_id", fid_c)])),
+      )
+        |> request.set_header("cookie", fc_c_pair),
+    )
+  assert c_no_sess.status == 401
+  assert set_cookie_headers(c_no_sess) == []
+  let c_bad_sess =
+    http_public.handle(
+      deps,
+      cfg,
+      req_get(
+        "/oauth/consent",
+        Some(uri.query_to_string([#("flow_id", fid_c)])),
+      )
+        |> request.set_header(
+          "cookie",
+          fc_c_pair <> "; " <> credential.session_cookie_name <> "=bad",
+        ),
+    )
+  assert c_bad_sess.status == 401
+  assert string.contains(
+    find_set_cookie_line(c_bad_sess, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+
+  // POST /oauth/consent/approve & /deny CSRF edge cases -> 403.
+  list.each(["/oauth/consent/approve", "/oauth/consent/deny"], fn(path) {
+    assert http_public.handle(
+        deps,
+        cfg,
+        req_post_json(path, json.object([#("flow_id", json.string(fid_c))]))
+          |> request.set_header("origin", "https://id.example.com")
+          |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+      ).status
+      == 403
+    assert http_public.handle(
+        deps,
+        cfg,
+        req_post_json(
+          path,
+          json.object([
+            #("flow_id", json.string(fid_c)),
+            #("csrf_token", json.string(csrf_c)),
+          ]),
+        )
+          |> request.set_header("origin", "https://id.example.com")
+          |> request.set_header("x-kukuri-csrf-token", csrf_c <> "x")
+          |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+      ).status
+      == 403
+    assert http_public.handle(
+        deps,
+        cfg,
+        req_post_json(path, json.object([#("flow_id", json.string(fid_c))]))
+          |> request.set_header("origin", "https://id.example.com")
+          |> request.set_header("x-kukuri-csrf-token", csrf_c)
+          |> request.prepend_header("x-kukuri-csrf-token", csrf_c)
+          |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+      ).status
+      == 403
+    assert http_public.handle(
+        deps,
+        cfg,
+        req_post_json(
+          path,
+          json.object([
+            #("flow_id", json.string("flow-other")),
+            #("csrf_token", json.string(csrf_c)),
+          ]),
+        )
+          |> request.set_header("origin", "https://id.example.com")
+          |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+      ).status
+      == 403
+  })
+
+  // --- POST /oauth/par error matrix ---
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "conf-em"),
+        #("request_uri", "urn:ietf:params:oauth:request_uri:x"),
+      ]),
+    ).status
+    == 401
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "conf-em"),
+        #("request_uri", "urn:ietf:params:oauth:request_uri:x"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [#("client_id", "pub-em")])
+        |> fn(r) { request.Request(..r, query: Some("a=1")) },
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "pub-em"),
+        #("scope", "openid"),
+        #("scope", "profile"),
+      ]),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/par", [
+        #("client_id", "pub-em"),
+        #("pad", string.repeat("a", 17_000)),
+      ]),
+    ).status
+    == 413
+
+  // --- POST /oauth/token error matrix ---
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [#("client_id", "pub-em")]),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("client_id", "pub-em"),
+        #("grant_type", "authorization_code"),
+      ]),
+    ).status
+    == 400
+  let multi_res_tok =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("client_id", "pub-em"),
+        #("grant_type", "authorization_code"),
+        #("code", "c"),
+        #("redirect_uri", "https://spa.example.com/cb"),
+        #("code_verifier", "v"),
+        #("resource", "https://api-a.example.com"),
+        #("resource", "https://api-b.example.com"),
+      ]),
+    )
+  assert multi_res_tok.status == 400
+  assert decode_json_string_field(multi_res_tok.body, "error")
+    == "invalid_target"
+  let bad_redir_tok =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("client_id", "pub-em"),
+        #("grant_type", "authorization_code"),
+        #("code", "c"),
+        #("redirect_uri", "http://bad.example.com/cb"),
+        #("code_verifier", "v"),
+      ]),
+    )
+  assert bad_redir_tok.status == 400
+  assert decode_json_string_field(bad_redir_tok.body, "error")
+    == "invalid_grant"
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("code", "c"),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("code_verifier", "v"),
+        #("resource", "http://not-https.example/api"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", "wrong"),
+        ),
+    ).status
+    == 401
+  let bad_res_tok =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/token", [
+        #("grant_type", "authorization_code"),
+        #("code", "c"),
+        #("redirect_uri", "https://app.example.com/cb"),
+        #("code_verifier", "v"),
+        #("resource", "http://not-https.example/api"),
+      ])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    )
+  assert bad_res_tok.status == 400
+  assert decode_json_string_field(bad_res_tok.body, "error") == "invalid_target"
+
+  // --- POST /oauth/revoke error matrix ---
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", "wrong"),
+        ),
+    ).status
+    == 401
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [#("token", "   ")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    ).status
+    == 400
+  let revoke_unknown =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [#("token", "opaque-unknown")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    )
+  assert revoke_unknown.status == 200
+  assert revoke_unknown.body == ""
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [#("token", "x")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        )
+        |> fn(r) { request.Request(..r, query: Some("a=1")) },
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [#("token", "x"), #("token", "y")])
+        |> request.set_header(
+          "authorization",
+          basic_auth_header("conf-em", conf_secret),
+        ),
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/revoke", [
+        #("token", string.repeat("z", 17_000)),
+      ]),
+    ).status
+    == 413
+
+  // --- POST /oauth/logout error matrix ---
+  assert http_public.handle(deps, cfg, req_post_form("/oauth/logout", [])).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [])
+        |> request.set_header("origin", "https://evil.example.com"),
+    ).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [])
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.prepend_header("origin", "https://id.example.com"),
+    ).status
+    == 403
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [])
+        |> request.set_header("origin", "https://id.example.com")
+        |> fn(r) { request.Request(..r, query: Some("a=1")) },
+    ).status
+    == 400
+  assert http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [#("pad", string.repeat("a", 17_000))])
+        |> request.set_header("origin", "https://id.example.com"),
+    ).status
+    == 413
+  let logout_bad_cookie =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/logout", [])
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header(
+          "cookie",
+          credential.session_cookie_name <> "=bad",
+        ),
+    )
+  assert logout_bad_cookie.status == 200
+  assert decode_json_string_field(logout_bad_cookie.body, "status")
+    == "logged_out"
+  assert string.contains(
+    find_set_cookie_line(logout_bad_cookie, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+
+  // POST /oauth/consent/deny with expired session: form 303 & JSON 401 both clear session & flow cookies.
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.session_idle_ttl_seconds + 1)
+  let deny_exp_form =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_form("/oauth/consent/deny", [#("csrf_token", csrf_c)])
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+    )
+  assert query_param(parse_location_uri(deny_exp_form), "error")
+    == "login_required"
+  assert string.contains(
+    find_set_cookie_line(deny_exp_form, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+  assert string.contains(
+    find_set_cookie_line(deny_exp_form, fc_c_name),
+    "Max-Age=0",
+  )
+
+  let deny_exp_json =
+    http_public.handle(
+      deps,
+      cfg,
+      req_post_json(
+        "/oauth/consent/deny",
+        json.object([#("csrf_token", json.string(csrf_c))]),
+      )
+        |> request.set_header("origin", "https://id.example.com")
+        |> request.set_header("cookie", fc_c_pair <> "; " <> sess_c_pair),
+    )
+  assert deny_exp_json.status == 401
+  assert string.contains(deny_exp_json.body, "redirect_to")
+  assert string.contains(
+    find_set_cookie_line(deny_exp_json, credential.session_cookie_name),
+    "Max-Age=0",
+  )
+  assert string.contains(
+    find_set_cookie_line(deny_exp_json, fc_c_name),
+    "Max-Age=0",
+  )
+}

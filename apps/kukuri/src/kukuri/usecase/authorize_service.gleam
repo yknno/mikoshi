@@ -1398,6 +1398,72 @@ pub fn extend_login_ttl(
   })
 }
 
+/// Cancels an active external login flow on behalf of a trusted server-to-server
+/// login backend (supporting cross-origin `login_ui_url` deployments).
+pub fn cancel_external_login(
+  deps: Deps,
+  auth_flow_id: AuthFlowId,
+) -> Result(ConsentDenialResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use flow <- result.try(types.require_present(
+      repos.get_flow(auth_flow_id),
+      "auth_flow",
+    ))
+    use cancelled <- result.try(
+      kukuri_flow.cancel_external_login(flow: flow, now: now)
+      |> result.map_error(types.Flow),
+    )
+    use _ <- result.try(
+      repos.update_flow(cancelled) |> result.map_error(types.Storage),
+    )
+    let req = kukuri_flow.flow_request(flow)
+    Ok(ConsentDenialResult(
+      redirect_uri: req.redirect_uri,
+      state: req.state,
+      issuer: deps.config.issuer,
+      error: RedirectAccessDenied,
+      cookies: CookieDirectives(
+        flow_cookie: ClearFlowBrowserCookie,
+        session_cookie: KeepSessionCookie,
+      ),
+    ))
+  })
+}
+
+/// Extends an active external login flow's deadline on behalf of a trusted
+/// server-to-server login backend (supporting cross-origin `login_ui_url` deployments).
+pub fn extend_external_login_ttl(
+  deps: Deps,
+  auth_flow_id: AuthFlowId,
+) -> Result(FlowExtensionResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use flow <- result.try(types.require_present(
+      repos.get_flow(auth_flow_id),
+      "auth_flow",
+    ))
+    use #(extended, next_expires_at) <- result.try(
+      kukuri_flow.extend_external_login_deadline(
+        flow: flow,
+        now: now,
+        extension_seconds: deps.config.login_ttl_seconds,
+        max_flow_lifetime_seconds: deps.config.max_flow_lifetime_seconds,
+      )
+      |> result.map_error(types.Flow),
+    )
+    use _ <- result.try(
+      repos.update_flow(extended) |> result.map_error(types.Storage),
+    )
+    Ok(FlowExtensionResult(
+      expires_at: next_expires_at,
+      remaining_seconds: remaining_seconds(next_expires_at, now),
+    ))
+  })
+}
+
 /// Extends an active consent flow's deadline up to `max_flow_lifetime_seconds` (R-57).
 pub fn extend_consent_ttl(
   deps: Deps,

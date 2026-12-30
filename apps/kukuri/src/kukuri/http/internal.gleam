@@ -347,6 +347,14 @@ fn dispatch(
       route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
         handle_complete_login(deps, http_config, obj)
       })
+    ["internal", "login", "extend"] ->
+      route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
+        handle_extend_login(deps, obj)
+      })
+    ["internal", "login", "cancel"] ->
+      route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
+        handle_cancel_login(deps, obj)
+      })
     ["internal", "keyring"] ->
       route_get(req, scopes, AdminControlScope, fn() {
         handle_get_keyring(deps, req)
@@ -599,6 +607,54 @@ fn handle_complete_login(
             "verifier",
             json.string(credential.login_verifier_to_string(done.verifier)),
           ),
+        ]),
+      )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST /internal/login/extend & POST /internal/login/cancel
+// ---------------------------------------------------------------------------
+
+fn handle_extend_login(
+  deps: Deps,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["flow_id"]))
+  use raw_flow_id <- try_resp(require_string_field(obj, "flow_id"))
+  use auth_flow_id <- try_resp(parse_auth_flow_id(raw_flow_id))
+  case authorize_service.extend_external_login_ttl(deps, auth_flow_id) {
+    Error(err) -> admin_error_response(err)
+    Ok(ext) ->
+      ok_json(
+        200,
+        json.object([
+          #("flow_id", json.string(raw_flow_id)),
+          #(
+            "expires_at",
+            json.int(mikoshi_kernel.timestamp_to_unix_seconds(ext.expires_at)),
+          ),
+          #("remaining_seconds", json.int(ext.remaining_seconds)),
+        ]),
+      )
+  }
+}
+
+fn handle_cancel_login(
+  deps: Deps,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["flow_id"]))
+  use raw_flow_id <- try_resp(require_string_field(obj, "flow_id"))
+  use auth_flow_id <- try_resp(parse_auth_flow_id(raw_flow_id))
+  case authorize_service.cancel_external_login(deps, auth_flow_id) {
+    Error(err) -> admin_error_response(err)
+    Ok(denial) ->
+      ok_json(
+        200,
+        json.object([
+          #("flow_id", json.string(raw_flow_id)),
+          #("redirect_to", json.string(wire.build_denial_redirect_url(denial))),
         ]),
       )
   }

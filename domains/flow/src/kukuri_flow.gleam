@@ -946,6 +946,71 @@ pub fn cancel_flow(
   }
 }
 
+/// Cancels an active `AwaitingExternalLogin` flow without a browser cookie for
+/// trusted server-to-server external login backends (mirroring `complete_external_login`).
+pub fn cancel_external_login(
+  flow flow: AuthFlow,
+  now now: Timestamp,
+) -> Result(AuthFlow, FlowError) {
+  case flow.state {
+    AwaitingExternalLogin(expires_at:, ..) -> {
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      Ok(terminate_unchecked(flow, now, Cancelled))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalLoginState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+/// Extends an active `AwaitingExternalLogin` flow's deadline without a browser
+/// cookie for trusted server-to-server external login backends, capped at
+/// `flow.created_at + max_flow_lifetime_seconds` and never moving backwards.
+pub fn extend_external_login_deadline(
+  flow flow: AuthFlow,
+  now now: Timestamp,
+  extension_seconds extension_seconds: Int,
+  max_flow_lifetime_seconds max_flow_lifetime_seconds: Int,
+) -> Result(#(AuthFlow, Timestamp), FlowError) {
+  use _ <- result.try(case extension_seconds > 0 {
+    True -> Ok(Nil)
+    False -> Error(InvalidTtlSeconds(extension_seconds))
+  })
+  use max_cap <- result.try(add_positive_ttl(
+    flow.created_at,
+    max_flow_lifetime_seconds,
+  ))
+  case flow.state {
+    AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> {
+      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use next_expires_at <- result.try(compute_extended_deadline(
+        flow.created_at,
+        expires_at,
+        now,
+        extension_seconds,
+        max_cap,
+      ))
+      Ok(#(
+        AuthFlow(
+          ..flow,
+          state: AwaitingExternalLogin(
+            browser_cookie_hash: browser_cookie_hash,
+            expires_at: next_expires_at,
+          ),
+        ),
+        next_expires_at,
+      ))
+    }
+    state ->
+      Error(InvalidFlowState(
+        expected: AwaitingExternalLoginState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
 /// Extends the expiration deadline of an active login or consent flow, capped at
 /// `flow.created_at + max_flow_lifetime_seconds` and never moving backwards (R-57).
 /// Checks secrets before session and expiry (anti-oracle).

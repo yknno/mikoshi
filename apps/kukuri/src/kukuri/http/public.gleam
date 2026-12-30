@@ -1071,7 +1071,22 @@ fn handle_login_extend(
                       )
                       |> wire.with_no_store
                     Error(err) ->
-                      mapped_error_response(err, AuthorizeEndpoint, False)
+                      browser_error_to_http(
+                        deps,
+                        error_mapping.map_browser_error_for_endpoint(
+                          err,
+                          AuthorizeEndpoint,
+                          None,
+                          False,
+                        ),
+                        CookieDirectives(
+                          KeepFlowBrowserCookie,
+                          KeepSessionCookie,
+                        ),
+                        Some(#(flow_id, True)),
+                        False,
+                        True,
+                      )
                   }
               }
           }
@@ -1098,7 +1113,7 @@ fn handle_login_cancel(
                 Ok(browser_cookie) ->
                   case authorize_service.cancel_login(deps, browser_cookie) {
                     Ok(denial) -> {
-                      let url = build_denial_redirect_url(denial)
+                      let url = wire.build_denial_redirect_url(denial)
                       let resp = case body.is_json {
                         True ->
                           wire.json_response(
@@ -1319,7 +1334,7 @@ fn encode_consent_prompt_response(
       |> wire.with_no_store
     types.ConsentCodeAlreadyIssued(redirect_uri:, state:, issuer:) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           "invalid_request",
           Some("authorization code already issued"),
@@ -1338,7 +1353,7 @@ fn encode_consent_prompt_response(
     }
     types.ConsentPromptExpired(redirect_uri:, state:, issuer:, cookies:) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           "invalid_request",
           Some("authorization flow is expired or closed"),
@@ -1500,7 +1515,7 @@ fn handle_consent_decision(
                             )
                           {
                             Ok(denial) -> {
-                              let url = build_denial_redirect_url(denial)
+                              let url = wire.build_denial_redirect_url(denial)
                               let merged =
                                 wire.merge_sequential_cookie_directives(
                                   sess.initial_directive,
@@ -1621,7 +1636,19 @@ fn handle_consent_extend(
                           )
                           |> wire.with_no_store
                         Error(err) ->
-                          mapped_error_response(err, ConsentEndpoint, False)
+                          browser_error_to_http(
+                            deps,
+                            error_mapping.map_browser_error_for_endpoint(
+                              err,
+                              ConsentEndpoint,
+                              None,
+                              sess.had_raw,
+                            ),
+                            sess.initial_directive,
+                            Some(#(flow_id, True)),
+                            sess.had_raw,
+                            True,
+                          )
                       }
                   }
               }
@@ -3068,7 +3095,7 @@ fn auth_param_error_for_browser(
       Some(target) -> {
         let code_str = types.redirect_error_code_to_string(code)
         let url =
-          build_error_redirect_url(
+          wire.build_error_redirect_url(
             target.redirect_uri,
             code_str,
             Some(desc),
@@ -3203,7 +3230,7 @@ fn browser_error_to_http(
       cookies:,
     ) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           error_string,
           Some(safe_description),
@@ -3255,42 +3282,6 @@ fn build_code_redirect_url(
     ]
     None -> base_params
   }
-  wire.append_query_params(base, params)
-}
-
-fn build_denial_redirect_url(denial: types.ConsentDenialResult) -> String {
-  build_error_redirect_url(
-    denial.redirect_uri,
-    types.redirect_error_code_to_string(denial.error),
-    Some("access denied"),
-    denial.state,
-    denial.issuer,
-  )
-}
-
-fn build_error_redirect_url(
-  redirect_uri: mikoshi_kernel.RedirectUri,
-  error_code: String,
-  description: Option(String),
-  state: Option(String),
-  issuer: IssuerUri,
-) -> String {
-  let base = mikoshi_kernel.redirect_uri_to_string(redirect_uri)
-  let with_desc = case description {
-    Some(d) if d != "" -> [
-      #("error", error_code),
-      #("error_description", d),
-    ]
-    _ -> [#("error", error_code)]
-  }
-  let with_state = case state {
-    Some(s) -> list.append(with_desc, [#("state", s)])
-    None -> with_desc
-  }
-  let params =
-    list.append(with_state, [
-      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
-    ])
   wire.append_query_params(base, params)
 }
 
