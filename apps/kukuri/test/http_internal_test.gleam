@@ -21,11 +21,11 @@ import kukuri/http/public as http_public
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
+import kukuri/port/bcl_topic
 import kukuri/port/crypto as port_crypto
 import kukuri/port/id_token_claims
 import kukuri/port/store
 import kukuri/usecase/types
-import kukuri/worker/bcl_topic
 import kukuri_grant/claims
 import kukuri_session
 import mikoshi_contracts

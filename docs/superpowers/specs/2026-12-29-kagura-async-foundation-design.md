@@ -17,6 +17,10 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
   not re-check attempts in handlers or purge `kagura` tables themselves; each
   Dispatcher deletes its own topic's settled jobs past retention.
 - `kukuri` maintenance deletes only `kukuri` data.
+- `kukuri/port/bcl_topic` is the contract between the stores that enqueue and the
+  worker that delivers; stores never import `kukuri/worker`.
+- `kagura/memory` keeps its state private. `kukuri/memory/store` drives it only
+  through `KaguraBackend`.
 
 ### Kept from v5 (with review fixes applied)
 - **3-table PostgreSQL 18 schema**:
@@ -78,9 +82,8 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
     emitting `CatchUpAll` on reconnect).
 - **Deterministic `kagura/memory`**:
   - Pure `MemoryState` transitions mirroring PostgreSQL constraints, indexes,
-    fair-share claiming, Lifeline, DLQ pagination, and chunked purge — both as
-    a standalone OTP actor (`MemoryStore`) and embeddable inside `kukuri`'s
-    `MemoryDb` for full rollback & optimistic-conflict atomicity.
+    fair-share claiming, Lifeline, DLQ pagination, and chunked purge, owned by a
+    standalone OTP actor (`MemoryStore`).
 - **First consumer — direct `kukuri` BCL cutover & store hygiene**:
   - Replace `kukuri/postgres/store.gleam` unsupervised `guard` actor with
     process-dictionary reentrancy guard keyed by per-`Store` unique Erlang
@@ -122,7 +125,7 @@ recurring-task library for the entire `mikoshi` monorepo (depending only on
 | `replay_failed` stale `last_error` / `Lifeline` `COALESCE` | `replay_failed` sets `last_error = NULL`; `Lifeline` overwrites `last_error` with lease-expiry reason and uses `requeue_run_at`. |
 | `dlq_target` missing index / `NULL` dedup bloat | Covered by `kagura_executions_failed_idx` (purge is per topic) and partial unique index `WHERE dedup_key IS NOT NULL`; tuned autovacuum on both tables. |
 | `Delay` / `Clock` / `\u0000` / `BIGINT` bounds | Added `Clock` port, `Delay` on `ValidatedBatch` capped at 10 years, NUL rejection before `::jsonb`. |
-| `kukuri` `40001`/`40P01` retry & `MemoryStore` rollback | Forwarded `kagura` transient hook into `transient_box`; embedded `kagura/memory.MemoryState` inside `kukuri/memory/store.MemoryDb`. |
+| `kukuri` `40001`/`40P01` retry & `MemoryStore` rollback | Forwarded `kagura` transient hook into `transient_box`; `kukuri/memory/store` stages enqueues and hands them to `kagura`'s own memory backend at commit. |
 | `bcl_client` multi-IP timeout overrun | Added `deliver_with_budget` clamping each IP attempt to `remaining_ms` and checking cancellation. |
 | `mikoshi_kernel` unbounded IDs | `bcl_topic.gleam` applies deterministic SHA-256 fallback if `partition_key > 512` or `dedup_key > 1024` UTF-8 bytes. |
 | Advisory lock key separation | `kagura` uses `(1801545586, 1)`; `kukuri` `do_purge_expired` uses `(1801545586, 2)`. |

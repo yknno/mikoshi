@@ -25,6 +25,7 @@ import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
 import kukuri/port/bcl_client
+import kukuri/port/bcl_topic
 import kukuri/port/clock as port_clock
 import kukuri/port/id_token_claims
 import kukuri/port/store
@@ -32,7 +33,6 @@ import kukuri/port/userinfo_claims
 import kukuri/runtime
 import kukuri/usecase/admin_service
 import kukuri/usecase/types
-import kukuri/worker/bcl_topic
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
 import kukuri_grant/claims
@@ -2200,6 +2200,78 @@ pub fn memory_store_kagura_rollback_atomicity_and_local_notifier_test() {
     == Ok(notifier.WakeUp(bcl_topic.topic_name()))
 
   notif.unsubscribe(sub_handle)
+}
+
+pub fn memory_store_commits_enqueues_with_the_transaction_test() {
+  let #(deps, kb, _clock, _pub, _int, _ops) =
+    make_env_with_notifier("https://id.example.com", notifier.noop_notifier())
+  let now = deps.clock.now()
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-commit")
+  let job = fn(client) {
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-commit"),
+      oidc_sid: osid,
+      subject: sub("user-commit"),
+      client_id: cid(client),
+      logout_uri: bcl_uri("https://commit.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  }
+  let enqueue = fn(client) {
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.enqueue_bcl_jobs([job(client)])
+    })
+  }
+  let ready = fn() {
+    let assert Ok(health) = kb.inspect_health(Some(bcl_topic.topic_name()), now)
+    health.ready_total
+  }
+  let during = fn(work: fn() -> Nil) {
+    let done = process.new_subject()
+    let _ =
+      process.spawn(fn() {
+        work()
+        process.send(done, Nil)
+      })
+    let assert Ok(Nil) = process.receive(done, within: 2000)
+    Nil
+  }
+
+  // A transaction that loses the optimistic race leaves no job behind.
+  assert store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job("c-loser")])
+      during(fn() {
+        let assert Ok(Nil) = enqueue("c-winner")
+        Nil
+      })
+      Ok(Nil)
+    })
+    == Error(store.Retryable("concurrent_transaction_conflict"))
+  assert ready() == 1
+
+  // Uncommitted jobs are invisible, and queue activity alone is no conflict.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      let assert Ok(Nil) = repos.enqueue_bcl_jobs([job("c-second")])
+      during(fn() {
+        let assert Ok(lim) = kagura.new_positive_limit(1)
+        let assert Ok(_) =
+          kb.reap_expired_leases(bcl_topic.topic_name(), now, now, lim)
+        assert ready() == 1
+      })
+      Ok(Nil)
+    })
+  assert ready() == 2
+
+  // Invalid keys are still reported by the enqueue itself, not at commit.
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      assert repos.enqueue_bcl_jobs([job("bad\u{0000}cid")])
+        == Error(store.StorageFailure("invalid_bcl_key"))
+      Ok(Nil)
+    })
+  assert ready() == 2
 }
 
 pub fn bcl_client_deliver_with_budget_clamps_timeout_and_stops_failover_test() {

@@ -12,12 +12,12 @@ import kagura
 import kagura/notifier.{type NotifierPort}
 import kagura/postgres as kagura_pg
 import kukuri/internal/postgres/codec
+import kukuri/port/bcl_topic
 import kukuri/port/store.{
   type PurgeStats, type Repositories, type Store, type StoreError, type TxAbort,
   type TxError, AbortedByCallback, Conflict, NotFound, PurgeStats, Repositories,
   Retryable, StorageFailure, Store, TransactionStoreError,
 }
-import kukuri/worker/bcl_topic
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent
