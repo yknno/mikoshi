@@ -1,11 +1,13 @@
 import envoy
 import exception
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http.{Get}
 import gleam/http/request
 import gleam/httpc
 import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor
 import gleam/result
@@ -49,6 +51,15 @@ fn silence_logger_level() -> LoggerLevel
 
 @external(erlang, "app_test_ffi", "restore_logger_level")
 fn restore_logger_level(level: LoggerLevel) -> Nil
+
+@external(erlang, "app_test_ffi", "capture_logs")
+fn capture_logs() -> Nil
+
+@external(erlang, "app_test_ffi", "stop_capture_logs")
+fn stop_capture_logs() -> List(String)
+
+@external(erlang, "app_test_ffi", "log_listener_like_report")
+fn log_listener_like_report(password: String) -> Nil
 
 fn test_database_url() -> String {
   envoy.get("KUKURI_TEST_DATABASE_URL")
@@ -688,4 +699,75 @@ pub fn app_supervisor_down_and_dead_caller_signal_restore_test() {
   assert has_kukuri_signal_handler()
   process.kill(victim)
   assert poll_until_default_signal_handler(2000)
+}
+
+pub fn app_redacts_database_password_from_connection_crash_logs_test() {
+  let admin_pool = process.new_name("kukuri_app_test_admin")
+  let assert Ok(pg_cfg) =
+    pg_store.config_from_url(admin_pool, test_database_url(), 1)
+  let assert Ok(started) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(pog.supervised(pg_cfg))
+    |> static_supervisor.start
+  use <- exception.defer(fn() { stop_supervisor_ffi(started.pid, 5000) })
+  let admin_conn = pog.named_connection(admin_pool)
+  let assert Ok(Nil) = pg_store.wait_until_ready(admin_conn, 5000)
+  let assert Ok(pog.Returned(rows: [app_started_at], ..)) =
+    pog.query("SELECT clock_timestamp()::text")
+    |> pog.returning(decode.at([0], decode.string))
+    |> pog.execute(admin_conn)
+
+  let env =
+    base_valid_env()
+    |> with_override("KUKURI_ROLES", "ops")
+    |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+    |> with_override("KUKURI_OPS_PORT", "0")
+  let assert Ok(app_cfg) = config.from_lookup(map_lookup(env))
+  let assert Ok(ports) = app.default_production_ports_for_config(app_cfg)
+  let assert Ok(running) = app.start(app_cfg, ports)
+  use <- exception.defer(fn() { app.shutdown_with_options(running, 0, 5000) })
+
+  capture_logs()
+  let logs = {
+    use <- exception.on_crash(fn() { stop_capture_logs() })
+    // Drop only the app's connections, as a PostgreSQL restart would.
+    let assert Ok(_) =
+      pog.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND pid <> pg_backend_pid()
+           AND backend_start >= $1::text::timestamptz",
+      )
+      |> pog.parameter(pog.text(app_started_at))
+      |> pog.execute(admin_conn)
+    process.sleep(500)
+    log_listener_like_report("listener-secret")
+    stop_capture_logs()
+  }
+  let all = string.concat(logs)
+
+  // The connection crash reports really were produced, with the password masked.
+  assert string.contains(all, "pgo_connection")
+  let assert [_, first_dump, ..rest] = string.split(all, "password =>")
+  assert list.all([first_dump, ..rest], fn(dump) {
+    string.starts_with(string.trim_start(dump), "<<\"[REDACTED]\">>")
+  })
+  assert !string.contains(all, "listener-secret")
+}
+
+pub fn database_connect_timeout_bounds_wall_time_test() {
+  // Port 1 refuses connections, so every attempt fails like a stopped database.
+  let env =
+    base_valid_env()
+    |> with_override("KUKURI_DATABASE_URL", "postgres://u:p@127.0.0.1:1/db")
+    |> with_override("KUKURI_DB_CONNECT_TIMEOUT_MS", "100")
+  let assert Ok(db_cfg) = config.database_config_from_lookup(map_lookup(env))
+
+  let done_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(done_box, app.run_migrations(db_cfg))
+    })
+  let assert Ok(Error(app.DatabaseNotReady(_))) =
+    process.receive(done_box, within: 5000)
 }

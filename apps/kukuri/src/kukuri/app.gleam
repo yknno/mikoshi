@@ -43,6 +43,9 @@ type SignalRef
 
 type OnceFlag
 
+@external(erlang, "log_redaction_ffi", "install")
+fn install_log_redaction() -> Nil
+
 @external(erlang, "os_signal_ffi", "install")
 fn os_signal_install(target: Pid) -> Result(SignalRef, String)
 
@@ -496,6 +499,8 @@ fn start_pg_pool(
     pg_store.validate_database_url(db.database_url)
     |> result.map_error(InvalidDatabaseConfig),
   )
+  // Connection processes dump their config on crash, so redact before any start.
+  install_log_redaction()
   let pool_name = process.new_name("kukuri_pg_pool")
   use pg_cfg <- result.try(
     pg_store.config_from_url(pool_name, db.database_url, db.pool_size)

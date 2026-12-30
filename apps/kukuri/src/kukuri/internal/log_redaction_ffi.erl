@@ -1,0 +1,59 @@
+-module(log_redaction_ffi).
+
+-export([install/0, filter/2]).
+
+-define(FILTER_ID, kukuri_password_redaction).
+-define(REDACTED, <<"[REDACTED]">>).
+
+%% Installs a primary logger filter so that no handler ever sees database
+%% passwords. `pgo` and `pg_listener` keep their connection config (including
+%% the plaintext password) in process state, and OTP dumps that state into
+%% crash/supervisor reports whenever a connection drops. Idempotent.
+-spec install() -> nil.
+install() ->
+    case logger:add_primary_filter(?FILTER_ID, {fun ?MODULE:filter/2, []}) of
+        ok -> nil;
+        {error, {already_exist, ?FILTER_ID}} -> nil
+    end.
+
+%% `logger` removes a filter that crashes, so fail closed by dropping the
+%% message body instead of letting an exception escape.
+-spec filter(logger:log_event(), term()) -> logger:log_event().
+filter(Event = #{msg := Msg}, _Extra) ->
+    try
+        Event#{msg := redact_msg(Msg)}
+    catch
+        _:_ -> Event#{msg := {string, "log message dropped: redaction failed"}}
+    end.
+
+redact_msg({report, Report}) -> {report, redact(Report)};
+redact_msg({string, _} = Msg) -> Msg;
+redact_msg({Format, Args}) -> {Format, redact(Args)}.
+
+redact(Map) when is_map(Map) ->
+    maps:map(
+        fun(Key, Value) ->
+            case is_password_key(Key) of
+                true -> ?REDACTED;
+                false -> redact(Value)
+            end
+        end,
+        Map
+    );
+redact({Key, Value}) ->
+    case is_password_key(Key) of
+        true -> {Key, ?REDACTED};
+        false -> {redact(Key), redact(Value)}
+    end;
+redact(Tuple) when is_tuple(Tuple) ->
+    list_to_tuple(redact(tuple_to_list(Tuple)));
+%% Cons-wise so that improper lists are preserved.
+redact([Head | Tail]) ->
+    [redact(Head) | redact(Tail)];
+redact(Term) ->
+    Term.
+
+is_password_key(password) -> true;
+is_password_key("password") -> true;
+is_password_key(<<"password">>) -> true;
+is_password_key(_) -> false.

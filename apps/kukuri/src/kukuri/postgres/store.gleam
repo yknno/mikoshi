@@ -343,34 +343,50 @@ fn parse_url_options(
   })
 }
 
+type TimeUnit {
+  Millisecond
+}
+
+@external(erlang, "erlang", "monotonic_time")
+fn monotonic_time(unit: TimeUnit) -> Int
+
 /// Polls `SELECT 1` until the asynchronous `pog` connection pool becomes ready
-/// or `timeout_ms` elapses.
+/// or `timeout_ms` of wall time elapses. No attempt starts after the deadline,
+/// but one already waiting in the pool queue may overrun it by about 2 seconds.
 pub fn wait_until_ready(
   conn: pog.Connection,
   timeout_ms: Int,
 ) -> Result(Nil, StoreError) {
-  wait_until_ready_loop(conn, int.max(timeout_ms, 0))
+  let deadline_ms = monotonic_time(Millisecond) + int.max(timeout_ms, 0)
+  wait_until_ready_loop(conn, deadline_ms)
 }
 
 fn wait_until_ready_loop(
   conn: pog.Connection,
-  remaining_ms: Int,
+  deadline_ms: Int,
 ) -> Result(Nil, StoreError) {
-  let query_timeout_ms = int.max(int.min(remaining_ms, 1000), 50)
+  let remaining_ms = deadline_ms - monotonic_time(Millisecond)
+  let query_timeout_ms = int.clamp(remaining_ms, min: 50, max: 1000)
   case
     pog.query("SELECT 1") |> pog.timeout(query_timeout_ms) |> pog.execute(conn)
   {
     Ok(_) -> Ok(Nil)
-    Error(pog.ConnectionUnavailable)
-      | Error(pog.QueryTimeout)
-      | Error(pog.PostgresqlError(code: "57P03", ..))
-      if remaining_ms > 0
-    -> {
-      let wait = int.min(ready_poll_interval_ms, remaining_ms)
-      process.sleep(wait)
-      wait_until_ready_loop(conn, remaining_ms - wait)
+    Error(err) -> {
+      let can_retry = case err {
+        pog.ConnectionUnavailable
+        | pog.QueryTimeout
+        | pog.PostgresqlError(code: "57P03", ..) ->
+          monotonic_time(Millisecond) + ready_poll_interval_ms < deadline_ms
+        _ -> False
+      }
+      case can_retry {
+        True -> {
+          process.sleep(ready_poll_interval_ms)
+          wait_until_ready_loop(conn, deadline_ms)
+        }
+        False -> Error(StorageFailure(codec.format_query_error(err)))
+      }
     }
-    Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
   }
 }
 
