@@ -313,10 +313,10 @@ pub fn deliver(
 /// pinned-IP request timeout to `remaining_ms()` and stops failover cleanly
 /// once cancelled or out of budget.
 ///
-/// `attempt` (1-based) and `rotation_seed` (e.g. `job_id - 1`) pick the IP order:
-/// odd attempts walk forward from `seed + k`, even attempts walk backward from
-/// `seed - k`, so a fast RST followed by a blackholed IP still reaches a healthy
-/// IP on attempt 2 while spreading attempt 1 traffic across all addresses.
+/// `attempt` (1-based) and `rotation_seed` (e.g. `job_id - 1`) pick the IP order.
+/// A timeout ends an attempt, so on dual-stack hosts IPv4 goes first: networks
+/// that silently drop IPv6 must not cost an attempt. Every third attempt puts
+/// IPv6 first instead, so an RP reachable only over IPv6 is still delivered to.
 pub fn deliver_with_budget(
   logout_uri logout_uri: BackChannelLogoutUri,
   logout_token logout_token: String,
@@ -380,10 +380,35 @@ pub fn deliver_with_budget(
 }
 
 fn order_for_attempt(
-  items: List(a),
+  requests: List(PinnedBclRequest),
   rotation_seed: Int,
   attempt: Int,
-) -> List(a) {
+) -> List(PinnedBclRequest) {
+  let att = int.max(attempt, 1)
+  let #(v6, v4) =
+    list.partition(requests, fn(req) {
+      mikoshi_kernel.public_ip_is_ipv6(req.pinned_ip)
+    })
+  let v6_leads = att / 3
+  case v4, v6 {
+    [], only | only, [] -> walk_from_seed(only, rotation_seed, att)
+    _, _ if att % 3 == 0 ->
+      list.append(
+        walk_from_seed(v6, rotation_seed, v6_leads),
+        walk_from_seed(v4, rotation_seed, att),
+      )
+    _, _ ->
+      list.append(
+        walk_from_seed(v4, rotation_seed, att - v6_leads),
+        walk_from_seed(v6, rotation_seed, att),
+      )
+  }
+}
+
+/// Odd attempts walk forward from `seed + k`, even attempts walk backward from
+/// `seed - k`, so a fast RST followed by a blackholed IP still reaches a healthy
+/// IP on attempt 2 while spreading attempt 1 traffic across all addresses.
+fn walk_from_seed(items: List(a), rotation_seed: Int, attempt: Int) -> List(a) {
   let att = int.max(attempt, 1)
   let seed = int.max(rotation_seed, 0)
   case att % 2 == 1 {

@@ -16,6 +16,7 @@ import gleam/uri
 import kagura
 import kagura/backend.{type KaguraBackend}
 import kagura/dispatcher as kagura_dispatcher
+import kagura/memory as kagura_memory
 import kagura/notifier.{type NotifierPort}
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
@@ -796,14 +797,16 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
   assert health1.ready_due == 0
   assert health1.failed_dlq == 2
 
-  // Advance through retries until both c-429 and c-503 exhaust max_attempts=5.
+  // Advance through retries until both c-429 and c-503 exhaust the topic budget.
   let ok_complete_after_retry = fn() {
     let _ = fake_clock.advance_seconds(clock, 25)
     bcl_worker.run_once(deps, kb, worker_cfg, dns, matrix_transport)
   }
-  let assert Ok(_) = ok_complete_after_retry()
-  let assert Ok(_) = ok_complete_after_retry()
-  let assert Ok(_) = ok_complete_after_retry()
+  let max_attempts =
+    kagura.budget_max_attempts(kagura.topic_retry_budget(bcl_topic.topic()))
+  list.each(list.repeat(Nil, max_attempts - 2), fn(_) {
+    let assert Ok(_) = ok_complete_after_retry()
+  })
   let assert Ok(final_retry_tick) = ok_complete_after_retry()
   assert final_retry_tick.failed == 2
   let assert Ok(health_done) =
@@ -820,42 +823,17 @@ pub fn bcl_worker_status_matrix_jwt_and_lease_fencing_test() {
       bcl_uri("https://rpcrash.example.com/bcl"),
       deps.clock.now(),
     )
-  let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
-    kb.reap_expired_leases(
-      bcl_topic.topic_name(),
-      deps.clock.now(),
-      deps.clock.now(),
-      lim100,
-    )
-  let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
-    kb.reap_expired_leases(
-      bcl_topic.topic_name(),
-      deps.clock.now(),
-      deps.clock.now(),
-      lim100,
-    )
-  let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
-    kb.reap_expired_leases(
-      bcl_topic.topic_name(),
-      deps.clock.now(),
-      deps.clock.now(),
-      lim100,
-    )
-  let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
-  let _ = fake_clock.advance_seconds(clock, 10)
-  let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
-    kb.reap_expired_leases(
-      bcl_topic.topic_name(),
-      deps.clock.now(),
-      deps.clock.now(),
-      lim100,
-    )
+  list.each(list.repeat(Nil, max_attempts - 1), fn(_) {
+    let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
+    let _ = fake_clock.advance_seconds(clock, 10)
+    let assert Ok(backend.ReapStats(requeued: 1, failed: 0)) =
+      kb.reap_expired_leases(
+        bcl_topic.topic_name(),
+        deps.clock.now(),
+        deps.clock.now(),
+        lim100,
+      )
+  })
   let _ = claim_bcl_envelopes(kb, deps.clock.now(), 10, 10)
   let _ = fake_clock.advance_seconds(clock, 10)
   let assert Ok(backend.ReapStats(requeued: 0, failed: 1)) =
@@ -2693,6 +2671,142 @@ pub fn bcl_rotation_drain_retry_after_and_post_handler_clock_test() {
   let assert Ok(h_due) =
     kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
   assert h_due.ready_due == 1
+}
+
+pub fn bcl_retries_outlast_a_fifteen_minute_outage_test() {
+  let #(deps, kb, clock, _pub, _int, _ops) =
+    make_env_with_kagura_no_notifier("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("outage-k1"))
+  let _ =
+    seed_session_for_bcl(
+      deps,
+      sid("s-outage"),
+      cid("c-outage"),
+      bcl_uri("https://outage.example.com/bcl"),
+      deps.clock.now(),
+    )
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let respond = fn(status) {
+    bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+      Ok(bcl_client.BclHttpResponse(status:, headers: [], body_bytes: 0))
+    })
+  }
+  let tick = fn(status) {
+    let assert Ok(stats) =
+      bcl_worker.run_once(
+        deps,
+        kb,
+        bcl_worker.default_config(),
+        dns,
+        respond(status),
+      )
+    let _ = fake_clock.advance_seconds(clock, 5)
+    stats
+  }
+  // The RP answers 503 for 15 minutes, then recovers.
+  list.each(list.repeat(Nil, 15 * 60 / 5), fn(_) {
+    assert tick(503).failed == 0
+  })
+  let delivered =
+    list.fold(list.repeat(Nil, 300 / 5 + 1), 0, fn(acc, _) {
+      acc + tick(200).delivered
+    })
+  assert delivered == 1
+}
+
+pub fn bcl_dual_stack_prefers_ipv4_but_still_reaches_ipv6_test() {
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) {
+      Ok([
+        "2606:2800:220:1::1",
+        "93.184.216.34",
+        "2606:2800:220:1::2",
+        "93.184.216.35",
+      ])
+    })
+  // The family that is not `healthy_v6` silently drops every packet.
+  let deliver = fn(healthy_v6, seed, attempt) {
+    bcl_client.deliver_with_budget(
+      logout_uri: bcl_uri("https://rp.example.com/bcl"),
+      logout_token: "tok-dual",
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns,
+      transport: bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+        let is_v6 = mikoshi_kernel.public_ip_is_ipv6(bcl_client.pinned_ip(req))
+        case is_v6 == healthy_v6 {
+          True ->
+            Ok(bcl_client.BclHttpResponse(
+              status: 200,
+              headers: [],
+              body_bytes: 0,
+            ))
+          False -> Error(bcl_client.TransportTimeout)
+        }
+      }),
+      remaining_ms: fn() { 5000 },
+      is_cancelled: fn() { False },
+      attempt: attempt,
+      rotation_seed: seed,
+    )
+  }
+  list.each([0, 1, 2, 3], fn(seed) {
+    assert deliver(False, seed, 1) == bcl_client.BclDeliverySucceeded(200)
+    assert deliver(True, seed, 1)
+      == bcl_client.BclDeliveryRetryable("transport_timeout", None)
+    assert deliver(True, seed, 3) == bcl_client.BclDeliverySucceeded(200)
+  })
+}
+
+pub fn memory_store_retries_any_retryable_queue_error_test() {
+  let assert Ok(queue_started) = kagura_memory.start()
+  let base = kagura_memory.backend(queue_started.data)
+  let errors = process.new_subject()
+  let queue =
+    backend.KaguraBackend(..base, run_tx: fn(body) {
+      case process.call(errors, waiting: 1000, sending: fn(reply) { reply }) {
+        Some(err) -> Error(err)
+        None -> base.run_tx(body)
+      }
+    })
+  let s = memory_store.new_store_with_queue(queue, notifier.noop_notifier())
+  let assert Ok(osid) = kukuri_session.new_oidc_sid("osid-retry")
+  let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1000)
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-retry"),
+      oidc_sid: osid,
+      subject: sub("user-retry"),
+      client_id: cid("c-retry"),
+      logout_uri: bcl_uri("https://retry.example.com/bcl"),
+      triggered_at: now,
+      reason: kukuri_session.UserLogout,
+    )
+  // Runs one enqueueing transaction while answering its commits from `script`.
+  let run = fn(script) {
+    let done = process.new_subject()
+    let _ =
+      process.spawn(fn() {
+        process.send(
+          done,
+          store.with_transaction(s, fn(e) { e }, fn(repos) {
+            repos.enqueue_bcl_jobs([job])
+          }),
+        )
+      })
+    list.each(script, fn(answer) {
+      let assert Ok(reply) = process.receive(errors, within: 1000)
+      process.send(reply, answer)
+    })
+    process.receive(done, within: 1000)
+  }
+
+  assert run([Some(kagura.BackendFailure("broken"))])
+    == Ok(Error(store.StorageFailure("broken")))
+  assert run([Some(kagura.BackendRetryable("any_reason")), None]) == Ok(Ok(Nil))
+  let assert Ok(health) = base.inspect_health(Some(bcl_topic.topic_name()), now)
+  assert health.ready_total == 1
 }
 
 fn make_env_with_kagura_no_notifier(issuer: String) {
