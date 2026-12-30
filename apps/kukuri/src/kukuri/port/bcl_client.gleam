@@ -207,19 +207,19 @@ pub fn prepare_pinned_requests(
   )
 }
 
+const max_logout_token_bytes = 8192
+
 fn is_valid_token(token: String) -> Bool {
-  token != "" && string.trim(token) == token && !has_whitespace(<<token:utf8>>)
+  let bytes = <<token:utf8>>
+  let size = bit_array.byte_size(bytes)
+  size > 0 && size <= max_logout_token_bytes && is_non_ws_vchar_bytes(bytes)
 }
 
-fn has_whitespace(bytes: BitArray) -> Bool {
+fn is_non_ws_vchar_bytes(bytes: BitArray) -> Bool {
   case bytes {
-    <<>> -> False
-    <<b, rest:bits>> ->
-      case b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
-        True -> True
-        False -> has_whitespace(rest)
-      }
-    _ -> True
+    <<>> -> True
+    <<b, rest:bits>> if b >= 0x21 && b <= 0x7E -> is_non_ws_vchar_bytes(rest)
+    _ -> False
   }
 }
 

@@ -10,16 +10,17 @@ ensure_scope(Scope) when is_atom(Scope) ->
     case whereis(Scope) of
         undefined ->
             case pg:start(Scope) of
-                {ok, _Pid} -> ok;
-                {error, {already_started, _Pid}} -> ok;
-                {error, Reason} -> {error, Reason}
+                {ok, _Pid} -> {ok, nil};
+                {error, {already_started, _Pid}} -> {ok, nil};
+                {error, Reason} ->
+                    {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
             end;
         _Pid ->
-            ok
+            {ok, nil}
     end.
 
 join(Scope, Group, Pid) when is_atom(Scope), is_pid(Pid) ->
-    ok = ensure_scope(Scope),
+    {ok, nil} = ensure_scope(Scope),
     ok = pg:join(Scope, Group, Pid),
     nil.
 

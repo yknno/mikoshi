@@ -108,6 +108,10 @@ pub fn ddl_statements() -> List(String) {
     "CREATE INDEX IF NOT EXISTS kagura_executions_failed_idx
       ON kagura_executions (topic, failed_at DESC, job_id DESC)
       WHERE state = 'failed'",
+    // Serves global DLQ listing when topic_filter is None.
+    "CREATE INDEX IF NOT EXISTS kagura_executions_failed_all_idx
+      ON kagura_executions (failed_at DESC, job_id DESC)
+      WHERE state = 'failed'",
     "ALTER TABLE kagura_executions SET (
       fillfactor = 80,
       autovacuum_vacuum_scale_factor = 0.02,

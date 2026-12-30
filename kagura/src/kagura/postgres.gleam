@@ -719,21 +719,6 @@ fn list_failed_sql(
   limit: PositiveLimit,
   cursor: Option(FailedCursor),
 ) -> Result(List(FailedJobSummary), KaguraError) {
-  let sql =
-    "SELECT
-      e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
-      e.attempt, e.max_attempts, e.failed_at, e.last_error
-    FROM kagura_executions e
-    JOIN kagura_jobs j ON j.id = e.job_id
-    WHERE e.state = 'failed'
-      AND ($1::text IS NULL OR e.topic = $1::text)
-      AND (
-        $3::bigint IS NULL
-        OR e.failed_at < $3::bigint
-        OR (e.failed_at = $3::bigint AND e.job_id < $4::bigint)
-      )
-    ORDER BY e.failed_at DESC, e.job_id DESC
-    LIMIT $2::integer"
   let decoder = {
     use job_id_int <- decode.field(0, decode.int)
     use topic_str <- decode.field(1, decode.string)
@@ -756,22 +741,76 @@ fn list_failed_sql(
       last_error_str,
     ))
   }
-  let before_failed =
-    option.map(cursor, fn(c) { ts_to_int(c.before_failed_at) })
-  let before_job =
-    option.map(cursor, fn(c) { kagura.job_id_to_int(c.before_job_id) })
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.nullable(
-      pog.text,
-      option.map(topic_filter, kagura.topic_name_to_string),
-    ))
-    |> pog.parameter(pog.int(kagura.positive_limit_to_int(limit)))
-    |> pog.parameter(pog.nullable(pog.int, before_failed))
-    |> pog.parameter(pog.nullable(pog.int, before_job))
-    |> pog.returning(decoder)
-    |> pog.execute(conn)
-  {
+  let limit_int = kagura.positive_limit_to_int(limit)
+  let query_res = case topic_filter, cursor {
+    Some(topic), None ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND e.topic = $1::text
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $2::integer",
+      )
+      |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    Some(topic), Some(c) ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND e.topic = $1::text
+          AND (e.failed_at, e.job_id) < ($3::bigint, $4::bigint)
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $2::integer",
+      )
+      |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.parameter(pog.int(ts_to_int(c.before_failed_at)))
+      |> pog.parameter(pog.int(kagura.job_id_to_int(c.before_job_id)))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    None, None ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $1::integer",
+      )
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    None, Some(c) ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND (e.failed_at, e.job_id) < ($2::bigint, $3::bigint)
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $1::integer",
+      )
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.parameter(pog.int(ts_to_int(c.before_failed_at)))
+      |> pog.parameter(pog.int(kagura.job_id_to_int(c.before_job_id)))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+  }
+  case query_res {
     Error(err) -> Error(map_query_error(err, fn(_) { Nil }))
     Ok(pog.Returned(rows:, ..)) ->
       list.try_map(rows, fn(row) {
@@ -1143,8 +1182,14 @@ fn map_query_error(
       on_transient(msg)
       BackendRetryable(msg)
     }
-    pog.QueryTimeout -> BackendRetryable("query_timeout")
-    pog.ConnectionUnavailable -> BackendRetryable("connection_unavailable")
+    pog.QueryTimeout -> {
+      on_transient("query_timeout")
+      BackendRetryable("query_timeout")
+    }
+    pog.ConnectionUnavailable -> {
+      on_transient("connection_unavailable")
+      BackendRetryable("connection_unavailable")
+    }
     pog.ConstraintViolated(constraint:, ..) ->
       BackendFailure("constraint_violated:" <> constraint)
     pog.PostgresqlError(code:, name:, ..) ->

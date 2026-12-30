@@ -219,3 +219,80 @@ pub fn recurring_slot_retention_purges_only_own_task_test() {
   recurring.stop_gracefully(r.data, 2000)
   memory.stop(store)
 }
+
+pub fn recurring_external_drain_stops_claims_and_trigger_sync_test() {
+  let assert Ok(mem_started) = memory.start()
+  let store = mem_started.data
+  let b = memory.backend(store)
+  let assert Ok(not_started) = notifier.start_local_notifier()
+  let nport = notifier.local_port(not_started.data)
+  let assert Ok(n1) = kagura.new_node_id("pod-drain")
+
+  // Direct task: stops mid-drain when external drain flag flips, and rejects trigger_sync.
+  let direct_flag = kagura.new_drain_flag()
+  let assert Ok(direct_tk) = kagura.new_task_key("drain.direct")
+  let assert Ok(direct_cfg) =
+    recurring.new_config(
+      task_key: direct_tk,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 25,
+      max_drain_iterations: 5,
+      drain_timeout_ms: 2000,
+    )
+  let direct_calls = process.new_subject()
+  let assert Ok(direct_r) =
+    recurring.start_direct_task_with_drain_check(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: direct_cfg,
+      external_is_draining: fn() { kagura.is_draining(direct_flag) },
+      task: fn(_now) {
+        process.send(direct_calls, "step")
+        kagura.mark_draining(direct_flag)
+        Ok(recurring.StepHasMore)
+      },
+    )
+  // Wait for first step triggered by initial tick or trigger_sync.
+  let _ = recurring.trigger_sync(direct_r.data, 2000)
+  assert process.receive(direct_calls, within: 500) == Ok("step")
+  // Step 2 must NOT run because drain flag flipped during step 1.
+  assert process.receive(direct_calls, within: 100) == Error(Nil)
+  assert recurring.trigger_sync(direct_r.data, 2000)
+    == Error(kagura.BackendRetryable("recurring_draining"))
+  recurring.stop_gracefully(direct_r.data, 2000)
+
+  // Tx task: never executes when external drain flag is already set.
+  let tx_flag = kagura.new_drain_flag()
+  kagura.mark_draining(tx_flag)
+  let assert Ok(tx_tk) = kagura.new_task_key("drain.tx")
+  let assert Ok(tx_cfg) =
+    recurring.new_config(
+      task_key: tx_tk,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 25,
+      max_drain_iterations: 3,
+      drain_timeout_ms: 2000,
+    )
+  let tx_calls = process.new_subject()
+  let assert Ok(tx_r) =
+    recurring.start_tx_task_with_drain_check(
+      backend: b,
+      notifier: nport,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: tx_cfg,
+      external_is_draining: fn() { kagura.is_draining(tx_flag) },
+      task: fn(_tx, _now) {
+        process.send(tx_calls, "unexpected")
+        Ok(#(recurring.StepDone, kagura.no_signal()))
+      },
+    )
+  assert recurring.trigger_sync(tx_r.data, 2000)
+    == Error(kagura.BackendRetryable("recurring_draining"))
+  assert process.receive(tx_calls, within: 100) == Error(Nil)
+
+  recurring.stop_gracefully(tx_r.data, 2000)
+  notifier.stop_local_notifier(not_started.data)
+  memory.stop(store)
+}

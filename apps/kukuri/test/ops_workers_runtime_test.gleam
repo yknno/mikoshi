@@ -2,6 +2,7 @@ import exception
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
@@ -18,6 +19,7 @@ import kagura/backend.{type KaguraBackend}
 import kagura/dispatcher as kagura_dispatcher
 import kagura/memory as kagura_memory
 import kagura/notifier.{type NotifierPort}
+import kagura/recurring as kagura_recurring
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
@@ -2813,4 +2815,267 @@ fn make_env_with_kagura_no_notifier(issuer: String) {
   let #(deps, kb, _notif, clock, pub_h, int_h, ops_h) =
     make_env_with_kagura(issuer)
   #(deps, kb, clock, pub_h, int_h, ops_h)
+}
+
+pub fn bcl_client_rejects_control_del_non_ascii_and_oversized_tokens_test() {
+  let target = bcl_uri("https://rp.example.com/bcl")
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let bad_tokens = [
+    "",
+    "tok\u{0000}nul",
+    "tok\u{0001}c0",
+    "tok\u{007f}del",
+    "tok-é",
+    "tok with space",
+    string.repeat("a", 8193),
+  ]
+  list.each(bad_tokens, fn(tok) {
+    assert bcl_client.prepare_pinned_requests(
+        logout_uri: target,
+        logout_token: tok,
+        timeout_ms: 5000,
+        max_response_bytes: 4096,
+        dns: dns,
+      )
+      == Error(bcl_client.EmptyLogoutToken)
+  })
+  let assert Ok([_req]) =
+    bcl_client.prepare_pinned_requests(
+      logout_uri: target,
+      logout_token: string.repeat("a", 8192),
+      timeout_ms: 5000,
+      max_response_bytes: 4096,
+      dns: dns,
+    )
+  Nil
+}
+
+fn seed_expiring_session_with_bcl(
+  deps: types.Deps,
+  session_id_raw: String,
+  oidc_sid_raw: String,
+  client_id_raw: String,
+  logout_uri_raw: String,
+  now: mikoshi_kernel.Timestamp,
+) -> Nil {
+  let assert Ok(osid) = kukuri_session.new_oidc_sid(oidc_sid_raw)
+  let assert Ok(sess) =
+    kukuri_session.new(
+      id: sid(session_id_raw),
+      oidc_sid: osid,
+      subject: sub("user-" <> session_id_raw),
+      cookie_hash: deps.crypto.sha256_hash(bit_array.from_string(
+        "cookie-" <> session_id_raw,
+      )),
+      authenticated_at: now,
+      amr: ["pwd"],
+      acr: None,
+      created_at: now,
+      idle_timeout_seconds: 100,
+      absolute_timeout_seconds: 500,
+    )
+  let assert Ok(sess) =
+    kukuri_session.register_bcl_target(
+      sess,
+      kukuri_session.BackChannelLogoutTarget(
+        client_id: cid(client_id_raw),
+        logout_uri: bcl_uri(logout_uri_raw),
+      ),
+      now,
+    )
+  let assert Ok(Nil) =
+    store.with_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.insert_session(sess)
+    })
+  Nil
+}
+
+pub fn maintenance_worker_recurring_leaderless_dedup_and_drain_test() {
+  let #(deps, kb, _notif, clock, _pub_cfg, _int_cfg, _ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("rec-maint-k1"))
+  seed_expiring_session_with_bcl(
+    deps,
+    "s-rec-maint-1",
+    "osid-rec-maint-1",
+    "c-rec-maint-1",
+    "https://rp-rec.example.com/bcl",
+    deps.clock.now(),
+  )
+  let _ = fake_clock.advance_seconds(clock, 120)
+
+  let assert Ok(maint_cfg) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 5000,
+      session_sweep_limit: 50,
+      purge_retention_seconds: 60,
+    )
+  let assert Ok(n1) = kagura.new_node_id("maint-node-1")
+  let assert Ok(n2) = kagura.new_node_id("maint-node-2")
+  let drain_flag = kagura.new_drain_flag()
+
+  let assert Ok(r1) =
+    maintenance_worker.start_recurring(
+      deps: deps,
+      backend: kb,
+      config: maint_cfg,
+      node_id: n1,
+      external_is_draining: fn() { kagura.is_draining(drain_flag) },
+    )
+  let assert Ok(r2) =
+    maintenance_worker.start_recurring(
+      deps: deps,
+      backend: kb,
+      config: maint_cfg,
+      node_id: n2,
+      external_is_draining: fn() { kagura.is_draining(drain_flag) },
+    )
+
+  // Both nodes share the same recurring slot; exactly one wins and sweeps once.
+  let assert Ok(True) = kagura_recurring.trigger_sync(r1.data, 2000)
+  let assert Ok(False) = kagura_recurring.trigger_sync(r2.data, 2000)
+
+  let assert Ok(health) =
+    kb.inspect_health(Some(bcl_topic.topic_name()), deps.clock.now())
+  assert health.ready_total == 1
+
+  // Flipping external drain rejects subsequent trigger_sync calls.
+  kagura.mark_draining(drain_flag)
+  assert kagura_recurring.trigger_sync(r1.data, 2000)
+    == Error(kagura.BackendRetryable("recurring_draining"))
+  assert kagura_recurring.trigger_sync(r2.data, 2000)
+    == Error(kagura.BackendRetryable("recurring_draining"))
+
+  kagura_recurring.stop_gracefully(r1.data, 2000)
+  kagura_recurring.stop_gracefully(r2.data, 2000)
+}
+
+pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
+  let #(deps, kb, notif, clock, _pub_cfg, _int_cfg, _ops_cfg) =
+    make_env_with_kagura("https://id.example.com")
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("sup-e2e-k1"))
+  let ctrl = runtime.new_drain_controller()
+
+  let port_box = process.new_subject()
+  let assert Ok(ops_bind) =
+    http_server.new_bind_config(
+      interface: "127.0.0.1",
+      port: 0,
+      max_body_bytes: 4096,
+      on_listen: Some(fn(actual_port, _scheme, _addr) {
+        process.send(port_box, actual_port)
+      }),
+    )
+  let ops_cfg =
+    http_ops.new_config_with_drain_check(
+      issuer: deps.config.issuer,
+      is_draining: fn() { runtime.is_draining(ctrl) },
+    )
+  let assert Ok(bcl_cfg) =
+    bcl_worker.new_config(
+      poll_interval_ms: 25,
+      batch_size: 4,
+      lease_seconds: 30,
+      base_backoff_seconds: 1,
+      max_backoff_seconds: 10,
+      request_timeout_ms: 2000,
+      max_response_bytes: 4096,
+    )
+  let assert Ok(maint_cfg) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 25,
+      session_sweep_limit: 50,
+      purge_retention_seconds: 60,
+    )
+  let assert Ok(node_id) = kagura.new_node_id("sup-e2e-node-1")
+
+  let delivered = process.new_subject()
+  let dns =
+    bcl_client.DnsResolverPort(resolve_host: fn(_) { Ok(["93.184.216.34"]) })
+  let transport =
+    bcl_client.BclTransportPort(send_pinned_https: fn(req) {
+      process.send(delivered, bcl_client.tls_server_name(req))
+      Ok(bcl_client.BclHttpResponse(status: 200, headers: [], body_bytes: 0))
+    })
+
+  // Seed session 1 already past its idle timeout so maintenance sweeps it once started.
+  seed_expiring_session_with_bcl(
+    deps,
+    "s-e2e-1",
+    "osid-e2e-1",
+    "c-e2e-1",
+    "https://rp-e2e-1.example.com/bcl",
+    deps.clock.now(),
+  )
+  let _ = fake_clock.advance_seconds(clock, 120)
+
+  let roles =
+    runtime.RuntimeRoles(
+      public_listener: None,
+      internal_listener: None,
+      ops_listener: Some(#(ops_bind, ops_cfg)),
+      bcl_worker: Some(runtime.BclWorkerRole(
+        backend: kb,
+        notifier: notif,
+        config: bcl_cfg,
+        dns: dns,
+        transport: transport,
+        drain_controller: Some(ctrl),
+      )),
+      maintenance_worker: Some(runtime.MaintenanceWorkerRole(
+        backend: kb,
+        config: maint_cfg,
+        node_id: node_id,
+        drain_controller: Some(ctrl),
+      )),
+    )
+
+  let assert Ok(Ok(sup_started)) = runtime.start_supervised(deps, roles)
+  let assert Ok(ops_port) = process.receive(port_box, within: 5000)
+
+  // 1. /readyz reports ready before drain.
+  let ready_resp = httpc_get(ops_port, "/readyz")
+  assert ready_resp.status == 200
+  assert decode_json_string_field(ready_resp.body, "status") == "ready"
+
+  // 2. Supervised maintenance_worker sweeps s-e2e-1 and supervised bcl_worker delivers it.
+  assert process.receive(delivered, within: 3000) == Ok("rp-e2e-1.example.com")
+
+  // 3. Begin drain -> /readyz switches to 503 draining.
+  runtime.begin_drain(ctrl)
+  let drain_resp = httpc_get(ops_port, "/readyz")
+  assert drain_resp.status == 503
+  assert decode_json_string_field(drain_resp.body, "status") == "draining"
+
+  // 4. Advance past recurring slot interval and seed s-e2e-2; must NOT be swept while draining.
+  let _ = fake_clock.advance_seconds(clock, 10)
+  seed_expiring_session_with_bcl(
+    deps,
+    "s-e2e-2",
+    "osid-e2e-2",
+    "c-e2e-2",
+    "https://rp-e2e-2.example.com/bcl",
+    ts(1_700_000_000),
+  )
+  assert process.receive(delivered, within: 200) == Error(Nil)
+  let assert Ok(still_active) =
+    store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
+      repos.get_session(sid("s-e2e-2"))
+    })
+  assert still_active != None
+
+  // 5. Stop supervisor gracefully with OTP `shutdown` so no crash report is emitted.
+  let sup_mon = process.monitor(sup_started.pid)
+  process.trap_exits(True)
+  process.send_abnormal_exit(sup_started.pid, atom.create("shutdown"))
+  let down_sel =
+    process.new_selector()
+    |> process.select_specific_monitor(sup_mon, fn(_) { Nil })
+  let assert Ok(Nil) = process.selector_receive(down_sel, within: 5000)
+  let exit_sel =
+    process.new_selector()
+    |> process.select_trapped_exits(fn(_) { Nil })
+  let _ = process.selector_receive(exit_sel, within: 100)
+  process.trap_exits(False)
 }

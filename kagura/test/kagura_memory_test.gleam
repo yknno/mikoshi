@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -364,4 +365,78 @@ pub fn memory_purge_is_scoped_to_one_topic_test() {
     })
     |> result.replace(Nil)
   memory.stop(started.data)
+}
+
+pub fn memory_noop_run_tx_does_not_bump_version_or_conflict_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let topic = make_topic("noop.tx", 1, 3)
+  let assert Ok(tk) = kagura.new_task_key("noop.slot")
+  let assert Ok(n1) = kagura.new_node_id("pod-1")
+
+  // Seed one deduped job and one claimed recurring slot.
+  let assert Ok(_) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(_, sig)) =
+        kagura.enqueue(tx, topic, #("p", "dup"), ts(10))
+      Ok(#(0, sig))
+    })
+  let assert Ok(True) = b.try_claim_recurring_slot(tk, ts(100), n1, ts(100))
+
+  // A helper that runs a concurrent mutating tx while `outer` is inside `run_tx`.
+  let bump_version = fn() {
+    let done = process.new_subject()
+    let _ =
+      process.spawn(fn() {
+        let assert Ok(_) =
+          b.run_tx(fn(tx) {
+            let assert Ok(#(_, sig)) =
+              kagura.enqueue(tx, topic, #("p", ""), ts(11))
+            Ok(#(0, sig))
+          })
+        process.send(done, Nil)
+      })
+    let assert Ok(Nil) = process.receive(done, within: 1000)
+    Nil
+  }
+
+  // 1. Empty run_tx does not conflict even after a concurrent mutating tx.
+  let assert Ok(#(1, _)) =
+    b.run_tx(fn(_tx) {
+      bump_version()
+      Ok(#(1, kagura.no_signal()))
+    })
+
+  // 2. Duplicate dedup insert (0 rows inserted) does not bump version or conflict.
+  let assert Ok(#(2, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(#(r, sig)) =
+        kagura.enqueue(tx, topic, #("p", "dup"), ts(12))
+      assert kagura.receipt_inserted_count(r) == 0
+      assert kagura.receipt_deduped_count(r) == 1
+      bump_version()
+      Ok(#(2, sig))
+    })
+
+  // 3. Already-claimed recurring slot (claimed == False) does not bump version or conflict.
+  let assert Ok(#(3, _)) =
+    b.run_tx(fn(tx) {
+      let assert Ok(False) =
+        tx.try_claim_recurring_slot(tk, ts(100), n1, ts(101))
+      bump_version()
+      Ok(#(3, kagura.no_signal()))
+    })
+
+  // 4. Control: a mutating run_tx racing with a concurrent mutating tx MUST conflict.
+  assert b.run_tx(fn(tx) {
+      let assert Ok(#(r, sig)) =
+        kagura.enqueue(tx, topic, #("p", "new"), ts(13))
+      assert kagura.receipt_inserted_count(r) == 1
+      bump_version()
+      Ok(#(4, sig))
+    })
+    == Error(kagura.BackendRetryable("memory_tx_conflict"))
+
+  memory.stop(store)
 }
