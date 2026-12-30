@@ -2,6 +2,7 @@ import envoy
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/option.{Some}
+import gleam/otp/actor
 import gleam/string
 import kagura
 import kagura/notifier
@@ -173,4 +174,33 @@ pub fn postgres_notifier_live_notify_and_reconnect_catchup_test() {
 
 fn decode_single_int() {
   decode.at([0], decode.int)
+}
+
+pub fn erlang_pg_notifier_validates_scope_name_test() {
+  let bad_scopes = [
+    "",
+    "bad scope",
+    "Upper",
+    "1start",
+    string.repeat("a", 129),
+  ]
+  bad_scopes
+  |> list_each_notifier_bad(fn(scope) {
+    assert notifier.start_erlang_pg_notifier(scope)
+      == Error(actor.InitFailed("invalid_pg_scope_name"))
+  })
+
+  let assert Ok(started) =
+    notifier.start_erlang_pg_notifier("kagura_valid_scope_01")
+  notifier.stop_erlang_pg_notifier(started.data)
+}
+
+fn list_each_notifier_bad(items: List(String), f: fn(String) -> Nil) -> Nil {
+  case items {
+    [] -> Nil
+    [head, ..tail] -> {
+      f(head)
+      list_each_notifier_bad(tail, f)
+    }
+  }
 }

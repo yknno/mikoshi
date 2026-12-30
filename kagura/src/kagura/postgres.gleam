@@ -18,18 +18,27 @@ import kagura/backend.{
 import mikoshi_kernel.{type Timestamp}
 import pog
 
+/// Why a query failed in a way that may succeed later. `kagura` only reports the
+/// reason; whether to re-run the surrounding transaction is the caller's policy.
+pub type TransientReason {
+  SerializationFailure
+  DeadlockDetected
+  TransientSqlState(code: String)
+  QueryTimeout
+  ConnectionUnavailable
+}
+
 /// Creates a `TxPort` bound to an active `pog.transaction` connection.
 pub fn tx_port(tx_conn: pog.Connection) -> TxPort {
   tx_port_with_transient_hook(tx_conn, fn(_) { Nil })
 }
 
 /// Creates a `TxPort` bound to an active `pog.transaction` connection that
-/// forwards retryable SQLSTATE codes (`40001`, `40P01`, etc.) to `on_transient`
-/// so outer transaction retry loops can
-/// cooperate seamlessly.
+/// reports every transient failure to `on_transient`. The caller owns the
+/// transaction, so it also decides which reasons are worth re-running it for.
 pub fn tx_port_with_transient_hook(
   tx_conn: pog.Connection,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> TxPort {
   TxPort(
     insert_batch: fn(batch, now) {
@@ -113,7 +122,7 @@ fn insert_batch_sql(
   conn: pog.Connection,
   batch: ValidatedBatch,
   now: Timestamp,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> Result(Int, KaguraError) {
   let rows = kagura.batch_rows(batch)
   case rows {
@@ -719,21 +728,6 @@ fn list_failed_sql(
   limit: PositiveLimit,
   cursor: Option(FailedCursor),
 ) -> Result(List(FailedJobSummary), KaguraError) {
-  let sql =
-    "SELECT
-      e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
-      e.attempt, e.max_attempts, e.failed_at, e.last_error
-    FROM kagura_executions e
-    JOIN kagura_jobs j ON j.id = e.job_id
-    WHERE e.state = 'failed'
-      AND ($1::text IS NULL OR e.topic = $1::text)
-      AND (
-        $3::bigint IS NULL
-        OR e.failed_at < $3::bigint
-        OR (e.failed_at = $3::bigint AND e.job_id < $4::bigint)
-      )
-    ORDER BY e.failed_at DESC, e.job_id DESC
-    LIMIT $2::integer"
   let decoder = {
     use job_id_int <- decode.field(0, decode.int)
     use topic_str <- decode.field(1, decode.string)
@@ -756,22 +750,76 @@ fn list_failed_sql(
       last_error_str,
     ))
   }
-  let before_failed =
-    option.map(cursor, fn(c) { ts_to_int(c.before_failed_at) })
-  let before_job =
-    option.map(cursor, fn(c) { kagura.job_id_to_int(c.before_job_id) })
-  case
-    pog.query(sql)
-    |> pog.parameter(pog.nullable(
-      pog.text,
-      option.map(topic_filter, kagura.topic_name_to_string),
-    ))
-    |> pog.parameter(pog.int(kagura.positive_limit_to_int(limit)))
-    |> pog.parameter(pog.nullable(pog.int, before_failed))
-    |> pog.parameter(pog.nullable(pog.int, before_job))
-    |> pog.returning(decoder)
-    |> pog.execute(conn)
-  {
+  let limit_int = kagura.positive_limit_to_int(limit)
+  let query_res = case topic_filter, cursor {
+    Some(topic), None ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND e.topic = $1::text
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $2::integer",
+      )
+      |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    Some(topic), Some(c) ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND e.topic = $1::text
+          AND (e.failed_at, e.job_id) < ($3::bigint, $4::bigint)
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $2::integer",
+      )
+      |> pog.parameter(pog.text(kagura.topic_name_to_string(topic)))
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.parameter(pog.int(ts_to_int(c.before_failed_at)))
+      |> pog.parameter(pog.int(kagura.job_id_to_int(c.before_job_id)))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    None, None ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $1::integer",
+      )
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+    None, Some(c) ->
+      pog.query(
+        "SELECT
+          e.job_id, e.topic, j.dedup_key, e.partition_key, e.schema_version,
+          e.attempt, e.max_attempts, e.failed_at, e.last_error
+        FROM kagura_executions e
+        JOIN kagura_jobs j ON j.id = e.job_id
+        WHERE e.state = 'failed'
+          AND (e.failed_at, e.job_id) < ($2::bigint, $3::bigint)
+        ORDER BY e.failed_at DESC, e.job_id DESC
+        LIMIT $1::integer",
+      )
+      |> pog.parameter(pog.int(limit_int))
+      |> pog.parameter(pog.int(ts_to_int(c.before_failed_at)))
+      |> pog.parameter(pog.int(kagura.job_id_to_int(c.before_job_id)))
+      |> pog.returning(decoder)
+      |> pog.execute(conn)
+  }
+  case query_res {
     Error(err) -> Error(map_query_error(err, fn(_) { Nil }))
     Ok(pog.Returned(rows:, ..)) ->
       list.try_map(rows, fn(row) {
@@ -913,7 +961,7 @@ fn try_claim_recurring_slot_sql(
   slot_ts: Timestamp,
   node_id: NodeId,
   now: Timestamp,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> Result(Bool, KaguraError) {
   let sql =
     "INSERT INTO kagura_recurring_slots (task_key, slot_unix, claimed_by, claimed_at)
@@ -1121,15 +1169,15 @@ fn inspect_health_sql(
 
 fn map_query_error(
   err: pog.QueryError,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> KaguraError {
   case err {
     pog.PostgresqlError(code: "40001", ..) -> {
-      on_transient("serialization_failure")
+      on_transient(SerializationFailure)
       BackendRetryable("serialization_failure")
     }
     pog.PostgresqlError(code: "40P01", ..) -> {
-      on_transient("deadlock_detected")
+      on_transient(DeadlockDetected)
       BackendRetryable("deadlock_detected")
     }
     pog.PostgresqlError(code: "55P03", ..)
@@ -1139,12 +1187,17 @@ fn map_query_error(
     | pog.PostgresqlError(code: "08000", ..)
     | pog.PostgresqlError(code: "08003", ..)
     | pog.PostgresqlError(code: "08006", ..) -> {
-      let msg = "pg_transient:" <> err.code
-      on_transient(msg)
-      BackendRetryable(msg)
+      on_transient(TransientSqlState(err.code))
+      BackendRetryable("pg_transient:" <> err.code)
     }
-    pog.QueryTimeout -> BackendRetryable("query_timeout")
-    pog.ConnectionUnavailable -> BackendRetryable("connection_unavailable")
+    pog.QueryTimeout -> {
+      on_transient(QueryTimeout)
+      BackendRetryable("query_timeout")
+    }
+    pog.ConnectionUnavailable -> {
+      on_transient(ConnectionUnavailable)
+      BackendRetryable("connection_unavailable")
+    }
     pog.ConstraintViolated(constraint:, ..) ->
       BackendFailure("constraint_violated:" <> constraint)
     pog.PostgresqlError(code:, name:, ..) ->

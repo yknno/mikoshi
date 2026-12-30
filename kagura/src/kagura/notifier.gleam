@@ -1,4 +1,5 @@
 import exception
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/atom.{type Atom}
@@ -296,7 +297,7 @@ fn handle_local_msg(
 // ---------------------------------------------------------------------------
 
 @external(erlang, "pg_bridge_ffi", "ensure_scope")
-fn pg_ensure_scope(scope: Atom) -> Result(Atom, atom.Atom)
+fn pg_ensure_scope(scope: Atom) -> Result(Nil, String)
 
 @external(erlang, "pg_bridge_ffi", "join")
 fn pg_join(scope: Atom, group: String, pid: Pid) -> Nil
@@ -330,39 +331,67 @@ type PgBridgeState {
   PgBridgeState(scope: Atom, self_pid: Pid, reg: Registry)
 }
 
+fn is_valid_pg_scope_name(name: String) -> Bool {
+  let bytes = <<name:utf8>>
+  let size = bit_array.byte_size(bytes)
+  case size > 0 && size <= 128, bytes {
+    True, <<first, rest:bits>> if first >= 0x61 && first <= 0x7A ->
+      is_pg_scope_tail_bytes(rest)
+    _, _ -> False
+  }
+}
+
+fn is_pg_scope_tail_bytes(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<b, rest:bits>>
+      if { b >= 0x61 && b <= 0x7A } || { b >= 0x30 && b <= 0x39 } || b == 0x5F
+    -> is_pg_scope_tail_bytes(rest)
+    _ -> False
+  }
+}
+
 pub fn start_erlang_pg_notifier(
   scope_name: String,
 ) -> actor.StartResult(ErlangPgNotifier) {
-  let scope_atom = atom.create(scope_name)
-  actor.new_with_initialiser(actor_timeout_ms, fn(self_subject) {
-    let _ = pg_ensure_scope(scope_atom)
-    let tag = atom.create("kagura_pg_wakeup")
-    let selector =
-      process.new_selector()
-      |> process.select(self_subject)
-      |> process.select_monitors(fn(down) { PgBridgeDown(down.monitor) })
-      |> process.select_record(tag: tag, fields: 1, mapping: fn(dyn) {
-        case decode.run(dyn, decode.at([1], decode.string)) {
-          Ok(raw) -> PgBridgeRemoteWakeup(raw)
-          Error(_) -> PgBridgeRemoteWakeup("")
-        }
+  case is_valid_pg_scope_name(scope_name) {
+    False -> Error(actor.InitFailed("invalid_pg_scope_name"))
+    True -> {
+      let scope_atom = atom.create(scope_name)
+      actor.new_with_initialiser(actor_timeout_ms, fn(self_subject) {
+        use Nil <- result.try(
+          pg_ensure_scope(scope_atom)
+          |> result.map_error(fn(r) { "pg_scope_start_failed:" <> r }),
+        )
+        let tag = atom.create("kagura_pg_wakeup")
+        let selector =
+          process.new_selector()
+          |> process.select(self_subject)
+          |> process.select_monitors(fn(down) { PgBridgeDown(down.monitor) })
+          |> process.select_record(tag: tag, fields: 1, mapping: fn(dyn) {
+            case decode.run(dyn, decode.at([1], decode.string)) {
+              Ok(raw) -> PgBridgeRemoteWakeup(raw)
+              Error(_) -> PgBridgeRemoteWakeup("")
+            }
+          })
+        let state =
+          PgBridgeState(
+            scope: scope_atom,
+            self_pid: process.self(),
+            reg: empty_registry(),
+          )
+        actor.initialised(state)
+        |> actor.selecting(selector)
+        |> actor.returning(ErlangPgNotifier(
+          scope: scope_atom,
+          subject: self_subject,
+        ))
+        |> Ok
       })
-    let state =
-      PgBridgeState(
-        scope: scope_atom,
-        self_pid: process.self(),
-        reg: empty_registry(),
-      )
-    actor.initialised(state)
-    |> actor.selecting(selector)
-    |> actor.returning(ErlangPgNotifier(
-      scope: scope_atom,
-      subject: self_subject,
-    ))
-    |> Ok
-  })
-  |> actor.on_message(handle_pg_bridge_msg)
-  |> actor.start
+      |> actor.on_message(handle_pg_bridge_msg)
+      |> actor.start
+    }
+  }
 }
 
 pub fn supervised_erlang_pg_notifier(

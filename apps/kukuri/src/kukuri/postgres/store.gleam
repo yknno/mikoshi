@@ -579,6 +579,19 @@ fn transient_reason(err: pog.QueryError) -> Option(String) {
   }
 }
 
+/// Same policy as `transient_reason`, for failures inside `kagura`: only
+/// conflicts between transactions are worth an immediate re-run. Re-running
+/// after a timeout or a lost connection would pile load on a struggling database.
+fn enqueue_rerun_reason(reason: kagura_pg.TransientReason) -> Option(String) {
+  case reason {
+    kagura_pg.SerializationFailure -> Some("serialization_failure")
+    kagura_pg.DeadlockDetected -> Some("deadlock_detected")
+    kagura_pg.TransientSqlState(_)
+    | kagura_pg.QueryTimeout
+    | kagura_pg.ConnectionUnavailable -> None
+  }
+}
+
 fn map_tx_setup_error(err: pog.QueryError) -> InternalTxAbort {
   case transient_reason(err) {
     Some(reason) -> TxSetupError(Retryable(reason))
@@ -2042,7 +2055,10 @@ fn enqueue_bcl_jobs_kagura(
     [first, ..] -> {
       let kagura_tx =
         kagura_pg.tx_port_with_transient_hook(conn, fn(reason) {
-          process.send(transient_box, reason)
+          case enqueue_rerun_reason(reason) {
+            Some(label) -> process.send(transient_box, label)
+            None -> Nil
+          }
         })
       let now = first.triggered_at
       case kagura.enqueue_all(kagura_tx, bcl_topic.topic(), jobs, now) {

@@ -216,6 +216,15 @@ pub type BclWorkerRole {
   )
 }
 
+pub type MaintenanceWorkerRole {
+  MaintenanceWorkerRole(
+    backend: KaguraBackend,
+    config: maintenance_worker.MaintenanceConfig,
+    node_id: kagura.NodeId,
+    drain_controller: Option(DrainController),
+  )
+}
+
 /// Configurable multi-role deployment topology (`public` / `internal` / `ops`
 /// listeners plus BCL delivery and maintenance workers).
 pub type RuntimeRoles {
@@ -226,7 +235,7 @@ pub type RuntimeRoles {
     ),
     ops_listener: Option(#(http_server.BindConfig, http_ops.OpsConfig)),
     bcl_worker: Option(BclWorkerRole),
-    maintenance_worker: Option(maintenance_worker.MaintenanceConfig),
+    maintenance_worker: Option(MaintenanceWorkerRole),
   )
 }
 
@@ -485,8 +494,22 @@ fn build_supervisor(
   }
   let sup = case valid.maintenance_worker {
     None -> sup
-    Some(cfg) ->
-      static_supervisor.add(sup, maintenance_worker.supervised(deps, cfg))
+    Some(role) -> {
+      let drain_check = case role.drain_controller {
+        None -> fn() { False }
+        Some(ctrl) -> fn() { is_draining(ctrl) }
+      }
+      static_supervisor.add(
+        sup,
+        maintenance_worker.supervised_recurring_with_drain_check(
+          deps: deps,
+          backend: role.backend,
+          config: role.config,
+          node_id: role.node_id,
+          external_is_draining: drain_check,
+        ),
+      )
+    }
   }
   Ok(sup)
 }

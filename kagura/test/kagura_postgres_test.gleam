@@ -593,3 +593,184 @@ fn rows_read(tx: pog.Connection) -> Int {
     |> pog.execute(tx)
   read
 }
+
+pub fn postgres_list_failed_global_and_topic_cursor_plan_test() {
+  use conn <- with_pg
+  let b = postgres.new_backend(conn)
+  let topic_a = make_topic("pg.dlq.a", 1, 0)
+  let topic_b = make_topic("pg.dlq.b", 1, 0)
+  let backoff = backend.default_backoff_policy()
+  let assert Ok(lim10) = kagura.new_positive_limit(10)
+  let assert Ok(lim500) = kagura.new_positive_limit(500)
+
+  // Seed 250 failed jobs per topic (500 total) so planner has meaningful stats.
+  list.each([#(topic_a, 100), #(topic_b, 200)], fn(pair) {
+    let #(topic, base_ts) = pair
+    let items =
+      range(1, 250)
+      |> list.map(fn(i) {
+        #("p" <> int.to_string(i % 5), "f-" <> int.to_string(i))
+      })
+    enqueue_groups(b, topic, [#(base_ts, items)])
+    let assert Ok(claimed) =
+      b.claim_due(backend.ClaimQuery(
+        topic: kagura.topic_name(topic),
+        now: ts(base_ts),
+        lease_until: ts(base_ts + 60),
+        limit: lim500,
+        active_partitions: dict.new(),
+        per_node_partition_cap: None,
+        max_supported_schema_version: 1,
+      ))
+    assert list.length(claimed) == 250
+    list.index_map(claimed, fn(env, idx) {
+      let assert Ok(backend.Applied) =
+        b.resolve(backend.plan_handler_resolution(
+          env.lease,
+          kagura.PermanentFailure(kagura.error_reason("err")),
+          backoff,
+          ts(base_ts + idx / 10),
+          0,
+        ))
+      Nil
+    })
+  })
+  let assert Ok(_) =
+    pog.query("ANALYZE kagura_jobs, kagura_executions") |> pog.execute(conn)
+
+  // Verify both global (None) and topic-scoped (Some) cursor pagination under both plan modes.
+  let filters = [None, Some(kagura.topic_name(topic_a))]
+  list.each(filters, fn(filter) {
+    let expected_total = case filter {
+      None -> 500
+      Some(_) -> 250
+    }
+    list.each(["force_custom_plan", "force_generic_plan"], fn(mode) {
+      let assert Ok(#(ids, max_rows_read)) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query("SET LOCAL plan_cache_mode = " <> mode)
+            |> pog.execute(tx)
+          let tx_b = postgres.new_backend(tx)
+          let before1 = rows_read(tx)
+          let assert Ok(page1) = tx_b.list_failed(filter, lim10, None)
+          let r1 = rows_read(tx) - before1
+          assert list.length(page1) == 10
+          let assert Ok(last1) = list.last(page1)
+          let before2 = rows_read(tx)
+          let assert Ok(page2) =
+            tx_b.list_failed(
+              filter,
+              lim10,
+              Some(backend.FailedCursor(last1.failed_at, last1.job_id)),
+            )
+          let r2 = rows_read(tx) - before2
+          assert list.length(page2) == 10
+          let p1_ids = list.map(page1, fn(j) { kagura.job_id_to_int(j.job_id) })
+          let p2_ids = list.map(page2, fn(j) { kagura.job_id_to_int(j.job_id) })
+          Ok(#(list.append(p1_ids, p2_ids), int.max(r1, r2)))
+        })
+      assert set.size(set.from_list(ids)) == 20
+      // With 500 failed rows (or 250 per topic), fetching 10 via index stays well below full scan.
+      assert max_rows_read < 100
+      assert expected_total >= 250
+    })
+  })
+}
+
+pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_timeout_test() {
+  case envoy.get("KAGURA_TEST_DATABASE_URL") {
+    Error(Nil) -> Nil
+    Ok(url) -> {
+      let assert Ok(direct_cfg) = notifier.direct_pg_config_from_url(url)
+      let main_name = process.new_name("kagura_tr_main")
+      let assert Ok(main_cfg) =
+        notifier.pog_config_from_direct(main_name, direct_cfg, 2)
+      let assert Ok(main_started) = pog.start(main_cfg)
+      let main_conn = pog.named_connection(main_name)
+      let assert Ok(Nil) = schema.migrate(main_conn)
+
+      let assert Ok(tk) = kagura.new_task_key("tr.lock")
+      let assert Ok(node) = kagura.new_node_id("pod-tr")
+
+      // 1. SQLSTATE 55P03 (lock_timeout) triggers on_transient(TransientSqlState("55P03"))
+      let held = process.new_subject()
+      let lock_done = process.new_subject()
+      let _ =
+        process.spawn(fn() {
+          let release = process.new_subject()
+          let assert Ok(Nil) =
+            pog.transaction(main_conn, fn(tx) {
+              let assert Ok(_) =
+                pog.query(
+                  "LOCK TABLE kagura_recurring_slots IN ACCESS EXCLUSIVE MODE",
+                )
+                |> pog.execute(tx)
+              process.send(held, release)
+              let _ = process.receive(release, within: 5000)
+              Ok(Nil)
+            })
+          process.send(lock_done, Nil)
+        })
+      let assert Ok(release) = process.receive(held, within: 2000)
+      let seen_sqlstate = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(main_conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query("SET LOCAL lock_timeout = '10ms'") |> pog.execute(tx)
+          let port =
+            postgres.tx_port_with_transient_hook(tx, fn(reason) {
+              process.send(seen_sqlstate, reason)
+            })
+          let assert Error(kagura.BackendRetryable("pg_transient:55P03")) =
+            port.try_claim_recurring_slot(tk, ts(100), node, ts(100))
+          Ok(Nil)
+        })
+      process.send(release, Nil)
+      let assert Ok(Nil) = process.receive(lock_done, within: 2000)
+      assert process.receive(seen_sqlstate, within: 500)
+        == Ok(postgres.TransientSqlState("55P03"))
+
+      // 2. Pool exhaustion (ConnectionUnavailable) triggers on_transient(ConnectionUnavailable)
+      let tiny_name = process.new_name("kagura_tr_tiny")
+      let assert Ok(tiny_base) =
+        notifier.pog_config_from_direct(tiny_name, direct_cfg, 1)
+      let tiny_cfg =
+        tiny_base
+        |> pog.queue_target(10)
+        |> pog.idle_interval(10)
+      let assert Ok(tiny_started) = pog.start(tiny_cfg)
+      let tiny_conn = pog.named_connection(tiny_name)
+      let busy = process.new_subject()
+      let busy_done = process.new_subject()
+      let _ =
+        process.spawn(fn() {
+          let unbusy = process.new_subject()
+          let assert Ok(Nil) =
+            pog.transaction(tiny_conn, fn(_tx) {
+              process.send(busy, unbusy)
+              let _ = process.receive(unbusy, within: 5000)
+              Ok(Nil)
+            })
+          process.send(busy_done, Nil)
+        })
+      let assert Ok(unbusy) = process.receive(busy, within: 2000)
+      let seen_unavail = process.new_subject()
+      let port_busy =
+        postgres.tx_port_with_transient_hook(tiny_conn, fn(reason) {
+          process.send(seen_unavail, reason)
+        })
+      let assert Error(kagura.BackendRetryable("connection_unavailable")) =
+        port_busy.try_claim_recurring_slot(tk, ts(200), node, ts(200))
+      process.send(unbusy, Nil)
+      let assert Ok(Nil) = process.receive(busy_done, within: 2000)
+      assert process.receive(seen_unavail, within: 500)
+        == Ok(postgres.ConnectionUnavailable)
+
+      process.unlink(tiny_started.pid)
+      process.kill(tiny_started.pid)
+      process.unlink(main_started.pid)
+      process.kill(main_started.pid)
+    }
+  }
+}

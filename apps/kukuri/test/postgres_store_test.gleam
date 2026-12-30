@@ -4496,3 +4496,72 @@ pub fn pg_reentrancy_guard_isolates_independent_stores_test() {
     })
     == Error(store.StorageFailure("reentrant_transaction_not_supported"))
 }
+
+pub fn postgres_store_does_not_rerun_transaction_after_enqueue_timeout_test() {
+  let conn = start_pg_pool("enqueue_timeout", 2)
+  let blocker_conn = start_pg_pool("enqueue_timeout_blocker", 1)
+  let s = pg_store.new_store(conn)
+  let assert Ok(oidc_sid) = kukuri_session.new_oidc_sid("oidc-timeout-1")
+  let job =
+    kukuri_session.BackChannelLogoutJob(
+      session_id: sid("s-timeout-1"),
+      oidc_sid: oidc_sid,
+      subject: sub("sub-timeout"),
+      client_id: cid("c-timeout-1"),
+      logout_uri: bcl_uri("https://app1.example.com/bcl"),
+      triggered_at: ts(1_700_000_000),
+      reason: kukuri_session.AdminRevoked,
+    )
+
+  // Hold kagura_jobs for longer than the default 5s query timeout.
+  let blocker_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let _ =
+        pog.query(
+          "DO $$ BEGIN LOCK TABLE kagura_jobs IN ACCESS EXCLUSIVE MODE; PERFORM pg_sleep(30); END $$",
+        )
+        |> pog.timeout(40_000)
+        |> pog.execute(blocker_conn)
+      process.send(blocker_done, Nil)
+    })
+  let blocker_pid = wait_for_kagura_jobs_lock(conn, 100)
+
+  let runs = process.new_subject()
+  let outcome = {
+    use <- exception.defer(fn() {
+      let _ =
+        pog.query("SELECT pg_cancel_backend($1::integer)")
+        |> pog.parameter(pog.int(blocker_pid))
+        |> pog.execute(conn)
+      let _ = process.receive(blocker_done, within: 5000)
+      Nil
+    })
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      process.send(runs, Nil)
+      repos.enqueue_bcl_jobs([job])
+    })
+  }
+
+  assert outcome == Error(store.Retryable("query_timeout"))
+  assert process.receive(runs, within: 0) == Ok(Nil)
+  assert process.receive(runs, within: 0) == Error(Nil)
+}
+
+/// Waits until some backend holds the exclusive lock and returns its pid.
+fn wait_for_kagura_jobs_lock(conn: pog.Connection, attempts_left: Int) -> Int {
+  let assert Ok(pog.Returned(rows:, ..)) =
+    pog.query(
+      "SELECT pid FROM pg_locks WHERE relation = 'kagura_jobs'::regclass AND mode = 'AccessExclusiveLock' AND granted",
+    )
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(conn)
+  case rows {
+    [pid, ..] -> pid
+    [] -> {
+      assert attempts_left > 0
+      process.sleep(20)
+      wait_for_kagura_jobs_lock(conn, attempts_left - 1)
+    }
+  }
+}

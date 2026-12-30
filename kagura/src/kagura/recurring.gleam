@@ -146,6 +146,7 @@ type State {
     config: RecurringConfig,
     runner: Runner,
     draining_flag: AtomicFlag,
+    external_is_draining: fn() -> Bool,
     draining: Bool,
     in_flight: Option(Pid),
     waiters: List(Subject(Result(Bool, KaguraError))),
@@ -163,9 +164,29 @@ pub fn start_tx_task(
   task task: fn(TxPort, Timestamp) ->
     Result(#(RecurringStepOutcome, StagedSignal), KaguraError),
 ) -> actor.StartResult(RecurringTask) {
+  start_tx_task_with_drain_check(
+    backend: backend,
+    notifier: notifier,
+    clock: clock,
+    config: config,
+    external_is_draining: fn() { False },
+    task: task,
+  )
+}
+
+pub fn start_tx_task_with_drain_check(
+  backend backend: KaguraBackend,
+  notifier notifier: NotifierPort,
+  clock clock: Clock,
+  config config: RecurringConfig,
+  external_is_draining external_is_draining: fn() -> Bool,
+  task task: fn(TxPort, Timestamp) ->
+    Result(#(RecurringStepOutcome, StagedSignal), KaguraError),
+) -> actor.StartResult(RecurringTask) {
   start_internal(
     clock,
     config,
+    external_is_draining,
     TxRunner(backend: backend, notifier: notifier, task: task),
   )
 }
@@ -178,12 +199,32 @@ pub fn supervised_tx_task(
   task task: fn(TxPort, Timestamp) ->
     Result(#(RecurringStepOutcome, StagedSignal), KaguraError),
 ) -> supervision.ChildSpecification(RecurringTask) {
+  supervised_tx_task_with_drain_check(
+    backend: backend,
+    notifier: notifier,
+    clock: clock,
+    config: config,
+    external_is_draining: fn() { False },
+    task: task,
+  )
+}
+
+pub fn supervised_tx_task_with_drain_check(
+  backend backend: KaguraBackend,
+  notifier notifier: NotifierPort,
+  clock clock: Clock,
+  config config: RecurringConfig,
+  external_is_draining external_is_draining: fn() -> Bool,
+  task task: fn(TxPort, Timestamp) ->
+    Result(#(RecurringStepOutcome, StagedSignal), KaguraError),
+) -> supervision.ChildSpecification(RecurringTask) {
   supervision.worker(fn() {
-    start_tx_task(
+    start_tx_task_with_drain_check(
       backend: backend,
       notifier: notifier,
       clock: clock,
       config: config,
+      external_is_draining: external_is_draining,
       task: task,
     )
   })
@@ -197,7 +238,28 @@ pub fn start_direct_task(
   config config: RecurringConfig,
   task task: fn(Timestamp) -> Result(RecurringStepOutcome, KaguraError),
 ) -> actor.StartResult(RecurringTask) {
-  start_internal(clock, config, DirectRunner(backend: backend, task: task))
+  start_direct_task_with_drain_check(
+    backend: backend,
+    clock: clock,
+    config: config,
+    external_is_draining: fn() { False },
+    task: task,
+  )
+}
+
+pub fn start_direct_task_with_drain_check(
+  backend backend: KaguraBackend,
+  clock clock: Clock,
+  config config: RecurringConfig,
+  external_is_draining external_is_draining: fn() -> Bool,
+  task task: fn(Timestamp) -> Result(RecurringStepOutcome, KaguraError),
+) -> actor.StartResult(RecurringTask) {
+  start_internal(
+    clock,
+    config,
+    external_is_draining,
+    DirectRunner(backend: backend, task: task),
+  )
 }
 
 pub fn supervised_direct_task(
@@ -206,11 +268,28 @@ pub fn supervised_direct_task(
   config config: RecurringConfig,
   task task: fn(Timestamp) -> Result(RecurringStepOutcome, KaguraError),
 ) -> supervision.ChildSpecification(RecurringTask) {
+  supervised_direct_task_with_drain_check(
+    backend: backend,
+    clock: clock,
+    config: config,
+    external_is_draining: fn() { False },
+    task: task,
+  )
+}
+
+pub fn supervised_direct_task_with_drain_check(
+  backend backend: KaguraBackend,
+  clock clock: Clock,
+  config config: RecurringConfig,
+  external_is_draining external_is_draining: fn() -> Bool,
+  task task: fn(Timestamp) -> Result(RecurringStepOutcome, KaguraError),
+) -> supervision.ChildSpecification(RecurringTask) {
   supervision.worker(fn() {
-    start_direct_task(
+    start_direct_task_with_drain_check(
       backend: backend,
       clock: clock,
       config: config,
+      external_is_draining: external_is_draining,
       task: task,
     )
   })
@@ -221,6 +300,7 @@ pub fn supervised_direct_task(
 fn start_internal(
   clock: Clock,
   config: RecurringConfig,
+  external_is_draining: fn() -> Bool,
   runner: Runner,
 ) -> actor.StartResult(RecurringTask) {
   actor.new_with_initialiser(actor_timeout_ms, fn(self_subject) {
@@ -240,6 +320,7 @@ fn start_internal(
         config: config,
         runner: runner,
         draining_flag: new_atomic_flag(),
+        external_is_draining: external_is_draining,
         draining: False,
         in_flight: None,
         waiters: [],
@@ -279,11 +360,23 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
       let next = State(..state, tick_timer: None)
       case next.draining || option.is_some(next.in_flight) {
         True -> actor.continue(next)
-        False -> actor.continue(spawn_run(next))
+        False ->
+          case next.external_is_draining() {
+            True -> {
+              let t =
+                process.send_after(
+                  next.self_subject,
+                  next.config.poll_interval_ms,
+                  Tick,
+                )
+              actor.continue(State(..next, tick_timer: Some(t)))
+            }
+            False -> actor.continue(spawn_run(next))
+          }
       }
     }
     TriggerSync(reply) ->
-      case state.draining {
+      case state.draining || state.external_is_draining() {
         True -> {
           process.send(
             reply,
@@ -369,10 +462,14 @@ fn spawn_run(state: State) -> State {
   let cfg = state.config
   let runner = state.runner
   let draining_flag = state.draining_flag
+  let external_is_draining = state.external_is_draining
   let pid =
     process.spawn(fn() {
       let worker_self = process.self()
-      let outcome = execute_slot(clock, cfg, runner, draining_flag)
+      let is_draining = fn() {
+        get_atomic_flag(draining_flag) || external_is_draining()
+      }
+      let outcome = execute_slot(clock, cfg, runner, is_draining)
       process.send(self_subject, RunFinished(worker_self, outcome))
     })
   State(..state, tick_timer: None, in_flight: Some(pid))
@@ -382,7 +479,7 @@ fn execute_slot(
   clock: Clock,
   cfg: RecurringConfig,
   runner: Runner,
-  draining_flag: AtomicFlag,
+  is_draining: fn() -> Bool,
 ) -> Result(Bool, KaguraError) {
   let now = clock.now()
   let now_secs = mikoshi_kernel.timestamp_to_unix_seconds(now)
@@ -420,11 +517,11 @@ fn execute_slot(
                 notifier,
                 clock,
                 task,
-                draining_flag,
+                is_draining,
                 cfg.max_drain_iterations - 1,
               )
           }
-          purge_expired_slots(backend, cfg, clock, draining_flag)
+          purge_expired_slots(backend, cfg, clock, is_draining)
           result.replace(drain_res, True)
         }
       }
@@ -443,10 +540,10 @@ fn execute_slot(
             drain_direct_iterations(
               clock,
               task,
-              draining_flag,
+              is_draining,
               cfg.max_drain_iterations,
             )
-          purge_expired_slots(backend, cfg, clock, draining_flag)
+          purge_expired_slots(backend, cfg, clock, is_draining)
           result.replace(drain_res, True)
         }
       }
@@ -458,9 +555,9 @@ fn purge_expired_slots(
   backend: KaguraBackend,
   cfg: RecurringConfig,
   clock: Clock,
-  draining_flag: AtomicFlag,
+  is_draining: fn() -> Bool,
 ) -> Nil {
-  case get_atomic_flag(draining_flag) {
+  case is_draining() {
     True -> Nil
     False -> {
       let cutoff_secs =
@@ -494,10 +591,10 @@ fn drain_tx_iterations(
   clock: Clock,
   task: fn(TxPort, Timestamp) ->
     Result(#(RecurringStepOutcome, StagedSignal), KaguraError),
-  draining_flag: AtomicFlag,
+  is_draining: fn() -> Bool,
   remaining: Int,
 ) -> Result(Nil, KaguraError) {
-  case remaining <= 0 || get_atomic_flag(draining_flag) {
+  case remaining <= 0 || is_draining() {
     True -> Ok(Nil)
     False -> {
       use #(encoded, step_sig) <- result.try(
@@ -519,7 +616,7 @@ fn drain_tx_iterations(
             notifier,
             clock,
             task,
-            draining_flag,
+            is_draining,
             remaining - 1,
           )
       }
@@ -530,17 +627,17 @@ fn drain_tx_iterations(
 fn drain_direct_iterations(
   clock: Clock,
   task: fn(Timestamp) -> Result(RecurringStepOutcome, KaguraError),
-  draining_flag: AtomicFlag,
+  is_draining: fn() -> Bool,
   remaining: Int,
 ) -> Result(Nil, KaguraError) {
-  case remaining <= 0 || get_atomic_flag(draining_flag) {
+  case remaining <= 0 || is_draining() {
     True -> Ok(Nil)
     False -> {
       use outcome <- result.try(task(clock.now()))
       case outcome {
         StepDone -> Ok(Nil)
         StepHasMore ->
-          drain_direct_iterations(clock, task, draining_flag, remaining - 1)
+          drain_direct_iterations(clock, task, is_draining, remaining - 1)
       }
     }
   }

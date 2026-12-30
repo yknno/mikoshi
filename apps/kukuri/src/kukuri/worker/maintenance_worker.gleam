@@ -8,12 +8,17 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
+import kagura
+import kagura/backend.{type KaguraBackend}
+import kagura/recurring.{type RecurringTask, StepDone, StepHasMore}
 import kukuri/port/store.{type PurgeStats}
 import kukuri/usecase/admin_service
 import kukuri/usecase/types.{
   type Deps, type ExpiredSessionSweepStats, type UsecaseError,
 }
 import mikoshi_kernel
+
+pub const recurring_task_key_name = "kukuri.maintenance"
 
 const drain_timeout_ms = 5000
 
@@ -94,6 +99,102 @@ pub fn run_once(
     mikoshi_kernel.timestamp_from_unix_seconds(cutoff_unix)
   use purge <- result.try(admin_service.purge_expired(deps, cutoff))
   Ok(MaintenanceTickStats(sweep: sweep, purge: purge))
+}
+
+fn to_recurring_config(
+  config: MaintenanceConfig,
+  node_id: kagura.NodeId,
+) -> recurring.RecurringConfig {
+  let assert Ok(task_key) = kagura.new_task_key(recurring_task_key_name)
+  let interval_seconds = int.max(config.poll_interval_ms / 1000, 1)
+  let assert Ok(rcfg) =
+    recurring.new_config(
+      task_key: task_key,
+      node_id: node_id,
+      interval_seconds: interval_seconds,
+      poll_interval_ms: config.poll_interval_ms,
+      max_drain_iterations: 10,
+      drain_timeout_ms: drain_timeout_ms,
+    )
+  rcfg
+}
+
+fn map_usecase_error_to_kagura(err: UsecaseError) -> kagura.KaguraError {
+  case err {
+    types.Storage(store.Retryable(reason)) -> kagura.BackendRetryable(reason)
+    types.Storage(store.StorageFailure(reason)) ->
+      kagura.BackendRetryable(reason)
+    types.Storage(store.Conflict(reason)) -> kagura.BackendRetryable(reason)
+    types.GraceClockSkew -> kagura.BackendRetryable("grace_clock_skew")
+    _ -> kagura.BackendFailure("maintenance_run_failed")
+  }
+}
+
+fn run_recurring_step(
+  deps: Deps,
+  config: MaintenanceConfig,
+) -> Result(recurring.RecurringStepOutcome, kagura.KaguraError) {
+  case run_once(deps, config) {
+    Ok(stats) ->
+      case stats.sweep.sessions_expired >= config.session_sweep_limit {
+        True -> Ok(StepHasMore)
+        False -> Ok(StepDone)
+      }
+    Error(err) -> Error(map_usecase_error_to_kagura(err))
+  }
+}
+
+/// Starts a leaderless `kagura/recurring` maintenance task coordinated via
+/// `kagura_recurring_slots` so only one pod runs per slot interval.
+pub fn start_recurring(
+  deps deps: Deps,
+  backend backend: KaguraBackend,
+  config config: MaintenanceConfig,
+  node_id node_id: kagura.NodeId,
+  external_is_draining external_is_draining: fn() -> Bool,
+) -> actor.StartResult(RecurringTask) {
+  recurring.start_direct_task_with_drain_check(
+    backend: backend,
+    clock: kagura.Clock(now: deps.clock.now),
+    config: to_recurring_config(config, node_id),
+    external_is_draining: external_is_draining,
+    task: fn(_slot_now) { run_recurring_step(deps, config) },
+  )
+}
+
+/// Returns a supervised child specification for the leaderless
+/// `kagura/recurring` maintenance task.
+pub fn supervised_recurring(
+  deps deps: Deps,
+  backend backend: KaguraBackend,
+  config config: MaintenanceConfig,
+  node_id node_id: kagura.NodeId,
+) -> supervision.ChildSpecification(RecurringTask) {
+  supervised_recurring_with_drain_check(
+    deps: deps,
+    backend: backend,
+    config: config,
+    node_id: node_id,
+    external_is_draining: fn() { False },
+  )
+}
+
+/// Returns a supervised child specification for the leaderless
+/// `kagura/recurring` maintenance task wired to an external drain check.
+pub fn supervised_recurring_with_drain_check(
+  deps deps: Deps,
+  backend backend: KaguraBackend,
+  config config: MaintenanceConfig,
+  node_id node_id: kagura.NodeId,
+  external_is_draining external_is_draining: fn() -> Bool,
+) -> supervision.ChildSpecification(RecurringTask) {
+  recurring.supervised_direct_task_with_drain_check(
+    backend: backend,
+    clock: kagura.Clock(now: deps.clock.now),
+    config: to_recurring_config(config, node_id),
+    external_is_draining: external_is_draining,
+    task: fn(_slot_now) { run_recurring_step(deps, config) },
+  )
 }
 
 // ---------------------------------------------------------------------------

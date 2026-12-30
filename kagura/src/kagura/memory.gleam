@@ -1103,28 +1103,29 @@ fn run_tx(
       sending: GetVersionedState,
     )
   let assert Ok(tx_actor) =
-    actor.new(initial_state)
-    |> actor.on_message(fn(st, msg) {
+    actor.new(#(initial_state, False))
+    |> actor.on_message(fn(pair, msg) {
+      let #(st, mutated) = pair
       case msg {
         TxInsert(batch, now, reply) ->
           case insert_batch_in_state(st, batch, now) {
             Ok(#(next, cnt)) -> {
               process.send(reply, Ok(cnt))
-              actor.continue(next)
+              actor.continue(#(next, mutated || cnt > 0))
             }
             Error(err) -> {
               process.send(reply, Error(err))
-              actor.continue(st)
+              actor.continue(#(st, mutated))
             }
           }
         TxClaimSlot(tk, slot_ts, nid, now, reply) -> {
           let #(next, claimed) =
             try_claim_recurring_slot_in_state(st, tk, slot_ts, nid, now)
           process.send(reply, Ok(claimed))
-          actor.continue(next)
+          actor.continue(#(next, mutated || claimed))
         }
         TxFinish(reply) -> {
-          process.send(reply, st)
+          process.send(reply, #(st, mutated))
           actor.stop()
         }
         TxAbort -> actor.stop()
@@ -1151,7 +1152,7 @@ fn run_tx(
         ))
       },
     )
-  let #(res, final_state) =
+  let #(res, #(final_state, mutated)) =
     exception.defer(
       fn() {
         process.unlink(tx_actor.pid)
@@ -1160,14 +1161,15 @@ fn run_tx(
       fn() {
         let out = body(tx)
         process.unlink(tx_actor.pid)
-        let st =
+        let st_and_flag =
           process.call(tx_sub, waiting: actor_timeout_ms, sending: TxFinish)
-        #(out, st)
+        #(out, st_and_flag)
       },
     )
-  case res {
-    Error(err) -> Error(err)
-    Ok(val) ->
+  case res, mutated {
+    Error(err), _ -> Error(err)
+    Ok(val), False -> Ok(val)
+    Ok(val), True ->
       case
         process.call(
           store.subject,
@@ -1194,7 +1196,7 @@ type TxMsg {
     now: Timestamp,
     reply: Subject(Result(Bool, KaguraError)),
   )
-  TxFinish(reply: Subject(MemoryState))
+  TxFinish(reply: Subject(#(MemoryState, Bool)))
   TxAbort
 }
 
