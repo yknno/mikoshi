@@ -263,6 +263,16 @@ pub fn validate_roles(
   }
 }
 
+pub fn validate_listener_binds(
+  binds: List(http_server.BindConfig),
+) -> Result(Nil, RuntimeTopologyError) {
+  let pairs =
+    list.map(binds, fn(bind) {
+      #(http_server.bind_interface(bind), http_server.bind_port(bind))
+    })
+  check_unique_nonzero_bindings(pairs, [])
+}
+
 fn add_binding(
   acc: List(#(String, Int)),
   listener: Option(#(http_server.BindConfig, a)),
