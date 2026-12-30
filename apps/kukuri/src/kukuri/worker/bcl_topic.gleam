@@ -11,6 +11,11 @@ import mikoshi_kernel
 
 pub const topic_name_str = "oidc.backchannel_logout"
 
+/// Upper bound persisted with every job at enqueue time. The effective limit is
+/// `BclWorkerConfig.max_attempts` (validated to be `<=` this ceiling), which the
+/// delivery handler enforces because the enqueuing store does not know it.
+pub const max_attempts_ceiling = 50
+
 /// Builds the canonical `kagura.Topic` for OIDC Back-Channel Logout delivery.
 /// Because `mikoshi_kernel` identifiers do not enforce a byte cap, keys that
 /// exceed `kagura`'s `partition_key` (512B) or `dedup_key` (1024B) bounds fall
@@ -18,7 +23,10 @@ pub const topic_name_str = "oidc.backchannel_logout"
 pub fn topic() -> kagura.Topic(BackChannelLogoutJob) {
   let assert Ok(name) = kagura.new_topic_name(topic_name_str)
   let assert Ok(budget) =
-    kagura.new_retry_budget(max_attempts: 5, max_releases: 10)
+    kagura.new_retry_budget(
+      max_attempts: max_attempts_ceiling,
+      max_releases: 10,
+    )
   let codec = kagura.codec_v1(encode: encode_payload, decode: decode_payload())
   kagura.new_topic(
     name: name,

@@ -8,6 +8,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
+import kagura
+import kagura/backend.{type KaguraBackend, type PurgeCounts}
 import kukuri/port/store.{type PurgeStats}
 import kukuri/usecase/admin_service
 import kukuri/usecase/types.{
@@ -17,6 +19,13 @@ import mikoshi_kernel
 
 const drain_timeout_ms = 5000
 
+/// Upper bound on queue purge transactions per tick; the rest waits for the
+/// next tick.
+const max_queue_purge_chunks = 100
+
+/// Recurring slots only deduplicate runs, so keep them well past any interval.
+const recurring_slot_retention_seconds = 604_800
+
 @external(erlang, "reentrancy_ffi", "parent_pid")
 fn get_parent_pid() -> Result(Pid, Nil)
 
@@ -25,6 +34,7 @@ pub opaque type MaintenanceConfig {
     poll_interval_ms: Int,
     session_sweep_limit: Int,
     purge_retention_seconds: Int,
+    dlq_retention_seconds: Int,
   )
 }
 
@@ -32,6 +42,7 @@ pub type MaintenanceConfigError {
   InvalidPollIntervalMs(Int)
   InvalidSessionSweepLimit(Int)
   InvalidPurgeRetentionSeconds(Int)
+  InvalidDlqRetentionSeconds(Int)
 }
 
 pub fn default_config() -> MaintenanceConfig {
@@ -39,13 +50,18 @@ pub fn default_config() -> MaintenanceConfig {
     poll_interval_ms: 60_000,
     session_sweep_limit: 100,
     purge_retention_seconds: 300,
+    dlq_retention_seconds: 604_800,
   )
 }
 
+/// `purge_retention_seconds` applies to expired kukuri rows and delivered jobs;
+/// `dlq_retention_seconds` keeps failed jobs longer so operators can still
+/// replay them via `/internal/queue/dlq/replay`.
 pub fn new_config(
   poll_interval_ms poll_interval_ms: Int,
   session_sweep_limit session_sweep_limit: Int,
   purge_retention_seconds purge_retention_seconds: Int,
+  dlq_retention_seconds dlq_retention_seconds: Int,
 ) -> Result(MaintenanceConfig, MaintenanceConfigError) {
   use _ <- result.try(case poll_interval_ms >= 10 {
     True -> Ok(Nil)
@@ -61,22 +77,34 @@ pub fn new_config(
     True -> Ok(Nil)
     False -> Error(InvalidPurgeRetentionSeconds(purge_retention_seconds))
   })
+  use _ <- result.try(case dlq_retention_seconds >= 0 {
+    True -> Ok(Nil)
+    False -> Error(InvalidDlqRetentionSeconds(dlq_retention_seconds))
+  })
   Ok(MaintenanceConfig(
     poll_interval_ms: poll_interval_ms,
     session_sweep_limit: session_sweep_limit,
     purge_retention_seconds: purge_retention_seconds,
+    dlq_retention_seconds: dlq_retention_seconds,
   ))
 }
 
 pub type MaintenanceTickStats {
-  MaintenanceTickStats(sweep: ExpiredSessionSweepStats, purge: PurgeStats)
+  MaintenanceTickStats(
+    sweep: ExpiredSessionSweepStats,
+    purge: PurgeStats,
+    queue_purge: PurgeCounts,
+  )
 }
 
 /// Runs one maintenance pass: first sweeps expired active sessions (so BCL
 /// jobs are enqueued and session-bound grants/RTs are revoked), then runs
-/// `purge_expired` using `cutoff = max(now - purge_retention_seconds, 0)`.
+/// `purge_expired` using `cutoff = max(now - purge_retention_seconds, 0)` and
+/// purges finished / dead-lettered jobs from `kagura_backend`. Neither purge
+/// blocks the other: both run before the first error is returned.
 pub fn run_once(
   deps: Deps,
+  kagura_backend: KaguraBackend,
   config: MaintenanceConfig,
 ) -> Result(MaintenanceTickStats, UsecaseError) {
   use sweep <- result.try(admin_service.sweep_expired_sessions(
@@ -84,16 +112,79 @@ pub fn run_once(
     config.session_sweep_limit,
   ))
   let now = deps.clock.now()
-  let cutoff_unix =
+  let cutoff = cutoff_before(now, config.purge_retention_seconds)
+  let store_purge = admin_service.purge_expired(deps, cutoff)
+  let queue_purge =
+    purge_queue_loop(
+      kagura_backend,
+      cutoff,
+      cutoff_before(now, config.dlq_retention_seconds),
+      cutoff_before(now, recurring_slot_retention_seconds),
+      max_queue_purge_chunks,
+      backend.PurgeCounts(0, 0, 0, False),
+    )
+  use purge <- result.try(store_purge)
+  use queue <- result.try(queue_purge)
+  Ok(MaintenanceTickStats(sweep: sweep, purge: purge, queue_purge: queue))
+}
+
+fn cutoff_before(
+  now: mikoshi_kernel.Timestamp,
+  retention_seconds: Int,
+) -> mikoshi_kernel.Timestamp {
+  let unix =
     int.max(
-      mikoshi_kernel.timestamp_to_unix_seconds(now)
-        - config.purge_retention_seconds,
+      mikoshi_kernel.timestamp_to_unix_seconds(now) - retention_seconds,
       0,
     )
-  let assert Ok(cutoff) =
-    mikoshi_kernel.timestamp_from_unix_seconds(cutoff_unix)
-  use purge <- result.try(admin_service.purge_expired(deps, cutoff))
-  Ok(MaintenanceTickStats(sweep: sweep, purge: purge))
+  let assert Ok(cutoff) = mikoshi_kernel.timestamp_from_unix_seconds(unix)
+  cutoff
+}
+
+fn purge_queue_loop(
+  kagura_backend: KaguraBackend,
+  finished_cutoff: mikoshi_kernel.Timestamp,
+  dlq_cutoff: mikoshi_kernel.Timestamp,
+  slot_cutoff: mikoshi_kernel.Timestamp,
+  chunks_left: Int,
+  acc: PurgeCounts,
+) -> Result(PurgeCounts, UsecaseError) {
+  let assert Ok(limit) = kagura.new_positive_limit(500)
+  case
+    kagura_backend.purge_chunk(finished_cutoff, dlq_cutoff, slot_cutoff, limit)
+  {
+    Error(kagura.BackendRetryable(msg)) ->
+      Error(types.Storage(store.Retryable(msg)))
+    Error(kagura.BackendFailure(msg)) ->
+      Error(types.Storage(store.StorageFailure(msg)))
+    Error(_) -> Error(types.Storage(store.StorageFailure("queue_purge_failed")))
+    // Another node is already purging.
+    Ok(backend.PurgeLockBusy) -> Ok(acc)
+    Ok(backend.PurgeCompleted(chunk)) -> {
+      let next =
+        backend.PurgeCounts(
+          finished_jobs_deleted: acc.finished_jobs_deleted
+            + chunk.finished_jobs_deleted,
+          failed_jobs_deleted: acc.failed_jobs_deleted
+            + chunk.failed_jobs_deleted,
+          recurring_slots_deleted: acc.recurring_slots_deleted
+            + chunk.recurring_slots_deleted,
+          has_more: chunk.has_more,
+        )
+      case chunk.has_more && chunks_left > 1 {
+        True ->
+          purge_queue_loop(
+            kagura_backend,
+            finished_cutoff,
+            dlq_cutoff,
+            slot_cutoff,
+            chunks_left - 1,
+            next,
+          )
+        False -> Ok(next)
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +209,7 @@ type WorkerState {
     subject: Subject(Message),
     parent_pid: Option(Pid),
     deps: Deps,
+    kagura_backend: KaguraBackend,
     config: MaintenanceConfig,
     timer: Option(Timer),
     drain_timer: Option(Timer),
@@ -132,6 +224,7 @@ type WorkerState {
 
 pub fn start(
   deps: Deps,
+  kagura_backend: KaguraBackend,
   config: MaintenanceConfig,
 ) -> actor.StartResult(MaintenanceWorker) {
   actor.new_with_initialiser(5000, fn(subject) {
@@ -148,6 +241,7 @@ pub fn start(
         subject: subject,
         parent_pid: parent_pid,
         deps: deps,
+        kagura_backend: kagura_backend,
         config: config,
         timer: Some(timer),
         drain_timer: None,
@@ -169,9 +263,10 @@ pub fn start(
 
 pub fn supervised(
   deps: Deps,
+  kagura_backend: KaguraBackend,
   config: MaintenanceConfig,
 ) -> supervision.ChildSpecification(MaintenanceWorker) {
-  supervision.worker(fn() { start(deps, config) })
+  supervision.worker(fn() { start(deps, kagura_backend, config) })
   |> supervision.restart(supervision.Transient)
   |> supervision.timeout(ms: drain_timeout_ms + 2000)
 }
@@ -195,10 +290,11 @@ fn spawn_tick(
   let task_id = state.next_task_id
   let subject = state.subject
   let deps = state.deps
+  let kagura_backend = state.kagura_backend
   let config = state.config
   let pid =
     process.spawn(fn() {
-      let res = run_once(deps, config)
+      let res = run_once(deps, kagura_backend, config)
       process.send(subject, TickFinished(task_id, res))
     })
   WorkerState(

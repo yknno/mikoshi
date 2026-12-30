@@ -216,6 +216,15 @@ pub type BclWorkerRole {
   )
 }
 
+/// `backend` must be the queue the store enqueues into, so that delivered and
+/// dead-lettered jobs are purged along with expired kukuri rows.
+pub type MaintenanceWorkerRole {
+  MaintenanceWorkerRole(
+    backend: KaguraBackend,
+    config: maintenance_worker.MaintenanceConfig,
+  )
+}
+
 /// Configurable multi-role deployment topology (`public` / `internal` / `ops`
 /// listeners plus BCL delivery and maintenance workers).
 pub type RuntimeRoles {
@@ -226,7 +235,7 @@ pub type RuntimeRoles {
     ),
     ops_listener: Option(#(http_server.BindConfig, http_ops.OpsConfig)),
     bcl_worker: Option(BclWorkerRole),
-    maintenance_worker: Option(maintenance_worker.MaintenanceConfig),
+    maintenance_worker: Option(MaintenanceWorkerRole),
   )
 }
 
@@ -485,8 +494,11 @@ fn build_supervisor(
   }
   let sup = case valid.maintenance_worker {
     None -> sup
-    Some(cfg) ->
-      static_supervisor.add(sup, maintenance_worker.supervised(deps, cfg))
+    Some(role) ->
+      static_supervisor.add(
+        sup,
+        maintenance_worker.supervised(deps, role.backend, role.config),
+      )
   }
   Ok(sup)
 }

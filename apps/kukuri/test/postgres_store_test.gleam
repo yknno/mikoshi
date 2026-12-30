@@ -3753,6 +3753,7 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
 pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
   let conn = start_pg_pool("ops_workers_e2e", 4)
   let s = pg_store.new_store(conn)
+  let kb = kagura_pg.new_backend(conn)
   let assert Ok(issuer) =
     mikoshi_kernel.new_issuer_uri("https://id.example.com")
   let clock = fake_clock.new(ts(1_700_000_000))
@@ -3854,9 +3855,10 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
       poll_interval_ms: 50,
       session_sweep_limit: 10,
       purge_retention_seconds: 60,
+      dlq_retention_seconds: 60,
     )
   let _ = fake_clock.advance_seconds(clock, 120)
-  let assert Ok(m1) = maintenance_worker.run_once(deps, maint_cfg)
+  let assert Ok(m1) = maintenance_worker.run_once(deps, kb, maint_cfg)
   assert m1.sweep.sessions_expired == 1
   assert m1.sweep.bcl_jobs_enqueued == 2
   assert m1.purge.bcl_jobs_deleted == 0
@@ -3874,7 +3876,6 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
           Ok(bcl_client.BclHttpResponse(status: 400, headers: [], body_bytes: 0))
       }
     })
-  let kb = kagura_pg.new_backend(conn)
   let assert Ok(bcl_stats) =
     bcl_worker.run_once(deps, kb, bcl_worker.default_config(), dns, transport)
   assert bcl_stats.claimed == 2
@@ -3891,14 +3892,15 @@ pub fn pg_bcl_failed_fencing_purge_and_ops_workers_e2e_test() {
 
   // Advance past retention: kukuri purges parent session, kagura purges finished+failed jobs
   let _ = fake_clock.advance_seconds(clock, 61)
-  let assert Ok(m2) = maintenance_worker.run_once(deps, maint_cfg)
+  let assert Ok(m2) = maintenance_worker.run_once(deps, kb, maint_cfg)
   assert m2.purge.bcl_jobs_deleted == 0
   assert m2.purge.sessions_deleted == 1
-  let cutoff = deps.clock.now()
-  let assert Ok(backend.PurgeCompleted(k_purge)) =
-    kb.purge_chunk(cutoff, cutoff, cutoff, lim10)
-  assert k_purge.finished_jobs_deleted == 1
-  assert k_purge.failed_jobs_deleted == 1
+  assert m2.queue_purge.finished_jobs_deleted == 1
+  assert m2.queue_purge.failed_jobs_deleted == 1
+  let assert Ok(pog.Returned(rows: [0], ..)) =
+    pog.query("SELECT COUNT(*)::integer FROM kagura_jobs")
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(conn)
 
   // Also verify stale lease ignored & NUL byte error sanitization in PG18
   let now2 = deps.clock.now()
@@ -4495,4 +4497,38 @@ pub fn pg_reentrancy_guard_isolates_independent_stores_test() {
       store.with_read_transaction(s1, fn(e) { e }, fn(_r2) { Ok(Nil) })
     })
     == Error(store.StorageFailure("reentrant_transaction_not_supported"))
+}
+
+/// A `bcl_outbox` left over from before the kagura cutover holds RESTRICT
+/// foreign keys that would roll back every purge.
+pub fn pg_migrate_drops_legacy_bcl_outbox_and_unblocks_purge_test() {
+  let conn = start_pg_pool("legacy_outbox", 2)
+  let s = pg_store.new_store(conn)
+  let di_claims = id_token_claims.default_oidc_id_token_claims()
+  let #(deps, _clock, c) = make_pg_deps(conn, 1_700_000_000, di_claims)
+  insert_minimal_client_and_session(
+    s,
+    c,
+    "pg-legacy-client",
+    "pg-legacy-s1",
+    "pg-legacy-user",
+    1_700_000_000,
+    [],
+  )
+  let exec = fn(sql) {
+    let assert Ok(_) = pog.query(sql) |> pog.execute(conn)
+    Nil
+  }
+  exec(
+    "CREATE TABLE bcl_outbox (
+      session_id TEXT COLLATE \"C\" NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+      client_id TEXT COLLATE \"C\" NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+      PRIMARY KEY (session_id, client_id)
+    )",
+  )
+  exec("INSERT INTO bcl_outbox VALUES ('pg-legacy-s1', 'pg-legacy-client')")
+
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let assert Ok(stats) = admin_service.purge_expired(deps, ts(1_900_000_000))
+  assert stats.sessions_deleted == 1
 }
