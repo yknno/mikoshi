@@ -9,24 +9,16 @@ import gleam/otp/actor
 import gleam/result
 import gleam/set
 import gleam/string
-import kagura.{
-  type ErrorReason, type JobId, type KaguraError, type NodeId,
-  type PositiveLimit, type StagedSignal, type TaskKey, type TopicName,
-  BackendFailure, BackendRetryable, TxPort,
-}
-import kagura/backend.{
-  type BackendDriver, type ClaimQuery, type FailedCursor, type FailedJobSummary,
-  type KaguraBackend, type LeaderPurgeOutcome, type QueueHealthStats,
-  type RawClaimedRow, type ReapStats, type ResolveOutcome, BackendDriver,
-}
+import kagura.{type KaguraError, type StagedSignal, type TxPort, TxPort}
+import kagura/backend.{type KaguraBackend}
 import kagura/memory as kagura_memory
 import kagura/notifier.{type NotifierPort}
+import kukuri/port/bcl_topic
 import kukuri/port/store.{
   type PurgeStats, type Repositories, type Store, type StoreError,
   AbortedByCallback, Conflict, NotFound, PurgeStats, Repositories, Retryable,
   StorageFailure, Store, TransactionStoreError,
 }
-import kukuri/worker/bcl_topic
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent.{type Consent}
@@ -51,9 +43,12 @@ pub type MemoryDb {
     consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
     refresh_tokens: Dict(RefreshTokenId, RefreshTokenRecord),
-    kagura: kagura_memory.MemoryState,
   )
 }
+
+/// A validated `kagura` enqueue waiting for its transaction to commit.
+type PendingEnqueue =
+  fn(TxPort) -> Result(StagedSignal, KaguraError)
 
 type StoreMessage {
   ReadSnapshot(owner: Pid, reply: Subject(Result(MemoryDb, StoreError)))
@@ -66,74 +61,8 @@ type StoreMessage {
     owner: Pid,
     expected_version: Int,
     next_db: MemoryDb,
-    reply: Subject(Result(Nil, StoreError)),
-  )
-  KaguraReap(
-    topic: TopicName,
-    now: Timestamp,
-    requeue_run_at: Timestamp,
-    limit: PositiveLimit,
-    reply: Subject(ReapStats),
-  )
-  KaguraClaim(query: ClaimQuery, reply: Subject(List(RawClaimedRow)))
-  KaguraComplete(
-    job_id: JobId,
-    lease_token: Int,
-    finished_at: Timestamp,
-    reply: Subject(ResolveOutcome),
-  )
-  KaguraRelease(
-    job_id: JobId,
-    lease_token: Int,
-    run_at: Timestamp,
-    reason: ErrorReason,
-    reply: Subject(ResolveOutcome),
-  )
-  KaguraRetry(
-    job_id: JobId,
-    lease_token: Int,
-    run_at: Timestamp,
-    reason: ErrorReason,
-    reply: Subject(ResolveOutcome),
-  )
-  KaguraFail(
-    job_id: JobId,
-    lease_token: Int,
-    failed_at: Timestamp,
-    reason: ErrorReason,
-    reply: Subject(ResolveOutcome),
-  )
-  KaguraListFailed(
-    topic: Option(TopicName),
-    limit: PositiveLimit,
-    cursor: Option(FailedCursor),
-    reply: Subject(List(FailedJobSummary)),
-  )
-  KaguraReplay(
-    job_ids: List(JobId),
-    run_at: Timestamp,
-    reply: Subject(#(Int, List(TopicName))),
-  )
-  KaguraDiscard(job_ids: List(JobId), reply: Subject(Int))
-  KaguraClaimSlot(
-    task_key: TaskKey,
-    slot_ts: Timestamp,
-    node_id: NodeId,
-    now: Timestamp,
-    reply: Subject(Bool),
-  )
-  KaguraPurge(
-    topic: TopicName,
-    finished_cutoff: Timestamp,
-    failed_cutoff: Timestamp,
-    limit: PositiveLimit,
-    reply: Subject(LeaderPurgeOutcome),
-  )
-  KaguraPurgeSlots(cutoff: Timestamp, limit: PositiveLimit, reply: Subject(Int))
-  KaguraInspect(
-    topic: Option(TopicName),
-    now: Timestamp,
-    reply: Subject(QueueHealthStats),
+    enqueues: List(PendingEnqueue),
+    reply: Subject(Result(StagedSignal, StoreError)),
   )
 }
 
@@ -261,8 +190,8 @@ type WorkingMessage {
     updater: fn(MemoryDb) -> Result(MemoryDb, StoreError),
     reply: Subject(Result(Nil, StoreError)),
   )
-  StageSignal(signal: StagedSignal, reply: Subject(Nil))
-  FinishWorking(reply: Subject(#(Bool, MemoryDb, StagedSignal)))
+  StageEnqueue(enqueue: PendingEnqueue, reply: Subject(Nil))
+  FinishWorking(reply: Subject(#(Bool, MemoryDb, List(PendingEnqueue))))
   StopWorking
 }
 
@@ -276,11 +205,11 @@ fn empty_db() -> MemoryDb {
     consents: dict.new(),
     grants: dict.new(),
     refresh_tokens: dict.new(),
-    kagura: kagura_memory.empty_state(),
   )
 }
 
 fn handle_store_message(
+  queue: KaguraBackend,
   state: #(Int, MemoryDb, List(Pid)),
   message: StoreMessage,
 ) -> actor.Next(#(Int, MemoryDb, List(Pid)), StoreMessage) {
@@ -322,149 +251,48 @@ fn handle_store_message(
       let next_owners = list.filter(owners, fn(pid) { pid != owner })
       actor.continue(#(version, db, next_owners))
     }
-    CommitSnapshot(owner:, expected_version:, next_db:, reply:) -> {
+    CommitSnapshot(owner:, expected_version:, next_db:, enqueues:, reply:) -> {
       let next_owners = list.filter(owners, fn(pid) { pid != owner })
-      case expected_version == version {
-        True -> {
-          process.send(reply, Ok(Nil))
-          actor.continue(#(version + 1, next_db, next_owners))
-        }
-        False -> {
-          process.send(
-            reply,
-            Error(Retryable("concurrent_transaction_conflict")),
-          )
-          actor.continue(#(version, db, next_owners))
-        }
+      // Enqueue first: if the queue refuses, nothing of the transaction stays.
+      // This actor serves no reads meanwhile, so nobody sees jobs without `next_db`.
+      let outcome = case expected_version == version {
+        True -> commit_enqueues(queue, enqueues)
+        False -> Error(Retryable("concurrent_transaction_conflict"))
       }
-    }
-    KaguraReap(topic:, now:, requeue_run_at:, limit:, reply:) -> {
-      let #(next_k, stats) =
-        kagura_memory.reap_expired_leases_in_state(
-          db.kagura,
-          topic,
-          now,
-          requeue_run_at,
-          limit,
-        )
-      process.send(reply, stats)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraClaim(query:, reply:) -> {
-      let #(next_k, rows) = kagura_memory.claim_due_in_state(db.kagura, query)
-      process.send(reply, rows)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraComplete(job_id:, lease_token:, finished_at:, reply:) -> {
-      let #(next_k, out) =
-        kagura_memory.complete_leased_in_state(
-          db.kagura,
-          job_id,
-          lease_token,
-          finished_at,
-        )
-      process.send(reply, out)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraRelease(job_id:, lease_token:, run_at:, reason:, reply:) -> {
-      let #(next_k, out) =
-        kagura_memory.release_leased_in_state(
-          db.kagura,
-          job_id,
-          lease_token,
-          run_at,
-          reason,
-        )
-      process.send(reply, out)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraRetry(job_id:, lease_token:, run_at:, reason:, reply:) -> {
-      let #(next_k, out) =
-        kagura_memory.retry_leased_in_state(
-          db.kagura,
-          job_id,
-          lease_token,
-          run_at,
-          reason,
-        )
-      process.send(reply, out)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraFail(job_id:, lease_token:, failed_at:, reason:, reply:) -> {
-      let #(next_k, out) =
-        kagura_memory.fail_leased_in_state(
-          db.kagura,
-          job_id,
-          lease_token,
-          failed_at,
-          reason,
-        )
-      process.send(reply, out)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraListFailed(topic:, limit:, cursor:, reply:) -> {
-      process.send(
-        reply,
-        kagura_memory.list_failed_in_state(db.kagura, topic, limit, cursor),
-      )
-      actor.continue(state)
-    }
-    KaguraReplay(job_ids:, run_at:, reply:) -> {
-      let #(next_k, out) =
-        kagura_memory.replay_failed_in_state(db.kagura, job_ids, run_at)
-      process.send(reply, out)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraDiscard(job_ids:, reply:) -> {
-      let #(next_k, count) =
-        kagura_memory.discard_failed_in_state(db.kagura, job_ids)
-      process.send(reply, count)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraClaimSlot(task_key:, slot_ts:, node_id:, now:, reply:) -> {
-      let #(next_k, claimed) =
-        kagura_memory.try_claim_recurring_slot_in_state(
-          db.kagura,
-          task_key,
-          slot_ts,
-          node_id,
-          now,
-        )
-      process.send(reply, claimed)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraPurge(topic:, finished_cutoff:, failed_cutoff:, limit:, reply:) -> {
-      let #(next_k, outcome) =
-        kagura_memory.purge_chunk_in_state(
-          db.kagura,
-          topic,
-          finished_cutoff,
-          failed_cutoff,
-          limit,
-        )
       process.send(reply, outcome)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraPurgeSlots(cutoff:, limit:, reply:) -> {
-      let #(next_k, count) =
-        kagura_memory.purge_recurring_slots_in_state(db.kagura, cutoff, limit)
-      process.send(reply, count)
-      actor.continue(#(version + 1, MemoryDb(..db, kagura: next_k), owners))
-    }
-    KaguraInspect(topic:, now:, reply:) -> {
-      process.send(
-        reply,
-        kagura_memory.inspect_health_in_state(db.kagura, topic, now),
-      )
-      actor.continue(state)
+      case outcome {
+        Ok(_) -> actor.continue(#(version + 1, next_db, next_owners))
+        Error(_) -> actor.continue(#(version, db, next_owners))
+      }
     }
   }
 }
 
+fn commit_enqueues(
+  queue: KaguraBackend,
+  enqueues: List(PendingEnqueue),
+) -> Result(StagedSignal, StoreError) {
+  case enqueues {
+    [] -> Ok(kagura.no_signal())
+    _ ->
+      queue.run_tx(fn(tx) {
+        list.try_fold(enqueues, #(0, kagura.no_signal()), fn(acc, enqueue) {
+          use staged <- result.map(enqueue(tx))
+          #(acc.0 + 1, kagura.merge_staged_signals(acc.1, staged))
+        })
+      })
+      |> result.map(fn(committed) { committed.1 })
+      |> result.map_error(format_kagura_error)
+  }
+}
+
 fn handle_working_message(
-  state: #(Bool, MemoryDb, LockTracker, StagedSignal),
+  state: #(Bool, MemoryDb, LockTracker, List(PendingEnqueue)),
   message: WorkingMessage,
-) -> actor.Next(#(Bool, MemoryDb, LockTracker, StagedSignal), WorkingMessage) {
+) -> actor.Next(
+  #(Bool, MemoryDb, LockTracker, List(PendingEnqueue)),
+  WorkingMessage,
+) {
   let #(dirty, db, tracker, staged) = state
   case message {
     ReadWorking(reply:) -> {
@@ -493,17 +321,12 @@ fn handle_working_message(
           actor.continue(state)
         }
       }
-    StageSignal(signal:, reply:) -> {
+    StageEnqueue(enqueue:, reply:) -> {
       process.send(reply, Nil)
-      actor.continue(#(
-        dirty,
-        db,
-        tracker,
-        kagura.merge_staged_signals(staged, signal),
-      ))
+      actor.continue(#(True, db, tracker, [enqueue, ..staged]))
     }
     FinishWorking(reply:) -> {
-      process.send(reply, #(dirty, db, staged))
+      process.send(reply, #(dirty, db, list.reverse(staged)))
       actor.stop()
     }
     StopWorking -> actor.stop()
@@ -769,15 +592,19 @@ pub fn new_store() -> Store {
   new_store_with_kagura(notifier.noop_notifier()).0
 }
 
-/// Starts an isolated in-memory store whose `kagura` queue state lives inside the
-/// same OTP actor snapshot as `kukuri` domain tables so rollbacks and optimistic
-/// conflicts remain atomic, emitting `CommittedSignal` only after `CommitSnapshot`.
+/// Starts an isolated in-memory store together with `kagura`'s own in-memory
+/// queue. Enqueues are staged and handed to the queue only while committing, so
+/// rollbacks and conflicts leave no job behind; `CommittedSignal` follows commit.
 pub fn new_store_with_kagura(
   notifier_port: NotifierPort,
 ) -> #(Store, KaguraBackend) {
+  let assert Ok(queue_started) = kagura_memory.start()
+  let queue = kagura_memory.backend(queue_started.data)
   let assert Ok(started) =
     actor.new(#(0, empty_db(), []))
-    |> actor.on_message(handle_store_message)
+    |> actor.on_message(fn(state, message) {
+      handle_store_message(queue, state, message)
+    })
     |> actor.start
   let store_subject = started.data
   let store =
@@ -796,12 +623,7 @@ pub fn new_store_with_kagura(
               Error(err) -> Error(TransactionStoreError(err))
               Ok(#(version, snapshot)) -> {
                 let assert Ok(working_started) =
-                  actor.new(#(
-                    False,
-                    snapshot,
-                    empty_lock_tracker(),
-                    kagura.no_signal(),
-                  ))
+                  actor.new(#(False, snapshot, empty_lock_tracker(), []))
                   |> actor.on_message(handle_working_message)
                   |> actor.start
                 let working_subject = working_started.data
@@ -837,11 +659,11 @@ pub fn new_store_with_kagura(
                     sending: WriteWorking(updater, _),
                   )
                 }
-                let stage_signal = fn(signal: StagedSignal) {
+                let stage_enqueue = fn(enqueue: PendingEnqueue) {
                   actor.call(
                     working_subject,
                     waiting: actor_timeout_ms,
-                    sending: StageSignal(signal, _),
+                    sending: StageEnqueue(enqueue, _),
                   )
                 }
                 let assert_writable = fn() { Ok(Nil) }
@@ -851,7 +673,7 @@ pub fn new_store_with_kagura(
                     lock,
                     write,
                     try_write,
-                    stage_signal,
+                    stage_enqueue,
                     assert_writable,
                   )
                 exception.defer(
@@ -866,7 +688,7 @@ pub fn new_store_with_kagura(
                     case body(fn() { callback(repos) }) {
                       Ok(#(Nil, _)) -> {
                         process.unlink(working_started.pid)
-                        let #(dirty, final_db, staged) =
+                        let #(dirty, final_db, enqueues) =
                           actor.call(
                             working_subject,
                             waiting: actor_timeout_ms,
@@ -884,12 +706,13 @@ pub fn new_store_with_kagura(
                                     owner: caller_pid,
                                     expected_version: version,
                                     next_db: final_db,
+                                    enqueues: enqueues,
                                     reply: r,
                                   )
                                 },
                               )
                             {
-                              Ok(Nil) -> Ok(#(Nil, staged))
+                              Ok(staged) -> Ok(#(Nil, staged))
                               Error(err) -> Error(TransactionStoreError(err))
                             }
                         }
@@ -933,7 +756,7 @@ pub fn new_store_with_kagura(
             ) {
               Error(StorageFailure("write_not_allowed_in_read_transaction"))
             }
-            let noop_stage = fn(_signal: StagedSignal) { Nil }
+            let noop_stage = fn(_enqueue: PendingEnqueue) { Nil }
             let assert_writable = fn() {
               Error(StorageFailure("write_not_allowed_in_read_transaction"))
             }
@@ -959,235 +782,16 @@ pub fn new_store_with_kagura(
         }
       },
     )
-  let kagura_backend = backend.from_driver(build_kagura_driver(store_subject))
-  #(store, kagura_backend)
+  #(store, queue)
 }
 
-fn build_kagura_driver(store_subject: Subject(StoreMessage)) -> BackendDriver {
-  BackendDriver(
-    reap_expired_leases: fn(topic, now, requeue_run_at, limit) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraReap(topic, now, requeue_run_at, limit, r)
-        }),
-      )
-    },
-    claim_due: fn(query) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraClaim(query, r)
-        }),
-      )
-    },
-    complete_leased: fn(job_id, lease_token, finished_at) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraComplete(job_id, lease_token, finished_at, r)
-        }),
-      )
-    },
-    release_leased: fn(job_id, lease_token, run_at, reason) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraRelease(job_id, lease_token, run_at, reason, r)
-        }),
-      )
-    },
-    retry_leased: fn(job_id, lease_token, run_at, reason) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraRetry(job_id, lease_token, run_at, reason, r)
-        }),
-      )
-    },
-    fail_leased: fn(job_id, lease_token, failed_at, reason) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraFail(job_id, lease_token, failed_at, reason, r)
-        }),
-      )
-    },
-    list_failed: fn(topic, limit, cursor) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraListFailed(topic, limit, cursor, r)
-        }),
-      )
-    },
-    replay_failed: fn(job_ids, run_at) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraReplay(job_ids, run_at, r)
-        }),
-      )
-    },
-    discard_failed: fn(job_ids) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraDiscard(job_ids, r)
-        }),
-      )
-    },
-    try_claim_recurring_slot: fn(task_key, slot_ts, node_id, now) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraClaimSlot(task_key, slot_ts, node_id, now, r)
-        }),
-      )
-    },
-    run_tx: fn(body) { kagura_run_tx(store_subject, body) },
-    purge_chunk: fn(topic, fin, fail, limit) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraPurge(topic, fin, fail, limit, r)
-        }),
-      )
-    },
-    purge_recurring_slots: fn(cutoff, limit) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraPurgeSlots(cutoff, limit, r)
-        }),
-      )
-    },
-    inspect_health: fn(topic, now) {
-      Ok(
-        actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-          KaguraInspect(topic, now, r)
-        }),
-      )
-    },
+/// Accepts every batch without storing it, so running an enqueue against it only
+/// surfaces validation errors. The real insert happens at commit.
+fn validating_tx() -> TxPort {
+  TxPort(
+    insert_batch: fn(_, _) { Ok(0) },
+    try_claim_recurring_slot: fn(_, _, _, _) { Ok(False) },
   )
-}
-
-fn kagura_run_tx(
-  store_subject: Subject(StoreMessage),
-  body: fn(kagura.TxPort) -> Result(#(Int, StagedSignal), KaguraError),
-) -> Result(#(Int, StagedSignal), KaguraError) {
-  let caller_pid = process.self()
-  case
-    actor.call(store_subject, waiting: actor_timeout_ms, sending: fn(r) {
-      BeginSnapshot(owner: caller_pid, reply: r)
-    })
-  {
-    Error(Retryable(msg)) -> Error(BackendRetryable(msg))
-    Error(err) -> Error(BackendFailure(format_store_error(err)))
-    Ok(#(version, snapshot)) -> {
-      let assert Ok(tx_actor) =
-        actor.new(#(False, snapshot.kagura))
-        |> actor.on_message(fn(st, msg) {
-          let #(dirty, kstate) = st
-          case msg {
-            KaguraTxInsert(batch, now, reply) ->
-              case kagura_memory.insert_batch_in_state(kstate, batch, now) {
-                Ok(#(next_k, cnt)) -> {
-                  process.send(reply, Ok(cnt))
-                  actor.continue(#(True, next_k))
-                }
-                Error(err) -> {
-                  process.send(reply, Error(err))
-                  actor.continue(st)
-                }
-              }
-            KaguraTxClaimSlot(tk, slot_ts, nid, now, reply) -> {
-              let #(next_k, claimed) =
-                kagura_memory.try_claim_recurring_slot_in_state(
-                  kstate,
-                  tk,
-                  slot_ts,
-                  nid,
-                  now,
-                )
-              process.send(reply, Ok(claimed))
-              actor.continue(#(True, next_k))
-            }
-            KaguraTxFinish(reply) -> {
-              process.send(reply, #(dirty, kstate))
-              actor.stop()
-            }
-            KaguraTxAbort -> actor.stop()
-          }
-        })
-        |> actor.start
-      let tx_sub = tx_actor.data
-      let tx =
-        TxPort(
-          insert_batch: fn(batch, now) {
-            actor.call(tx_sub, waiting: actor_timeout_ms, sending: fn(r) {
-              KaguraTxInsert(batch, now, r)
-            })
-          },
-          try_claim_recurring_slot: fn(tk, slot_ts, nid, now) {
-            actor.call(tx_sub, waiting: actor_timeout_ms, sending: fn(r) {
-              KaguraTxClaimSlot(tk, slot_ts, nid, now, r)
-            })
-          },
-        )
-      exception.defer(
-        fn() {
-          process.unlink(tx_actor.pid)
-          process.send(tx_sub, KaguraTxAbort)
-          process.send(store_subject, ReleaseOwner(caller_pid))
-        },
-        fn() {
-          let res = body(tx)
-          process.unlink(tx_actor.pid)
-          let #(dirty, final_k) =
-            actor.call(
-              tx_sub,
-              waiting: actor_timeout_ms,
-              sending: KaguraTxFinish,
-            )
-          case res, dirty {
-            Error(err), _ -> Error(err)
-            Ok(val), False -> Ok(val)
-            Ok(val), True ->
-              case
-                actor.call(
-                  store_subject,
-                  waiting: actor_timeout_ms,
-                  sending: fn(r) {
-                    CommitSnapshot(
-                      owner: caller_pid,
-                      expected_version: version,
-                      next_db: MemoryDb(..snapshot, kagura: final_k),
-                      reply: r,
-                    )
-                  },
-                )
-              {
-                Ok(Nil) -> Ok(val)
-                Error(Retryable(msg)) -> Error(BackendRetryable(msg))
-                Error(err) -> Error(BackendFailure(format_store_error(err)))
-              }
-          }
-        },
-      )
-    }
-  }
-}
-
-type KaguraTxMsg {
-  KaguraTxInsert(
-    batch: kagura.ValidatedBatch,
-    now: Timestamp,
-    reply: Subject(Result(Int, KaguraError)),
-  )
-  KaguraTxClaimSlot(
-    task_key: TaskKey,
-    slot_ts: Timestamp,
-    node_id: NodeId,
-    now: Timestamp,
-    reply: Subject(Result(Bool, KaguraError)),
-  )
-  KaguraTxFinish(reply: Subject(#(Bool, kagura_memory.MemoryState)))
-  KaguraTxAbort
-}
-
-fn format_store_error(err: StoreError) -> String {
-  case err {
-    NotFound(msg) | Conflict(msg) | Retryable(msg) | StorageFailure(msg) -> msg
-  }
 }
 
 fn format_kagura_error(err: KaguraError) -> StoreError {
@@ -1208,7 +812,7 @@ fn build_repos(
   write: fn(fn(MemoryDb) -> MemoryDb) -> Result(Nil, StoreError),
   try_write: fn(fn(MemoryDb) -> Result(MemoryDb, StoreError)) ->
     Result(Nil, StoreError),
-  stage_signal: fn(StagedSignal) -> Nil,
+  stage_enqueue: fn(PendingEnqueue) -> Nil,
   assert_writable: fn() -> Result(Nil, StoreError),
 ) -> Repositories {
   let lock_rank = fn(rank: Int) { lock(fn(t) { advance_rank(t, rank) }) }
@@ -1720,47 +1324,12 @@ fn build_repos(
         [first, ..] -> {
           use _ <- result.try(assert_writable())
           use _ <- result.try(lock_rank(rank_bcl_outbox))
-          let kagura_tx =
-            TxPort(
-              insert_batch: fn(batch, now) {
-                let inserted_box = process.new_subject()
-                let res =
-                  try_write(fn(db) {
-                    case
-                      kagura_memory.insert_batch_in_state(db.kagura, batch, now)
-                    {
-                      Error(err) -> Error(format_kagura_error(err))
-                      Ok(#(next_k, inserted)) -> {
-                        process.send(inserted_box, inserted)
-                        Ok(MemoryDb(..db, kagura: next_k))
-                      }
-                    }
-                  })
-                case res, process.receive(inserted_box, within: 0) {
-                  Ok(Nil), Ok(inserted) -> Ok(inserted)
-                  Error(Retryable(msg)), _ -> Error(BackendRetryable(msg))
-                  Error(err), _ ->
-                    Error(BackendFailure(format_store_error(err)))
-                  Ok(Nil), Error(Nil) ->
-                    Error(BackendFailure("missing_inserted_count"))
-                }
-              },
-              try_claim_recurring_slot: fn(_tk, _slot_ts, _nid, _now) {
-                Error(BackendFailure("recurring_slot_not_supported_in_enqueue"))
-              },
-            )
-          case
-            kagura.enqueue_all(
-              kagura_tx,
-              bcl_topic.topic(),
-              jobs,
-              first.triggered_at,
-            )
-          {
-            Ok(#(_receipt, staged)) -> {
-              stage_signal(staged)
-              Ok(Nil)
-            }
+          let enqueue = fn(tx) {
+            kagura.enqueue_all(tx, bcl_topic.topic(), jobs, first.triggered_at)
+            |> result.map(fn(enqueued) { enqueued.1 })
+          }
+          case enqueue(validating_tx()) {
+            Ok(_) -> Ok(stage_enqueue(enqueue))
             Error(err) -> Error(format_kagura_error(err))
           }
         }

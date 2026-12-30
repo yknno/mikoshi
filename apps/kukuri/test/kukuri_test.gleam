@@ -18,6 +18,7 @@ import kukuri/crypto/adapter
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
 import kukuri/port/authn
+import kukuri/port/bcl_topic
 import kukuri/port/crypto
 import kukuri/port/id_token_claims
 import kukuri/port/key_protector
@@ -29,7 +30,6 @@ import kukuri/usecase/error_mapping
 import kukuri/usecase/token_service
 import kukuri/usecase/types
 import kukuri/usecase/userinfo_service
-import kukuri/worker/bcl_topic
 import kukuri_client
 import kukuri_flow
 import kukuri_grant/claims

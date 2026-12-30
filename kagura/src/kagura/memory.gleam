@@ -64,10 +64,9 @@ type StoredSlot {
   StoredSlot(claimed_by: NodeId, claimed_at: Timestamp)
 }
 
-/// Pure, immutable in-memory representation of the 3 `kagura` tables.
-/// Embeddable directly inside another package's in-memory DB
-/// so transactional rollbacks and optimistic conflicts remain 100% atomic.
-pub opaque type MemoryState {
+/// Pure, immutable in-memory representation of the 3 `kagura` tables. Private:
+/// other packages use `MemoryStore` through `backend` and `tx_port`.
+type MemoryState {
   MemoryState(
     next_id: Int,
     jobs: Dict(JobId, StoredJob),
@@ -77,7 +76,7 @@ pub opaque type MemoryState {
   )
 }
 
-pub fn empty_state() -> MemoryState {
+fn empty_state() -> MemoryState {
   MemoryState(
     next_id: 1,
     jobs: dict.new(),
@@ -91,7 +90,7 @@ pub fn empty_state() -> MemoryState {
 // Pure state transitions (mirroring PostgreSQL constraints & semantics)
 // ---------------------------------------------------------------------------
 
-pub fn insert_batch_in_state(
+fn insert_batch_in_state(
   state: MemoryState,
   batch: ValidatedBatch,
   now: Timestamp,
@@ -164,7 +163,7 @@ pub fn insert_batch_in_state(
   Ok(#(next_state, inserted))
 }
 
-pub fn try_claim_recurring_slot_in_state(
+fn try_claim_recurring_slot_in_state(
   state: MemoryState,
   task_key: TaskKey,
   slot_ts: Timestamp,
@@ -188,7 +187,7 @@ pub fn try_claim_recurring_slot_in_state(
   }
 }
 
-pub fn reap_expired_leases_in_state(
+fn reap_expired_leases_in_state(
   state: MemoryState,
   topic: TopicName,
   now: Timestamp,
@@ -262,7 +261,7 @@ pub fn reap_expired_leases_in_state(
   })
 }
 
-pub fn claim_due_in_state(
+fn claim_due_in_state(
   state: MemoryState,
   query: ClaimQuery,
 ) -> #(MemoryState, List(RawClaimedRow)) {
@@ -366,7 +365,7 @@ pub fn claim_due_in_state(
   |> fn(pair) { #(pair.0, list.reverse(pair.1)) }
 }
 
-pub fn complete_leased_in_state(
+fn complete_leased_in_state(
   state: MemoryState,
   job_id: JobId,
   lease_token: Int,
@@ -403,7 +402,7 @@ pub fn complete_leased_in_state(
   }
 }
 
-pub fn release_leased_in_state(
+fn release_leased_in_state(
   state: MemoryState,
   job_id: JobId,
   lease_token: Int,
@@ -436,7 +435,7 @@ pub fn release_leased_in_state(
   }
 }
 
-pub fn retry_leased_in_state(
+fn retry_leased_in_state(
   state: MemoryState,
   job_id: JobId,
   lease_token: Int,
@@ -467,7 +466,7 @@ pub fn retry_leased_in_state(
   }
 }
 
-pub fn fail_leased_in_state(
+fn fail_leased_in_state(
   state: MemoryState,
   job_id: JobId,
   lease_token: Int,
@@ -498,7 +497,7 @@ pub fn fail_leased_in_state(
   }
 }
 
-pub fn list_failed_in_state(
+fn list_failed_in_state(
   state: MemoryState,
   topic_filter: Option(TopicName),
   limit: PositiveLimit,
@@ -567,7 +566,7 @@ pub fn list_failed_in_state(
   |> list.take(max_rows)
 }
 
-pub fn replay_failed_in_state(
+fn replay_failed_in_state(
   state: MemoryState,
   job_ids: List(JobId),
   run_at: Timestamp,
@@ -614,7 +613,7 @@ pub fn replay_failed_in_state(
   }
 }
 
-pub fn discard_failed_in_state(
+fn discard_failed_in_state(
   state: MemoryState,
   job_ids: List(JobId),
 ) -> #(MemoryState, Int) {
@@ -637,7 +636,7 @@ pub fn discard_failed_in_state(
   }
 }
 
-pub fn purge_chunk_in_state(
+fn purge_chunk_in_state(
   state: MemoryState,
   topic: TopicName,
   finished_cutoff: Timestamp,
@@ -722,7 +721,7 @@ pub fn purge_chunk_in_state(
   )
 }
 
-pub fn purge_recurring_slots_in_state(
+fn purge_recurring_slots_in_state(
   state: MemoryState,
   cutoff: Timestamp,
   limit: PositiveLimit,
@@ -755,7 +754,7 @@ pub fn purge_recurring_slots_in_state(
   #(next, list.length(slot_batch))
 }
 
-pub fn inspect_health_in_state(
+fn inspect_health_in_state(
   state: MemoryState,
   topic_filter: Option(TopicName),
   now: Timestamp,
@@ -832,7 +831,6 @@ pub opaque type MemoryStore {
 }
 
 type Message {
-  GetState(reply: Subject(MemoryState))
   InsertBatch(
     batch: ValidatedBatch,
     now: Timestamp,
@@ -929,10 +927,6 @@ pub fn start() -> actor.StartResult(MemoryStore) {
 
 pub fn stop(store: MemoryStore) -> Nil {
   process.call(store.subject, waiting: actor_timeout_ms, sending: Stop)
-}
-
-pub fn snapshot(store: MemoryStore) -> MemoryState {
-  process.call(store.subject, waiting: actor_timeout_ms, sending: GetState)
 }
 
 pub fn tx_port(store: MemoryStore) -> TxPort {
@@ -1202,10 +1196,6 @@ fn handle_message(
   msg: Message,
 ) -> actor.Next(ActorState, Message) {
   case msg {
-    GetState(reply) -> {
-      process.send(reply, state.db)
-      actor.continue(state)
-    }
     GetVersionedState(reply) -> {
       process.send(reply, #(state.version, state.db))
       actor.continue(state)

@@ -13,10 +13,10 @@ import kukuri/port/bcl_client.{
   type BclTransportPort, type DnsResolverPort, BclDeliveryPermanentFailure,
   BclDeliveryRetryable, BclDeliverySucceeded,
 }
+import kukuri/port/bcl_topic
 import kukuri/port/store
 import kukuri/usecase/admin_service
 import kukuri/usecase/types.{type Deps, type UsecaseError}
-import kukuri/worker/bcl_topic
 import kukuri_session.{type BackChannelLogoutJob}
 import mikoshi_kernel
 
