@@ -292,7 +292,7 @@ fn commit_enqueues_with_retry(
     })
   {
     Ok(committed) -> Ok(committed.1)
-    Error(kagura.BackendRetryable("memory_tx_conflict")) if attempts_left > 1 ->
+    Error(kagura.BackendRetryable(_)) if attempts_left > 1 ->
       commit_enqueues_with_retry(queue, enqueues, attempts_left - 1)
     Error(err) -> Error(format_kagura_error(err))
   }
@@ -612,6 +612,14 @@ pub fn new_store_with_kagura(
 ) -> #(Store, KaguraBackend) {
   let assert Ok(queue_started) = kagura_memory.start()
   let queue = kagura_memory.backend(queue_started.data)
+  #(new_store_with_queue(queue, notifier_port), queue)
+}
+
+/// Like `new_store_with_kagura`, but commits enqueues to the given `queue`.
+pub fn new_store_with_queue(
+  queue: KaguraBackend,
+  notifier_port: NotifierPort,
+) -> Store {
   let assert Ok(started) =
     actor.new(#(0, empty_db(), []))
     |> actor.on_message(fn(state, message) {
@@ -794,7 +802,7 @@ pub fn new_store_with_kagura(
         }
       },
     )
-  #(store, queue)
+  store
 }
 
 /// Accepts every batch without storing it, so running an enqueue against it only

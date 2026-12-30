@@ -17,8 +17,10 @@ pub const topic_name_str = "oidc.backchannel_logout"
 /// back deterministically to SHA-256 hex digests.
 pub fn topic() -> kagura.Topic(BackChannelLogoutJob) {
   let assert Ok(name) = kagura.new_topic_name(topic_name_str)
+  // With the default 5s..300s backoff (half jitter), 12 attempts keep retrying
+  // for at least 15 minutes, so an RP restart or short outage loses no logout.
   let assert Ok(budget) =
-    kagura.new_retry_budget(max_attempts: 5, max_releases: 10)
+    kagura.new_retry_budget(max_attempts: 12, max_releases: 10)
   // Payloads carry `subject` and session ids, so delivered jobs go quickly;
   // failed ones stay long enough for an operator to replay them.
   let assert Ok(retention) =
