@@ -3059,11 +3059,11 @@ pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
     ts(1_700_000_000),
   )
   assert process.receive(delivered, within: 200) == Error(Nil)
-  let assert Ok(still_active) =
+  let assert Ok(Some(unswept)) =
     store.with_read_transaction(deps.store, fn(e) { e }, fn(repos) {
       repos.get_session(sid("s-e2e-2"))
     })
-  assert still_active != None
+  assert kukuri_session.session_status(unswept) == kukuri_session.Active
 
   // 5. Stop supervisor gracefully with OTP `shutdown` so no crash report is emitted.
   let sup_mon = process.monitor(sup_started.pid)
