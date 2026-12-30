@@ -18,18 +18,27 @@ import kagura/backend.{
 import mikoshi_kernel.{type Timestamp}
 import pog
 
+/// Why a query failed in a way that may succeed later. `kagura` only reports the
+/// reason; whether to re-run the surrounding transaction is the caller's policy.
+pub type TransientReason {
+  SerializationFailure
+  DeadlockDetected
+  TransientSqlState(code: String)
+  QueryTimedOut
+  ConnectionUnavailable
+}
+
 /// Creates a `TxPort` bound to an active `pog.transaction` connection.
 pub fn tx_port(tx_conn: pog.Connection) -> TxPort {
   tx_port_with_transient_hook(tx_conn, fn(_) { Nil })
 }
 
 /// Creates a `TxPort` bound to an active `pog.transaction` connection that
-/// forwards retryable SQLSTATE codes (`40001`, `40P01`, etc.) to `on_transient`
-/// so outer transaction retry loops can
-/// cooperate seamlessly.
+/// reports every transient failure to `on_transient`. The caller owns the
+/// transaction, so it also decides which reasons are worth re-running it for.
 pub fn tx_port_with_transient_hook(
   tx_conn: pog.Connection,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> TxPort {
   TxPort(
     insert_batch: fn(batch, now) {
@@ -113,7 +122,7 @@ fn insert_batch_sql(
   conn: pog.Connection,
   batch: ValidatedBatch,
   now: Timestamp,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> Result(Int, KaguraError) {
   let rows = kagura.batch_rows(batch)
   case rows {
@@ -952,7 +961,7 @@ fn try_claim_recurring_slot_sql(
   slot_ts: Timestamp,
   node_id: NodeId,
   now: Timestamp,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> Result(Bool, KaguraError) {
   let sql =
     "INSERT INTO kagura_recurring_slots (task_key, slot_unix, claimed_by, claimed_at)
@@ -1160,15 +1169,15 @@ fn inspect_health_sql(
 
 fn map_query_error(
   err: pog.QueryError,
-  on_transient: fn(String) -> Nil,
+  on_transient: fn(TransientReason) -> Nil,
 ) -> KaguraError {
   case err {
     pog.PostgresqlError(code: "40001", ..) -> {
-      on_transient("serialization_failure")
+      on_transient(SerializationFailure)
       BackendRetryable("serialization_failure")
     }
     pog.PostgresqlError(code: "40P01", ..) -> {
-      on_transient("deadlock_detected")
+      on_transient(DeadlockDetected)
       BackendRetryable("deadlock_detected")
     }
     pog.PostgresqlError(code: "55P03", ..)
@@ -1178,16 +1187,15 @@ fn map_query_error(
     | pog.PostgresqlError(code: "08000", ..)
     | pog.PostgresqlError(code: "08003", ..)
     | pog.PostgresqlError(code: "08006", ..) -> {
-      let msg = "pg_transient:" <> err.code
-      on_transient(msg)
-      BackendRetryable(msg)
+      on_transient(TransientSqlState(err.code))
+      BackendRetryable("pg_transient:" <> err.code)
     }
     pog.QueryTimeout -> {
-      on_transient("query_timeout")
+      on_transient(QueryTimedOut)
       BackendRetryable("query_timeout")
     }
     pog.ConnectionUnavailable -> {
-      on_transient("connection_unavailable")
+      on_transient(ConnectionUnavailable)
       BackendRetryable("connection_unavailable")
     }
     pog.ConstraintViolated(constraint:, ..) ->

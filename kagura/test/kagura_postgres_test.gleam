@@ -693,7 +693,7 @@ pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_t
       let assert Ok(tk) = kagura.new_task_key("tr.lock")
       let assert Ok(node) = kagura.new_node_id("pod-tr")
 
-      // 1. SQLSTATE 55P03 (lock_timeout) triggers on_transient("pg_transient:55P03")
+      // 1. SQLSTATE 55P03 (lock_timeout) triggers on_transient(TransientSqlState("55P03"))
       let held = process.new_subject()
       let lock_done = process.new_subject()
       let _ =
@@ -729,9 +729,9 @@ pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_t
       process.send(release, Nil)
       let assert Ok(Nil) = process.receive(lock_done, within: 2000)
       assert process.receive(seen_sqlstate, within: 500)
-        == Ok("pg_transient:55P03")
+        == Ok(postgres.TransientSqlState("55P03"))
 
-      // 2. Pool exhaustion (ConnectionUnavailable) triggers on_transient("connection_unavailable")
+      // 2. Pool exhaustion (ConnectionUnavailable) triggers on_transient(ConnectionUnavailable)
       let tiny_name = process.new_name("kagura_tr_tiny")
       let assert Ok(tiny_base) =
         notifier.pog_config_from_direct(tiny_name, direct_cfg, 1)
@@ -765,7 +765,7 @@ pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_t
       process.send(unbusy, Nil)
       let assert Ok(Nil) = process.receive(busy_done, within: 2000)
       assert process.receive(seen_unavail, within: 500)
-        == Ok("connection_unavailable")
+        == Ok(postgres.ConnectionUnavailable)
 
       process.unlink(tiny_started.pid)
       process.kill(tiny_started.pid)
