@@ -1,4 +1,5 @@
 import envoy
+import exception
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -769,6 +770,117 @@ pub fn postgres_tx_port_on_transient_fires_for_connection_unavailable_and_lock_t
 
       kagura_test_support.shutdown(tiny_started.pid)
       kagura_test_support.shutdown(main_started.pid)
+    }
+  }
+}
+
+pub fn schema_versioned_migrations_locking_and_status_test() {
+  case envoy.get("KAGURA_TEST_DATABASE_URL") {
+    Error(Nil) -> Nil
+    Ok(url) -> {
+      let assert Ok(direct_cfg) = notifier.direct_pg_config_from_url(url)
+      let pool_name = process.new_name("kagura_mig_test_pool")
+      let assert Ok(pog_cfg) =
+        notifier.pog_config_from_direct(pool_name, direct_cfg, 6)
+      let assert Ok(started) = pog.start(pog_cfg)
+      use <- exception.defer(fn() { kagura_test_support.shutdown(started.pid) })
+      let conn = pog.named_connection(pool_name)
+      use <- exception.defer(fn() {
+        let _ =
+          pog.query("DROP TABLE IF EXISTS kagura_schema_migrations")
+          |> pog.execute(conn)
+        let _ = schema.migrate(conn)
+        Nil
+      })
+
+      // 1. Read-only migration_status before tracking table exists does not create it.
+      let assert Ok(_) =
+        pog.query("DROP TABLE IF EXISTS kagura_schema_migrations")
+        |> pog.execute(conn)
+      let assert Ok(status_before) = schema.migration_status(conn)
+      assert status_before.applied == []
+      assert list.map(status_before.pending, fn(m) { m.version }) == [1]
+      let assert Ok(pog.Returned(rows: [table_exists], ..)) =
+        pog.query("SELECT to_regclass('kagura_schema_migrations') IS NOT NULL")
+        |> pog.returning(decode.at([0], decode.bool))
+        |> pog.execute(conn)
+      assert !table_exists
+
+      // 2. Concurrent migrate() calls from 4 workers all succeed under advisory lock.
+      let done_box = process.new_subject()
+      let _ =
+        list.each([1, 2, 3, 4], fn(_) {
+          let _ =
+            process.spawn(fn() { process.send(done_box, schema.migrate(conn)) })
+          Nil
+        })
+      let results =
+        list.map([1, 2, 3, 4], fn(_) {
+          let assert Ok(res) = process.receive(done_box, within: 10_000)
+          res
+        })
+      assert results == [Ok(Nil), Ok(Nil), Ok(Nil), Ok(Nil)]
+
+      let assert Ok(status_after) = schema.migration_status(conn)
+      assert status_after.pending == []
+      let assert [applied_v1] = status_after.applied
+      assert applied_v1.version == 1
+      assert applied_v1.name == "initial_kagura_schema"
+      assert applied_v1.applied_at_unix > 0
+
+      // 3. Already-applied migrate() does not take AccessExclusiveLock on kagura_executions.
+      let lock_held = process.new_subject()
+      let reader_done = process.new_subject()
+      let _ =
+        process.spawn(fn() {
+          let release_lock = process.new_subject()
+          let assert Ok(Nil) =
+            pog.transaction(conn, fn(tx) {
+              let assert Ok(_) =
+                pog.query("SELECT count(*) FROM kagura_executions")
+                |> pog.execute(tx)
+              process.send(lock_held, release_lock)
+              let _ = process.receive(release_lock, within: 5000)
+              Ok(Nil)
+            })
+          process.send(reader_done, Nil)
+        })
+      let assert Ok(release_lock) = process.receive(lock_held, within: 5000)
+      assert schema.migrate(conn) == Ok(Nil)
+      process.send(release_lock, Nil)
+      let assert Ok(Nil) = process.receive(reader_done, within: 5000)
+
+      // 4. truncate_all preserves kagura_schema_migrations.
+      let assert Ok(Nil) = schema.truncate_all(conn)
+      let assert Ok(status_post_trunc) = schema.migration_status(conn)
+      assert list.length(status_post_trunc.applied) == 1
+      assert status_post_trunc.pending == []
+
+      // 5. Unknown future version is tolerated for rolling upgrades/rollbacks.
+      let assert Ok(_) =
+        pog.query(
+          "INSERT INTO kagura_schema_migrations (version, name, applied_at)
+           VALUES (999, 'future_kagura_migration', 1700000000)",
+        )
+        |> pog.execute(conn)
+      assert schema.migrate(conn) == Ok(Nil)
+      let assert Ok(status_future) = schema.migration_status(conn)
+      assert list.map(status_future.applied, fn(a) { a.version }) == [1, 999]
+      assert status_future.pending == []
+      let assert Ok(_) =
+        pog.query("DELETE FROM kagura_schema_migrations WHERE version = 999")
+        |> pog.execute(conn)
+
+      // 6. Name mismatch for a known version fails closed on both migrate and status.
+      let assert Ok(_) =
+        pog.query(
+          "UPDATE kagura_schema_migrations SET name = 'tampered_name' WHERE version = 1",
+        )
+        |> pog.execute(conn)
+      assert schema.migrate(conn)
+        == Error(kagura.BackendFailure("migration_name_mismatch:v1"))
+      assert schema.migration_status(conn)
+        == Error(kagura.BackendFailure("migration_name_mismatch:v1"))
     }
   }
 }

@@ -4643,3 +4643,192 @@ pub fn postgres_login_cancelled_pending_return_roundtrip_and_purge_test() {
       repos.get_flow(started2.auth_flow_id) |> result.map_error(types.Storage)
     })
 }
+
+pub fn pg_schema_versioned_migrations_test() {
+  let conn = start_pg_pool("ver_mig", 6)
+  use <- exception.defer(fn() {
+    let _ =
+      pog.query(
+        "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+      )
+      |> pog.execute(conn)
+    let _ = pg_schema.migrate(conn)
+    Nil
+  })
+
+  // 1. Read-only migration_status before tracking tables exist does not create them.
+  let assert Ok(_) =
+    pog.query(
+      "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+    )
+    |> pog.execute(conn)
+  let assert Ok(status_before) = pg_schema.migration_status(conn)
+  assert status_before.kukuri_applied == []
+  assert list.map(status_before.kukuri_pending, fn(m) { m.version }) == [1]
+  assert status_before.kagura_applied == []
+  assert list.map(status_before.kagura_pending, fn(m) { m.version }) == [1]
+  let assert Ok(pog.Returned(rows: [kukuri_exists], ..)) =
+    pog.query("SELECT to_regclass('kukuri_schema_migrations') IS NOT NULL")
+    |> pog.returning(decode.at([0], decode.bool))
+    |> pog.execute(conn)
+  let assert Ok(pog.Returned(rows: [kagura_exists], ..)) =
+    pog.query("SELECT to_regclass('kagura_schema_migrations') IS NOT NULL")
+    |> pog.returning(decode.at([0], decode.bool))
+    |> pog.execute(conn)
+  assert !kukuri_exists
+  assert !kagura_exists
+
+  // 2. Concurrent migrate() calls from 4 workers all succeed under advisory lock.
+  let done_box = process.new_subject()
+  list.each([1, 2, 3, 4], fn(_) {
+    let _ =
+      process.spawn(fn() { process.send(done_box, pg_schema.migrate(conn)) })
+    Nil
+  })
+  let results =
+    list.map([1, 2, 3, 4], fn(_) {
+      let assert Ok(res) = process.receive(done_box, within: 10_000)
+      res
+    })
+  assert results == [Ok(Nil), Ok(Nil), Ok(Nil), Ok(Nil)]
+
+  let assert Ok(status_after) = pg_schema.migration_status(conn)
+  assert status_after.kukuri_pending == []
+  assert status_after.kagura_pending == []
+  let assert [k_v1] = status_after.kukuri_applied
+  assert k_v1.version == 1
+  assert k_v1.name == "initial_kukuri_schema"
+  assert k_v1.applied_at_unix > 0
+  let assert [g_v1] = status_after.kagura_applied
+  assert g_v1.version == 1
+  assert g_v1.name == "initial_kagura_schema"
+
+  // 3. Up-to-date migrate() does not take AccessExclusiveLock on clients or kagura_executions.
+  let lock_held = process.new_subject()
+  let reader_done = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let release_lock = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query("SELECT count(*) FROM clients") |> pog.execute(tx)
+          let assert Ok(_) =
+            pog.query("SELECT count(*) FROM kagura_executions")
+            |> pog.execute(tx)
+          process.send(lock_held, release_lock)
+          let _ = process.receive(release_lock, within: 5000)
+          Ok(Nil)
+        })
+      process.send(reader_done, Nil)
+    })
+  let assert Ok(release_lock) = process.receive(lock_held, within: 5000)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  process.send(release_lock, Nil)
+  let assert Ok(Nil) = process.receive(reader_done, within: 5000)
+
+  // 4. truncate_all preserves both migration tracking tables.
+  let assert Ok(Nil) = pg_schema.truncate_all(conn)
+  let assert Ok(status_post_trunc) = pg_schema.migration_status(conn)
+  assert list.length(status_post_trunc.kukuri_applied) == 1
+  assert list.length(status_post_trunc.kagura_applied) == 1
+
+  // 5. Unknown future version is tolerated; name mismatch fails closed.
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO kukuri_schema_migrations (version, name, applied_at)
+       VALUES (999, 'future_kukuri_migration', 1700000000)",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let assert Ok(status_future) = pg_schema.migration_status(conn)
+  assert list.map(status_future.kukuri_applied, fn(a) { a.version }) == [1, 999]
+  let assert Ok(_) =
+    pog.query("DELETE FROM kukuri_schema_migrations WHERE version = 999")
+    |> pog.execute(conn)
+
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE kukuri_schema_migrations SET name = 'tampered' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  assert pg_schema.migration_status(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+}
+
+pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
+  let conn = start_pg_pool("rewrap_keys", 2)
+  let c = adapter.default_crypto()
+  let kek1 = c.random_bytes(32)
+  let kek2 = c.random_bytes(32)
+  let kek3 = c.random_bytes(32)
+  let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(kek1)
+  let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(kek2)
+  let assert Ok(p3) = adapter.jwe_aes256_gcm_key_protector(kek3)
+  let assert Ok(ring_2_1) =
+    adapter.jwe_aes256_gcm_key_protector_ring(kek2, [kek1])
+
+  // 1. Empty table succeeds with zeroes.
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Ok(pg_store.RewrapKeysSummary(total: 0, rewrapped: 0, already_current: 0))
+
+  // 2. Insert k1 wrapped with KEK_1 and k2 wrapped with KEK_2.
+  let der1 = <<"mock-pkcs8-der-key-1":utf8>>
+  let der2 = <<"mock-pkcs8-der-key-2":utf8>>
+  let assert Ok(w1) = p1.wrap_private_key(kid("rw-k1"), der1)
+  let assert Ok(w2) = p2.wrap_private_key(kid("rw-k2"), der2)
+  let s = pg_store.new_store(conn)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.insert_private_key(kid("rw-k1"), w1))
+      repos.insert_private_key(kid("rw-k2"), w2)
+    })
+
+  // Rewrap moves only rw-k1 to KEK_2, leaving rw-k2 untouched.
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Ok(pg_store.RewrapKeysSummary(total: 2, rewrapped: 1, already_current: 1))
+  // Second run is idempotent.
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Ok(pg_store.RewrapKeysSummary(total: 2, rewrapped: 0, already_current: 2))
+
+  // After retiring KEK_1, both keys unwrap under KEK_2 alone.
+  let assert Ok(#(Some(rw_w1), Some(rw_w2))) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      use a <- result.try(repos.get_private_key(kid("rw-k1")))
+      use b <- result.try(repos.get_private_key(kid("rw-k2")))
+      Ok(#(a, b))
+    })
+  assert p2.unwrap_private_key(kid("rw-k1"), rw_w1) == Ok(der1)
+  assert p2.unwrap_private_key(kid("rw-k2"), rw_w2) == Ok(der2)
+  assert rw_w2 == w2
+
+  // 3. Atomicity: if one row uses an unknown KEK_3, the entire transaction rolls back.
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-k1")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-k2")))
+      use w1_again <- result.try(
+        p1.wrap_private_key(kid("rw-a"), der1)
+        |> result.map_error(store.StorageFailure),
+      )
+      use w3 <- result.try(
+        p3.wrap_private_key(kid("rw-b"), der2)
+        |> result.map_error(store.StorageFailure),
+      )
+      use _ <- result.try(repos.insert_private_key(kid("rw-a"), w1_again))
+      repos.insert_private_key(kid("rw-b"), w3)
+    })
+
+  assert pg_store.rewrap_private_keys(conn, p2, Some(ring_2_1))
+    == Error(store.StorageFailure("failed_to_unwrap_private_key:rw-b"))
+
+  // Verify rw-a was NOT partially updated to KEK_2 (still encrypted only under KEK_1).
+  let assert Ok(Some(still_w1)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-a"))
+    })
+  assert result.is_error(p2.unwrap_private_key(kid("rw-a"), still_w1))
+  assert p1.unwrap_private_key(kid("rw-a"), still_w1) == Ok(der1)
+}

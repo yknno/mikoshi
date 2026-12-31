@@ -101,6 +101,14 @@ pub type BootstrapKeyConfig {
   )
 }
 
+pub type RewrapKeysConfig {
+  RewrapKeysConfig(
+    database: DatabaseConfig,
+    key_encryption_key: BitArray,
+    previous_key_encryption_keys: List(BitArray),
+  )
+}
+
 pub type AppConfig {
   AppConfig(
     usecase_config: types.Config,
@@ -159,6 +167,13 @@ pub fn load_bootstrap_key_config_from_env() -> Result(
   bootstrap_key_config_from_lookup(envoy.get)
 }
 
+pub fn load_rewrap_keys_config_from_env() -> Result(
+  RewrapKeysConfig,
+  ConfigLoadError,
+) {
+  rewrap_keys_config_from_lookup(envoy.get)
+}
+
 pub fn database_config_from_lookup(
   lookup: fn(String) -> Result(String, Nil),
 ) -> Result(DatabaseConfig, ConfigLoadError) {
@@ -172,6 +187,18 @@ pub fn bootstrap_key_config_from_lookup(
   use database <- result.try(parse_database_config(lookup, NoopNotifierMode))
   use secrets <- result.try(parse_secrets(lookup))
   Ok(BootstrapKeyConfig(issuer: issuer, database: database, secrets: secrets))
+}
+
+pub fn rewrap_keys_config_from_lookup(
+  lookup: fn(String) -> Result(String, Nil),
+) -> Result(RewrapKeysConfig, ConfigLoadError) {
+  use database <- result.try(parse_database_config(lookup, NoopNotifierMode))
+  use #(current_kek, previous_keks) <- result.try(parse_kek_ring(lookup))
+  Ok(RewrapKeysConfig(
+    database: database,
+    key_encryption_key: current_kek,
+    previous_key_encryption_keys: previous_keks,
+  ))
 }
 
 pub fn from_lookup(
@@ -716,22 +743,59 @@ fn parse_secrets(
       InvalidEnvVar(var_name, reason)
     }),
   )
+  use #(kek, previous_keks) <- result.try(parse_kek_ring(lookup))
+  Ok(runtime.PepperedSecrets(
+    current_client_secret_pepper: current,
+    previous_client_secret_peppers: previous,
+    key_encryption_key: kek,
+    previous_key_encryption_keys: previous_keks,
+  ))
+}
+
+fn parse_kek_ring(
+  lookup: fn(String) -> Result(String, Nil),
+) -> Result(#(BitArray, List(BitArray)), ConfigLoadError) {
   use kek_raw <- result.try(lookup_required(lookup, "KUKURI_KEY_ENCRYPTION_KEY"))
   use kek <- result.try(parse_base64url_32_bytes(
     "KUKURI_KEY_ENCRYPTION_KEY",
     kek_raw,
   ))
+  use previous_keks <- result.try(
+    case lookup("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS") {
+      Error(Nil) -> Ok([])
+      Ok(raw) ->
+        case string.trim(raw) == "" {
+          True -> Ok([])
+          False ->
+            string.split(raw, ",")
+            |> list.try_map(fn(part) {
+              case string.trim(part) {
+                "" ->
+                  Error(InvalidEnvVar(
+                    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+                    "must not contain empty items",
+                  ))
+                item ->
+                  parse_base64url_32_bytes(
+                    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+                    item,
+                  )
+              }
+            })
+        }
+    },
+  )
   use _ <- result.try(
-    adapter.jwe_aes256_gcm_key_protector(kek)
+    adapter.jwe_aes256_gcm_key_protector_ring(kek, previous_keks)
     |> result.map_error(fn(reason) {
-      InvalidEnvVar("KUKURI_KEY_ENCRYPTION_KEY", reason)
+      let var_name = case previous_keks {
+        [] -> "KUKURI_KEY_ENCRYPTION_KEY"
+        _ -> "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS"
+      }
+      InvalidEnvVar(var_name, reason)
     }),
   )
-  Ok(runtime.PepperedSecrets(
-    current_client_secret_pepper: current,
-    previous_client_secret_peppers: previous,
-    key_encryption_key: kek,
-  ))
+  Ok(#(kek, previous_keks))
 }
 
 fn parse_node_id(

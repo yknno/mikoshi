@@ -16,8 +16,10 @@ import kagura/postgres as kagura_pg
 import kukuri/bcl/transport as bcl_transport
 import kukuri/config.{
   type AppConfig, type BootstrapKeyConfig, type DatabaseConfig,
-  type ShutdownConfig, LocalNotifierMode, NoopNotifierMode, PostgresNotifierMode,
+  type RewrapKeysConfig, type ShutdownConfig, LocalNotifierMode,
+  NoopNotifierMode, PostgresNotifierMode,
 }
+import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
 import kukuri/http/server as http_server
@@ -122,6 +124,7 @@ pub type AppStartError {
   DatabasePoolStartFailed(String)
   DatabaseNotReady(store.StoreError)
   MigrationFailed(store.StoreError)
+  RewrapKeysFailed(store.StoreError)
   NotifierStartFailed(String)
   DepsBuildFailed(RuntimeDepsError)
   InvalidTopology(runtime.RuntimeTopologyError)
@@ -829,6 +832,73 @@ pub fn run_migrations(db: DatabaseConfig) -> Result(Nil, AppStartError) {
   pg_schema.migrate(conn) |> result.map_error(MigrationFailed)
 }
 
+pub fn migration_status(
+  db: DatabaseConfig,
+) -> Result(pg_schema.SchemaMigrationStatus, AppStartError) {
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  let single_conn_db = config.DatabaseConfig(..db, pool_size: 1)
+  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(single_conn_db))
+  use <- exception.defer(fn() {
+    stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+    drain_exit_ffi(pg_sup_pid)
+  })
+  use _ <- result.try(
+    pg_store.wait_until_ready(conn, single_conn_db.connect_timeout_ms)
+    |> result.map_error(DatabaseNotReady),
+  )
+  pg_schema.migration_status(conn) |> result.map_error(MigrationFailed)
+}
+
+pub fn run_rewrap_keys(
+  cfg: RewrapKeysConfig,
+) -> Result(pg_store.RewrapKeysSummary, AppStartError) {
+  use _ <- result.try(
+    adapter.jwe_aes256_gcm_key_protector_ring(
+      cfg.key_encryption_key,
+      cfg.previous_key_encryption_keys,
+    )
+    |> result.map_error(fn(reason) {
+      DepsBuildFailed(runtime.InvalidKeyEncryptionKey(reason))
+    }),
+  )
+  use current_protector <- result.try(
+    adapter.jwe_aes256_gcm_key_protector(cfg.key_encryption_key)
+    |> result.map_error(fn(reason) {
+      DepsBuildFailed(runtime.InvalidKeyEncryptionKey(reason))
+    }),
+  )
+  use fallback_protector <- result.try(case cfg.previous_key_encryption_keys {
+    [] -> Ok(None)
+    [first, ..rest] ->
+      adapter.jwe_aes256_gcm_key_protector_ring(first, rest)
+      |> result.map(Some)
+      |> result.map_error(fn(reason) {
+        DepsBuildFailed(runtime.InvalidKeyEncryptionKey(reason))
+      })
+  })
+  let prev_trap = set_trap_exits(True)
+  use <- exception.defer(fn() {
+    let _ = set_trap_exits(prev_trap)
+    Nil
+  })
+  let single_conn_db = config.DatabaseConfig(..cfg.database, pool_size: 1)
+  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(single_conn_db))
+  use <- exception.defer(fn() {
+    stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+    drain_exit_ffi(pg_sup_pid)
+  })
+  use _ <- result.try(
+    pg_store.wait_until_ready(conn, single_conn_db.connect_timeout_ms)
+    |> result.map_error(DatabaseNotReady),
+  )
+  pg_store.rewrap_private_keys(conn, current_protector, fallback_protector)
+  |> result.map_error(RewrapKeysFailed)
+}
+
 pub fn run_bootstrap_key(
   cfg: BootstrapKeyConfig,
   key_id_raw: String,
@@ -882,6 +952,7 @@ pub fn format_start_error(err: AppStartError) -> String {
     DatabasePoolStartFailed(reason) -> "database pool start failed: " <> reason
     DatabaseNotReady(e) -> "database not ready: " <> string.inspect(e)
     MigrationFailed(e) -> "migration failed: " <> string.inspect(e)
+    RewrapKeysFailed(e) -> "rewrap keys failed: " <> string.inspect(e)
     NotifierStartFailed(reason) -> "notifier start failed: " <> reason
     DepsBuildFailed(e) -> "deps build failed: " <> string.inspect(e)
     InvalidTopology(e) -> "invalid runtime topology: " <> string.inspect(e)

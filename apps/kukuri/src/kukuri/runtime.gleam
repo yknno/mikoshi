@@ -35,6 +35,7 @@ pub type PepperedSecrets {
     current_client_secret_pepper: BitArray,
     previous_client_secret_peppers: List(BitArray),
     key_encryption_key: BitArray,
+    previous_key_encryption_keys: List(BitArray),
   )
 }
 
@@ -45,7 +46,7 @@ pub type RuntimeDepsError {
 }
 
 /// Builds production `Deps` backed by the real wall-clock (`clock.system_clock()`),
-/// a validated 256-bit `HMAC-SHA256` pepper ring, and a 256-bit JWE KEK.
+/// a validated 256-bit `HMAC-SHA256` pepper ring, and a 256-bit JWE KEK ring.
 pub fn new_production_deps(
   config config: Config,
   store store: Store,
@@ -123,7 +124,10 @@ pub fn new_production_deps_with_userinfo_claims_and_clock(
     |> result.map_error(InvalidClientSecretPepper),
   )
   use key_protector <- result.try(
-    adapter.jwe_aes256_gcm_key_protector(secrets.key_encryption_key)
+    adapter.jwe_aes256_gcm_key_protector_ring(
+      secrets.key_encryption_key,
+      secrets.previous_key_encryption_keys,
+    )
     |> result.map_error(InvalidKeyEncryptionKey),
   )
   types.new_deps_with_userinfo_claims(

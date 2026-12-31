@@ -385,17 +385,42 @@ pub fn claim_value_to_json(value: ClaimValue) -> json.Json {
   claim_json.claim_value_to_json(value)
 }
 
+pub const max_previous_keks = 4
+
 /// Pure-Gleam JWE (`dir` + `A256GCM`) envelope key protector binding wrapped
 /// PKCS#8 DER signing private keys to `KeyId` and `cty: "pkcs8-der"`.
-pub fn jwe_aes256_gcm_key_protector(
-  kek_bytes: BitArray,
+/// Always wraps with `current_kek_bytes`, and unwraps using `current_kek_bytes`
+/// followed by up to 4 `previous_kek_bytes` for zero-downtime KEK rotation.
+pub fn jwe_aes256_gcm_key_protector_ring(
+  current_kek_bytes: BitArray,
+  previous_kek_bytes: List(BitArray),
 ) -> Result(KeyProtectorPort, String) {
-  use _ <- result.try(case bit_array.bit_size(kek_bytes) == 256 {
-    True -> Ok(Nil)
-    False -> Error("invalid KEK length (expected 256 bits)")
-  })
-  use kek <- result.try(
-    gose.from_octet_bits(kek_bytes) |> result.map_error(gose.error_message),
+  use _ <- result.try(validate_kek_bits(current_kek_bytes))
+  use _ <- result.try(
+    case list.length(previous_kek_bytes) <= max_previous_keks {
+      True -> Ok(Nil)
+      False -> Error("too many previous key encryption keys (max 4)")
+    },
+  )
+  use _ <- result.try(list.try_each(previous_kek_bytes, validate_kek_bits))
+  use _ <- result.try(
+    reject_duplicate_keks([current_kek_bytes, ..previous_kek_bytes]),
+  )
+  use current_kek <- result.try(
+    gose.from_octet_bits(current_kek_bytes)
+    |> result.map_error(gose.error_message),
+  )
+  use previous_keks <- result.try(
+    list.try_map(previous_kek_bytes, fn(raw) {
+      gose.from_octet_bits(raw) |> result.map_error(gose.error_message)
+    }),
+  )
+  use decryptor <- result.try(
+    jwe.key_decryptor(gose.Direct, gose.AesGcm(gose.Aes256), keys: [
+      current_kek,
+      ..previous_keks
+    ])
+    |> result.map_error(gose.error_message),
   )
   Ok(
     KeyProtectorPort(
@@ -409,7 +434,7 @@ pub fn jwe_aes256_gcm_key_protector(
           jwe.new_direct(gose.AesGcm(gose.Aes256))
           |> jwe.with_kid(kid_str)
           |> jwe.with_cty("pkcs8-der")
-          |> jwe.encrypt(key: kek, plaintext: private_key_der)
+          |> jwe.encrypt(key: current_kek, plaintext: private_key_der)
           |> result.map_error(gose.error_message),
         )
         use compact <- result.try(
@@ -445,12 +470,40 @@ pub fn jwe_aes256_gcm_key_protector(
           True -> Ok(Nil)
           False -> Error("wrapped private key cty mismatch")
         })
-        use decryptor <- result.try(
-          jwe.key_decryptor(gose.Direct, gose.AesGcm(gose.Aes256), keys: [kek])
-          |> result.map_error(gose.error_message),
-        )
         jwe.decrypt(decryptor, parsed) |> result.map_error(gose.error_message)
       },
     ),
   )
+}
+
+fn validate_kek_bits(kek_bytes: BitArray) -> Result(Nil, String) {
+  case bit_array.bit_size(kek_bytes) == 256 {
+    True -> Ok(Nil)
+    False -> Error("invalid KEK length (expected 256 bits)")
+  }
+}
+
+fn reject_duplicate_keks(keks: List(BitArray)) -> Result(Nil, String) {
+  case keks {
+    [] -> Ok(Nil)
+    [head, ..rest] -> {
+      let dup =
+        list.fold(rest, False, fn(acc, candidate) {
+          let eq = secure_equal_bytes(head, candidate)
+          acc || eq
+        })
+      case dup {
+        True -> Error("duplicate key encryption key in ring")
+        False -> reject_duplicate_keks(rest)
+      }
+    }
+  }
+}
+
+/// Pure-Gleam JWE (`dir` + `A256GCM`) envelope key protector binding wrapped
+/// PKCS#8 DER signing private keys to `KeyId` and `cty: "pkcs8-der"`.
+pub fn jwe_aes256_gcm_key_protector(
+  kek_bytes: BitArray,
+) -> Result(KeyProtectorPort, String) {
+  jwe_aes256_gcm_key_protector_ring(kek_bytes, [])
 }

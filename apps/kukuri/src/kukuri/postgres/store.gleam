@@ -11,8 +11,10 @@ import gleam/uri
 import kagura
 import kagura/notifier.{type NotifierPort}
 import kagura/postgres as kagura_pg
+import kukuri/crypto/adapter
 import kukuri/internal/postgres/codec
 import kukuri/port/bcl_topic
+import kukuri/port/key_protector.{type KeyProtectorPort}
 import kukuri/port/store.{
   type PurgeStats, type Repositories, type Store, type StoreError, type TxAbort,
   type TxError, AbortedByCallback, Conflict, NotFound, PurgeStats, Repositories,
@@ -2293,5 +2295,132 @@ fn purge_refresh_tokens_leaf_loop(
         transient_box,
       )
     Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
+
+/// Summary returned after atomically re-wrapping rows in `private_keys`.
+pub type RewrapKeysSummary {
+  RewrapKeysSummary(total: Int, rewrapped: Int, already_current: Int)
+}
+
+/// Atomically re-wraps every row in `private_keys` that cannot be unwrapped by
+/// `current_protector` using `fallback_protector`, verifying a round-trip unwrap
+/// before updating. Locks only Rank-9 `private_keys` in ascending `key_id` order
+/// to remain strictly Lock-DAG cycle-free.
+pub fn rewrap_private_keys(
+  conn: pog.Connection,
+  current_protector: KeyProtectorPort,
+  fallback_protector: Option(KeyProtectorPort),
+) -> Result(RewrapKeysSummary, StoreError) {
+  let row_decoder = {
+    use key_id_raw <- decode.field(0, decode.string)
+    use wrapped_bytes <- decode.field(1, decode.bit_array)
+    decode.success(#(key_id_raw, wrapped_bytes))
+  }
+  case
+    pog.transaction(conn, fn(tx) {
+      use rows <- result.try(
+        case
+          pog.query(
+            "SELECT key_id, wrapped_private_key FROM private_keys ORDER BY key_id ASC FOR UPDATE",
+          )
+          |> pog.timeout(15_000)
+          |> pog.returning(row_decoder)
+          |> pog.execute(tx)
+        {
+          Ok(pog.Returned(rows:, ..)) -> Ok(rows)
+          Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
+        },
+      )
+      list.try_fold(
+        rows,
+        RewrapKeysSummary(total: 0, rewrapped: 0, already_current: 0),
+        fn(acc, row) {
+          let #(key_id_raw, wrapped_bytes) = row
+          use key_id <- result.try(
+            mikoshi_kernel.new_key_id(key_id_raw)
+            |> result.replace_error(StorageFailure("invalid_private_key_id")),
+          )
+          case current_protector.unwrap_private_key(key_id, wrapped_bytes) {
+            Ok(_) ->
+              Ok(RewrapKeysSummary(
+                total: acc.total + 1,
+                rewrapped: acc.rewrapped,
+                already_current: acc.already_current + 1,
+              ))
+            Error(_) -> {
+              use der <- result.try(case fallback_protector {
+                None ->
+                  Error(StorageFailure(
+                    "failed_to_unwrap_private_key:" <> key_id_raw,
+                  ))
+                Some(fallback) ->
+                  fallback.unwrap_private_key(key_id, wrapped_bytes)
+                  |> result.replace_error(StorageFailure(
+                    "failed_to_unwrap_private_key:" <> key_id_raw,
+                  ))
+              })
+              use new_wrapped <- result.try(
+                current_protector.wrap_private_key(key_id, der)
+                |> result.replace_error(StorageFailure(
+                  "failed_to_wrap_private_key:" <> key_id_raw,
+                )),
+              )
+              use _ <- result.try(case new_wrapped {
+                <<>> ->
+                  Error(StorageFailure(
+                    "empty_wrapped_private_key:" <> key_id_raw,
+                  ))
+                _ -> Ok(Nil)
+              })
+              use roundtrip <- result.try(
+                current_protector.unwrap_private_key(key_id, new_wrapped)
+                |> result.replace_error(StorageFailure(
+                  "failed_to_verify_rewrapped_private_key:" <> key_id_raw,
+                )),
+              )
+              use _ <- result.try(
+                case adapter.secure_equal_bytes(der, roundtrip) {
+                  True -> Ok(Nil)
+                  False ->
+                    Error(StorageFailure(
+                      "rewrapped_private_key_mismatch:" <> key_id_raw,
+                    ))
+                },
+              )
+              use _ <- result.try(
+                case
+                  pog.query(
+                    "UPDATE private_keys SET wrapped_private_key = $2::bytea WHERE key_id = $1",
+                  )
+                  |> pog.parameter(pog.text(key_id_raw))
+                  |> pog.parameter(pog.bytea(new_wrapped))
+                  |> pog.timeout(15_000)
+                  |> pog.execute(tx)
+                {
+                  Ok(pog.Returned(count: 1, ..)) -> Ok(Nil)
+                  Ok(_) ->
+                    Error(StorageFailure(
+                      "rewrap_private_key_row_missing:" <> key_id_raw,
+                    ))
+                  Error(err) ->
+                    Error(StorageFailure(codec.format_query_error(err)))
+                },
+              )
+              Ok(RewrapKeysSummary(
+                total: acc.total + 1,
+                rewrapped: acc.rewrapped + 1,
+                already_current: acc.already_current,
+              ))
+            }
+          }
+        },
+      )
+    })
+  {
+    Ok(summary) -> Ok(summary)
+    Error(pog.TransactionRolledBack(err)) -> Error(err)
+    Error(pog.TransactionQueryError(err)) ->
+      Error(StorageFailure(codec.format_query_error(err)))
   }
 }

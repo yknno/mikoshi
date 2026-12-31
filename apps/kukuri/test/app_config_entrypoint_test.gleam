@@ -20,9 +20,13 @@ import kukuri/http/internal as http_internal
 import kukuri/http/server as http_server
 import kukuri/internal/http/wire
 import kukuri/observability
+import kukuri/port/store
 import kukuri/postgres/schema as pg_schema
 import kukuri/postgres/store as pg_store
 import kukuri/runtime
+import kukuri_grant/claims
+import kukuri_keyring
+import mikoshi_contracts
 import pog
 
 type SignalRef
@@ -828,4 +832,223 @@ pub fn observability_env_config_test() {
     |> with_override("KUKURI_LOG_LEVEL", "trace")
     |> map_lookup
     |> config.from_lookup
+}
+
+pub fn kek_ring_config_and_cli_parsing_test() {
+  let k1 = b64_32(0x21)
+  let k2 = b64_32(0x22)
+  let k3 = b64_32(0x23)
+  let k4 = b64_32(0x24)
+  let k5 = b64_32(0x25)
+  let k6 = b64_32(0x26)
+
+  // Valid KEK ring (current + 4 previous) loads in AppConfig.
+  let env_ok =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+    |> with_override(
+      "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+      string.join([k2, k3, k4, k5], ","),
+    )
+  let assert Ok(cfg_ok) = config.from_lookup(map_lookup(env_ok))
+  assert list.length(cfg_ok.secrets.previous_key_encryption_keys) == 4
+  let summary = config.format_summary(cfg_ok)
+  assert !string.contains(summary, k1)
+  assert !string.contains(summary, k2)
+
+  // Blank KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS treated as empty list.
+  let env_blank =
+    base_valid_env()
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", "   ")
+  let assert Ok(cfg_blank) = config.from_lookup(map_lookup(env_blank))
+  assert cfg_blank.secrets.previous_key_encryption_keys == []
+
+  // Reject empty item, bad encoding, duplicate, and > 4 previous KEKs without leaking secrets.
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k3 <> ",,")
+    |> map_lookup
+    |> config.from_lookup
+  let bad_b64 = "not-a-valid-secret-value-leak-check"
+  let assert Error(bad_err) =
+    base_valid_env()
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", bad_b64)
+    |> map_lookup
+    |> config.from_lookup
+  assert !string.contains(config.format_error(bad_err), bad_b64)
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k1)
+    |> map_lookup
+    |> config.from_lookup
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+    |> with_override(
+      "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+      string.join([k2, k3, k4, k5, k6], ","),
+    )
+    |> map_lookup
+    |> config.from_lookup
+
+  // rewrap_keys_config_from_lookup only requires DB URL + KEK (no issuer/pepper).
+  let minimal_rewrap_env = [
+    #("KUKURI_DATABASE_URL", test_database_url()),
+    #("KUKURI_KEY_ENCRYPTION_KEY", k2),
+    #("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k1),
+  ]
+  let assert Ok(rw_cfg) =
+    config.rewrap_keys_config_from_lookup(map_lookup(minimal_rewrap_env))
+  assert list.length(rw_cfg.previous_key_encryption_keys) == 1
+
+  // CLI parsing for migrate --status and rewrap-keys.
+  assert kukuri.parse_command(["migrate", "--status"])
+    == Ok(kukuri.MigrateStatusCommand)
+  assert kukuri.parse_command(["rewrap-keys"]) == Ok(kukuri.RewrapKeysCommand)
+  assert kukuri.parse_command(["rewrap-keys", "--help"])
+    == Ok(kukuri.HelpCommand)
+  assert kukuri.parse_command(["rewrap-keys", "-h"]) == Ok(kukuri.HelpCommand)
+  assert result.is_error(kukuri.parse_command(["rewrap-keys", "extra"]))
+  assert result.is_error(kukuri.parse_command(["migrate", "--unknown"]))
+  assert string.contains(kukuri.usage_text(), "migrate [--status]")
+  assert string.contains(kukuri.usage_text(), "rewrap-keys")
+}
+
+pub fn app_migration_status_and_rewrap_keys_e2e_test() {
+  reset_test_db()
+  let k1 = b64_32(0x51)
+  let k2 = b64_32(0x52)
+
+  // 1. migration_status reports up_to_date after reset_test_db() migration.
+  let assert Ok(db_cfg) =
+    config.database_config_from_lookup(
+      map_lookup([#("KUKURI_DATABASE_URL", test_database_url())]),
+    )
+  let assert Ok(status) = app.migration_status(db_cfg)
+  let formatted = kukuri.format_migration_status(status)
+  assert formatted
+    == "status=up_to_date kukuri_applied=1 kukuri_pending=none kagura_applied=1 kagura_pending=none"
+
+  // 2. Bootstrap a real RS256 signing key encrypted under KEK_1.
+  let boot_env =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+  let assert Ok(boot_cfg) =
+    config.bootstrap_key_config_from_lookup(map_lookup(boot_env))
+  let assert Ok(Nil) = app.run_bootstrap_key(boot_cfg, "k-kek-rot-1")
+
+  // 2b. Verify zero-downtime unwrap + RS256 signing with current=KEK_2, previous=[KEK_1]
+  // BEFORE running rewrap-keys.
+  {
+    let ring_env =
+      base_valid_env()
+      |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k2)
+      |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k1)
+      |> with_override("KUKURI_ROLES", "ops")
+      |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+      |> with_override("KUKURI_OPS_PORT", "0")
+    let assert Ok(ring_cfg) = config.from_lookup(map_lookup(ring_env))
+    let assert Ok(ring_ports) =
+      app.default_production_ports_for_config(ring_cfg)
+    let assert Ok(ring_running) = app.start(ring_cfg, ring_ports)
+    use <- exception.defer(fn() {
+      app.shutdown_with_options(ring_running, 0, 5000)
+    })
+    let ring_deps = app.deps(ring_running)
+    let assert Ok(#(Some(kr), _)) =
+      store.with_read_transaction(ring_deps.store, fn(e) { e }, fn(repos) {
+        use r <- result.try(repos.get_keyring())
+        Ok(#(r, Nil))
+      })
+    let assert Ok(active) = kukuri_keyring.signing_key(kr)
+    let assert Ok(Some(wrapped_before)) =
+      store.with_read_transaction(ring_deps.store, fn(e) { e }, fn(repos) {
+        repos.get_private_key(active.id)
+      })
+    let assert Ok(der_before) =
+      ring_deps.key_protector.unwrap_private_key(active.id, wrapped_before)
+    assert ring_deps.crypto.sign_rs256_jws(
+        active.id,
+        active.public_key,
+        claims.IdTokenJwt,
+        der_before,
+        dict.from_list([#("sub", mikoshi_contracts.StringClaim("kek-pre-rot"))]),
+      )
+      |> result.is_ok
+  }
+
+  // 3. Rewrap with current=KEK_2, previous=[KEK_1].
+  let rewrap_env = [
+    #("KUKURI_DATABASE_URL", test_database_url()),
+    #("KUKURI_KEY_ENCRYPTION_KEY", k2),
+    #("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k1),
+  ]
+  let assert Ok(rewrap_cfg) =
+    config.rewrap_keys_config_from_lookup(map_lookup(rewrap_env))
+  let assert Ok(summary1) = app.run_rewrap_keys(rewrap_cfg)
+  assert summary1
+    == pg_store.RewrapKeysSummary(total: 1, rewrapped: 1, already_current: 0)
+
+  // 4. Retire KEK_1 completely: app starts and rewrap reports already_current=1.
+  let retired_rewrap_env = [
+    #("KUKURI_DATABASE_URL", test_database_url()),
+    #("KUKURI_KEY_ENCRYPTION_KEY", k2),
+  ]
+  let assert Ok(retired_cfg) =
+    config.rewrap_keys_config_from_lookup(map_lookup(retired_rewrap_env))
+  let assert Ok(summary2) = app.run_rewrap_keys(retired_cfg)
+  assert summary2
+    == pg_store.RewrapKeysSummary(total: 1, rewrapped: 0, already_current: 1)
+
+  // Confirm live app booted with ONLY KEK_2 can unwrap the signing key, sign RS256, and pass readiness.
+  let serve_env =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k2)
+    |> with_override("KUKURI_ROLES", "ops")
+    |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+    |> with_override("KUKURI_OPS_PORT", "0")
+  let assert Ok(serve_cfg) = config.from_lookup(map_lookup(serve_env))
+  let assert Ok(ports) = app.default_production_ports_for_config(serve_cfg)
+  let assert Ok(running) = app.start(serve_cfg, ports)
+  use <- exception.defer(fn() { app.shutdown_with_options(running, 0, 5000) })
+  let live_deps = app.deps(running)
+  let assert Ok(Some(kr_after)) =
+    store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
+      repos.get_keyring()
+    })
+  let assert Ok(active_after) = kukuri_keyring.signing_key(kr_after)
+  let assert Ok(Some(wrapped_after)) =
+    store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
+      repos.get_private_key(active_after.id)
+    })
+  let assert Ok(der_after) =
+    live_deps.key_protector.unwrap_private_key(active_after.id, wrapped_after)
+  assert live_deps.crypto.sign_rs256_jws(
+      active_after.id,
+      active_after.public_key,
+      claims.IdTokenJwt,
+      der_after,
+      dict.from_list([#("sub", mikoshi_contracts.StringClaim("kek-rot-test"))]),
+    )
+    |> result.is_ok
+  let assert Some(ops_port) = app.listener_ports(running).ops_port
+  let req =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_scheme(http.Http)
+    |> request.set_host("127.0.0.1")
+    |> request.set_port(ops_port)
+    |> request.set_path("/readyz")
+  let assert Ok(resp) = httpc.send(req)
+  assert resp.status == 200
 }
