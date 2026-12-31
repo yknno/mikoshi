@@ -1,5 +1,6 @@
 import exception
 import gleam/dict.{type Dict}
+import gleam/erlang/atom
 import gleam/erlang/process.{
   type ExitMessage, type Pid, type Subject, type Timer,
 }
@@ -62,6 +63,7 @@ pub type ResolvedOutcomeKind {
   OutcomeRetried
   OutcomeReleased
   OutcomeDeadLettered
+  OutcomeStaleLease
 }
 
 /// Structured, payload-free telemetry event emitted by a `Dispatcher`.
@@ -81,14 +83,27 @@ pub type DispatcherEvent {
     attempt: Int,
     duration_ms: Int,
   )
+  JobWorkerCrashed(
+    topic: TopicName,
+    job_id: JobId,
+    attempt: Int,
+    reason: String,
+    duration_ms: Int,
+  )
   JobFinalizeFailed(
     topic: TopicName,
     job_id: JobId,
     attempt: Int,
     reason: String,
   )
-  JobsReaped(topic: TopicName, count: Int)
-  JobsPurged(topic: TopicName, count: Int)
+  JobDrainAborted(
+    topic: TopicName,
+    job_id: JobId,
+    attempt: Int,
+    duration_ms: Int,
+  )
+  JobsReaped(topic: TopicName, requeued: Int, failed: Int)
+  JobsPurged(topic: TopicName, finished_deleted: Int, failed_deleted: Int)
   DispatcherBackendError(topic: TopicName, operation: String, reason: String)
 }
 
@@ -208,6 +223,8 @@ pub fn new_config(
 }
 
 /// Attaches a panic-safe telemetry observer invoked on dispatcher lifecycle events.
+/// Callbacks execute inline and must be non-blocking so critical timers and
+/// graceful drain are never stalled.
 pub fn with_observer(
   config: DispatcherConfig,
   on_event: fn(DispatcherEvent) -> Nil,
@@ -238,7 +255,13 @@ type Message {
   LifelineTick
   IncomingWakeUp(WakeUp)
   TriggerSync(reply: Subject(Nil))
-  WorkerFinalized(pid: Pid, slot_id: Int)
+  WorkerFinalized(
+    pid: Pid,
+    slot_id: Int,
+    outcome: ResolvedOutcomeKind,
+    reason: Option(ErrorReason),
+    duration_ms: Int,
+  )
   WorkerFinalizeFailed(pid: Pid, slot_id: Int, err: KaguraError)
   PurgeFinished(
     pid: Pid,
@@ -470,16 +493,44 @@ fn handle_message(
       process.send(reply, Nil)
       actor.continue(next)
     }
-    WorkerFinalized(pid, slot_id) -> {
-      let next =
-        remove_slot_if_matching(state, pid, slot_id)
-        |> fn(s) { State(..s, error_backoff_ms: 0) }
+    WorkerFinalized(pid, slot_id, outcome, reason, duration_ms) -> {
+      let next = case dict.get(state.in_flight, pid) {
+        Ok(slot) if slot.slot_id == slot_id -> {
+          emit_event(
+            state.config.on_event,
+            JobCompleted(
+              topic: kagura.topic_name(state.topic),
+              job_id: backend.lease_job_id(slot.lease),
+              attempt: backend.lease_attempt(slot.lease),
+              outcome: outcome,
+              reason: reason,
+              duration_ms: duration_ms,
+            ),
+          )
+          remove_slot(state, pid, slot)
+          |> fn(s) { State(..s, error_backoff_ms: 0) }
+        }
+        _ -> State(..state, error_backoff_ms: 0)
+      }
       maybe_finish_drain_or_poll(next)
     }
-    WorkerFinalizeFailed(pid, slot_id, _err) -> {
-      let next =
-        remove_slot_if_matching(state, pid, slot_id)
-        |> increase_error_backoff
+    WorkerFinalizeFailed(pid, slot_id, err) -> {
+      let next = case dict.get(state.in_flight, pid) {
+        Ok(slot) if slot.slot_id == slot_id -> {
+          emit_event(
+            state.config.on_event,
+            JobFinalizeFailed(
+              topic: kagura.topic_name(state.topic),
+              job_id: backend.lease_job_id(slot.lease),
+              attempt: backend.lease_attempt(slot.lease),
+              reason: classify_kagura_error(err),
+            ),
+          )
+          remove_slot(state, pid, slot)
+          |> increase_error_backoff
+        }
+        _ -> increase_error_backoff(state)
+      }
       // Do NOT overwrite a possibly-Delivered job; leave recovery to Lifeline.
       maybe_finish_drain_or_schedule_backoff(next)
     }
@@ -496,7 +547,11 @@ fn handle_message(
                 True ->
                   emit_event(
                     state.config.on_event,
-                    JobsPurged(topic: topic_name, count: deleted),
+                    JobsPurged(
+                      topic: topic_name,
+                      finished_deleted: counts.finished_jobs_deleted,
+                      failed_deleted: counts.failed_jobs_deleted,
+                    ),
                   )
                 False -> Nil
               }
@@ -550,6 +605,7 @@ fn handle_message(
           spawn_abnormal_fallback(
             next,
             slot.lease,
+            slot.started_mono_ms,
             kagura.error_reason("job_hard_timeout_killed"),
           )
           maybe_finish_drain_or_poll(next)
@@ -564,7 +620,15 @@ fn handle_message(
             True ->
               case exit_msg.reason {
                 process.Normal -> actor.continue(state)
-                _ -> {
+                reason -> {
+                  emit_event(
+                    state.config.on_event,
+                    DispatcherBackendError(
+                      topic: kagura.topic_name(state.topic),
+                      operation: "purge_chunk",
+                      reason: classify_exit_reason(reason, "purge_"),
+                    ),
+                  )
                   let cleared =
                     State(
                       ..state,
@@ -581,15 +645,24 @@ fn handle_message(
               case dict.get(state.in_flight, exit_msg.pid) {
                 Error(Nil) -> actor.continue(state)
                 Ok(slot) -> {
+                  let duration_ms =
+                    int.max(monotonic_ms() - slot.started_mono_ms, 0)
                   let next = remove_slot(state, exit_msg.pid, slot)
-                  let reason = case exit_msg.reason {
-                    process.Normal -> "worker_exited_before_finalized"
-                    process.Killed -> "worker_killed"
-                    process.Abnormal(_) -> "worker_crashed_abnormally"
-                  }
+                  let reason = classify_exit_reason(exit_msg.reason, "worker_")
+                  emit_event(
+                    state.config.on_event,
+                    JobWorkerCrashed(
+                      topic: kagura.topic_name(state.topic),
+                      job_id: backend.lease_job_id(slot.lease),
+                      attempt: backend.lease_attempt(slot.lease),
+                      reason: reason,
+                      duration_ms: duration_ms,
+                    ),
+                  )
                   spawn_abnormal_fallback(
                     next,
                     slot.lease,
+                    slot.started_mono_ms,
                     kagura.error_reason(reason),
                   )
                   maybe_finish_drain_or_poll(next)
@@ -599,15 +672,34 @@ fn handle_message(
       }
     DrainRequested(reply) -> begin_or_complete_drain(state, reply)
     DrainTimedOut -> {
+      let topic_name = kagura.topic_name(state.topic)
+      let now_mono = monotonic_ms()
       list.each(dict.to_list(state.in_flight), fn(pair) {
         let #(pid, slot) = pair
         let _ = process.cancel_timer(slot.hard_timer)
         let _ = exception.rescue(fn() { process.kill(pid) })
+        emit_event(
+          state.config.on_event,
+          JobDrainAborted(
+            topic: topic_name,
+            job_id: backend.lease_job_id(slot.lease),
+            attempt: backend.lease_attempt(slot.lease),
+            duration_ms: int.max(now_mono - slot.started_mono_ms, 0),
+          ),
+        )
         Nil
       })
       case state.purge_in_flight {
         Some(pid) -> {
           let _ = exception.rescue(fn() { process.kill(pid) })
+          emit_event(
+            state.config.on_event,
+            DispatcherBackendError(
+              topic: topic_name,
+              operation: "purge_chunk",
+              reason: "drain_timed_out",
+            ),
+          )
           Nil
         }
         None -> Nil
@@ -718,7 +810,11 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
         True ->
           emit_event(
             state.config.on_event,
-            JobsReaped(topic: topic_name, count: total_reaped),
+            JobsReaped(
+              topic: topic_name,
+              requeued: stats.requeued,
+              failed: stats.failed,
+            ),
           )
         False -> Nil
       }
@@ -761,22 +857,33 @@ fn maybe_spawn_purge(state: State(payload)) -> State(payload) {
       let clock = state.clock
       let pid =
         process.spawn(fn() {
-          let worker_self = process.self()
-          let now = clock.now()
-          let outcome =
-            backend.purge_chunk(
-              topic_name,
-              subtract_seconds_safe(
-                now,
-                kagura.retention_finished_seconds(retention),
-              ),
-              subtract_seconds_safe(
-                now,
-                kagura.retention_failed_seconds(retention),
-              ),
-              clamped_positive_limit(purge_chunk_limit),
-            )
-          process.send(self_subject, PurgeFinished(worker_self, outcome))
+          case
+            exception.rescue(fn() {
+              let worker_self = process.self()
+              let now = clock.now()
+              let outcome =
+                backend.purge_chunk(
+                  topic_name,
+                  subtract_seconds_safe(
+                    now,
+                    kagura.retention_finished_seconds(retention),
+                  ),
+                  subtract_seconds_safe(
+                    now,
+                    kagura.retention_failed_seconds(retention),
+                  ),
+                  clamped_positive_limit(purge_chunk_limit),
+                )
+              process.send(self_subject, PurgeFinished(worker_self, outcome))
+            })
+          {
+            Ok(Nil) -> Nil
+            Error(_) ->
+              process.send_abnormal_exit(process.self(), #(
+                atom.create("shutdown"),
+                atom.create("purge_panicked"),
+              ))
+          }
         })
       State(..state, purge_in_flight: Some(pid))
     }
@@ -851,12 +958,10 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
   let started_mono_ms = monotonic_ms()
   let self_subject = state.self_subject
   let topic = state.topic
-  let topic_name = kagura.topic_name(topic)
   let backend = state.backend
   let clock = state.clock
   let cfg = state.config
   let handler = state.handler
-  let on_event = cfg.on_event
   let draining_flag = state.draining_flag
   let external_is_draining = state.external_is_draining
   let hard_timeout_ms =
@@ -864,119 +969,127 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
 
   let worker_pid =
     process.spawn(fn() {
-      let worker_self = process.self()
-      let is_draining = fn() {
-        get_atomic_flag(draining_flag) || external_is_draining()
-      }
-      let seed = unique_int()
-      let plan = case is_draining() {
-        True ->
-          backend.plan_pre_handler_release(
-            env.lease,
-            kagura.error_reason("pod_draining"),
-            cfg.backoff,
-            clock.now(),
-            seed,
-          )
-        False ->
-          case
-            kagura.decode_topic_payload(
-              topic,
-              env.schema_version,
-              env.raw_payload_json,
-            )
-          {
-            Error(kagura.UnsupportedFutureSchemaVersion(found, max_sup)) ->
+      case
+        exception.rescue(fn() {
+          let worker_self = process.self()
+          let is_draining = fn() {
+            get_atomic_flag(draining_flag) || external_is_draining()
+          }
+          let seed = unique_int()
+          let plan = case is_draining() {
+            True ->
               backend.plan_pre_handler_release(
                 env.lease,
-                kagura.error_reason(
-                  "unsupported_schema_version_"
-                  <> int.to_string(found)
-                  <> "_gt_"
-                  <> int.to_string(max_sup),
+                kagura.error_reason("pod_draining"),
+                cfg.backoff,
+                clock.now(),
+                seed,
+              )
+            False ->
+              case
+                kagura.decode_topic_payload(
+                  topic,
+                  env.schema_version,
+                  env.raw_payload_json,
+                )
+              {
+                Error(kagura.UnsupportedFutureSchemaVersion(found, max_sup)) ->
+                  backend.plan_pre_handler_release(
+                    env.lease,
+                    kagura.error_reason(
+                      "unsupported_schema_version_"
+                      <> int.to_string(found)
+                      <> "_gt_"
+                      <> int.to_string(max_sup),
+                    ),
+                    cfg.backoff,
+                    clock.now(),
+                    seed,
+                  )
+                Error(kagura.CorruptPayload(reason)) ->
+                  backend.plan_corrupt_payload_failure(
+                    env.lease,
+                    kagura.error_reason(reason),
+                    clock.now(),
+                  )
+                Error(_) ->
+                  backend.plan_corrupt_payload_failure(
+                    env.lease,
+                    kagura.error_reason("payload_decode_error"),
+                    clock.now(),
+                  )
+                Ok(decoded_payload) -> {
+                  let job =
+                    ClaimedJob(
+                      job_id: backend.lease_job_id(env.lease),
+                      dedup_key: env.dedup_key,
+                      partition_key: env.partition_key,
+                      schema_version: env.schema_version,
+                      payload: decoded_payload,
+                      created_at: env.created_at,
+                      attempt: backend.lease_attempt(env.lease),
+                      max_attempts: backend.lease_max_attempts(env.lease),
+                      releases: backend.lease_releases(env.lease),
+                      max_releases: backend.lease_max_releases(env.lease),
+                    )
+                  let ctx =
+                    kagura.new_job_context(
+                      timeout_ms: cfg.job_deadline_ms,
+                      is_draining: is_draining,
+                    )
+                  let outcome = handler(job, ctx)
+                  backend.plan_handler_resolution(
+                    env.lease,
+                    outcome,
+                    cfg.backoff,
+                    clock.now(),
+                    seed,
+                  )
+                }
+              }
+          }
+          let finalize_deadline = monotonic_ms() + cfg.finalize_budget_ms
+          case resolve_with_retry(backend, plan, finalize_deadline) {
+            Ok(backend.Applied) -> {
+              let duration_ms = int.max(monotonic_ms() - started_mono_ms, 0)
+              process.send(
+                self_subject,
+                WorkerFinalized(
+                  worker_self,
+                  slot_id,
+                  resolution_kind_to_outcome(backend.resolution_plan_kind(plan)),
+                  backend.resolution_plan_reason(plan),
+                  duration_ms,
                 ),
-                cfg.backoff,
-                clock.now(),
-                seed,
-              )
-            Error(kagura.CorruptPayload(reason)) ->
-              backend.plan_corrupt_payload_failure(
-                env.lease,
-                kagura.error_reason(reason),
-                clock.now(),
-              )
-            Error(_) ->
-              backend.plan_corrupt_payload_failure(
-                env.lease,
-                kagura.error_reason("payload_decode_error"),
-                clock.now(),
-              )
-            Ok(decoded_payload) -> {
-              let job =
-                ClaimedJob(
-                  job_id: backend.lease_job_id(env.lease),
-                  dedup_key: env.dedup_key,
-                  partition_key: env.partition_key,
-                  schema_version: env.schema_version,
-                  payload: decoded_payload,
-                  created_at: env.created_at,
-                  attempt: backend.lease_attempt(env.lease),
-                  max_attempts: backend.lease_max_attempts(env.lease),
-                  releases: backend.lease_releases(env.lease),
-                  max_releases: backend.lease_max_releases(env.lease),
-                )
-              let ctx =
-                kagura.new_job_context(
-                  timeout_ms: cfg.job_deadline_ms,
-                  is_draining: is_draining,
-                )
-              let outcome = handler(job, ctx)
-              backend.plan_handler_resolution(
-                env.lease,
-                outcome,
-                cfg.backoff,
-                clock.now(),
-                seed,
               )
             }
+            Ok(backend.StaleLeaseIgnored) -> {
+              let duration_ms = int.max(monotonic_ms() - started_mono_ms, 0)
+              process.send(
+                self_subject,
+                WorkerFinalized(
+                  worker_self,
+                  slot_id,
+                  OutcomeStaleLease,
+                  backend.resolution_plan_reason(plan),
+                  duration_ms,
+                ),
+              )
+            }
+            Error(err) ->
+              process.send(
+                self_subject,
+                WorkerFinalizeFailed(worker_self, slot_id, err),
+              )
           }
-      }
-      let finalize_deadline = monotonic_ms() + cfg.finalize_budget_ms
-      let job_id = backend.lease_job_id(env.lease)
-      let attempt = backend.lease_attempt(env.lease)
-      case resolve_with_retry(backend, plan, finalize_deadline) {
-        Ok(_) -> {
-          let duration_ms = int.max(monotonic_ms() - started_mono_ms, 0)
-          emit_event(
-            on_event,
-            JobCompleted(
-              topic: topic_name,
-              job_id: job_id,
-              attempt: attempt,
-              outcome: resolution_kind_to_outcome(backend.resolution_plan_kind(
-                plan,
-              )),
-              reason: backend.resolution_plan_reason(plan),
-              duration_ms: duration_ms,
-            ),
-          )
-          process.send(self_subject, WorkerFinalized(worker_self, slot_id))
-        }
-        Error(err) -> {
-          emit_event(
-            on_event,
-            JobFinalizeFailed(
-              topic: topic_name,
-              job_id: job_id,
-              attempt: attempt,
-              reason: classify_kagura_error(err),
-            ),
-          )
-          process.send(
-            self_subject,
-            WorkerFinalizeFailed(worker_self, slot_id, err),
-          )
-        }
+        })
+      {
+        Ok(Nil) -> Nil
+        Error(_) ->
+          process.send_abnormal_exit(process.self(), #(
+            atom.create("shutdown"),
+            atom.create("worker_panicked"),
+          ))
       }
     })
 
@@ -1021,17 +1134,69 @@ fn resolve_with_retry(
 fn spawn_abnormal_fallback(
   state: State(payload),
   lease: ExecutionLease,
+  started_mono_ms: Int,
   reason: kagura.ErrorReason,
 ) -> Nil {
   let backend = state.backend
   let backoff = state.config.backoff
   let now = state.clock.now()
   let seed = unique_int()
+  let topic_name = kagura.topic_name(state.topic)
+  let job_id = backend.lease_job_id(lease)
+  let attempt = backend.lease_attempt(lease)
+  let on_event = state.config.on_event
   let _ =
     process.spawn_unlinked(fn() {
       let plan =
         backend.plan_abnormal_exit_resolution(lease, reason, backoff, now, seed)
-      let _ = exception.rescue(fn() { backend.resolve(plan) })
+      case exception.rescue(fn() { backend.resolve(plan) }) {
+        Ok(Ok(backend.Applied)) ->
+          emit_event(
+            on_event,
+            JobCompleted(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              outcome: resolution_kind_to_outcome(backend.resolution_plan_kind(
+                plan,
+              )),
+              reason: backend.resolution_plan_reason(plan),
+              duration_ms: int.max(monotonic_ms() - started_mono_ms, 0),
+            ),
+          )
+        Ok(Ok(backend.StaleLeaseIgnored)) ->
+          emit_event(
+            on_event,
+            JobCompleted(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              outcome: OutcomeStaleLease,
+              reason: backend.resolution_plan_reason(plan),
+              duration_ms: int.max(monotonic_ms() - started_mono_ms, 0),
+            ),
+          )
+        Ok(Error(err)) ->
+          emit_event(
+            on_event,
+            JobFinalizeFailed(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              reason: classify_kagura_error(err),
+            ),
+          )
+        Error(_) ->
+          emit_event(
+            on_event,
+            JobFinalizeFailed(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              reason: "abnormal_fallback_panicked",
+            ),
+          )
+      }
       Nil
     })
   Nil
@@ -1053,17 +1218,6 @@ fn remove_slot(
 ) -> State(payload) {
   let _ = process.cancel_timer(slot.hard_timer)
   State(..state, in_flight: dict.delete(state.in_flight, pid))
-}
-
-fn remove_slot_if_matching(
-  state: State(payload),
-  pid: Pid,
-  slot_id: Int,
-) -> State(payload) {
-  case dict.get(state.in_flight, pid) {
-    Ok(slot) if slot.slot_id == slot_id -> remove_slot(state, pid, slot)
-    _ -> state
-  }
 }
 
 fn increase_error_backoff(state: State(payload)) -> State(payload) {
@@ -1136,5 +1290,13 @@ fn classify_kagura_error(err: KaguraError) -> String {
       "unsupported_future_schema_version"
     BackendRetryable(reason) -> reason
     BackendFailure(reason) -> reason
+  }
+}
+
+fn classify_exit_reason(reason: process.ExitReason, prefix: String) -> String {
+  case reason {
+    process.Normal -> prefix <> "exited_before_finalized"
+    process.Killed -> prefix <> "killed"
+    process.Abnormal(_) -> prefix <> "crashed_abnormally"
   }
 }

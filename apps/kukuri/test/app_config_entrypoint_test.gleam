@@ -803,6 +803,13 @@ pub fn observability_env_config_test() {
     |> config.from_lookup
   assert cfg_warn.observability.log_level == observability.WarnLevel
 
+  let assert Ok(cfg_warning) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_LEVEL", "warning")
+    |> map_lookup
+    |> config.from_lookup
+  assert cfg_warning.observability.log_level == observability.WarnLevel
+
   let assert Ok(cfg_err) =
     base_valid_env()
     |> with_override("KUKURI_LOG_LEVEL", "ERROR")

@@ -1,7 +1,11 @@
 import gleam/io
+import gleam/json
+import gleam/option.{None, Some}
 import gleam/string
 import kukuri/app
 import kukuri/config
+import kukuri/observability
+import mikoshi_kernel
 
 @external(erlang, "os_signal_ffi", "get_plain_args")
 fn get_plain_args() -> List(String)
@@ -145,19 +149,55 @@ pub fn main() -> Nil {
               case
                 app.start_and_await_shutdown(cfg, ports, fn(running) {
                   let bound = app.listener_ports(running)
-                  io.println(
-                    "serving "
-                    <> config.format_summary_with_ports(
-                      cfg,
-                      bound.public_port,
-                      bound.internal_port,
-                      bound.ops_port,
+                  let base_fields = [
+                    #(
+                      "issuer",
+                      json.string(mikoshi_kernel.issuer_uri_to_string(
+                        cfg.usecase_config.issuer,
+                      )),
                     ),
+                    #(
+                      "summary",
+                      json.string(config.format_summary_with_ports(
+                        cfg,
+                        bound.public_port,
+                        bound.internal_port,
+                        bound.ops_port,
+                      )),
+                    ),
+                  ]
+                  let fields =
+                    base_fields
+                    |> append_optional_port("public_port", bound.public_port)
+                    |> append_optional_port(
+                      "internal_port",
+                      bound.internal_port,
+                    )
+                    |> append_optional_port("ops_port", bound.ops_port)
+                  observability.log_lifecycle(
+                    observability.logger(app.observability(running)),
+                    observability.InfoLevel,
+                    "server_started",
+                    fields,
                   )
                 })
               {
                 Ok(sig_name) -> {
-                  io.println("shutdown complete signal=" <> sig_name)
+                  let stop_obs =
+                    observability.new(
+                      cfg.observability.log_format,
+                      cfg.observability.log_level,
+                    )
+                  observability.log_lifecycle(
+                    observability.logger(stop_obs),
+                    observability.InfoLevel,
+                    "server_stopped",
+                    [#("signal", json.string(sig_name))],
+                  )
+                  case cfg.observability.log_format {
+                    observability.JsonLogFormat -> observability.flush_stdout()
+                    observability.NoLogFormat -> Nil
+                  }
                   halt_with_code(0)
                 }
                 Error(app.StartupFailed(err)) -> {
@@ -171,5 +211,16 @@ pub fn main() -> Nil {
               }
           }
       }
+  }
+}
+
+fn append_optional_port(
+  fields: List(#(String, json.Json)),
+  key: String,
+  port: option.Option(Int),
+) -> List(#(String, json.Json)) {
+  case port {
+    Some(p) -> [#(key, json.int(p)), ..fields]
+    None -> fields
   }
 }

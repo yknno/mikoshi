@@ -1076,12 +1076,12 @@ fn parse_observability_config(
         case string.lowercase(raw) {
           "debug" -> Ok(observability.DebugLevel)
           "info" -> Ok(observability.InfoLevel)
-          "warn" -> Ok(observability.WarnLevel)
+          "warn" | "warning" -> Ok(observability.WarnLevel)
           "error" -> Ok(observability.ErrorLevel)
           _ ->
             Error(InvalidEnvVar(
               "KUKURI_LOG_LEVEL",
-              "expected debug, info, warn, or error",
+              "expected debug, info, warn, warning, or error",
             ))
         }
     },

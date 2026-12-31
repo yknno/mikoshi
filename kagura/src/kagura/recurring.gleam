@@ -1,4 +1,5 @@
 import exception
+import gleam/erlang/atom
 import gleam/erlang/process.{
   type ExitMessage, type Pid, type Subject, type Timer,
 }
@@ -47,6 +48,7 @@ pub type RecurringEvent {
   SlotCompleted(task_key: TaskKey, claimed: Bool, duration_ms: Int)
   SlotFailed(task_key: TaskKey, reason: String, duration_ms: Int)
   SlotsPurged(task_key: TaskKey, count: Int)
+  SlotPurgeFailed(task_key: TaskKey, reason: String)
 }
 
 pub opaque type RecurringConfig {
@@ -127,6 +129,8 @@ pub fn with_slot_retention_seconds(
 }
 
 /// Attaches a panic-safe telemetry observer invoked on recurring slot events.
+/// Callbacks execute inline and must be non-blocking so timers and graceful
+/// drain are never stalled.
 pub fn with_observer(
   config: RecurringConfig,
   on_event: fn(RecurringEvent) -> Nil,
@@ -470,15 +474,20 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
             True -> {
               let duration_ms =
                 int.max(monotonic_ms() - state.run_started_mono_ms, 0)
+              let reason = case exit_msg.reason {
+                process.Normal -> "recurring_task_exited_before_reply"
+                process.Killed -> "recurring_task_killed"
+                process.Abnormal(_) -> "recurring_task_crashed"
+              }
               emit_event(
                 state.config.on_event,
                 SlotFailed(
                   task_key: state.config.task_key,
-                  reason: "recurring_task_crashed",
+                  reason: reason,
                   duration_ms: duration_ms,
                 ),
               )
-              let err = Error(kagura.BackendFailure("recurring_task_crashed"))
+              let err = Error(kagura.BackendFailure(reason))
               list.each(list.reverse(state.waiters), fn(w) {
                 process.send(w, err)
               })
@@ -509,6 +518,17 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
       case state.in_flight {
         Some(pid) -> {
           let _ = exception.rescue(fn() { process.kill(pid) })
+          emit_event(
+            state.config.on_event,
+            SlotFailed(
+              task_key: state.config.task_key,
+              reason: "drain_timed_out",
+              duration_ms: int.max(
+                monotonic_ms() - state.run_started_mono_ms,
+                0,
+              ),
+            ),
+          )
           Nil
         }
         None -> Nil
@@ -529,12 +549,23 @@ fn spawn_run(state: State) -> State {
   let started_mono_ms = monotonic_ms()
   let pid =
     process.spawn(fn() {
-      let worker_self = process.self()
-      let is_draining = fn() {
-        get_atomic_flag(draining_flag) || external_is_draining()
+      case
+        exception.rescue(fn() {
+          let worker_self = process.self()
+          let is_draining = fn() {
+            get_atomic_flag(draining_flag) || external_is_draining()
+          }
+          let outcome = execute_slot(clock, cfg, runner, is_draining)
+          process.send(self_subject, RunFinished(worker_self, outcome))
+        })
+      {
+        Ok(Nil) -> Nil
+        Error(_) ->
+          process.send_abnormal_exit(process.self(), #(
+            atom.create("shutdown"),
+            atom.create("recurring_task_panicked"),
+          ))
       }
-      let outcome = execute_slot(clock, cfg, runner, is_draining)
-      process.send(self_subject, RunFinished(worker_self, outcome))
     })
   State(
     ..state,
@@ -641,7 +672,12 @@ fn purge_expired_slots(
       case backend.purge_recurring_slots(cfg.task_key, cutoff, limit) {
         Ok(count) if count > 0 ->
           emit_event(cfg.on_event, SlotsPurged(cfg.task_key, count))
-        _ -> Nil
+        Ok(_) -> Nil
+        Error(err) ->
+          emit_event(
+            cfg.on_event,
+            SlotPurgeFailed(cfg.task_key, classify_kagura_error(err)),
+          )
       }
     }
   }

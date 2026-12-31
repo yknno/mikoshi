@@ -8,6 +8,7 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
+import kagura
 import kagura/notifier.{
   type LocalNotifier, type NotifierPort, type PostgresNotifier,
 }
@@ -367,15 +368,22 @@ fn start_with_notifier(
           is_draining: fn() { runtime.is_draining(drain_ctrl) },
         )
           |> http_ops.with_metrics_renderer(fn() {
-            let bcl_health =
-              kagura_backend.inspect_health(
-                Some(bcl_topic.topic_name()),
-                app_deps.clock.now(),
-              )
+            let bcl_health = case
+              exception.rescue(fn() {
+                kagura_backend.inspect_health(
+                  Some(bcl_topic.topic_name()),
+                  app_deps.clock.now(),
+                )
+              })
+            {
+              Ok(res) -> res
+              Error(_) ->
+                Error(kagura.BackendFailure("inspect_health_panicked"))
+            }
             observability.render_prometheus(
               observability.metrics(obs),
               runtime.is_draining(drain_ctrl),
-              [#("bcl", bcl_health)],
+              [#(bcl_topic.topic_name_str, bcl_health)],
             )
           }),
       ))

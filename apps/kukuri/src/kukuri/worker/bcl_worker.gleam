@@ -454,7 +454,7 @@ fn process_envelope(
           resolved_at,
           jitter_seed,
         )
-      let outcome_kind = classify_plan(outcome, lease)
+      let outcome_kind = classify_plan(plan)
       #(plan, outcome_kind)
     }
   }
@@ -478,29 +478,11 @@ type OutcomeKind {
   OutcomeFailed
 }
 
-fn classify_plan(
-  outcome: kagura.HandlerOutcome,
-  lease: backend.ExecutionLease,
-) -> OutcomeKind {
-  case outcome {
-    kagura.Delivered -> OutcomeDelivered
-    kagura.PermanentFailure(_) -> OutcomeFailed
-    kagura.Released(..) ->
-      case backend.lease_releases(lease) < backend.lease_max_releases(lease) {
-        True -> OutcomeRetried
-        False ->
-          case
-            backend.lease_attempt(lease) >= backend.lease_max_attempts(lease)
-          {
-            True -> OutcomeFailed
-            False -> OutcomeRetried
-          }
-      }
-    kagura.RetryableFailure(..) ->
-      case backend.lease_attempt(lease) >= backend.lease_max_attempts(lease) {
-        True -> OutcomeFailed
-        False -> OutcomeRetried
-      }
+fn classify_plan(plan: backend.ResolutionPlan) -> OutcomeKind {
+  case backend.resolution_plan_kind(plan) {
+    backend.PlannedComplete -> OutcomeDelivered
+    backend.PlannedRelease | backend.PlannedRetry -> OutcomeRetried
+    backend.PlannedFail -> OutcomeFailed
   }
 }
 

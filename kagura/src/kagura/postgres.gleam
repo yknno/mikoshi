@@ -1159,6 +1159,7 @@ fn inspect_health_sql(
     ))
     |> pog.parameter(pog.int(ts_to_int(now)))
     |> pog.returning(decoder)
+    |> pog.timeout(1000)
     |> pog.execute(conn)
   {
     Ok(pog.Returned(rows: [stats, ..], ..)) -> Ok(stats)

@@ -1,3 +1,4 @@
+import exception
 import gleam/http.{Get}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -101,13 +102,23 @@ pub fn handle(
             None -> wire.not_found_json()
             Some(render) ->
               handle_probe_request(req, fn() {
-                response.new(200)
-                |> response.set_header(
-                  "content-type",
-                  "text/plain; version=0.0.4; charset=utf-8",
-                )
-                |> wire.with_no_store
-                |> response.set_body(render())
+                case exception.rescue(render) {
+                  Ok(body) ->
+                    response.new(200)
+                    |> response.set_header(
+                      "content-type",
+                      "text/plain; version=0.0.4; charset=utf-8",
+                    )
+                    |> wire.with_no_store
+                    |> wire.with_security_headers
+                    |> response.set_body(body)
+                  Error(_) ->
+                    wire.json_response(
+                      500,
+                      json.object([#("status", json.string("error"))]),
+                    )
+                    |> wire.with_no_store
+                }
               })
           }
         Ok(_) -> wire.not_found_json()

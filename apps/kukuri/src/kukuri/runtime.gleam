@@ -482,14 +482,20 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(
+        http_server.supervised_with_observer(
           bind,
-          observability.wrap_http_handler(
-            obs,
-            observability.PublicRole,
-            deps.config.issuer,
-            fn(req) { http_public.handle(deps, cfg, req) },
-          ),
+          fn(req) { http_public.handle(deps, cfg, req) },
+          fn(method, path, status, duration_ms) {
+            observability.observe_http_exchange(
+              obs,
+              observability.PublicRole,
+              deps.config.issuer,
+              method,
+              path,
+              status,
+              duration_ms,
+            )
+          },
         ),
       )
   }
@@ -498,14 +504,20 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(
+        http_server.supervised_with_observer(
           bind,
-          observability.wrap_http_handler(
-            obs,
-            observability.InternalRole,
-            deps.config.issuer,
-            fn(req) { http_internal.handle(deps, cfg, req) },
-          ),
+          fn(req) { http_internal.handle(deps, cfg, req) },
+          fn(method, path, status, duration_ms) {
+            observability.observe_http_exchange(
+              obs,
+              observability.InternalRole,
+              deps.config.issuer,
+              method,
+              path,
+              status,
+              duration_ms,
+            )
+          },
         ),
       )
   }
@@ -514,14 +526,20 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(
+        http_server.supervised_with_observer(
           bind,
-          observability.wrap_http_handler(
-            obs,
-            observability.OpsRole,
-            deps.config.issuer,
-            fn(req) { http_ops.handle(deps, cfg, req) },
-          ),
+          fn(req) { http_ops.handle(deps, cfg, req) },
+          fn(method, path, status, duration_ms) {
+            observability.observe_http_exchange(
+              obs,
+              observability.OpsRole,
+              deps.config.issuer,
+              method,
+              path,
+              status,
+              duration_ms,
+            )
+          },
         ),
       )
   }
@@ -542,7 +560,7 @@ fn build_supervisor(
           role.dns,
           role.transport,
           drain_check,
-          observability.dispatcher_observer(obs),
+          observability.bcl_dispatcher_observer(obs),
         ),
       )
     }
@@ -562,7 +580,7 @@ fn build_supervisor(
           config: role.config,
           node_id: role.node_id,
           external_is_draining: drain_check,
-          on_event: observability.recurring_observer(obs),
+          on_event: observability.maintenance_recurring_observer(obs),
           on_stats: fn(stats) {
             observability.record_maintenance_stats(
               obs,

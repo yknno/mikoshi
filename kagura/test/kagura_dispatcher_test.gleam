@@ -538,42 +538,86 @@ pub fn dispatcher_purges_its_own_topic_past_retention_test() {
   memory.stop(store)
 }
 
-fn collect_events(
+fn wait_for_matching(
   subject: process.Subject(dispatcher.DispatcherEvent),
   timeout_ms: Int,
-  acc: List(dispatcher.DispatcherEvent),
-) -> List(dispatcher.DispatcherEvent) {
-  case process.receive(subject, within: timeout_ms) {
-    Ok(ev) -> collect_events(subject, 100, [ev, ..acc])
-    Error(Nil) -> acc
-  }
-}
-
-fn wait_for_hard_timeout(
-  subject: process.Subject(dispatcher.DispatcherEvent),
-  topic_name: kagura.TopicName,
   remaining: Int,
-) -> Bool {
+  predicate: fn(dispatcher.DispatcherEvent) -> Bool,
+) -> Result(dispatcher.DispatcherEvent, Nil) {
   case remaining <= 0 {
-    True -> False
+    True -> Error(Nil)
     False ->
-      case process.receive(subject, within: 1000) {
-        Ok(dispatcher.JobHardTimedOutEvent(topic: t, attempt: 1, ..)) ->
-          t == topic_name
-        Ok(_) -> wait_for_hard_timeout(subject, topic_name, remaining - 1)
-        Error(Nil) -> False
+      case process.receive(subject, within: timeout_ms) {
+        Ok(ev) ->
+          case predicate(ev) {
+            True -> Ok(ev)
+            False ->
+              wait_for_matching(subject, timeout_ms, remaining - 1, predicate)
+          }
+        Error(Nil) -> Error(Nil)
       }
   }
 }
 
-pub fn dispatcher_observer_events_and_panic_resilience_test() {
-  let assert Ok(started) = memory.start()
-  let store = started.data
-  let b = memory.backend(store)
-  let topic = make_topic("obs.events", 1)
-  let topic_name = kagura.topic_name(topic)
-  let events = process.new_subject()
+fn collect_until_all(
+  subject: process.Subject(dispatcher.DispatcherEvent),
+  timeout_ms: Int,
+  remaining: Int,
+  acc: List(dispatcher.DispatcherEvent),
+  done: fn(List(dispatcher.DispatcherEvent)) -> Bool,
+) -> Bool {
+  case done(acc) {
+    True -> True
+    False ->
+      case remaining <= 0 {
+        True -> False
+        False ->
+          case process.receive(subject, within: timeout_ms) {
+            Ok(ev) ->
+              collect_until_all(
+                subject,
+                timeout_ms,
+                remaining - 1,
+                [ev, ..acc],
+                done,
+              )
+            Error(Nil) -> False
+          }
+      }
+  }
+}
 
+fn is_any(items: List(a), predicate: fn(a) -> Bool) -> Bool {
+  case items {
+    [] -> False
+    [first, ..rest] ->
+      case predicate(first) {
+        True -> True
+        False -> is_any(rest, predicate)
+      }
+  }
+}
+
+fn wait_until_idle_health(
+  b: backend.KaguraBackend,
+  topic_name: kagura.TopicName,
+  now: mikoshi_kernel.Timestamp,
+  remaining: Int,
+) -> Result(backend.QueueHealthStats, Nil) {
+  case remaining <= 0 {
+    True -> Error(Nil)
+    False ->
+      case b.inspect_health(Some(topic_name), now) {
+        Ok(h) if h.leased_active == 0 && h.ready_total == 0 -> Ok(h)
+        _ -> {
+          process.sleep(20)
+          wait_until_idle_health(b, topic_name, now, remaining - 1)
+        }
+      }
+  }
+}
+
+fn base_observer_config() -> dispatcher.DispatcherConfig {
   let assert Ok(cfg) =
     dispatcher.new_config(
       max_concurrency: 2,
@@ -589,146 +633,526 @@ pub fn dispatcher_observer_events_and_panic_resilience_test() {
       drain_timeout_ms: 1000,
       backoff: backend.default_backoff_policy(),
     )
-  let cfg_obs =
-    dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+  cfg
+}
 
-  let assert Ok(d) =
-    dispatcher.start(
-      topic: topic,
-      backend: b,
-      notifier: notifier.noop_notifier(),
-      clock: kagura.Clock(now: fn() { ts(1000) }),
-      config: cfg_obs,
-      handler: fn(job, _ctx) {
-        case job.payload {
-          "ok" -> kagura.Delivered
-          "retry" ->
-            kagura.RetryableFailure(
-              reason: kagura.error_reason("temp"),
-              retry_after: None,
-            )
-          "release" -> {
-            let assert Ok(delay60) = kagura.delay_seconds(60)
-            kagura.Released(delay: delay60, reason: kagura.error_reason("rel"))
+pub fn dispatcher_observer_events_and_panic_resilience_test() {
+  let cfg = base_observer_config()
+
+  // 1. Delivered, Retried (max_attempts: 2), DeadLettered, Released
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.outcomes", 2)
+    let topic_name = kagura.topic_name(topic)
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: b,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(job, _ctx) {
+          case job.payload {
+            "ok" -> kagura.Delivered
+            "retry" ->
+              kagura.RetryableFailure(
+                reason: kagura.error_reason("temp"),
+                retry_after: None,
+              )
+            "release" -> {
+              let assert Ok(delay60) = kagura.delay_seconds(60)
+              kagura.Released(
+                delay: delay60,
+                reason: kagura.error_reason("rel"),
+              )
+            }
+            _ -> kagura.PermanentFailure(reason: kagura.error_reason("boom"))
           }
-          "timeout" -> {
-            process.sleep(600)
-            kagura.Delivered
-          }
-          _ -> kagura.PermanentFailure(reason: kagura.error_reason("boom"))
+        },
+      )
+
+    let assert Ok(_) = kagura.enqueue(tx, topic, "ok", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 1000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(outcome: dispatcher.OutcomeDelivered, ..) ->
+            True
+          _ -> False
         }
-      },
-    )
-
-  let tx = memory.tx_port(store)
-  let assert Ok(_enq_ok) = kagura.enqueue(tx, topic, "ok", ts(1000))
-  dispatcher.trigger_sync(d.data, 1000)
-  let seen1 = collect_events(events, 500, [])
-  assert case seen1 {
-    [
-      dispatcher.JobCompleted(
+      })
+    {
+      Ok(dispatcher.JobCompleted(
         topic: t,
         job_id: jid,
         attempt: 1,
         outcome: dispatcher.OutcomeDelivered,
         reason: None,
         duration_ms: dur,
-      ),
-      dispatcher.JobsClaimed(topic: t2, count: 1),
-      ..
-    ] ->
-      t == topic_name
-      && t2 == topic_name
-      && kagura.job_id_to_int(jid) > 0
-      && dur >= 0
-    _ -> False
-  }
+      )) -> t == topic_name && kagura.job_id_to_int(jid) > 0 && dur >= 0
+      _ -> False
+    }
 
-  // Permanent failure -> OutcomeDeadLettered
-  let assert Ok(_) = kagura.enqueue(tx, topic, "fail", ts(1000))
-  dispatcher.trigger_sync(d.data, 1000)
-  let seen2 = collect_events(events, 500, [])
-  assert case seen2 {
-    [
-      dispatcher.JobCompleted(
+    let assert Ok(_) = kagura.enqueue(tx, topic, "retry", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 1000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(outcome: dispatcher.OutcomeRetried, ..) ->
+            True
+          _ -> False
+        }
+      })
+    {
+      Ok(dispatcher.JobCompleted(
+        topic: t,
+        attempt: 1,
+        outcome: dispatcher.OutcomeRetried,
+        reason: Some(r),
+        ..,
+      )) -> t == topic_name && kagura.error_reason_to_string(r) == "temp"
+      _ -> False
+    }
+
+    let assert Ok(_) = kagura.enqueue(tx, topic, "fail", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 1000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(outcome: dispatcher.OutcomeDeadLettered, ..) ->
+            True
+          _ -> False
+        }
+      })
+    {
+      Ok(dispatcher.JobCompleted(
         outcome: dispatcher.OutcomeDeadLettered,
         reason: Some(r),
         ..,
-      ),
-      dispatcher.JobsClaimed(count: 1, ..),
-      ..
-    ] -> kagura.error_reason_to_string(r) == "boom"
-    _ -> False
-  }
+      )) -> kagura.error_reason_to_string(r) == "boom"
+      _ -> False
+    }
 
-  // Released -> OutcomeReleased
-  let assert Ok(_) = kagura.enqueue(tx, topic, "release", ts(1000))
-  dispatcher.trigger_sync(d.data, 1000)
-  let seen3 = collect_events(events, 500, [])
-  assert case seen3 {
-    [
-      dispatcher.JobCompleted(
+    let assert Ok(_) = kagura.enqueue(tx, topic, "release", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 1000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(outcome: dispatcher.OutcomeReleased, ..) ->
+            True
+          _ -> False
+        }
+      })
+    {
+      Ok(dispatcher.JobCompleted(
         outcome: dispatcher.OutcomeReleased,
         reason: Some(r),
         ..,
-      ),
-      dispatcher.JobsClaimed(count: 1, ..),
-      ..
-    ] -> kagura.error_reason_to_string(r) == "rel"
-    _ -> False
+      )) -> kagura.error_reason_to_string(r) == "rel"
+      _ -> False
+    }
+
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
   }
 
-  // Hard timeout -> JobHardTimedOutEvent
-  let assert Ok(_) = kagura.enqueue(tx, topic, "timeout", ts(1000))
-  dispatcher.trigger_sync(d.data, 1000)
-  assert wait_for_hard_timeout(events, topic_name, 5)
-  dispatcher.stop_gracefully(d.data, 2000)
+  // 2. Hard timeout (sleeps well past 400ms hard timeout) -> JobHardTimedOutEvent + fallback
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.timeout", 1)
+    let topic_name = kagura.topic_name(topic)
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
 
-  // Panicking observer must NOT crash dispatcher or prevent delivery!
-  let delivered = process.new_subject()
-  let cfg_panic =
-    dispatcher.with_observer(cfg, fn(_ev) { panic as "observer boom" })
-  let assert Ok(d_panic) =
-    dispatcher.start(
-      topic: topic,
-      backend: b,
-      notifier: notifier.noop_notifier(),
-      clock: kagura.Clock(now: fn() { ts(1020) }),
-      config: cfg_panic,
-      handler: fn(job, _ctx) {
-        process.send(delivered, job.payload)
-        kagura.Delivered
-      },
-    )
-  let assert Ok(_) = kagura.enqueue(tx, topic, "survives-panic", ts(1020))
-  dispatcher.trigger_sync(d_panic.data, 1000)
-  assert process.receive(delivered, within: 1000) == Ok("survives-panic")
-  dispatcher.stop_gracefully(d_panic.data, 2000)
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: b,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(_, _) {
+          process.sleep(10_000)
+          kagura.Delivered
+        },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "slow", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobHardTimedOutEvent(topic: t, attempt: 1, ..) ->
+            t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(
+            topic: t,
+            outcome: dispatcher.OutcomeDeadLettered,
+            ..,
+          ) -> t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
+  }
 
-  // Backend error event on claim_due
-  let err_events = process.new_subject()
-  let fail_backend =
-    backend.KaguraBackend(..b, claim_due: fn(_) {
-      Error(kagura.BackendRetryable("db_down"))
-    })
-  let cfg_err =
-    dispatcher.with_observer(cfg, fn(ev) { process.send(err_events, ev) })
-  let assert Ok(d_err) =
-    dispatcher.start(
-      topic: topic,
-      backend: fail_backend,
-      notifier: notifier.noop_notifier(),
-      clock: kagura.Clock(now: fn() { ts(3000) }),
-      config: cfg_err,
-      handler: fn(_, _) { kagura.Delivered },
-    )
-  dispatcher.trigger_sync(d_err.data, 1000)
-  assert process.receive(err_events, within: 500)
-    == Ok(dispatcher.DispatcherBackendError(
-      topic: topic_name,
-      operation: "claim_due",
-      reason: "db_down",
-    ))
-  dispatcher.stop_gracefully(d_err.data, 2000)
-  memory.stop(store)
+  // 3. Worker crash -> JobWorkerCrashed + abnormal fallback JobCompleted
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.crash", 1)
+    let topic_name = kagura.topic_name(topic)
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: b,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(_, _) { panic as "worker_boom" },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "crash", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobWorkerCrashed(
+            topic: t,
+            reason: "worker_crashed_abnormally",
+            ..,
+          ) -> t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(
+            topic: t,
+            outcome: dispatcher.OutcomeDeadLettered,
+            ..,
+          ) -> t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
+  }
+
+  // 4. StaleLeaseIgnored -> OutcomeStaleLease
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.stale", 1)
+    let topic_name = kagura.topic_name(topic)
+    let stale_backend =
+      backend.KaguraBackend(..b, resolve: fn(_plan) {
+        Ok(backend.StaleLeaseIgnored)
+      })
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: stale_backend,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(_, _) { kagura.Delivered },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "stale", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobCompleted(
+            topic: t,
+            outcome: dispatcher.OutcomeStaleLease,
+            ..,
+          ) -> t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
+  }
+
+  // 5. Finalize failure -> JobFinalizeFailed
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.finfail", 1)
+    let topic_name = kagura.topic_name(topic)
+    let fin_fail_backend =
+      backend.KaguraBackend(..b, resolve: fn(_plan) {
+        Error(kagura.BackendFailure("fin_boom"))
+      })
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: fin_fail_backend,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(_, _) { kagura.Delivered },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "finfail", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobFinalizeFailed(topic: t, reason: "fin_boom", ..) ->
+            t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
+  }
+
+  // 6. JobsReaped(requeued, failed), JobsPurged(finished_deleted, failed_deleted),
+  //    and DispatcherBackendError(claim_due)
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let topic = make_topic("obs.maint", 1)
+    let topic_name = kagura.topic_name(topic)
+    let maint_backend =
+      backend.KaguraBackend(
+        ..b,
+        reap_expired_leases: fn(_, _, _, _) {
+          Ok(backend.ReapStats(requeued: 2, failed: 1))
+        },
+        purge_chunk: fn(_, _, _, _) {
+          Ok(
+            backend.PurgeCompleted(backend.PurgeCounts(
+              finished_jobs_deleted: 3,
+              failed_jobs_deleted: 2,
+              has_more: False,
+            )),
+          )
+        },
+        claim_due: fn(_) { Error(kagura.BackendRetryable("db_down")) },
+      )
+    let assert Ok(cfg_fast_reap) =
+      dispatcher.new_config(
+        max_concurrency: 2,
+        batch_size: 2,
+        per_node_partition_cap: None,
+        poll_interval_ms: 5000,
+        reap_interval_ms: 50,
+        lease_seconds: 10,
+        job_deadline_ms: 150,
+        kill_grace_ms: 50,
+        finalize_budget_ms: 200,
+        max_clock_skew_ms: 1000,
+        drain_timeout_ms: 1000,
+        backoff: backend.default_backoff_policy(),
+      )
+    let events = process.new_subject()
+    let cfg_obs =
+      dispatcher.with_observer(cfg_fast_reap, fn(ev) {
+        process.send(events, ev)
+      })
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: maint_backend,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(3000) }),
+        config: cfg_obs,
+        handler: fn(_, _) { kagura.Delivered },
+      )
+    dispatcher.trigger_sync(d.data, 1000)
+    let seen =
+      collect_until_all(events, 2000, 30, [], fn(acc) {
+        let has_err =
+          acc
+          |> is_any(fn(ev) {
+            case ev {
+              dispatcher.DispatcherBackendError(
+                topic: t,
+                operation: "claim_due",
+                reason: "db_down",
+              ) -> t == topic_name
+              _ -> False
+            }
+          })
+        let has_reap =
+          acc
+          |> is_any(fn(ev) {
+            case ev {
+              dispatcher.JobsReaped(topic: t, requeued: 2, failed: 1) ->
+                t == topic_name
+              _ -> False
+            }
+          })
+        let has_purge =
+          acc
+          |> is_any(fn(ev) {
+            case ev {
+              dispatcher.JobsPurged(
+                topic: t,
+                finished_deleted: 3,
+                failed_deleted: 2,
+              ) -> t == topic_name
+              _ -> False
+            }
+          })
+        has_err && has_reap && has_purge
+      })
+    assert seen
+    dispatcher.stop_gracefully(d.data, 2000)
+    memory.stop(store)
+  }
+
+  // 7. JobDrainAborted on drain timeout
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.drain_abort", 1)
+    let topic_name = kagura.topic_name(topic)
+    let started_box = process.new_subject()
+    let events = process.new_subject()
+    let assert Ok(cfg_short_drain) =
+      dispatcher.new_config(
+        max_concurrency: 1,
+        batch_size: 1,
+        per_node_partition_cap: None,
+        poll_interval_ms: 5000,
+        reap_interval_ms: 5000,
+        lease_seconds: 10,
+        job_deadline_ms: 2000,
+        kill_grace_ms: 100,
+        finalize_budget_ms: 200,
+        max_clock_skew_ms: 1000,
+        drain_timeout_ms: 80,
+        backoff: backend.default_backoff_policy(),
+      )
+    let cfg_obs =
+      dispatcher.with_observer(cfg_short_drain, fn(ev) {
+        process.send(events, ev)
+      })
+    let assert Ok(d) =
+      dispatcher.start(
+        topic: topic,
+        backend: b,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1000) }),
+        config: cfg_obs,
+        handler: fn(_, _) {
+          process.send(started_box, Nil)
+          process.sleep(10_000)
+          kagura.Delivered
+        },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "hang", ts(1000))
+    dispatcher.trigger_sync(d.data, 1000)
+    assert process.receive(started_box, within: 1000) == Ok(Nil)
+    dispatcher.stop_gracefully(d.data, 2000)
+    assert case
+      wait_for_matching(events, 2000, 10, fn(ev) {
+        case ev {
+          dispatcher.JobDrainAborted(topic: t, attempt: 1, ..) ->
+            t == topic_name
+          _ -> False
+        }
+      })
+    {
+      Ok(_) -> True
+      Error(Nil) -> False
+    }
+    memory.stop(store)
+  }
+
+  // 8. Panicking observer must NOT crash dispatcher or prevent delivery + finalization!
+  {
+    let assert Ok(started) = memory.start()
+    let store = started.data
+    let b = memory.backend(store)
+    let tx = memory.tx_port(store)
+    let topic = make_topic("obs.panic", 1)
+    let topic_name = kagura.topic_name(topic)
+    let delivered = process.new_subject()
+    let cfg_panic =
+      dispatcher.with_observer(cfg, fn(_ev) { panic as "observer boom" })
+    let assert Ok(d_panic) =
+      dispatcher.start(
+        topic: topic,
+        backend: b,
+        notifier: notifier.noop_notifier(),
+        clock: kagura.Clock(now: fn() { ts(1020) }),
+        config: cfg_panic,
+        handler: fn(job, _ctx) {
+          process.send(delivered, job.payload)
+          kagura.Delivered
+        },
+      )
+    let assert Ok(_) = kagura.enqueue(tx, topic, "survives-panic", ts(1020))
+    dispatcher.trigger_sync(d_panic.data, 1000)
+    assert process.receive(delivered, within: 1000) == Ok("survives-panic")
+    assert case wait_until_idle_health(b, topic_name, ts(1020), 50) {
+      Ok(h) -> h.leased_active == 0 && h.ready_total == 0
+      Error(Nil) -> False
+    }
+    dispatcher.stop_gracefully(d_panic.data, 2000)
+    memory.stop(store)
+  }
 }

@@ -13,6 +13,7 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import kukuri/internal/http/wire
+import kukuri/observability
 import mist
 
 const stream_chunk_bytes = 8192
@@ -192,7 +193,21 @@ pub fn adapt_handler(
   max_body_bytes: Int,
   handler: fn(Request(String)) -> Response(String),
 ) -> fn(Request(mist.Connection)) -> Response(mist.ResponseData) {
+  adapt_handler_with_observer(max_body_bytes, handler, fn(_, _, _, _) { Nil })
+}
+
+/// Adapts a pure `Request(String) -> Response(String)` handler into a
+/// streaming, chunk-safe `mist` handler and invokes `on_response` with
+/// `(method, raw_path, status, duration_ms)` on every request — including
+/// 400 framing/smuggling rejections, 413 body-limit rejections, and rescued
+/// handler panics. Timing starts before framing checks and body streaming.
+pub fn adapt_handler_with_observer(
+  max_body_bytes: Int,
+  handler: fn(Request(String)) -> Response(String),
+  on_response: fn(http.Method, String, Int, Int) -> Nil,
+) -> fn(Request(mist.Connection)) -> Response(mist.ResponseData) {
   fn(req) {
+    let start_ms = observability.monotonic_ms()
     let body_result = case
       wire.get_single_header(req, "content-length"),
       wire.get_single_header(req, "transfer-encoding")
@@ -263,8 +278,26 @@ pub fn adapt_handler(
     }
     let resp = case body_result {
       Error(err_resp) -> response.set_header(err_resp, "connection", "close")
-      Ok(body_str) -> handler(request.set_body(req, body_str))
+      Ok(body_str) ->
+        case
+          exception.rescue(fn() { handler(request.set_body(req, body_str)) })
+        {
+          Ok(r) -> r
+          Error(_) ->
+            wire.oauth_error_json(
+              500,
+              "server_error",
+              "internal server error",
+              False,
+            )
+            |> wire.with_security_headers
+        }
     }
+    let duration_ms = int.max(observability.monotonic_ms() - start_ms, 0)
+    let _ =
+      exception.rescue(fn() {
+        on_response(req.method, req.path, resp.status, duration_ms)
+      })
     response.map(resp, fn(body) { mist.Bytes(bytes_tree.from_string(body)) })
   }
 }
@@ -329,11 +362,12 @@ fn read_chunks_loop(
   }
 }
 
-fn build_mist(
+fn build_mist_with_observer(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
+  on_response: fn(http.Method, String, Int, Int) -> Nil,
 ) -> mist.Builder(mist.Connection, mist.ResponseData) {
-  adapt_handler(config.max_body_bytes, handler)
+  adapt_handler_with_observer(config.max_body_bytes, handler, on_response)
   |> mist.new
   |> mist.bind(config.interface)
   |> mist.port(config.port)
@@ -347,7 +381,17 @@ pub fn start(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
 ) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
-  build_mist(config, handler) |> mist.start
+  start_with_observer(config, handler, fn(_, _, _, _) { Nil })
+}
+
+/// Starts the `mist` HTTP listener with a low-overhead request observer invoked
+/// on every request including 400/413 framing errors and rescued panics.
+pub fn start_with_observer(
+  config: BindConfig,
+  handler: fn(Request(String)) -> Response(String),
+  on_response: fn(http.Method, String, Int, Int) -> Nil,
+) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
+  build_mist_with_observer(config, handler, on_response) |> mist.start
 }
 
 /// Returns a supervisor child spec for the `mist` HTTP listener. See
@@ -357,5 +401,16 @@ pub fn supervised(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
 ) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
-  build_mist(config, handler) |> mist.supervised
+  supervised_with_observer(config, handler, fn(_, _, _, _) { Nil })
+}
+
+/// Returns a supervisor child spec for the `mist` HTTP listener with a request
+/// observer invoked on every request including 400/413 framing errors and
+/// rescued panics.
+pub fn supervised_with_observer(
+  config: BindConfig,
+  handler: fn(Request(String)) -> Response(String),
+  on_response: fn(http.Method, String, Int, Int) -> Nil,
+) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
+  build_mist_with_observer(config, handler, on_response) |> mist.supervised
 }
