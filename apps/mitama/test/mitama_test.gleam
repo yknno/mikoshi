@@ -1,0 +1,781 @@
+import envoy
+import gleam/erlang/process
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/result
+import gleeunit
+import mikoshi_contracts
+import mikoshi_kernel
+import mitama/port
+import mitama/postgres/repo
+import mitama/postgres/schema
+import mitama/postgres/tx
+import mitama/service
+import mitama_account
+import mitama_account/access
+import mitama_account/account
+import mitama_account/invitation
+import mitama_account/membership
+import mitama_account/organization
+import pog
+
+pub fn main() -> Nil {
+  gleeunit.main()
+}
+
+fn db_url() -> String {
+  envoy.get("MITAMA_TEST_DATABASE_URL")
+  |> result.lazy_or(fn() { envoy.get("KUKURI_TEST_DATABASE_URL") })
+  |> result.lazy_or(fn() { envoy.get("DATABASE_URL") })
+  |> result.unwrap("postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi")
+}
+
+fn start_pg_pool(label: String, pool_size: Int) -> pog.Connection {
+  let pool_name = process.new_name("mitama_test_" <> label)
+  let assert Ok(cfg) = pog.url_config(pool_name, db_url())
+  let cfg = pog.pool_size(cfg, pool_size) |> pog.rows_as_map(False)
+  let ready = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let started = pog.start(cfg)
+      process.send(ready, started)
+      process.sleep_forever()
+    })
+  let assert Ok(Ok(started)) = process.receive(ready, within: 5000)
+  let conn = started.data
+  let assert Ok(Nil) = schema.migrate(conn)
+  // Idempotent second migrate run.
+  let assert Ok(Nil) = schema.migrate(conn)
+  let assert Ok(Nil) = schema.truncate_all(conn)
+  conn
+}
+
+fn ts(sec: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(t) = mikoshi_kernel.timestamp_from_unix_seconds(sec)
+  t
+}
+
+fn cid(raw: String) -> mikoshi_kernel.ClientId {
+  let assert Ok(c) = mikoshi_kernel.new_client_id(raw)
+  c
+}
+
+fn oid(raw: String) -> mitama_account.OrgId {
+  let assert Ok(o) = mitama_account.new_org_id(raw)
+  o
+}
+
+fn make_verified_id(
+  provider_sub: String,
+  email: String,
+  at: mikoshi_kernel.Timestamp,
+) -> mikoshi_contracts.VerifiedExternalIdentity {
+  let assert Ok(em) = mikoshi_contracts.verified_email(email)
+  let assert Ok(id) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "google",
+      provider_sub: provider_sub,
+      email: em,
+      display_name: Some("User " <> provider_sub),
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: Some("ja"),
+      authenticated_at: at,
+      amr: ["ext_oidc"],
+      acr: None,
+    )
+  id
+}
+
+type FakeClockMsg {
+  SetTime(mikoshi_kernel.Timestamp)
+  GetTime(process.Subject(mikoshi_kernel.Timestamp))
+}
+
+fn new_fake_clock(
+  initial: mikoshi_kernel.Timestamp,
+) -> #(process.Subject(FakeClockMsg), port.ClockPort) {
+  let assert Ok(started) =
+    actor.new(initial)
+    |> actor.on_message(fn(cur, msg: FakeClockMsg) {
+      case msg {
+        SetTime(next) -> actor.continue(next)
+        GetTime(reply) -> {
+          process.send(reply, cur)
+          actor.continue(cur)
+        }
+      }
+    })
+    |> actor.start
+  let clock =
+    port.ClockPort(now: fn() { process.call(started.data, 1000, GetTime) })
+  #(started.data, clock)
+}
+
+fn make_deps(
+  conn: pog.Connection,
+  clock: port.ClockPort,
+  revoked_log: Option(
+    process.Subject(#(mikoshi_kernel.Subject, mikoshi_kernel.Timestamp)),
+  ),
+) -> service.MitamaDeps {
+  let runner =
+    tx.new_standalone_runner(conn, fn(_tx_conn, pending) {
+      case revoked_log {
+        Some(box) ->
+          process.send(box, #(
+            account.pending_deactivation_subject(pending),
+            account.pending_deactivation_timestamp(pending),
+          ))
+        None -> Nil
+      }
+      Ok(account.acknowledge_subject_revocation(pending))
+    })
+  service.MitamaDeps(tx: runner, clock: clock, crypto: port.default_crypto())
+}
+
+pub fn schema_constraints_enforce_invariants_test() {
+  let conn = start_pg_pool("constraints", 2)
+  let t0 = ts(1_700_000_000)
+  let deps = make_deps(conn, port.fixed_clock(t0), None)
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-a")),
+      "Acme",
+      service.InitialManagedOwner(Some("Owner A")),
+      "owner-a@acme.test",
+      3600,
+    )
+  let assert Ok(_org_x) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-x")),
+      "Partner X",
+      service.InitialManagedOwner(Some("Owner X")),
+      "owner-x@partner.test",
+      3600,
+    )
+  let assert Some(owner_a_sub) = org_a.initial_owner_subject
+
+  // 1) Duplicate pending invitation on (org_id, normalized_email) rejected.
+  let assert Error(pog.ConstraintViolated(
+    constraint: "mitama_invitations_pending_email_uniq",
+    ..,
+  )) =
+    pog.query(
+      "INSERT INTO mitama_invitations (id, org_id, target_kind, target_subject, engagement_id, normalized_email, role, token_hash, expires_at, state, created_at) VALUES ('inv_dup', 'org-a', 'join_direct', NULL, NULL, 'owner-a@acme.test', 'member', $1, 1700003600, 'pending', 1700000000)",
+    )
+    |> pog.parameter(pog.bytea(<<0:256>>))
+    |> pog.execute(conn)
+
+  // 2) Duplicate active (provider, provider_sub) rejected.
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: s_a, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-sub-1", "owner-a@acme.test", t0),
+      Some(org_a.initial_ticket),
+    )
+  assert s_a == owner_a_sub
+  let assert Error(pog.ConstraintViolated(
+    constraint: "mitama_identities_active_uniq",
+    ..,
+  )) =
+    pog.query(
+      "INSERT INTO mitama_external_identities (subject, provider, provider_sub, email, normalized_email, email_verified, linked_at, last_login_at) VALUES ($1, 'google', 'g-sub-1', 'x@acme.test', 'x@acme.test', TRUE, 1700000000, 1700000000)",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(owner_a_sub)))
+    |> pog.execute(conn)
+
+  // 3) Home membership in foreign org rejected by composite FK (subject, home_org_id).
+  let assert Error(pog.ConstraintViolated(..)) =
+    pog.query(
+      "INSERT INTO mitama_memberships (org_id, subject, basis, engagement_id, role, created_at) VALUES ('org-x', $1, 'home', NULL, 'member', 1700000000)",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(owner_a_sub)))
+    |> pog.execute(conn)
+
+  // 4) UnderEngagement OrgOwner rejected by CHECK constraint.
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO mitama_engagements (id, host_org_id, partner_kind, partner_org_id, label, created_at) VALUES ('eng-x', 'org-a', 'org', 'org-x', 'X', 1700000000)",
+    )
+    |> pog.execute(conn)
+  let assert Error(pog.ConstraintViolated(
+    constraint: "mitama_memberships_basis_chk",
+    ..,
+  )) =
+    pog.query(
+      "INSERT INTO mitama_memberships (org_id, subject, basis, engagement_id, role, created_at) VALUES ('org-a', $1, 'under_engagement', 'eng-x', 'owner', 1700000000)",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(owner_a_sub)))
+    |> pog.execute(conn)
+
+  // 5) Foreign-org engagement membership rejected by composite FK (engagement_id, org_id).
+  let assert Error(pog.ConstraintViolated(..)) =
+    pog.query(
+      "INSERT INTO mitama_memberships (org_id, subject, basis, engagement_id, role, created_at) VALUES ('org-x', $1, 'under_engagement', 'eng-x', 'member', 1700000000)",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(owner_a_sub)))
+    |> pog.execute(conn)
+}
+
+pub fn employee_lifecycle_revocation_and_email_reuse_test() {
+  let conn = start_pg_pool("lifecycle", 2)
+  let revoked_box = process.new_subject()
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, Some(revoked_box))
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-a")),
+      "Acme",
+      service.InitialManagedOwner(Some("Owner")),
+      "owner@acme.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-owner", "owner@acme.test", t0),
+      Some(org_a.initial_ticket),
+    )
+
+  // Provision employee & bind via ticket.
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-a"),
+      "emp@acme.test",
+      Some("Emp One"),
+      membership.OrgMember,
+      3600,
+    )
+  // Before binding, claims loader returns SubjectInactive.
+  assert service.load_active_subject_claims(deps, emp.account.subject)
+    == Error(mikoshi_contracts.SubjectInactive)
+
+  // Inspect ticket exposes zero org internals.
+  let assert Ok(spec) = service.inspect_onboarding_ticket(deps, emp.ticket)
+  assert spec.notice == mikoshi_contracts.ManagedAccountBindingNotice("Acme")
+
+  // Uninvited login rejected (no JIT creation).
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-stranger", "stranger@acme.test", t0),
+      None,
+    )
+    == Ok(mikoshi_contracts.LoginRejected("unregistered_identity"))
+
+  // Wrong email on bind rejected.
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp", "wrong@acme.test", t0),
+      Some(emp.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("verified_email_mismatch"))
+
+  // Correct verified email binds and enables claims loading.
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp", "emp@acme.test", t0),
+      Some(emp.ticket),
+    )
+  assert emp_sub == emp.account.subject
+  let assert Ok(_mat) = service.load_active_subject_claims(deps, emp_sub)
+
+  // Duplicate active employee email rejected.
+  assert service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-a"),
+      "emp@acme.test",
+      Some("Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("active_managed_email_already_exists"))
+
+  // Suspend revokes subject with post-lock timestamp and makes claims inactive.
+  let t1 = ts(1_700_000_200)
+  process.send(set_clock, SetTime(t1))
+  process.sleep(20)
+  let assert Ok(_suspended) =
+    service.suspend_managed_account(
+      deps,
+      owner_sub,
+      oid("org-a"),
+      emp_sub,
+      "pto",
+    )
+  assert process.receive(revoked_box, within: 500) == Ok(#(emp_sub, t1))
+  assert service.load_active_subject_claims(deps, emp_sub)
+    == Error(mikoshi_contracts.SubjectInactive)
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp", "emp@acme.test", t1),
+      None,
+    )
+    == Ok(mikoshi_contracts.LoginRejected("account_not_active"))
+
+  // Resume restores usability.
+  let assert Ok(_resumed) =
+    service.resume_managed_account(deps, owner_sub, oid("org-a"), emp_sub)
+  let assert Ok(_) = service.load_active_subject_claims(deps, emp_sub)
+
+  // Unlink & reinvite revokes subject and binds a brand new provider_sub.
+  let t2 = ts(1_700_000_300)
+  process.send(set_clock, SetTime(t2))
+  process.sleep(20)
+  let assert Ok(rebind) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_sub,
+      oid("org-a"),
+      emp_sub,
+      "emp@acme.test",
+      "google_recreate",
+      3600,
+    )
+  assert process.receive(revoked_box, within: 500) == Ok(#(emp_sub, t2))
+  assert service.load_active_subject_claims(deps, emp_sub)
+    == Error(mikoshi_contracts.SubjectInactive)
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub_2, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp-recreated", "emp@acme.test", t2),
+      Some(rebind.ticket),
+    )
+  assert emp_sub_2 == emp_sub
+  let assert Ok(_) = service.load_active_subject_claims(deps, emp_sub)
+
+  // Reclaim terminates account & allows reusing same email for a NEW Subject.
+  let t3 = ts(1_700_000_400)
+  process.send(set_clock, SetTime(t3))
+  process.sleep(20)
+  let assert Ok(_reclaimed) =
+    service.reclaim_managed_account(deps, owner_sub, oid("org-a"), emp_sub)
+  assert process.receive(revoked_box, within: 500) == Ok(#(emp_sub, t3))
+  let assert Ok(new_emp) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-a"),
+      "emp@acme.test",
+      Some("Emp Two"),
+      membership.OrgMember,
+      3600,
+    )
+  assert new_emp.account.subject != emp_sub
+}
+
+pub fn engagement_check_access_and_reinvite_test() {
+  let conn = start_pg_pool("engagement", 2)
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-a")),
+      "Acme",
+      service.InitialManagedOwner(None),
+      "oa@acme.test",
+      3600,
+    )
+  let assert Ok(org_x) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-x")),
+      "Partner X",
+      service.InitialManagedOwner(None),
+      "ox@partner.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: oa_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-oa", "oa@acme.test", t0),
+      Some(org_a.initial_ticket),
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: ox_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-ox", "ox@partner.test", t0),
+      Some(org_x.initial_ticket),
+    )
+  let assert Ok(x_emp) =
+    service.provision_employee(
+      deps,
+      ox_sub,
+      oid("org-x"),
+      "x1@partner.test",
+      Some("X1"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: x1_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-x1", "x1@partner.test", t0),
+      Some(x_emp.ticket),
+    )
+
+  // Allowlist client rp-a for org-a only.
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(deps, cid("rp-a"), oid("org-a"))
+  assert service.check_access_for_client(
+      deps,
+      cid("rp-a"),
+      x1_sub,
+      oid("org-x"),
+    )
+    == Error(service.ClientNotAuthorizedForOrg)
+
+  // Create expiring engagement & invite PartnerOrg employee.
+  let t_exp = ts(1_700_001_000)
+  let assert Ok(eng1) =
+    service.create_engagement(
+      deps,
+      oa_sub,
+      oid("org-a"),
+      organization.PartnerOrg(oid("org-x")),
+      "Phase 1",
+      Some(t_exp),
+    )
+  let assert Ok(inv1) =
+    service.invite_collaborator(
+      deps,
+      oa_sub,
+      oid("org-a"),
+      invitation.InviteUnderEngagement(eng1.id),
+      membership.OrgMember,
+      "x1@partner.test",
+      3600,
+    )
+  // Unbound personal user cannot accept PartnerOrg invitation.
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-random-x", "x1@partner.test", t0),
+      Some(inv1.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("managed_partner_account_required"))
+
+  // Bound PartnerOrg employee accepts via Path B (authenticated portal).
+  let assert Ok(_m1) =
+    service.accept_invitation_authenticated(deps, x1_sub, inv1.ticket)
+  assert service.check_access_for_client(
+      deps,
+      cid("rp-a"),
+      x1_sub,
+      oid("org-a"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgMember))
+
+  // Lazy expiry at ends_at denies immediately without cron.
+  process.send(set_clock, SetTime(t_exp))
+  process.sleep(20)
+  assert service.check_access_for_client(
+      deps,
+      cid("rp-a"),
+      x1_sub,
+      oid("org-a"),
+    )
+    == Ok(access.AccessDenied(access.EngagementInactiveOrMissing))
+
+  // Re-invite under new engagement closes old membership & activates new one.
+  let assert Ok(eng2) =
+    service.create_engagement(
+      deps,
+      oa_sub,
+      oid("org-a"),
+      organization.PartnerOrg(oid("org-x")),
+      "Phase 2",
+      None,
+    )
+  let assert Ok(inv2) =
+    service.invite_collaborator(
+      deps,
+      oa_sub,
+      oid("org-a"),
+      invitation.InviteUnderEngagement(eng2.id),
+      membership.OrgMember,
+      "x1@partner.test",
+      3600,
+    )
+  let assert Ok(_m2) =
+    service.accept_invitation_authenticated(deps, x1_sub, inv2.ticket)
+  assert service.check_access_for_client(
+      deps,
+      cid("rp-a"),
+      x1_sub,
+      oid("org-a"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgMember))
+
+  // Foreign Org A owner cannot suspend Partner Org X employee.
+  assert service.suspend_managed_account(
+      deps,
+      oa_sub,
+      oid("org-a"),
+      x1_sub,
+      "unauthorized",
+    )
+    == Error(service.Forbidden("account_not_managed_by_org"))
+
+  // Ending engagement immediately denies org-a access.
+  let assert Ok(_ended) =
+    service.end_engagement(deps, oa_sub, oid("org-a"), eng2.id)
+  assert service.check_access_for_client(
+      deps,
+      cid("rp-a"),
+      x1_sub,
+      oid("org-a"),
+    )
+    == Ok(access.AccessDenied(access.EngagementInactiveOrMissing))
+}
+
+pub fn concurrent_suspension_vs_login_and_last_owner_pg_test() {
+  let conn = start_pg_pool("concurrency", 6)
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let revoked_box = process.new_subject()
+  let deps = make_deps(conn, clock, Some(revoked_box))
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-a")),
+      "Acme",
+      service.InitialManagedOwner(None),
+      "o1@acme.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: o1_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-o1", "o1@acme.test", t0),
+      Some(org_a.initial_ticket),
+    )
+  let assert Ok(o2) =
+    service.provision_employee(
+      deps,
+      o1_sub,
+      oid("org-a"),
+      "o2@acme.test",
+      Some("O2"),
+      membership.OrgOwner,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: o2_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-o2", "o2@acme.test", t0),
+      Some(o2.ticket),
+    )
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      o1_sub,
+      oid("org-a"),
+      "emp@acme.test",
+      Some("Emp"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp", "emp@acme.test", t0),
+      Some(emp.ticket),
+    )
+
+  // --- Concurrency 1: Suspension holds M3 lock first; login waits and sees suspended account ---
+  let holder_ready = process.new_subject()
+  let holder_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let holder_release = process.new_subject()
+      let res =
+        pog.transaction(conn, fn(tx_conn) {
+          let assert Ok(Some(_)) =
+            repo.get_account(tx_conn, port.classify_pg_error, emp_sub, True)
+          let assert Ok(_) =
+            pog.query(
+              "UPDATE mitama_accounts SET status = 'suspended', suspended_at = 1700000050, suspension_reason = 'lock_test' WHERE subject = $1",
+            )
+            |> pog.parameter(
+              pog.text(mikoshi_kernel.subject_to_string(emp_sub)),
+            )
+            |> pog.execute(tx_conn)
+          process.send(holder_ready, holder_release)
+          let _ = process.receive(holder_release, within: 3000)
+          Ok(Nil)
+        })
+      process.send(holder_done, res)
+    })
+  let assert Ok(holder_release) = process.receive(holder_ready, within: 2000)
+
+  let login_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let res =
+        service.resolve_external_login(
+          deps,
+          make_verified_id("g-emp", "emp@acme.test", ts(1_700_000_060)),
+          None,
+        )
+      process.send(login_done, res)
+    })
+  process.sleep(80)
+  // Login must still be blocked waiting on M3 row lock.
+  assert process.receive(login_done, within: 50) == Error(Nil)
+  process.send(holder_release, True)
+  assert result.is_ok(process.receive(holder_done, within: 2000))
+  assert process.receive(login_done, within: 2000)
+    == Ok(Ok(mikoshi_contracts.LoginRejected("account_not_active")))
+
+  // Resume employee for reverse order test.
+  let assert Ok(_) =
+    service.resume_managed_account(deps, o1_sub, oid("org-a"), emp_sub)
+
+  // --- Concurrency 2: Login holds M3 lock first; suspension waits and samples post-lock `now` ---
+  let holder2_ready = process.new_subject()
+  let holder2_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let holder2_release = process.new_subject()
+      let res =
+        pog.transaction(conn, fn(tx_conn) {
+          let assert Ok(Some(_)) =
+            repo.get_account_for_no_key_update(
+              tx_conn,
+              port.classify_pg_error,
+              emp_sub,
+            )
+          process.send(holder2_ready, holder2_release)
+          let _ = process.receive(holder2_release, within: 3000)
+          Ok(Nil)
+        })
+      process.send(holder2_done, res)
+    })
+  let assert Ok(holder2_release) = process.receive(holder2_ready, within: 2000)
+
+  let susp_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let res =
+        service.suspend_managed_account(
+          deps,
+          o1_sub,
+          oid("org-a"),
+          emp_sub,
+          "after_lock",
+        )
+      process.send(susp_done, res)
+    })
+  process.sleep(80)
+  assert process.receive(susp_done, within: 50) == Error(Nil)
+  // Advance clock while suspension is blocked on M3 lock!
+  let post_lock_ts = ts(1_700_000_777)
+  process.send(set_clock, SetTime(post_lock_ts))
+  process.sleep(20)
+  process.send(holder2_release, True)
+  assert result.is_ok(process.receive(holder2_done, within: 2000))
+  assert result.is_ok(process.receive(susp_done, within: 2000))
+  // Post-lock `now` must be recorded on the revocation receipt.
+  assert process.receive(revoked_box, within: 500)
+    == Ok(#(emp_sub, post_lock_ts))
+
+  // --- Concurrency 3: Two OrgOwners concurrently suspend each other -> exactly one succeeds ---
+  let r1_box = process.new_subject()
+  let r2_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let r =
+        service.suspend_managed_account(
+          deps,
+          o1_sub,
+          oid("org-a"),
+          o2_sub,
+          "m1",
+        )
+      process.send(r1_box, r)
+    })
+  let _ =
+    process.spawn_unlinked(fn() {
+      let r =
+        service.suspend_managed_account(
+          deps,
+          o2_sub,
+          oid("org-a"),
+          o1_sub,
+          "m2",
+        )
+      process.send(r2_box, r)
+    })
+  let assert Ok(r1) = process.receive(r1_box, within: 3000)
+  let assert Ok(r2) = process.receive(r2_box, within: 3000)
+  let ok_count = list.count([r1, r2], result.is_ok)
+  let err_count = list.count([r1, r2], result.is_error)
+  assert ok_count == 1
+  assert err_count == 1
+
+  // --- Concurrency 4: Concurrent acceptance of the same Invitation -> exactly one succeeds ---
+  let surv_owner = case result.is_ok(r1) {
+    True -> o1_sub
+    False -> o2_sub
+  }
+  let assert Ok(inv) =
+    service.invite_collaborator(
+      deps,
+      surv_owner,
+      oid("org-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "race@gmail.com",
+      3600,
+    )
+  let c1_box = process.new_subject()
+  let c2_box = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        c1_box,
+        service.resolve_external_login(
+          deps,
+          make_verified_id("g-race-1", "race@gmail.com", post_lock_ts),
+          Some(inv.ticket),
+        ),
+      )
+    })
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        c2_box,
+        service.resolve_external_login(
+          deps,
+          make_verified_id("g-race-2", "race@gmail.com", post_lock_ts),
+          Some(inv.ticket),
+        ),
+      )
+    })
+  let assert Ok(Ok(res1)) = process.receive(c1_box, within: 3000)
+  let assert Ok(Ok(res2)) = process.receive(c2_box, within: 3000)
+  let allowed_count =
+    list.count([res1, res2], fn(r) {
+      case r {
+        mikoshi_contracts.LoginAllowed(..) -> True
+        mikoshi_contracts.LoginRejected(..) -> False
+      }
+    })
+  assert allowed_count == 1
+}

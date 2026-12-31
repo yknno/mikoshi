@@ -1,0 +1,3123 @@
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import mikoshi_contracts.{
+  type AuthCeremonySpec, type ClaimMaterial, type LoginResolution,
+  type SubjectClaimsError, type VerifiedExternalIdentity,
+  ClaimsTemporarilyUnavailable, LoginAllowed, LoginRejected,
+  MalformedSubjectClaims, SubjectInactive,
+}
+import mikoshi_kernel.{type ClientId, type Subject, type Timestamp}
+import mikoshi_kernel/credential.{type OnboardingTicket}
+import mitama/port.{
+  type ClockPort, type CryptoPort, type ScopedAbort, type StoreError,
+  type TxRunner, AbortDomain, AbortStorage, Conflict, NotFound, Retryable,
+  StorageFailure, TxAborted, TxStorageError,
+}
+import mitama/postgres/repo
+import mitama_account.{type EngagementId, type InvitationId, type OrgId}
+import mitama_account/access
+import mitama_account/account.{
+  type Account, type ExternalIdentity, OwnedByOrg, SelfOwned,
+}
+import mitama_account/claims_projection
+import mitama_account/invitation.{
+  type Invitation, type InviteMembershipBasis, BindManagedAccount, InviteDirect,
+  InviteUnderEngagement, JoinOrganization,
+}
+import mitama_account/login_resolution
+import mitama_account/membership.{
+  type Membership, type OrgRole, DirectMembership, HomeMembership, OrgMember,
+  OrgOwner, UnderEngagement,
+}
+import mitama_account/organization.{
+  type Engagement, type EngagementPartner, type Organization, PartnerIndividual,
+  PartnerOrg,
+}
+import pog
+
+pub const default_invite_ttl_seconds = 604_800
+
+pub type MitamaDeps {
+  MitamaDeps(tx: TxRunner, clock: ClockPort, crypto: CryptoPort)
+}
+
+pub type InitialOwnerKind {
+  InitialManagedOwner(display_name: Option(String))
+  InitialDirectOwner
+}
+
+pub type MitamaError {
+  Unauthenticated
+  Forbidden(String)
+  EntityNotFound(String)
+  InvalidInput(String)
+  InvalidInvitation(String)
+  LastOwnerProtected(OrgId)
+  ConflictError(String)
+  DomainAccountError(account.AccountError)
+  DomainOrgError(organization.OrganizationError)
+  DomainMembershipError(membership.MembershipError)
+  DomainInvitationError(invitation.InvitationError)
+  StorageError(StoreError)
+}
+
+pub type InspectTicketError {
+  TicketNotFound
+  TicketInvalidSecret
+  TicketUnavailable(String)
+  TicketStorageError(StoreError)
+}
+
+pub type CheckAccessError {
+  ClientNotAuthorizedForOrg
+  CheckAccessStorageError(StoreError)
+}
+
+pub type ProvisionedAccount {
+  ProvisionedAccount(
+    account: Account,
+    membership: Membership,
+    invitation: Invitation,
+    ticket: OnboardingTicket,
+  )
+}
+
+pub type CreatedOrganization {
+  CreatedOrganization(
+    organization: Organization,
+    initial_owner_subject: Option(Subject),
+    initial_invitation: Invitation,
+    initial_ticket: OnboardingTicket,
+  )
+}
+
+pub type IssuedInvitation {
+  IssuedInvitation(invitation: Invitation, ticket: OnboardingTicket)
+}
+
+pub type UnlinkReinviteOutcome {
+  UnlinkReinviteOutcome(
+    account: Account,
+    invitation: Invitation,
+    ticket: OnboardingTicket,
+  )
+}
+
+pub type ActorMembershipSummary {
+  ActorMembershipSummary(
+    org_id: OrgId,
+    org_name: String,
+    org_dissolved: Bool,
+    basis: membership.MembershipBasis,
+    role: OrgRole,
+    engagement_active: Option(Bool),
+  )
+}
+
+pub type ManagedOrgSummary {
+  ManagedOrgSummary(
+    organization: Organization,
+    managed_accounts: List(Account),
+    memberships: List(Membership),
+    engagements: List(Engagement),
+    pending_invitations: List(Invitation),
+  )
+}
+
+pub type ActorSummary {
+  ActorSummary(
+    account: Account,
+    identities: List(ExternalIdentity),
+    memberships: List(ActorMembershipSummary),
+    managed_orgs: List(ManagedOrgSummary),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Operator API (Internal listener)
+// ---------------------------------------------------------------------------
+
+pub fn operator_create_organization(
+  deps: MitamaDeps,
+  org_id_opt: Option(OrgId),
+  name: String,
+  initial_owner_kind: InitialOwnerKind,
+  owner_email: String,
+  invite_ttl_seconds: Int,
+) -> Result(CreatedOrganization, MitamaError) {
+  use _ <- result.try(validate_ttl(invite_ttl_seconds))
+  let now = deps.clock.now()
+  use expires_at <- result.try(add_ttl(now, invite_ttl_seconds))
+  let org_id = case org_id_opt {
+    Some(id) -> Ok(id)
+    None ->
+      mitama_account.new_org_id(deps.crypto.random_id("org"))
+      |> result.replace_error(InvalidInput("generated_org_id_invalid"))
+  }
+  use org_id <- result.try(org_id)
+  use org <- result.try(
+    organization.create_organization(org_id, name, now)
+    |> result.map_error(DomainOrgError),
+  )
+  run_mitama_tx(deps, fn(ctx) {
+    use _ <- result.try(
+      repo.insert_organization(ctx.conn, ctx.classify_error, org)
+      |> result.map_error(AbortStorage),
+    )
+    case initial_owner_kind {
+      InitialManagedOwner(display_name:) -> {
+        use owner_sub <- result.try(
+          gen_subject(deps) |> result.map_error(AbortDomain),
+        )
+        let acc =
+          account.create_managed_account(owner_sub, org.id, display_name, now)
+        use mem <- result.try(
+          membership.create_home_membership(org, acc, OrgOwner, now)
+          |> result.map_error(fn(e) { AbortDomain(DomainMembershipError(e)) }),
+        )
+        use #(inv, ticket) <- result.try(
+          build_bind_invitation(
+            deps,
+            org,
+            acc,
+            owner_email,
+            expires_at,
+            None,
+            now,
+          )
+          |> result.map_error(AbortDomain),
+        )
+        use _ <- result.try(
+          repo.insert_account(ctx.conn, ctx.classify_error, acc)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_membership(ctx.conn, ctx.classify_error, mem)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_audit_event(
+            ctx.conn,
+            ctx.classify_error,
+            occurred_at: now,
+            actor: repo.OperatorActor("internal"),
+            action: "organization.created",
+            org_id: Some(org.id),
+            target_subject: Some(owner_sub),
+            detail: json.object([
+              #("initial_owner_kind", json.string("managed")),
+            ]),
+          )
+          |> result.map_error(AbortStorage),
+        )
+        Ok(CreatedOrganization(
+          organization: org,
+          initial_owner_subject: Some(owner_sub),
+          initial_invitation: inv,
+          initial_ticket: ticket,
+        ))
+      }
+      InitialDirectOwner -> {
+        use #(inv, ticket) <- result.try(
+          build_join_invitation(
+            deps,
+            org,
+            InviteDirect,
+            None,
+            OrgOwner,
+            owner_email,
+            expires_at,
+            None,
+            now,
+          )
+          |> result.map_error(AbortDomain),
+        )
+        use _ <- result.try(
+          repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_audit_event(
+            ctx.conn,
+            ctx.classify_error,
+            occurred_at: now,
+            actor: repo.OperatorActor("internal"),
+            action: "organization.created",
+            org_id: Some(org.id),
+            target_subject: None,
+            detail: json.object([
+              #("initial_owner_kind", json.string("direct")),
+            ]),
+          )
+          |> result.map_error(AbortStorage),
+        )
+        Ok(CreatedOrganization(
+          organization: org,
+          initial_owner_subject: None,
+          initial_invitation: inv,
+          initial_ticket: ticket,
+        ))
+      }
+    }
+  })
+}
+
+/// Emergency operator suspension bypassing `LastOwner` protection (Spec v3 §2.2/§2.4).
+/// Requires a non-empty reason recorded in both `mitama_accounts` and `mitama_audit_events`.
+pub fn operator_emergency_suspend_account(
+  deps: MitamaDeps,
+  target_subject: Subject,
+  reason: String,
+) -> Result(Account, MitamaError) {
+  let clean_reason = string.trim(reason)
+  use _ <- result.try(case clean_reason != "" {
+    True -> Ok(Nil)
+    False -> Error(InvalidInput("reason_required"))
+  })
+  run_mitama_tx(deps, fn(ctx) {
+    use #(_orgs, acc_opt, _owner_orgs) <- result.try(
+      repo.lock_orgs_and_account_for_owner_check(
+        ctx.conn,
+        ctx.classify_error,
+        [],
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use acc <- result.try(case acc_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    // Sample `now` strictly AFTER acquiring M3 Account FOR UPDATE lock (Spec v3 §3.2).
+    let now = deps.clock.now()
+    use pending <- result.try(
+      account.suspend_account(acc, clean_reason, now)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.OperatorActor("internal"),
+        action: "account.emergency_suspended",
+        org_id: ownership_org_opt(finalized.account),
+        target_subject: Some(target_subject),
+        detail: json.object([
+          #("reason", json.string(clean_reason)),
+          #("last_owner_bypassed", json.bool(True)),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(finalized.account)
+  })
+}
+
+pub fn operator_issue_owner_recovery_invitation(
+  deps: MitamaDeps,
+  org_id: OrgId,
+  owner_kind: InitialOwnerKind,
+  owner_email: String,
+  invite_ttl_seconds: Int,
+) -> Result(IssuedInvitation, MitamaError) {
+  use _ <- result.try(validate_ttl(invite_ttl_seconds))
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    let now = deps.clock.now()
+    use expires_at <- result.try(
+      add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
+    )
+    case owner_kind {
+      InitialManagedOwner(display_name:) -> {
+        use sub <- result.try(
+          gen_subject(deps) |> result.map_error(AbortDomain),
+        )
+        let acc = account.create_managed_account(sub, org.id, display_name, now)
+        use mem <- result.try(
+          membership.create_home_membership(org, acc, OrgOwner, now)
+          |> result.map_error(fn(e) { AbortDomain(DomainMembershipError(e)) }),
+        )
+        use #(inv, ticket) <- result.try(
+          build_bind_invitation(
+            deps,
+            org,
+            acc,
+            owner_email,
+            expires_at,
+            None,
+            now,
+          )
+          |> result.map_error(AbortDomain),
+        )
+        use _ <- result.try(
+          repo.insert_account(ctx.conn, ctx.classify_error, acc)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_membership(ctx.conn, ctx.classify_error, mem)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_audit_event(
+            ctx.conn,
+            ctx.classify_error,
+            occurred_at: now,
+            actor: repo.OperatorActor("internal"),
+            action: "organization.owner_recovery_invited",
+            org_id: Some(org.id),
+            target_subject: Some(sub),
+            detail: json.object([#("kind", json.string("managed"))]),
+          )
+          |> result.map_error(AbortStorage),
+        )
+        Ok(IssuedInvitation(invitation: inv, ticket: ticket))
+      }
+      InitialDirectOwner -> {
+        use #(inv, ticket) <- result.try(
+          build_join_invitation(
+            deps,
+            org,
+            InviteDirect,
+            None,
+            OrgOwner,
+            owner_email,
+            expires_at,
+            None,
+            now,
+          )
+          |> result.map_error(AbortDomain),
+        )
+        use _ <- result.try(
+          repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_audit_event(
+            ctx.conn,
+            ctx.classify_error,
+            occurred_at: now,
+            actor: repo.OperatorActor("internal"),
+            action: "organization.owner_recovery_invited",
+            org_id: Some(org.id),
+            target_subject: None,
+            detail: json.object([#("kind", json.string("direct"))]),
+          )
+          |> result.map_error(AbortStorage),
+        )
+        Ok(IssuedInvitation(invitation: inv, ticket: ticket))
+      }
+    }
+  })
+}
+
+pub fn operator_allow_access_check_client(
+  deps: MitamaDeps,
+  client_id: ClientId,
+  org_id: OrgId,
+) -> Result(Nil, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use _org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    let now = deps.clock.now()
+    use _ <- result.try(
+      repo.allow_access_check_client(
+        ctx.conn,
+        ctx.classify_error,
+        client_id,
+        org_id,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    repo.insert_audit_event(
+      ctx.conn,
+      ctx.classify_error,
+      occurred_at: now,
+      actor: repo.OperatorActor("internal"),
+      action: "access_check_client.allowed",
+      org_id: Some(org_id),
+      target_subject: None,
+      detail: json.object([
+        #(
+          "client_id",
+          json.string(mikoshi_kernel.client_id_to_string(client_id)),
+        ),
+      ]),
+    )
+    |> result.map_error(AbortStorage)
+  })
+}
+
+pub fn operator_revoke_access_check_client(
+  deps: MitamaDeps,
+  client_id: ClientId,
+  org_id: OrgId,
+) -> Result(Nil, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    let now = deps.clock.now()
+    use _ <- result.try(
+      repo.revoke_access_check_client(
+        ctx.conn,
+        ctx.classify_error,
+        client_id,
+        org_id,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    repo.insert_audit_event(
+      ctx.conn,
+      ctx.classify_error,
+      occurred_at: now,
+      actor: repo.OperatorActor("internal"),
+      action: "access_check_client.revoked",
+      org_id: Some(org_id),
+      target_subject: None,
+      detail: json.object([
+        #(
+          "client_id",
+          json.string(mikoshi_kernel.client_id_to_string(client_id)),
+        ),
+      ]),
+    )
+    |> result.map_error(AbortStorage)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated Actor & OrgOwner APIs
+// ---------------------------------------------------------------------------
+
+pub fn get_actor_summary(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+) -> Result(ActorSummary, MitamaError) {
+  let now = deps.clock.now()
+  run_mitama_read_tx(deps, fn(ctx) {
+    use #(acc, ids) <- result.try(require_usable_actor(
+      ctx.conn,
+      ctx.classify_error,
+      actor_subject,
+    ))
+    use mems <- result.try(
+      repo.list_active_memberships_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use mem_summaries <- result.try(
+      list.try_map(mems, fn(sm) {
+        let m = sm.membership
+        use org_opt <- result.try(
+          repo.get_organization(ctx.conn, ctx.classify_error, m.org_id, False)
+          |> result.map_error(AbortStorage),
+        )
+        let #(org_name, org_dissolved) = case org_opt {
+          Some(o) -> #(o.name, !organization.is_organization_active(o))
+          None -> #("", True)
+        }
+        use eng_active <- result.try(case m.basis {
+          UnderEngagement(eid) ->
+            repo.get_engagement(ctx.conn, ctx.classify_error, eid, False)
+            |> result.map_error(AbortStorage)
+            |> result.map(fn(eo) {
+              option.map(eo, fn(e) { organization.is_engagement_active(e, now) })
+              |> option.unwrap(False)
+              |> Some
+            })
+          HomeMembership | DirectMembership -> Ok(None)
+        })
+        Ok(ActorMembershipSummary(
+          org_id: m.org_id,
+          org_name: org_name,
+          org_dissolved: org_dissolved,
+          basis: m.basis,
+          role: m.role,
+          engagement_active: eng_active,
+        ))
+      }),
+    )
+    let owned_org_ids =
+      list.filter_map(mems, fn(sm) {
+        case sm.membership.role {
+          OrgOwner -> Ok(sm.membership.org_id)
+          OrgMember -> Error(Nil)
+        }
+      })
+    use managed_orgs <- result.try(
+      list.try_map(owned_org_ids, fn(oid) {
+        use org_opt <- result.try(
+          repo.get_organization(ctx.conn, ctx.classify_error, oid, False)
+          |> result.map_error(AbortStorage),
+        )
+        case org_opt {
+          None -> Error(AbortDomain(EntityNotFound("org_not_found")))
+          Some(org) -> {
+            use managed_accs <- result.try(
+              repo.list_managed_accounts_by_org(
+                ctx.conn,
+                ctx.classify_error,
+                oid,
+              )
+              |> result.map_error(AbortStorage),
+            )
+            use org_mems <- result.try(
+              repo.list_active_memberships_by_org(
+                ctx.conn,
+                ctx.classify_error,
+                oid,
+                False,
+              )
+              |> result.map_error(AbortStorage),
+            )
+            use engs <- result.try(
+              repo.list_engagements_by_org(ctx.conn, ctx.classify_error, oid)
+              |> result.map_error(AbortStorage),
+            )
+            use invs <- result.try(
+              repo.list_pending_invitations_by_org(
+                ctx.conn,
+                ctx.classify_error,
+                oid,
+              )
+              |> result.map_error(AbortStorage),
+            )
+            Ok(ManagedOrgSummary(
+              organization: org,
+              managed_accounts: managed_accs,
+              memberships: list.map(org_mems, fn(sm) { sm.membership }),
+              engagements: engs,
+              pending_invitations: invs,
+            ))
+          }
+        }
+      }),
+    )
+    Ok(ActorSummary(
+      account: acc,
+      identities: ids,
+      memberships: mem_summaries,
+      managed_orgs: managed_orgs,
+    ))
+  })
+}
+
+pub fn provision_employee(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  email: String,
+  display_name: Option(String),
+  role: OrgRole,
+  invite_ttl_seconds: Int,
+) -> Result(ProvisionedAccount, MitamaError) {
+  use _ <- result.try(validate_ttl(invite_ttl_seconds))
+  use norm_email <- result.try(
+    mikoshi_contracts.normalize_email(email)
+    |> result.replace_error(InvalidInput("invalid_email")),
+  )
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use dup_email <- result.try(
+      repo.has_active_managed_identity_with_email(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        norm_email,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case dup_email {
+      True ->
+        Error(AbortDomain(ConflictError("active_managed_email_already_exists")))
+      False -> Ok(Nil)
+    })
+    let now = deps.clock.now()
+    use expires_at <- result.try(
+      add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
+    )
+    use emp_sub <- result.try(
+      gen_subject(deps) |> result.map_error(AbortDomain),
+    )
+    let acc = account.create_managed_account(emp_sub, org.id, display_name, now)
+    use mem <- result.try(
+      membership.create_home_membership(org, acc, role, now)
+      |> result.map_error(fn(e) { AbortDomain(DomainMembershipError(e)) }),
+    )
+    use #(inv, ticket) <- result.try(
+      build_bind_invitation(
+        deps,
+        org,
+        acc,
+        email,
+        expires_at,
+        Some(actor_subject),
+        now,
+      )
+      |> result.map_error(AbortDomain),
+    )
+    use _ <- result.try(
+      repo.insert_account(ctx.conn, ctx.classify_error, acc)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_membership(ctx.conn, ctx.classify_error, mem)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "employee.provisioned",
+        org_id: Some(org.id),
+        target_subject: Some(emp_sub),
+        detail: json.object([#("role", json.string(role_string(role)))]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(ProvisionedAccount(
+      account: acc,
+      membership: mem,
+      invitation: inv,
+      ticket: ticket,
+    ))
+  })
+}
+
+pub fn suspend_managed_account(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+  reason: String,
+) -> Result(Account, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use #(locked_orgs, target_opt, owner_orgs) <- result.try(
+      repo.lock_orgs_and_account_for_owner_check(
+        ctx.conn,
+        ctx.classify_error,
+        [org_id],
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _org <- result.try(require_active_locked_org(locked_orgs, org_id))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use target <- result.try(case target_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(case account.is_owned_by_org(target, org_id) {
+      True -> Ok(Nil)
+      False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
+    })
+    use _ <- result.try(check_last_owner_across_orgs(
+      ctx.conn,
+      ctx.classify_error,
+      locked_orgs,
+      owner_orgs,
+      target_subject,
+    ))
+    // Sample `now` strictly AFTER acquiring M3 Account FOR UPDATE lock.
+    let now = deps.clock.now()
+    use pending <- result.try(
+      account.suspend_account(target, reason, now)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "employee.suspended",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([#("reason", json.string(string.trim(reason)))]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(finalized.account)
+  })
+}
+
+pub fn resume_managed_account(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+) -> Result(Account, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use _org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use target_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, target_subject, True)
+      |> result.map_error(AbortStorage),
+    )
+    use target <- result.try(case target_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use resumed <- result.try(
+      account.resume_managed_account(target, org_id)
+      |> result.map_error(fn(e) {
+        case e {
+          account.AccountNotManagedByOrg ->
+            AbortDomain(Forbidden("account_not_managed_by_org"))
+          other -> AbortDomain(DomainAccountError(other))
+        }
+      }),
+    )
+    let now = deps.clock.now()
+    use _ <- result.try(
+      repo.update_account(ctx.conn, ctx.classify_error, resumed)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "employee.resumed",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(resumed)
+  })
+}
+
+pub fn reclaim_managed_account(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+) -> Result(Account, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use #(locked_orgs, target_opt, owner_orgs) <- result.try(
+      repo.lock_orgs_and_account_for_owner_check(
+        ctx.conn,
+        ctx.classify_error,
+        [org_id],
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _org <- result.try(require_active_locked_org(locked_orgs, org_id))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use target <- result.try(case target_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(case account.is_owned_by_org(target, org_id) {
+      True -> Ok(Nil)
+      False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
+    })
+    use _ <- result.try(check_last_owner_across_orgs(
+      ctx.conn,
+      ctx.classify_error,
+      locked_orgs,
+      owner_orgs,
+      target_subject,
+    ))
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use pending <- result.try(
+      account.reclaim_managed_account(
+        target,
+        org_id,
+        list.map(stored_ids, fn(si) { si.identity }),
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.unlink_identities_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+        "reclaimed_by_org",
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.end_all_memberships_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.revoke_pending_bind_invitations_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "employee.reclaimed",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(finalized.account)
+  })
+}
+
+pub fn unlink_and_reinvite_managed_account(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+  new_email: String,
+  reason: String,
+  invite_ttl_seconds: Int,
+) -> Result(UnlinkReinviteOutcome, MitamaError) {
+  use _ <- result.try(validate_ttl(invite_ttl_seconds))
+  run_mitama_tx(deps, fn(ctx) {
+    use #(locked_orgs, target_opt, owner_orgs) <- result.try(
+      repo.lock_orgs_and_account_for_owner_check(
+        ctx.conn,
+        ctx.classify_error,
+        [org_id],
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use org <- result.try(require_active_locked_org(locked_orgs, org_id))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use target <- result.try(case target_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(case account.is_owned_by_org(target, org_id) {
+      True -> Ok(Nil)
+      False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
+    })
+    use _ <- result.try(check_last_owner_across_orgs(
+      ctx.conn,
+      ctx.classify_error,
+      locked_orgs,
+      owner_orgs,
+      target_subject,
+    ))
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use expires_at <- result.try(
+      add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
+    )
+    let clean_reason = case string.trim(reason) {
+      "" -> "unlinked_by_org"
+      r -> r
+    }
+    use pending <- result.try(
+      account.unlink_managed_account_identities(
+        target,
+        org_id,
+        list.map(stored_ids, fn(si) { si.identity }),
+        clean_reason,
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      repo.unlink_identities_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+        clean_reason,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.revoke_pending_bind_invitations_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use #(inv, ticket) <- result.try(
+      build_bind_invitation(
+        deps,
+        org,
+        finalized.account,
+        new_email,
+        expires_at,
+        Some(actor_subject),
+        now,
+      )
+      |> result.map_error(AbortDomain),
+    )
+    use _ <- result.try(
+      repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "employee.unlinked_and_reinvited",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([#("reason", json.string(clean_reason))]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(UnlinkReinviteOutcome(
+      account: finalized.account,
+      invitation: inv,
+      ticket: ticket,
+    ))
+  })
+}
+
+pub fn create_engagement(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  host_org_id: OrgId,
+  partner: EngagementPartner,
+  label: String,
+  ends_at: Option(Timestamp),
+) -> Result(Engagement, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    let lock_orgs = case partner {
+      PartnerOrg(pid) -> [host_org_id, pid]
+      PartnerIndividual -> [host_org_id]
+    }
+    use locked_orgs <- result.try(
+      repo.lock_organizations_sorted(ctx.conn, ctx.classify_error, lock_orgs)
+      |> result.map_error(AbortStorage),
+    )
+    use host_org <- result.try(require_active_locked_org(
+      locked_orgs,
+      host_org_id,
+    ))
+    use _ <- result.try(case partner {
+      PartnerOrg(pid) ->
+        require_active_locked_org(locked_orgs, pid) |> result.map(fn(_) { Nil })
+      PartnerIndividual -> Ok(Nil)
+    })
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      host_org_id,
+      actor_subject,
+    ))
+    let now = deps.clock.now()
+    use eng_id <- result.try(
+      mitama_account.new_engagement_id(deps.crypto.random_id("eng"))
+      |> result.replace_error(AbortDomain(InvalidInput("invalid_eng_id"))),
+    )
+    use eng <- result.try(
+      organization.create_engagement(
+        eng_id,
+        host_org,
+        partner,
+        label,
+        ends_at,
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainOrgError(e)) }),
+    )
+    use _ <- result.try(
+      repo.insert_engagement(ctx.conn, ctx.classify_error, eng)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "engagement.created",
+        org_id: Some(host_org_id),
+        target_subject: None,
+        detail: json.object([
+          #(
+            "engagement_id",
+            json.string(mitama_account.engagement_id_to_string(eng.id)),
+          ),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(eng)
+  })
+}
+
+pub fn end_engagement(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  host_org_id: OrgId,
+  engagement_id: EngagementId,
+) -> Result(Engagement, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use _org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      host_org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      host_org_id,
+      actor_subject,
+    ))
+    use eng_opt <- result.try(
+      repo.get_engagement(ctx.conn, ctx.classify_error, engagement_id, True)
+      |> result.map_error(AbortStorage),
+    )
+    use eng <- result.try(case eng_opt {
+      Some(e) if e.host_org_id == host_org_id -> Ok(e)
+      Some(_) -> Error(AbortDomain(Forbidden("engagement_org_mismatch")))
+      None -> Error(AbortDomain(EntityNotFound("engagement_not_found")))
+    })
+    let now = deps.clock.now()
+    use ended <- result.try(
+      organization.end_engagement(eng, now)
+      |> result.map_error(fn(e) { AbortDomain(DomainOrgError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_engagement_ended(ctx.conn, ctx.classify_error, ended)
+      |> result.map_error(AbortStorage),
+    )
+    // Close pending invitations under this engagement; NEVER call withdraw_subject!
+    use _ <- result.try(
+      repo.revoke_pending_invitations_for_engagement(
+        ctx.conn,
+        ctx.classify_error,
+        engagement_id,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "engagement.ended",
+        org_id: Some(host_org_id),
+        target_subject: None,
+        detail: json.object([
+          #(
+            "engagement_id",
+            json.string(mitama_account.engagement_id_to_string(engagement_id)),
+          ),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(ended)
+  })
+}
+
+pub fn invite_collaborator(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  basis: InviteMembershipBasis,
+  role: OrgRole,
+  email: String,
+  invite_ttl_seconds: Int,
+) -> Result(IssuedInvitation, MitamaError) {
+  use _ <- result.try(validate_ttl(invite_ttl_seconds))
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use eng_opt <- result.try(case basis {
+      InviteDirect -> Ok(None)
+      InviteUnderEngagement(eid) ->
+        repo.get_engagement(ctx.conn, ctx.classify_error, eid, True)
+        |> result.map_error(AbortStorage)
+    })
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    let now = deps.clock.now()
+    use expires_at <- result.try(
+      add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
+    )
+    use #(inv, ticket) <- result.try(
+      build_join_invitation(
+        deps,
+        org,
+        basis,
+        eng_opt,
+        role,
+        email,
+        expires_at,
+        Some(actor_subject),
+        now,
+      )
+      |> result.map_error(AbortDomain),
+    )
+    use _ <- result.try(
+      repo.insert_invitation(ctx.conn, ctx.classify_error, inv)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "invitation.created",
+        org_id: Some(org_id),
+        target_subject: None,
+        detail: json.object([
+          #(
+            "invitation_id",
+            json.string(mitama_account.invitation_id_to_string(inv.id)),
+          ),
+          #("role", json.string(role_string(role))),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(IssuedInvitation(invitation: inv, ticket: ticket))
+  })
+}
+
+pub fn revoke_invitation(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  invitation_id: InvitationId,
+) -> Result(Invitation, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use _org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use inv_opt <- result.try(
+      repo.get_invitation(ctx.conn, ctx.classify_error, invitation_id, True)
+      |> result.map_error(AbortStorage),
+    )
+    use inv <- result.try(case inv_opt {
+      Some(i) if i.org_id == org_id -> Ok(i)
+      Some(_) -> Error(AbortDomain(Forbidden("invitation_org_mismatch")))
+      None -> Error(AbortDomain(EntityNotFound("invitation_not_found")))
+    })
+    let now = deps.clock.now()
+    use revoked <- result.try(
+      invitation.revoke_invitation(inv, now)
+      |> result.map_error(fn(e) { AbortDomain(DomainInvitationError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_invitation_state(ctx.conn, ctx.classify_error, revoked)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "invitation.revoked",
+        org_id: Some(org_id),
+        target_subject: None,
+        detail: json.object([
+          #(
+            "invitation_id",
+            json.string(mitama_account.invitation_id_to_string(invitation_id)),
+          ),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(revoked)
+  })
+}
+
+pub fn revoke_member(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+) -> Result(Membership, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use sm_opt <- result.try(
+      repo.get_active_membership(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        target_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use sm <- result.try(case sm_opt {
+      None -> Error(AbortDomain(EntityNotFound("membership_not_found")))
+      Some(s) -> Ok(s)
+    })
+    use owners <- result.try(
+      repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org_id)
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use ended <- result.try(
+      membership.revoke_membership(org, sm.membership, owners, now)
+      |> result.map_error(fn(e) { AbortDomain(map_membership_error(e)) }),
+    )
+    use _ <- result.try(
+      repo.end_membership(ctx.conn, ctx.classify_error, sm.id, now)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "membership.revoked",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(ended)
+  })
+}
+
+pub fn change_member_role(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+  target_subject: Subject,
+  new_role: OrgRole,
+) -> Result(Membership, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_org_owner(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      actor_subject,
+    ))
+    use target_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, target_subject, True)
+      |> result.map_error(AbortStorage),
+    )
+    use target <- result.try(case target_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use sm_opt <- result.try(
+      repo.get_active_membership(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        target_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use sm <- result.try(case sm_opt {
+      None -> Error(AbortDomain(EntityNotFound("membership_not_found")))
+      Some(s) -> Ok(s)
+    })
+    use owners <- result.try(
+      repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org_id)
+      |> result.map_error(AbortStorage),
+    )
+    use updated <- result.try(
+      membership.change_role(org, sm.membership, target, new_role, owners)
+      |> result.map_error(fn(e) { AbortDomain(map_membership_error(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_membership_role(ctx.conn, ctx.classify_error, sm.id, new_role)
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "membership.role_changed",
+        org_id: Some(org_id),
+        target_subject: Some(target_subject),
+        detail: json.object([#("role", json.string(role_string(new_role)))]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(updated)
+  })
+}
+
+pub fn leave_organization(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+) -> Result(Membership, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use _ <- result.try(require_usable_actor(
+      ctx.conn,
+      ctx.classify_error,
+      actor_subject,
+    ))
+    use sm_opt <- result.try(
+      repo.get_active_membership(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use sm <- result.try(case sm_opt {
+      None -> Error(AbortDomain(EntityNotFound("membership_not_found")))
+      Some(s) -> Ok(s)
+    })
+    use owners <- result.try(
+      repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org_id)
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use ended <- result.try(
+      membership.leave_organization(org, sm.membership, owners, now)
+      |> result.map_error(fn(e) { AbortDomain(map_membership_error(e)) }),
+    )
+    use _ <- result.try(
+      repo.end_membership(ctx.conn, ctx.classify_error, sm.id, now)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "membership.left",
+        org_id: Some(org_id),
+        target_subject: Some(actor_subject),
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(ended)
+  })
+}
+
+pub fn withdraw_self(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+) -> Result(Account, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use #(locked_orgs, acc_opt, owner_orgs) <- result.try(
+      repo.lock_orgs_and_account_for_owner_check(
+        ctx.conn,
+        ctx.classify_error,
+        [],
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use acc <- result.try(case acc_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(check_last_owner_across_orgs(
+      ctx.conn,
+      ctx.classify_error,
+      locked_orgs,
+      owner_orgs,
+      actor_subject,
+    ))
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use pending <- result.try(
+      account.withdraw_self_account(
+        acc,
+        list.map(stored_ids, fn(si) { si.identity }),
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.unlink_identities_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        now,
+        "withdrawn_by_self",
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.end_all_memberships_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "account.withdrawn_by_self",
+        org_id: None,
+        target_subject: Some(actor_subject),
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(finalized.account)
+  })
+}
+
+pub fn dissolve_organization(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+) -> Result(Organization, MitamaError) {
+  run_mitama_tx(deps, fn(ctx) {
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+    ))
+    use active_engs <- result.try(
+      repo.list_active_engagements_by_org(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use actor_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, actor_subject, True)
+      |> result.map_error(AbortStorage),
+    )
+    use actor_acc <- result.try(case actor_opt {
+      None -> Error(AbortDomain(Unauthenticated))
+      Some(a) -> Ok(a)
+    })
+    use actor_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use active_mems <- result.try(
+      repo.list_active_memberships_by_org(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use actor_mem <- result.try(
+      case
+        list.find(active_mems, fn(sm) { sm.membership.subject == actor_subject })
+      {
+        Ok(sm) -> Ok(sm.membership)
+        Error(Nil) -> Error(AbortDomain(Forbidden("not_org_owner")))
+      },
+    )
+    use other_managed <- result.try(
+      repo.count_other_non_terminated_managed_accounts(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use outcome <- result.try(
+      membership.dissolve_organization(
+        org: org,
+        acting_owner_membership: actor_mem,
+        acting_owner_account: actor_acc,
+        acting_owner_identities: list.map(actor_ids, fn(si) { si.identity }),
+        other_managed_accounts_non_terminated: other_managed,
+        active_memberships: list.map(active_mems, fn(sm) { sm.membership }),
+        active_engagements: active_engs,
+        now: now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(map_membership_error(e)) }),
+    )
+    use _ <- result.try(
+      repo.mark_organization_dissolved(
+        ctx.conn,
+        ctx.classify_error,
+        outcome.organization,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      list.try_each(outcome.ended_engagements, fn(eng) {
+        repo.update_engagement_ended(ctx.conn, ctx.classify_error, eng)
+      })
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.end_all_memberships_for_org(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.revoke_pending_invitations_for_org(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case outcome.final_owner_deactivation {
+      None -> Ok(Nil)
+      Some(pending) -> {
+        use receipt <- result.try(
+          ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+        )
+        use finalized <- result.try(
+          account.finalize_deactivation(pending, receipt)
+          |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+        )
+        use _ <- result.try(
+          repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.unlink_identities_for_subject(
+            ctx.conn,
+            ctx.classify_error,
+            actor_subject,
+            now,
+            "reclaimed_by_org",
+          )
+          |> result.map_error(AbortStorage),
+        )
+        repo.end_all_memberships_for_subject(
+          ctx.conn,
+          ctx.classify_error,
+          actor_subject,
+          now,
+        )
+        |> result.map_error(AbortStorage)
+      }
+    })
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "organization.dissolved",
+        org_id: Some(org_id),
+        target_subject: None,
+        detail: json.object([]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(outcome.organization)
+  })
+}
+
+/// Path B (Spec v3 §4.1): accepts a `JoinOrganization` invitation for an already
+/// SSO-authenticated user on `/portal`, using the exact same `resolve_login` matrix.
+pub fn accept_invitation_authenticated(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  ticket: OnboardingTicket,
+) -> Result(Membership, MitamaError) {
+  let inv_id =
+    mitama_account.invitation_id_from_ticket_id(credential.onboarding_ticket_id(
+      ticket,
+    ))
+  let presented_hash =
+    deps.crypto.hash_onboarding_secret(credential.onboarding_ticket_secret(
+      ticket,
+    ))
+  run_mitama_tx(deps, fn(ctx) {
+    // Pre-read invitation org_id/engagement_id so locks strictly follow M1 -> M2 -> M3 -> M4 -> M5 -> M6.
+    use inv_peek_opt <- result.try(
+      repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, False)
+      |> result.map_error(AbortStorage),
+    )
+    use inv_peek <- result.try(case inv_peek_opt {
+      None -> Error(AbortDomain(InvalidInvitation("invitation_not_found")))
+      Some(i) -> Ok(i)
+    })
+    use _ <- result.try(
+      case deps.crypto.hash_equal(inv_peek.token_hash, presented_hash) {
+        True -> Ok(Nil)
+        False -> Error(AbortDomain(InvalidInvitation("invalid_ticket_secret")))
+      },
+    )
+    use org <- result.try(require_active_org_locked(
+      ctx.conn,
+      ctx.classify_error,
+      inv_peek.org_id,
+    ))
+    use eng_opt <- result.try(case inv_peek.target {
+      JoinOrganization(basis: InviteUnderEngagement(eid), ..) ->
+        repo.get_engagement(ctx.conn, ctx.classify_error, eid, True)
+        |> result.map_error(AbortStorage)
+      _ -> Ok(None)
+    })
+    use acc_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, actor_subject, True)
+      |> result.map_error(AbortStorage),
+    )
+    use acc <- result.try(case acc_opt {
+      None -> Error(AbortDomain(Unauthenticated))
+      Some(a) -> Ok(a)
+    })
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use matched_si <- result.try(
+      case
+        list.find(stored_ids, fn(si) {
+          case mikoshi_contracts.inspect_asserted_email(si.identity.email) {
+            mikoshi_contracts.VerifiedEmailView(normalized:, ..) ->
+              normalized == inv_peek.normalized_email
+            _ -> False
+          }
+        })
+      {
+        Ok(si) -> Ok(si)
+        Error(Nil) ->
+          Error(AbortDomain(InvalidInvitation("verified_email_mismatch")))
+      },
+    )
+    use prev_mem_opt <- result.try(
+      repo.get_active_membership(
+        ctx.conn,
+        ctx.classify_error,
+        org.id,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use inv_opt <- result.try(
+      repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
+      |> result.map_error(AbortStorage),
+    )
+    use inv <- result.try(case inv_opt {
+      None -> Error(AbortDomain(InvalidInvitation("invitation_not_found")))
+      Some(i) -> Ok(i)
+    })
+    use owners <- result.try(
+      repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org.id)
+      |> result.map_error(AbortStorage),
+    )
+    use verified <- result.try(
+      mikoshi_contracts.new_verified_external_identity(
+        provider: matched_si.identity.provider,
+        provider_sub: matched_si.identity.provider_sub,
+        email: matched_si.identity.email,
+        display_name: acc.profile.display_name,
+        given_name: acc.profile.given_name,
+        family_name: acc.profile.family_name,
+        picture_url: acc.profile.picture_url,
+        locale: acc.profile.locale,
+        authenticated_at: now,
+        amr: ["sso"],
+        acr: None,
+      )
+      |> result.replace_error(
+        AbortDomain(InvalidInvitation("identity_projection_failed")),
+      ),
+    )
+    use unused_sub <- result.try(
+      gen_subject(deps) |> result.map_error(AbortDomain),
+    )
+    let action =
+      login_resolution.resolve_login(
+        verified,
+        login_resolution.JoinOrgLogin(
+          invitation: inv,
+          org: org,
+          engagement_opt: eng_opt,
+          bound: Some(#(acc, matched_si.identity)),
+          existing_membership_opt: option.map(prev_mem_opt, fn(sm) {
+            sm.membership
+          }),
+          current_owners: owners,
+          new_subject: unused_sub,
+        ),
+        now,
+      )
+    case action {
+      login_resolution.AllowJoinWithExistingAccount(
+        ended_previous_membership:,
+        new_membership:,
+        accepted_invitation:,
+        ..,
+      ) -> {
+        use _ <- result.try(case ended_previous_membership, prev_mem_opt {
+          Some(_), Some(prev_sm) ->
+            repo.end_membership(ctx.conn, ctx.classify_error, prev_sm.id, now)
+            |> result.map_error(AbortStorage)
+          _, _ -> Ok(Nil)
+        })
+        use _ <- result.try(
+          repo.insert_membership(ctx.conn, ctx.classify_error, new_membership)
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.update_invitation_state(
+            ctx.conn,
+            ctx.classify_error,
+            accepted_invitation,
+          )
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(
+          repo.insert_audit_event(
+            ctx.conn,
+            ctx.classify_error,
+            occurred_at: now,
+            actor: repo.SubjectActor(actor_subject),
+            action: "invitation.accepted_authenticated",
+            org_id: Some(org.id),
+            target_subject: Some(actor_subject),
+            detail: json.object([
+              #(
+                "invitation_id",
+                json.string(mitama_account.invitation_id_to_string(inv.id)),
+              ),
+            ]),
+          )
+          |> result.map_error(AbortStorage),
+        )
+        Ok(new_membership)
+      }
+      login_resolution.RejectLogin(audit_reason:) ->
+        Error(AbortDomain(InvalidInvitation(audit_reason)))
+      _ -> Error(AbortDomain(InvalidInvitation("unexpected_invitation_target")))
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Boundary Ports for `yata` and `kukuri`
+// ---------------------------------------------------------------------------
+
+pub fn inspect_onboarding_ticket(
+  deps: MitamaDeps,
+  ticket: OnboardingTicket,
+) -> Result(AuthCeremonySpec, InspectTicketError) {
+  let inv_id =
+    mitama_account.invitation_id_from_ticket_id(credential.onboarding_ticket_id(
+      ticket,
+    ))
+  let presented_hash =
+    deps.crypto.hash_onboarding_secret(credential.onboarding_ticket_secret(
+      ticket,
+    ))
+  let now = deps.clock.now()
+  let res =
+    port.with_read_tx(deps.tx, fn(ctx) {
+      use inv_opt <- result.try(
+        repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, False)
+        |> result.map_error(AbortStorage),
+      )
+      use inv <- result.try(case inv_opt {
+        None -> Error(AbortDomain(TicketNotFound))
+        Some(i) -> Ok(i)
+      })
+      use _ <- result.try(
+        case deps.crypto.hash_equal(inv.token_hash, presented_hash) {
+          True -> Ok(Nil)
+          False -> Error(AbortDomain(TicketInvalidSecret))
+        },
+      )
+      use org_opt <- result.try(
+        repo.get_organization(ctx.conn, ctx.classify_error, inv.org_id, False)
+        |> result.map_error(AbortStorage),
+      )
+      use org <- result.try(case org_opt {
+        None -> Error(AbortDomain(TicketUnavailable("organization_missing")))
+        Some(o) -> Ok(o)
+      })
+      use eng_opt <- result.try(case inv.target {
+        JoinOrganization(basis: InviteUnderEngagement(eid), ..) ->
+          repo.get_engagement(ctx.conn, ctx.classify_error, eid, False)
+          |> result.map_error(AbortStorage)
+        _ -> Ok(None)
+      })
+      invitation.to_auth_ceremony_spec(
+        inv: inv,
+        org: org,
+        engagement_opt: eng_opt,
+        ticket: ticket,
+        now: now,
+      )
+      |> result.map_error(fn(_) {
+        AbortDomain(TicketUnavailable("invitation_unavailable"))
+      })
+    })
+  case res {
+    Ok(spec) -> Ok(spec)
+    Error(TxAborted(e)) -> Error(e)
+    Error(TxStorageError(se)) -> Error(TicketStorageError(se))
+  }
+}
+
+/// Resolves a verified external identity (+ optional onboarding ticket) into
+/// `LoginAllowed(subject, claim_material)` or `LoginRejected(audit_reason)`.
+/// Unregistered emails and `provider_sub` values are NEVER recorded on reject.
+pub fn resolve_external_login(
+  deps: MitamaDeps,
+  identity: VerifiedExternalIdentity,
+  ticket_opt: Option(OnboardingTicket),
+) -> Result(LoginResolution, StoreError) {
+  let provider = mikoshi_contracts.verified_identity_provider(identity)
+  let provider_sub = mikoshi_contracts.verified_identity_sub(identity)
+  let res =
+    port.with_write_tx(deps.tx, fn(ctx) {
+      case ticket_opt {
+        None ->
+          resolve_uninvited_tx(deps, ctx, provider, provider_sub, identity)
+        Some(ticket) ->
+          resolve_with_ticket_tx(
+            deps,
+            ctx,
+            provider,
+            provider_sub,
+            identity,
+            ticket,
+          )
+      }
+    })
+  case res {
+    Ok(outcome) -> Ok(outcome)
+    Error(TxAborted(se)) | Error(TxStorageError(se)) -> Error(se)
+  }
+}
+
+fn load_and_lock_bound_identity(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  provider: String,
+  provider_sub: String,
+) -> Result(Option(#(Account, repo.StoredIdentity)), StoreError) {
+  use peek_opt <- result.try(repo.find_active_identity_by_provider_sub(
+    conn,
+    classify,
+    provider,
+    provider_sub,
+    False,
+  ))
+  case peek_opt {
+    None -> Ok(None)
+    Some(peek_id) -> {
+      use acc_opt <- result.try(repo.get_account_for_no_key_update(
+        conn,
+        classify,
+        peek_id.identity.subject,
+      ))
+      use re_opt <- result.try(repo.find_active_identity_by_provider_sub(
+        conn,
+        classify,
+        provider,
+        provider_sub,
+        True,
+      ))
+      case acc_opt, re_opt {
+        _, None -> Ok(None)
+        Some(acc), Some(si) if si.identity.subject == acc.subject ->
+          Ok(Some(#(acc, si)))
+        _, Some(_) -> Error(Retryable("bound_subject_changed"))
+      }
+    }
+  }
+}
+
+fn resolve_uninvited_tx(
+  deps: MitamaDeps,
+  ctx: port.WriteTxContext,
+  provider: String,
+  provider_sub: String,
+  identity: VerifiedExternalIdentity,
+) -> Result(LoginResolution, ScopedAbort(StoreError)) {
+  use bound_opt <- result.try(
+    load_and_lock_bound_identity(
+      ctx.conn,
+      ctx.classify_error,
+      provider,
+      provider_sub,
+    )
+    |> result.map_error(AbortStorage),
+  )
+  let now = deps.clock.now()
+  let bound = option.map(bound_opt, fn(pair) { #(pair.0, { pair.1 }.identity) })
+  case
+    login_resolution.resolve_login(
+      identity,
+      login_resolution.UninvitedLogin(bound: bound),
+      now,
+    )
+  {
+    login_resolution.AllowExistingAccount(account:, updated_identity:) -> {
+      let assert Some(#(_, stored_id)) = bound_opt
+      use _ <- result.try(
+        repo.update_account(ctx.conn, ctx.classify_error, account)
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.update_identity(
+          ctx.conn,
+          ctx.classify_error,
+          stored_id.id,
+          updated_identity,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use all_ids <- result.try(
+        repo.list_active_identities_by_subject(
+          ctx.conn,
+          ctx.classify_error,
+          account.subject,
+          False,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use mat <- result.try(
+        claims_projection.project_oidc_claims(
+          account,
+          list.map(all_ids, fn(si) { si.identity }),
+          Some(updated_identity),
+        )
+        |> result.replace_error(
+          AbortStorage(StorageFailure("claim_projection_failed")),
+        ),
+      )
+      Ok(LoginAllowed(subject: account.subject, claim_material: mat))
+    }
+    login_resolution.RejectLogin(audit_reason:) -> {
+      let target_sub = option.map(bound_opt, fn(p) { { p.0 }.subject })
+      use _ <- result.try(
+        repo.insert_audit_event(
+          ctx.conn,
+          ctx.classify_error,
+          occurred_at: now,
+          actor: repo.SystemActor,
+          action: "login.rejected",
+          org_id: None,
+          target_subject: target_sub,
+          detail: json.object([#("reason", json.string(audit_reason))]),
+        )
+        |> result.map_error(AbortStorage),
+      )
+      Ok(LoginRejected(audit_reason: audit_reason))
+    }
+    _ -> Ok(LoginRejected(audit_reason: "unexpected_resolution"))
+  }
+}
+
+fn resolve_with_ticket_tx(
+  deps: MitamaDeps,
+  ctx: port.WriteTxContext,
+  provider: String,
+  provider_sub: String,
+  identity: VerifiedExternalIdentity,
+  ticket: OnboardingTicket,
+) -> Result(LoginResolution, ScopedAbort(StoreError)) {
+  let inv_id =
+    mitama_account.invitation_id_from_ticket_id(credential.onboarding_ticket_id(
+      ticket,
+    ))
+  let presented_hash =
+    deps.crypto.hash_onboarding_secret(credential.onboarding_ticket_secret(
+      ticket,
+    ))
+  // Peek invitation to lock M1 Org -> M2 Engagement -> M3 Account -> M4 Identity -> M5 Membership -> M6 Invitation.
+  use inv_peek_opt <- result.try(
+    repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, False)
+    |> result.map_error(AbortStorage),
+  )
+  use inv_peek <- result.try(case inv_peek_opt {
+    None -> {
+      let now = deps.clock.now()
+      use _ <- result.try(record_login_rejection(
+        ctx,
+        now,
+        None,
+        None,
+        "invitation_not_found",
+      ))
+      Error(AbortDomain(NotFound("invitation_not_found")))
+    }
+    Some(i) -> Ok(i)
+  })
+  let now_check = deps.clock.now()
+  case deps.crypto.hash_equal(inv_peek.token_hash, presented_hash) {
+    False -> {
+      use _ <- result.try(record_login_rejection(
+        ctx,
+        now_check,
+        Some(inv_peek.org_id),
+        None,
+        "invalid_ticket_secret",
+      ))
+      Ok(LoginRejected(audit_reason: "invalid_ticket_secret"))
+    }
+    True -> {
+      // M1 Organization
+      use org_opt <- result.try(
+        repo.get_organization(
+          ctx.conn,
+          ctx.classify_error,
+          inv_peek.org_id,
+          True,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use org <- result.try(case org_opt {
+        None ->
+          Error(AbortStorage(StorageFailure("org_missing_for_invitation")))
+        Some(o) -> Ok(o)
+      })
+      // M2 Engagement (when applicable)
+      use eng_opt <- result.try(case inv_peek.target {
+        JoinOrganization(basis: InviteUnderEngagement(eid), ..) ->
+          repo.get_engagement(ctx.conn, ctx.classify_error, eid, True)
+          |> result.map_error(AbortStorage)
+        _ -> Ok(None)
+      })
+      // M3 Account(s) + M4 Identity (peek bound subject & target subject, lock in sorted COLLATE "C" order)
+      use bound_peek <- result.try(
+        repo.find_active_identity_by_provider_sub(
+          ctx.conn,
+          ctx.classify_error,
+          provider,
+          provider_sub,
+          False,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      let subjects_to_lock =
+        []
+        |> append_opt(option.map(bound_peek, fn(si) { si.identity.subject }))
+        |> append_opt(case inv_peek.target {
+          BindManagedAccount(tsub) -> Some(tsub)
+          JoinOrganization(..) -> None
+        })
+        |> sort_unique_subjects
+      use _ <- result.try(
+        list.try_each(subjects_to_lock, fn(sub) {
+          repo.get_account_for_no_key_update(ctx.conn, ctx.classify_error, sub)
+          |> result.map(fn(_) { Nil })
+        })
+        |> result.map_error(AbortStorage),
+      )
+      // Re-read bound identity & account after M3 lock (prevents race with unlink/bind).
+      use bound_stored_opt <- result.try(
+        repo.find_active_identity_by_provider_sub(
+          ctx.conn,
+          ctx.classify_error,
+          provider,
+          provider_sub,
+          True,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use bound_pair_opt <- result.try(case bound_stored_opt {
+        None -> Ok(None)
+        Some(si) -> {
+          use acc_opt <- result.try(
+            repo.get_account(
+              ctx.conn,
+              ctx.classify_error,
+              si.identity.subject,
+              False,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          case acc_opt {
+            None -> Error(AbortStorage(StorageFailure("bound_account_missing")))
+            Some(a) -> Ok(Some(#(a, si)))
+          }
+        }
+      })
+      // If bound identity switched to a subject we didn't lock, retry.
+      case bound_pair_opt {
+        Some(#(acc, _)) -> {
+          let s_str = mikoshi_kernel.subject_to_string(acc.subject)
+          let locked_strs =
+            list.map(subjects_to_lock, mikoshi_kernel.subject_to_string)
+          case list.contains(locked_strs, s_str) {
+            True -> Ok(Nil)
+            False -> Error(AbortStorage(Retryable("bound_subject_changed")))
+          }
+        }
+        None -> Ok(Nil)
+      }
+      |> result.try(fn(_) {
+        // M6 Invitation lock
+        use inv_opt <- result.try(
+          repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
+          |> result.map_error(AbortStorage),
+        )
+        use inv <- result.try(case inv_opt {
+          None -> {
+            let now = deps.clock.now()
+            use _ <- result.try(record_login_rejection(
+              ctx,
+              now,
+              Some(org.id),
+              None,
+              "invitation_not_found",
+            ))
+            Error(AbortDomain(NotFound("invitation_not_found")))
+          }
+          Some(i) -> Ok(i)
+        })
+        let bound_for_domain =
+          option.map(bound_pair_opt, fn(p) { #(p.0, { p.1 }.identity) })
+        let now = deps.clock.now()
+        use input <- result.try(case inv.target {
+          BindManagedAccount(target_subject:) -> {
+            use target_opt <- result.try(
+              repo.get_account(
+                ctx.conn,
+                ctx.classify_error,
+                target_subject,
+                False,
+              )
+              |> result.map_error(AbortStorage),
+            )
+            use target <- result.try(case target_opt {
+              None -> Error(AbortStorage(StorageFailure("bind_target_missing")))
+              Some(t) -> Ok(t)
+            })
+            Ok(login_resolution.BindManagedLogin(
+              invitation: inv,
+              org: org,
+              target_account: target,
+              bound: bound_for_domain,
+            ))
+          }
+          JoinOrganization(..) -> {
+            use prev_mem_opt <- result.try(case bound_pair_opt {
+              None -> Ok(None)
+              Some(#(acc, _)) ->
+                repo.get_active_membership(
+                  ctx.conn,
+                  ctx.classify_error,
+                  org.id,
+                  acc.subject,
+                  True,
+                )
+                |> result.map_error(AbortStorage)
+            })
+            use owners <- result.try(
+              repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org.id)
+              |> result.map_error(AbortStorage),
+            )
+            use new_sub <- result.try(
+              gen_subject(deps)
+              |> result.replace_error(
+                AbortStorage(StorageFailure("subject_generation_failed")),
+              ),
+            )
+            Ok(login_resolution.JoinOrgLogin(
+              invitation: inv,
+              org: org,
+              engagement_opt: eng_opt,
+              bound: bound_for_domain,
+              existing_membership_opt: option.map(prev_mem_opt, fn(sm) {
+                sm.membership
+              }),
+              current_owners: owners,
+              new_subject: new_sub,
+            ))
+          }
+        })
+        let action = login_resolution.resolve_login(identity, input, now)
+        persist_resolution_action(
+          ctx,
+          org.id,
+          inv.id,
+          bound_pair_opt,
+          action,
+          now,
+        )
+      })
+    }
+  }
+}
+
+fn persist_resolution_action(
+  ctx: port.WriteTxContext,
+  org_id: OrgId,
+  inv_id: InvitationId,
+  bound_pair_opt: Option(#(Account, repo.StoredIdentity)),
+  action: login_resolution.ResolutionAction,
+  now: Timestamp,
+) -> Result(LoginResolution, ScopedAbort(StoreError)) {
+  case action {
+    login_resolution.AllowBindManagedAccount(
+      account:,
+      linked_identity:,
+      accepted_invitation:,
+    ) -> {
+      use _ <- result.try(
+        repo.update_account(ctx.conn, ctx.classify_error, account)
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(case bound_pair_opt {
+        Some(#(_, si)) ->
+          repo.update_identity(
+            ctx.conn,
+            ctx.classify_error,
+            si.id,
+            linked_identity,
+          )
+          |> result.map_error(AbortStorage)
+        None ->
+          repo.insert_external_identity(
+            ctx.conn,
+            ctx.classify_error,
+            linked_identity,
+          )
+          |> result.map_error(AbortStorage)
+      })
+      use _ <- result.try(
+        repo.update_invitation_state(
+          ctx.conn,
+          ctx.classify_error,
+          accepted_invitation,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.insert_audit_event(
+          ctx.conn,
+          ctx.classify_error,
+          occurred_at: now,
+          actor: repo.SubjectActor(account.subject),
+          action: "employee.identity_bound",
+          org_id: Some(org_id),
+          target_subject: Some(account.subject),
+          detail: json.object([
+            #(
+              "invitation_id",
+              json.string(mitama_account.invitation_id_to_string(inv_id)),
+            ),
+          ]),
+        )
+        |> result.map_error(AbortStorage),
+      )
+      project_allowed(ctx, account, linked_identity)
+    }
+    login_resolution.AllowJoinWithExistingAccount(
+      account:,
+      updated_identity:,
+      ended_previous_membership:,
+      new_membership:,
+      accepted_invitation:,
+    ) -> {
+      use _ <- result.try(
+        repo.update_account(ctx.conn, ctx.classify_error, account)
+        |> result.map_error(AbortStorage),
+      )
+      let assert Some(#(_, stored_id)) = bound_pair_opt
+      use _ <- result.try(
+        repo.update_identity(
+          ctx.conn,
+          ctx.classify_error,
+          stored_id.id,
+          updated_identity,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(case ended_previous_membership {
+        None -> Ok(Nil)
+        Some(_) -> {
+          use prev_opt <- result.try(
+            repo.get_active_membership(
+              ctx.conn,
+              ctx.classify_error,
+              org_id,
+              account.subject,
+              True,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          case prev_opt {
+            None -> Ok(Nil)
+            Some(prev_sm) ->
+              repo.end_membership(ctx.conn, ctx.classify_error, prev_sm.id, now)
+              |> result.map_error(AbortStorage)
+          }
+        }
+      })
+      use _ <- result.try(
+        repo.insert_membership(ctx.conn, ctx.classify_error, new_membership)
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.update_invitation_state(
+          ctx.conn,
+          ctx.classify_error,
+          accepted_invitation,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.insert_audit_event(
+          ctx.conn,
+          ctx.classify_error,
+          occurred_at: now,
+          actor: repo.SubjectActor(account.subject),
+          action: "invitation.accepted",
+          org_id: Some(org_id),
+          target_subject: Some(account.subject),
+          detail: json.object([
+            #(
+              "invitation_id",
+              json.string(mitama_account.invitation_id_to_string(inv_id)),
+            ),
+          ]),
+        )
+        |> result.map_error(AbortStorage),
+      )
+      project_allowed(ctx, account, updated_identity)
+    }
+    login_resolution.AllowJoinWithNewSelfAccount(
+      new_account:,
+      linked_identity:,
+      new_membership:,
+      accepted_invitation:,
+    ) -> {
+      use _ <- result.try(
+        repo.insert_account(ctx.conn, ctx.classify_error, new_account)
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.insert_external_identity(
+          ctx.conn,
+          ctx.classify_error,
+          linked_identity,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.insert_membership(ctx.conn, ctx.classify_error, new_membership)
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.update_invitation_state(
+          ctx.conn,
+          ctx.classify_error,
+          accepted_invitation,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(
+        repo.insert_audit_event(
+          ctx.conn,
+          ctx.classify_error,
+          occurred_at: now,
+          actor: repo.SubjectActor(new_account.subject),
+          action: "account.self_created_via_invitation",
+          org_id: Some(org_id),
+          target_subject: Some(new_account.subject),
+          detail: json.object([
+            #(
+              "invitation_id",
+              json.string(mitama_account.invitation_id_to_string(inv_id)),
+            ),
+          ]),
+        )
+        |> result.map_error(AbortStorage),
+      )
+      project_allowed(ctx, new_account, linked_identity)
+    }
+    login_resolution.RejectLogin(audit_reason:) -> {
+      use _ <- result.try(record_login_rejection(
+        ctx,
+        now,
+        Some(org_id),
+        option.map(bound_pair_opt, fn(p) { { p.0 }.subject }),
+        audit_reason,
+      ))
+      Ok(LoginRejected(audit_reason: audit_reason))
+    }
+    login_resolution.AllowExistingAccount(account:, updated_identity:) ->
+      project_allowed(ctx, account, updated_identity)
+  }
+}
+
+fn project_allowed(
+  ctx: port.WriteTxContext,
+  acc: Account,
+  preferred: ExternalIdentity,
+) -> Result(LoginResolution, ScopedAbort(StoreError)) {
+  use all_ids <- result.try(
+    repo.list_active_identities_by_subject(
+      ctx.conn,
+      ctx.classify_error,
+      acc.subject,
+      False,
+    )
+    |> result.map_error(AbortStorage),
+  )
+  use mat <- result.try(
+    claims_projection.project_oidc_claims(
+      acc,
+      list.map(all_ids, fn(si) { si.identity }),
+      Some(preferred),
+    )
+    |> result.replace_error(
+      AbortStorage(StorageFailure("claim_projection_failed")),
+    ),
+  )
+  Ok(LoginAllowed(subject: acc.subject, claim_material: mat))
+}
+
+fn record_login_rejection(
+  ctx: port.WriteTxContext,
+  now: Timestamp,
+  org_id: Option(OrgId),
+  target_subject: Option(Subject),
+  audit_reason: String,
+) -> Result(Nil, ScopedAbort(StoreError)) {
+  repo.insert_audit_event(
+    ctx.conn,
+    ctx.classify_error,
+    occurred_at: now,
+    actor: repo.SystemActor,
+    action: "login.rejected",
+    org_id: org_id,
+    target_subject: target_subject,
+    detail: json.object([#("reason", json.string(audit_reason))]),
+  )
+  |> result.map_error(AbortStorage)
+}
+
+/// Active-subject claims loader wired to both `kukuri`'s `IdTokenClaimsPort` and
+/// `UserInfoClaimsPort` (enforcing `is_usable_account`).
+pub fn load_active_subject_claims(
+  deps: MitamaDeps,
+  subject: Subject,
+) -> Result(ClaimMaterial, SubjectClaimsError) {
+  let res =
+    port.with_read_tx(deps.tx, fn(ctx) {
+      use acc_opt <- result.try(
+        repo.get_account(ctx.conn, ctx.classify_error, subject, False)
+        |> result.map_error(AbortStorage),
+      )
+      use acc <- result.try(case acc_opt {
+        None -> Error(AbortDomain(SubjectInactive))
+        Some(a) -> Ok(a)
+      })
+      use stored_ids <- result.try(
+        repo.list_active_identities_by_subject(
+          ctx.conn,
+          ctx.classify_error,
+          subject,
+          False,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      let ids = list.map(stored_ids, fn(si) { si.identity })
+      case account.is_usable_account(acc, ids) {
+        False -> Error(AbortDomain(SubjectInactive))
+        True ->
+          claims_projection.project_oidc_claims(acc, ids, None)
+          |> result.replace_error(
+            AbortDomain(MalformedSubjectClaims("claim_projection_failed")),
+          )
+      }
+    })
+  case res {
+    Ok(mat) -> Ok(mat)
+    Error(TxAborted(e)) -> Error(e)
+    Error(TxStorageError(se)) ->
+      Error(ClaimsTemporarilyUnavailable(store_error_label(se)))
+  }
+}
+
+/// Evaluates `check_access(subject, org_id, now)` gated by `mitama_access_check_clients`.
+pub fn check_access_for_client(
+  deps: MitamaDeps,
+  client_id: ClientId,
+  subject: Subject,
+  org_id: OrgId,
+) -> Result(access.AccessDecision, CheckAccessError) {
+  let now = deps.clock.now()
+  let res =
+    port.with_read_tx(deps.tx, fn(ctx) {
+      use allowed <- result.try(
+        repo.is_access_check_client_allowed(
+          ctx.conn,
+          ctx.classify_error,
+          client_id,
+          org_id,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(case allowed {
+        True -> Ok(Nil)
+        False -> Error(AbortDomain(ClientNotAuthorizedForOrg))
+      })
+      use org_opt <- result.try(
+        repo.get_organization(ctx.conn, ctx.classify_error, org_id, False)
+        |> result.map_error(AbortStorage),
+      )
+      use acc_opt <- result.try(
+        repo.get_account(ctx.conn, ctx.classify_error, subject, False)
+        |> result.map_error(AbortStorage),
+      )
+      case org_opt, acc_opt {
+        None, _ -> Ok(access.AccessDenied(access.OrganizationDissolved))
+        _, None -> Ok(access.AccessDenied(access.AccountNotUsable))
+        Some(org), Some(acc) -> {
+          use stored_ids <- result.try(
+            repo.list_active_identities_by_subject(
+              ctx.conn,
+              ctx.classify_error,
+              subject,
+              False,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use mem_opt <- result.try(
+            repo.get_active_membership(
+              ctx.conn,
+              ctx.classify_error,
+              org_id,
+              subject,
+              False,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use eng_opt <- result.try(case mem_opt {
+            Some(sm) ->
+              case sm.membership.basis {
+                UnderEngagement(eid) ->
+                  repo.get_engagement(ctx.conn, ctx.classify_error, eid, False)
+                  |> result.map_error(AbortStorage)
+                HomeMembership | DirectMembership -> Ok(None)
+              }
+            None -> Ok(None)
+          })
+          Ok(access.check_access(
+            account: acc,
+            identities: list.map(stored_ids, fn(si) { si.identity }),
+            org: org,
+            membership_opt: option.map(mem_opt, fn(sm) { sm.membership }),
+            engagement_opt: eng_opt,
+            now: now,
+          ))
+        }
+      }
+    })
+  case res {
+    Ok(dec) -> Ok(dec)
+    Error(TxAborted(e)) -> Error(e)
+    Error(TxStorageError(se)) -> Error(CheckAccessStorageError(se))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn run_mitama_tx(
+  deps: MitamaDeps,
+  body: fn(port.WriteTxContext) -> Result(a, ScopedAbort(MitamaError)),
+) -> Result(a, MitamaError) {
+  case port.with_write_tx(deps.tx, body) {
+    Ok(val) -> Ok(val)
+    Error(TxAborted(e)) -> Error(e)
+    Error(TxStorageError(se)) -> Error(StorageError(se))
+  }
+}
+
+fn run_mitama_read_tx(
+  deps: MitamaDeps,
+  body: fn(port.ReadTxContext) -> Result(a, ScopedAbort(MitamaError)),
+) -> Result(a, MitamaError) {
+  case port.with_read_tx(deps.tx, body) {
+    Ok(val) -> Ok(val)
+    Error(TxAborted(e)) -> Error(e)
+    Error(TxStorageError(se)) -> Error(StorageError(se))
+  }
+}
+
+fn require_active_org_locked(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+) -> Result(Organization, ScopedAbort(MitamaError)) {
+  use org_opt <- result.try(
+    repo.get_organization(conn, classify, org_id, True)
+    |> result.map_error(AbortStorage),
+  )
+  case org_opt {
+    None -> Error(AbortDomain(EntityNotFound("organization_not_found")))
+    Some(org) ->
+      case organization.is_organization_active(org) {
+        True -> Ok(org)
+        False -> Error(AbortDomain(ConflictError("organization_dissolved")))
+      }
+  }
+}
+
+fn require_active_locked_org(
+  locked_orgs: List(Organization),
+  org_id: OrgId,
+) -> Result(Organization, ScopedAbort(MitamaError)) {
+  case list.find(locked_orgs, fn(o) { o.id == org_id }) {
+    Error(Nil) -> Error(AbortDomain(EntityNotFound("organization_not_found")))
+    Ok(org) ->
+      case organization.is_organization_active(org) {
+        True -> Ok(org)
+        False -> Error(AbortDomain(ConflictError("organization_dissolved")))
+      }
+  }
+}
+
+fn require_usable_actor(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+) -> Result(#(Account, List(ExternalIdentity)), ScopedAbort(MitamaError)) {
+  use acc_opt <- result.try(
+    repo.get_account(conn, classify, subject, False)
+    |> result.map_error(AbortStorage),
+  )
+  use acc <- result.try(case acc_opt {
+    None -> Error(AbortDomain(Unauthenticated))
+    Some(a) -> Ok(a)
+  })
+  use stored_ids <- result.try(
+    repo.list_active_identities_by_subject(conn, classify, subject, False)
+    |> result.map_error(AbortStorage),
+  )
+  let ids = list.map(stored_ids, fn(si) { si.identity })
+  case account.is_usable_account(acc, ids) {
+    True -> Ok(#(acc, ids))
+    False -> Error(AbortDomain(Unauthenticated))
+  }
+}
+
+fn require_usable_org_owner(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  actor_subject: Subject,
+) -> Result(Nil, ScopedAbort(MitamaError)) {
+  use _ <- result.try(require_usable_actor(conn, classify, actor_subject))
+  use mem_opt <- result.try(
+    repo.get_active_membership(conn, classify, org_id, actor_subject, False)
+    |> result.map_error(AbortStorage),
+  )
+  case mem_opt {
+    Some(sm) if sm.membership.role == OrgOwner -> Ok(Nil)
+    _ -> Error(AbortDomain(Forbidden("org_owner_required")))
+  }
+}
+
+fn check_last_owner_across_orgs(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  locked_orgs: List(Organization),
+  owner_orgs: List(OrgId),
+  target_subject: Subject,
+) -> Result(Nil, ScopedAbort(MitamaError)) {
+  list.try_each(owner_orgs, fn(oid) {
+    case list.find(locked_orgs, fn(o) { o.id == oid }) {
+      Error(Nil) -> Ok(Nil)
+      Ok(org) -> {
+        use owners <- result.try(
+          repo.load_owner_snapshots(conn, classify, oid)
+          |> result.map_error(AbortStorage),
+        )
+        membership.ensure_org_retains_usable_owner(org, owners, target_subject)
+        |> result.map_error(fn(e) { AbortDomain(map_membership_error(e)) })
+      }
+    }
+  })
+}
+
+fn build_bind_invitation(
+  deps: MitamaDeps,
+  org: Organization,
+  target_account: Account,
+  email: String,
+  expires_at: Timestamp,
+  invited_by: Option(Subject),
+  now: Timestamp,
+) -> Result(#(Invitation, OnboardingTicket), MitamaError) {
+  let raw_inv_id = deps.crypto.random_id("inv")
+  use inv_id <- result.try(
+    mitama_account.new_invitation_id(raw_inv_id)
+    |> result.replace_error(InvalidInput("invalid_inv_id")),
+  )
+  use ticket_id <- result.try(
+    mikoshi_kernel.new_onboarding_ticket_id(raw_inv_id)
+    |> result.replace_error(InvalidInput("invalid_ticket_id")),
+  )
+  let secret = deps.crypto.random_secret()
+  use ticket <- result.try(
+    credential.new_onboarding_ticket(ticket_id, secret)
+    |> result.replace_error(InvalidInput("invalid_ticket")),
+  )
+  let token_hash = deps.crypto.hash_onboarding_secret(secret)
+  use inv <- result.try(
+    invitation.create_bind_managed_invitation(
+      id: inv_id,
+      org: org,
+      target_account: target_account,
+      email: email,
+      token_hash: token_hash,
+      expires_at: expires_at,
+      invited_by: invited_by,
+      created_at: now,
+    )
+    |> result.map_error(DomainInvitationError),
+  )
+  Ok(#(inv, ticket))
+}
+
+fn build_join_invitation(
+  deps: MitamaDeps,
+  org: Organization,
+  basis: InviteMembershipBasis,
+  eng_opt: Option(Engagement),
+  role: OrgRole,
+  email: String,
+  expires_at: Timestamp,
+  invited_by: Option(Subject),
+  now: Timestamp,
+) -> Result(#(Invitation, OnboardingTicket), MitamaError) {
+  let raw_inv_id = deps.crypto.random_id("inv")
+  use inv_id <- result.try(
+    mitama_account.new_invitation_id(raw_inv_id)
+    |> result.replace_error(InvalidInput("invalid_inv_id")),
+  )
+  use ticket_id <- result.try(
+    mikoshi_kernel.new_onboarding_ticket_id(raw_inv_id)
+    |> result.replace_error(InvalidInput("invalid_ticket_id")),
+  )
+  let secret = deps.crypto.random_secret()
+  use ticket <- result.try(
+    credential.new_onboarding_ticket(ticket_id, secret)
+    |> result.replace_error(InvalidInput("invalid_ticket")),
+  )
+  let token_hash = deps.crypto.hash_onboarding_secret(secret)
+  use inv <- result.try(
+    invitation.create_join_organization_invitation(
+      id: inv_id,
+      org: org,
+      basis: basis,
+      engagement_opt: eng_opt,
+      role: role,
+      email: email,
+      token_hash: token_hash,
+      expires_at: expires_at,
+      invited_by: invited_by,
+      created_at: now,
+    )
+    |> result.map_error(DomainInvitationError),
+  )
+  Ok(#(inv, ticket))
+}
+
+fn gen_subject(deps: MitamaDeps) -> Result(Subject, MitamaError) {
+  mikoshi_kernel.new_subject(deps.crypto.random_id("usr"))
+  |> result.replace_error(InvalidInput("invalid_generated_subject"))
+}
+
+fn validate_ttl(ttl: Int) -> Result(Nil, MitamaError) {
+  case ttl > 0 && ttl <= 2_592_000 {
+    True -> Ok(Nil)
+    False -> Error(InvalidInput("invalid_invite_ttl"))
+  }
+}
+
+fn add_ttl(now: Timestamp, ttl: Int) -> Result(Timestamp, MitamaError) {
+  mikoshi_kernel.timestamp_add_seconds(now, ttl)
+  |> result.replace_error(InvalidInput("invite_expiry_overflow"))
+}
+
+fn map_membership_error(err: membership.MembershipError) -> MitamaError {
+  case err {
+    membership.LastOwnerProtection(oid) -> LastOwnerProtected(oid)
+    other -> DomainMembershipError(other)
+  }
+}
+
+fn ownership_org_opt(acc: Account) -> Option(OrgId) {
+  case acc.ownership {
+    OwnedByOrg(oid) -> Some(oid)
+    SelfOwned -> None
+  }
+}
+
+fn role_string(role: OrgRole) -> String {
+  case role {
+    OrgOwner -> "owner"
+    OrgMember -> "member"
+  }
+}
+
+fn store_error_label(err: StoreError) -> String {
+  case err {
+    NotFound(m) -> "not_found:" <> m
+    Conflict(m) -> "conflict:" <> m
+    Retryable(m) -> "retryable:" <> m
+    StorageFailure(m) -> "storage_failure:" <> m
+  }
+}
+
+fn append_opt(items: List(a), item_opt: Option(a)) -> List(a) {
+  case item_opt {
+    Some(x) -> [x, ..items]
+    None -> items
+  }
+}
+
+fn sort_unique_subjects(items: List(Subject)) -> List(Subject) {
+  items
+  |> list.sort(fn(a, b) {
+    string.compare(
+      mikoshi_kernel.subject_to_string(a),
+      mikoshi_kernel.subject_to_string(b),
+    )
+  })
+  |> dedup_subjects([])
+}
+
+fn dedup_subjects(rest: List(Subject), acc: List(Subject)) -> List(Subject) {
+  case rest {
+    [] -> list.reverse(acc)
+    [x, ..xs] ->
+      case acc {
+        [prev, ..] ->
+          case
+            mikoshi_kernel.subject_to_string(prev)
+            == mikoshi_kernel.subject_to_string(x)
+          {
+            True -> dedup_subjects(xs, acc)
+            False -> dedup_subjects(xs, [x, ..acc])
+          }
+        [] -> dedup_subjects(xs, [x])
+      }
+  }
+}

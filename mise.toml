@@ -61,6 +61,14 @@ dir = "domains/account"
 extends = "pkg:check"
 dir = "apps/kukuri"
 
+[tasks."check:mitama"]
+extends = "pkg:check"
+dir = "apps/mitama"
+
+[tasks."check:yata"]
+extends = "pkg:check"
+dir = "apps/yata"
+
 [tasks."test:kernel"]
 extends = "pkg:test"
 dir = "kernel"
@@ -104,6 +112,14 @@ dir = "domains/account"
 [tasks."test:kukuri"]
 extends = "pkg:test"
 dir = "apps/kukuri"
+
+[tasks."test:mitama"]
+extends = "pkg:test"
+dir = "apps/mitama"
+
+[tasks."test:yata"]
+extends = "pkg:test"
+dir = "apps/yata"
 
 [tasks."fmt:kernel"]
 extends = "pkg:fmt"
@@ -149,6 +165,14 @@ dir = "domains/account"
 extends = "pkg:fmt"
 dir = "apps/kukuri"
 
+[tasks."fmt:mitama"]
+extends = "pkg:fmt"
+dir = "apps/mitama"
+
+[tasks."fmt:yata"]
+extends = "pkg:fmt"
+dir = "apps/yata"
+
 [tasks.check]
 description = "Download deps, build (--warnings-as-errors), test, and format-check all packages sequentially"
 run = [
@@ -163,6 +187,8 @@ run = [
   { task = "check:authn" },
   { task = "check:account" },
   { task = "check:kukuri" },
+  { task = "check:mitama" },
+  { task = "check:yata" },
 ]
 
 [tasks.test]
@@ -179,6 +205,8 @@ run = [
   { task = "test:authn" },
   { task = "test:account" },
   { task = "test:kukuri" },
+  { task = "test:mitama" },
+  { task = "test:yata" },
 ]
 
 [tasks.fmt]
@@ -195,4 +223,6 @@ run = [
   { task = "fmt:authn" },
   { task = "fmt:account" },
   { task = "fmt:kukuri" },
+  { task = "fmt:mitama" },
+  { task = "fmt:yata" },
 ]
