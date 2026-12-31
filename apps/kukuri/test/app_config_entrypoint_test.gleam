@@ -964,11 +964,25 @@ pub fn kek_ring_config_and_cli_parsing_test() {
     ),
   )
 
-  // RewrapKeysFailed error message includes remediation hint for legacy KEKs.
+  // RewrapKeysFailed includes legacy-KEK hint only for decrypt_failed errors.
   assert string.contains(
     app.format_start_error(
       app.RewrapKeysFailed(store.StorageFailure(
         "failed_to_unwrap_private_key:k1:decrypt_failed",
+      )),
+    ),
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+  )
+  assert !string.contains(
+    app.format_start_error(
+      app.RewrapKeysFailed(store.Retryable("pg_transient:55P03")),
+    ),
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+  )
+  assert !string.contains(
+    app.format_start_error(
+      app.RewrapKeysFailed(store.StorageFailure(
+        "failed_to_unwrap_private_key:k1:invalid_utf8",
       )),
     ),
     "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
@@ -1005,6 +1019,7 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
   reset_test_db()
   let k1 = b64_32(0x51)
   let k2 = b64_32(0x52)
+  let k_wrong = b64_32(0x99)
 
   // 1. migration_status reports up_to_date after reset_test_db() migration.
   let assert Ok(db_cfg) =
@@ -1024,7 +1039,50 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
     config.bootstrap_key_config_from_lookup(map_lookup(boot_env))
   let assert Ok(Nil) = app.run_bootstrap_key(boot_cfg, "k-kek-rot-1")
 
-  // 2b. Verify zero-downtime unwrap + RS256 signing with current=KEK_2, previous=[KEK_1]
+  // 2a. Wrong KEK must fail /readyz with 503 not_ready.
+  {
+    let wrong_env =
+      base_valid_env()
+      |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k_wrong)
+      |> with_override("KUKURI_ROLES", "ops")
+      |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+      |> with_override("KUKURI_OPS_PORT", "0")
+    let assert Ok(wrong_cfg) = config.from_lookup(map_lookup(wrong_env))
+    let assert Ok(wrong_ports) =
+      app.default_production_ports_for_config(wrong_cfg)
+    let assert Ok(wrong_running) = app.start(wrong_cfg, wrong_ports)
+    use <- exception.defer(fn() {
+      app.shutdown_with_options(wrong_running, 0, 5000)
+    })
+    let assert Some(ops_port) = app.listener_ports(wrong_running).ops_port
+    let resp = httpc_get(ops_port, "/readyz", None)
+    assert resp.status == 503
+    assert string.contains(resp.body, "\"not_ready\"")
+  }
+
+  // 2b. Rotation Step 1: CURRENT=KEK_1, PREVIOUS=[KEK_2] -> /readyz 200 ready.
+  {
+    let step1_env =
+      base_valid_env()
+      |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+      |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k2)
+      |> with_override("KUKURI_ROLES", "ops")
+      |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+      |> with_override("KUKURI_OPS_PORT", "0")
+    let assert Ok(step1_cfg) = config.from_lookup(map_lookup(step1_env))
+    let assert Ok(step1_ports) =
+      app.default_production_ports_for_config(step1_cfg)
+    let assert Ok(step1_running) = app.start(step1_cfg, step1_ports)
+    use <- exception.defer(fn() {
+      app.shutdown_with_options(step1_running, 0, 5000)
+    })
+    let assert Some(ops_port) = app.listener_ports(step1_running).ops_port
+    let resp = httpc_get(ops_port, "/readyz", None)
+    assert resp.status == 200
+    assert string.contains(resp.body, "\"ready\"")
+  }
+
+  // 2c. Rotation Step 2: CURRENT=KEK_2, PREVIOUS=[KEK_1] -> /readyz 200 ready + RS256 signing
   // BEFORE running rewrap-keys.
   {
     let ring_env =
@@ -1041,6 +1099,10 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
     use <- exception.defer(fn() {
       app.shutdown_with_options(ring_running, 0, 5000)
     })
+    let assert Some(ops_port) = app.listener_ports(ring_running).ops_port
+    let resp = httpc_get(ops_port, "/readyz", None)
+    assert resp.status == 200
+    assert string.contains(resp.body, "\"ready\"")
     let ring_deps = app.deps(ring_running)
     let assert Ok(#(Some(kr), _)) =
       store.with_read_transaction(ring_deps.store, fn(e) { e }, fn(repos) {
@@ -1064,7 +1126,7 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
       |> result.is_ok
   }
 
-  // 3. Rewrap with current=KEK_2, previous=[KEK_1].
+  // 3. Rotation Step 3: Rewrap with current=KEK_2, previous=[KEK_1].
   let rewrap_env = [
     #("KUKURI_DATABASE_URL", test_database_url()),
     #("KUKURI_KEY_ENCRYPTION_KEY", k2),
@@ -1076,7 +1138,7 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
   assert summary1
     == pg_store.RewrapKeysSummary(total: 1, rewrapped: 1, already_current: 0)
 
-  // 4. Retire KEK_1 completely: app starts and rewrap reports already_current=1.
+  // 4. Rotation Step 4: Retire KEK_1 completely: rewrap reports already_current=1.
   let retired_rewrap_env = [
     #("KUKURI_DATABASE_URL", test_database_url()),
     #("KUKURI_KEY_ENCRYPTION_KEY", k2),
@@ -1088,46 +1150,62 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
     == pg_store.RewrapKeysSummary(total: 1, rewrapped: 0, already_current: 1)
 
   // Confirm live app booted with ONLY KEK_2 can unwrap the signing key, sign RS256, and pass readiness.
-  let serve_env =
-    base_valid_env()
-    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k2)
-    |> with_override("KUKURI_ROLES", "ops")
-    |> with_override("KUKURI_NOTIFIER_MODE", "noop")
-    |> with_override("KUKURI_OPS_PORT", "0")
-  let assert Ok(serve_cfg) = config.from_lookup(map_lookup(serve_env))
-  let assert Ok(ports) = app.default_production_ports_for_config(serve_cfg)
-  let assert Ok(running) = app.start(serve_cfg, ports)
-  use <- exception.defer(fn() { app.shutdown_with_options(running, 0, 5000) })
-  let live_deps = app.deps(running)
-  let assert Ok(Some(kr_after)) =
-    store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
-      repos.get_keyring()
+  {
+    let serve_env =
+      base_valid_env()
+      |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k2)
+      |> with_override("KUKURI_ROLES", "ops")
+      |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+      |> with_override("KUKURI_OPS_PORT", "0")
+    let assert Ok(serve_cfg) = config.from_lookup(map_lookup(serve_env))
+    let assert Ok(ports) = app.default_production_ports_for_config(serve_cfg)
+    let assert Ok(running) = app.start(serve_cfg, ports)
+    use <- exception.defer(fn() { app.shutdown_with_options(running, 0, 5000) })
+    let live_deps = app.deps(running)
+    let assert Ok(Some(kr_after)) =
+      store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
+        repos.get_keyring()
+      })
+    let assert Ok(active_after) = kukuri_keyring.signing_key(kr_after)
+    let assert Ok(Some(wrapped_after)) =
+      store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
+        repos.get_private_key(active_after.id)
+      })
+    let assert Ok(der_after) =
+      live_deps.key_protector.unwrap_private_key(active_after.id, wrapped_after)
+    assert live_deps.crypto.sign_rs256_jws(
+        active_after.id,
+        active_after.public_key,
+        claims.IdTokenJwt,
+        der_after,
+        dict.from_list([#("sub", mikoshi_contracts.StringClaim("kek-rot-test"))]),
+      )
+      |> result.is_ok
+    let assert Some(ops_port) = app.listener_ports(running).ops_port
+    let resp = httpc_get(ops_port, "/readyz", None)
+    assert resp.status == 200
+    assert string.contains(resp.body, "\"ready\"")
+  }
+
+  // Confirm retired KEK_1 alone now fails /readyz with 503 not_ready.
+  {
+    let old_only_env =
+      base_valid_env()
+      |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+      |> with_override("KUKURI_ROLES", "ops")
+      |> with_override("KUKURI_NOTIFIER_MODE", "noop")
+      |> with_override("KUKURI_OPS_PORT", "0")
+    let assert Ok(old_cfg) = config.from_lookup(map_lookup(old_only_env))
+    let assert Ok(old_ports) = app.default_production_ports_for_config(old_cfg)
+    let assert Ok(old_running) = app.start(old_cfg, old_ports)
+    use <- exception.defer(fn() {
+      app.shutdown_with_options(old_running, 0, 5000)
     })
-  let assert Ok(active_after) = kukuri_keyring.signing_key(kr_after)
-  let assert Ok(Some(wrapped_after)) =
-    store.with_read_transaction(live_deps.store, fn(e) { e }, fn(repos) {
-      repos.get_private_key(active_after.id)
-    })
-  let assert Ok(der_after) =
-    live_deps.key_protector.unwrap_private_key(active_after.id, wrapped_after)
-  assert live_deps.crypto.sign_rs256_jws(
-      active_after.id,
-      active_after.public_key,
-      claims.IdTokenJwt,
-      der_after,
-      dict.from_list([#("sub", mikoshi_contracts.StringClaim("kek-rot-test"))]),
-    )
-    |> result.is_ok
-  let assert Some(ops_port) = app.listener_ports(running).ops_port
-  let req =
-    request.new()
-    |> request.set_method(Get)
-    |> request.set_scheme(http.Http)
-    |> request.set_host("127.0.0.1")
-    |> request.set_port(ops_port)
-    |> request.set_path("/readyz")
-  let assert Ok(resp) = httpc.send(req)
-  assert resp.status == 200
+    let assert Some(ops_port) = app.listener_ports(old_running).ops_port
+    let resp = httpc_get(ops_port, "/readyz", None)
+    assert resp.status == 503
+    assert string.contains(resp.body, "\"not_ready\"")
+  }
 }
 
 pub fn log_redaction_masks_real_gleam_config_secrets_test() {

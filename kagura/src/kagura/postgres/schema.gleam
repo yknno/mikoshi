@@ -17,6 +17,10 @@ const status_tx_timeout_ms = 20_000
 
 const statement_timeout_ms = 15_000
 
+const ddl_lock_timeout_ms = 15_000
+
+const ddl_statement_timeout_ms = 30_000
+
 /// A single versioned, ordered schema migration step.
 pub type Migration {
   Migration(version: Int, name: String, statements: List(String))
@@ -214,13 +218,13 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, KaguraError) {
       use _ <- result.try(exec_sql(
         tx,
         "SET LOCAL lock_timeout = '"
-          <> int.to_string(statement_timeout_ms)
+          <> int.to_string(ddl_lock_timeout_ms)
           <> "ms'",
       ))
       use _ <- result.try(exec_sql(
         tx,
         "SET LOCAL statement_timeout = '"
-          <> int.to_string(statement_timeout_ms)
+          <> int.to_string(ddl_statement_timeout_ms)
           <> "ms'",
       ))
       use _ <- result.try(exec_sql(
@@ -430,7 +434,6 @@ fn map_query_error(err: pog.QueryError) -> KaguraError {
     pog.PostgresqlError(code: "40P01", ..) ->
       BackendRetryable("deadlock_detected")
     pog.PostgresqlError(code: "55P03", ..)
-    | pog.PostgresqlError(code: "57014", ..)
     | pog.PostgresqlError(code: "57P03", ..)
     | pog.PostgresqlError(code: "57P01", ..)
     | pog.PostgresqlError(code: "57P02", ..)

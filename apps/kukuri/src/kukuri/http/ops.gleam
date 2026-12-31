@@ -40,7 +40,7 @@ pub fn with_metrics_renderer(
 
 /// Pure `gleam_http` handler serving `GET /healthz` (liveness),
 /// `GET /readyz` (readiness: not draining, valid config, reachable DB read-only
-/// tx, active signing key, and wrapped private key present), and optionally
+/// tx, active signing key, and wrapped private key present and decryptable), and optionally
 /// `GET /metrics` (Prometheus 0.0.4).
 /// Never echoes internal error details or key IDs.
 pub fn handle(

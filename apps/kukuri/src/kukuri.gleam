@@ -76,7 +76,9 @@ pub fn usage_text() -> String {
   <> "  check-config            Validate environment configuration and print summary\n"
   <> "  bootstrap-key <key_id>  Initialize the first active RS256 signing key\n"
   <> "  rewrap-keys             Re-encrypt signing private keys with the current KEK\n"
-  <> "                          (run after rolling all serving pods onto the new KEK)\n"
+  <> "                          (KEK rotation order: 1. roll pods with new KEK in PREVIOUS,\n"
+  <> "                           2. roll pods with CURRENT=new & PREVIOUS=old,\n"
+  <> "                           3. run rewrap-keys, 4. remove old KEK from PREVIOUS)\n"
   <> "  help, -h, --help        Show this help text"
 }
 

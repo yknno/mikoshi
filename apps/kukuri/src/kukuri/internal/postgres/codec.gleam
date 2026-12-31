@@ -6,7 +6,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kukuri/internal/claim_json
-import kukuri/port/store.{type StoreError, Conflict, StorageFailure}
+import kukuri/port/store.{type StoreError, Conflict, Retryable, StorageFailure}
 import kukuri_client.{type Client}
 import kukuri_flow.{type AuthFlow}
 import kukuri_grant/consent.{type Consent}
@@ -38,6 +38,28 @@ pub fn format_query_error(err: pog.QueryError) -> String {
     pog.UnexpectedResultType(_) -> "unexpected_result_type"
     pog.QueryTimeout -> "query_timeout"
     pog.ConnectionUnavailable -> "connection_unavailable"
+  }
+}
+
+/// Maps a `pog.QueryError` to `StoreError`, classifying transient lock,
+/// serialization, shutdown, and connection errors as `Retryable` while leaving
+/// `57014` (`query_canceled` / `statement_timeout`) as non-retryable
+/// `StorageFailure`.
+pub fn map_query_error(err: pog.QueryError) -> StoreError {
+  case err {
+    pog.PostgresqlError(code: "40001", ..) -> Retryable("serialization_failure")
+    pog.PostgresqlError(code: "40P01", ..) -> Retryable("deadlock_detected")
+    pog.PostgresqlError(code: "55P03", ..)
+    | pog.PostgresqlError(code: "57P03", ..)
+    | pog.PostgresqlError(code: "57P01", ..)
+    | pog.PostgresqlError(code: "57P02", ..)
+    | pog.PostgresqlError(code: "08000", ..)
+    | pog.PostgresqlError(code: "08003", ..)
+    | pog.PostgresqlError(code: "08006", ..) ->
+      Retryable("pg_transient:" <> err.code)
+    pog.QueryTimeout -> Retryable("query_timeout")
+    pog.ConnectionUnavailable -> Retryable("connection_unavailable")
+    _ -> StorageFailure(format_query_error(err))
   }
 }
 

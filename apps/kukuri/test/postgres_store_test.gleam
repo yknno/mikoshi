@@ -4870,7 +4870,11 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
     adapter.jwe_aes256_gcm_rewrap_protectors(kek3, [kek2, kek1])
 
   // 1. Empty table succeeds with zeroes.
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+  assert pg_store.rewrap_private_keys(
+      conn,
+      p2,
+      Some(key_protector.as_unwrapper(p1)),
+    )
     == Ok(pg_store.RewrapKeysSummary(total: 0, rewrapped: 0, already_current: 0))
 
   // 2. Multi-generation rotation: KEK_1 + KEK_2 + KEK_3 -> KEK_3 with fallback [KEK_2, KEK_1].
@@ -4941,7 +4945,14 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
   let rw_done = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
-      process.send(rw_done, pg_store.rewrap_private_keys(conn, p2, Some(p1)))
+      process.send(
+        rw_done,
+        pg_store.rewrap_private_keys(
+          conn,
+          p2,
+          Some(key_protector.as_unwrapper(p1)),
+        ),
+      )
     })
   process.sleep(80)
   assert process.receive(rw_done, within: 0) == Error(Nil)
@@ -4981,7 +4992,11 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
       repos.insert_private_key(kid("rw-b"), w4)
     })
 
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+  assert pg_store.rewrap_private_keys(
+      conn,
+      p2,
+      Some(key_protector.as_unwrapper(p1)),
+    )
     == Error(store.StorageFailure(
       "failed_to_unwrap_private_key:rw-b:decrypt_failed",
     ))
@@ -4994,14 +5009,19 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
   assert result.is_error(p2.unwrap_private_key(kid("rw-a"), still_w1))
   assert p1.unwrap_private_key(kid("rw-a"), still_w1) == Ok(der1)
 
-  // 5. Corrupt rows report classified codes (invalid_utf8, kid_mismatch).
+  // 5. Corrupt rows report classified codes (invalid_utf8, kid_mismatch)
+  // without invoking fallback_unwrapper.
+  let panic_fallback =
+    key_protector.KeyUnwrapperPort(unwrap_private_key: fn(_, _) {
+      panic as "fallback must not be called on structural error"
+    })
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       use _ <- result.try(repos.delete_private_key(kid("rw-a")))
       use _ <- result.try(repos.delete_private_key(kid("rw-b")))
       repos.insert_private_key(kid("rw-utf8"), <<0xff, 0xfe>>)
     })
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+  assert pg_store.rewrap_private_keys(conn, p2, Some(panic_fallback))
     == Error(store.StorageFailure(
       "failed_to_unwrap_private_key:rw-utf8:invalid_utf8",
     ))
@@ -5012,7 +5032,7 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
       use _ <- result.try(repos.delete_private_key(kid("rw-utf8")))
       repos.insert_private_key(kid("rw-kid"), wrong_kid_wrapped)
     })
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+  assert pg_store.rewrap_private_keys(conn, p2, Some(panic_fallback))
     == Error(store.StorageFailure(
       "failed_to_unwrap_private_key:rw-kid:kid_mismatch",
     ))
@@ -5091,7 +5111,11 @@ pub fn pg_migrate_and_rewrap_survive_lock_wait_beyond_5s_test() {
     process.spawn_unlinked(fn() {
       process.send(
         rw_waiter_done,
-        pg_store.rewrap_private_keys(conn, p2, Some(p1)),
+        pg_store.rewrap_private_keys(
+          conn,
+          p2,
+          Some(key_protector.as_unwrapper(p1)),
+        ),
       )
     })
 
@@ -5115,4 +5139,35 @@ pub fn pg_migrate_and_rewrap_survive_lock_wait_beyond_5s_test() {
       repos.get_private_key(kid("rw-5s"))
     })
   assert p2.unwrap_private_key(kid("rw-5s"), rw_after) == Ok(der)
+}
+
+pub fn codec_map_query_error_classifies_57014_non_retryable_test() {
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "55P03",
+      name: "lock_not_available",
+      message: "canceling statement due to lock timeout",
+    ))
+    == store.Retryable("pg_transient:55P03")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "57014",
+      name: "query_canceled",
+      message: "canceling statement due to statement timeout",
+    ))
+    == store.StorageFailure("pg_error:57014:query_canceled")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "40001",
+      name: "serialization_failure",
+      message: "",
+    ))
+    == store.Retryable("serialization_failure")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "40P01",
+      name: "deadlock_detected",
+      message: "",
+    ))
+    == store.Retryable("deadlock_detected")
+  assert codec.map_query_error(pog.QueryTimeout)
+    == store.Retryable("query_timeout")
+  assert codec.map_query_error(pog.ConnectionUnavailable)
+    == store.Retryable("connection_unavailable")
 }

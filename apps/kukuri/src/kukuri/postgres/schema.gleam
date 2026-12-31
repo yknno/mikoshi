@@ -25,6 +25,10 @@ const status_tx_timeout_ms = 20_000
 
 const statement_timeout_ms = 15_000
 
+const ddl_lock_timeout_ms = 15_000
+
+const ddl_statement_timeout_ms = 30_000
+
 /// A single versioned, ordered `kukuri` schema migration step.
 pub type Migration {
   Migration(version: Int, name: String, statements: List(String))
@@ -690,19 +694,19 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
           |> pog.execute(tx)
         {
           Ok(_) -> Ok(Nil)
-          Error(err) -> Error(map_query_error(err))
+          Error(err) -> Error(codec.map_query_error(err))
         },
       )
       use _ <- result.try(exec_sql(
         tx,
         "SET LOCAL lock_timeout = '"
-          <> int.to_string(statement_timeout_ms)
+          <> int.to_string(ddl_lock_timeout_ms)
           <> "ms'",
       ))
       use _ <- result.try(exec_sql(
         tx,
         "SET LOCAL statement_timeout = '"
-          <> int.to_string(statement_timeout_ms)
+          <> int.to_string(ddl_statement_timeout_ms)
           <> "ms'",
       ))
       use _ <- result.try(exec_sql(
@@ -721,7 +725,7 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
   {
     Ok(Nil) -> Ok(Nil)
     Error(pog.TransactionRolledBack(err)) -> Error(err)
-    Error(pog.TransactionQueryError(err)) -> Error(map_query_error(err))
+    Error(pog.TransactionQueryError(err)) -> Error(codec.map_query_error(err))
   }
   case run_kukuri {
     Error(err) -> Error(err)
@@ -765,7 +769,7 @@ pub fn migration_status(
           {
             Ok(pog.Returned(rows: [present, ..], ..)) -> Ok(present)
             Ok(pog.Returned(rows: [], ..)) -> Ok(False)
-            Error(err) -> Error(map_query_error(err))
+            Error(err) -> Error(codec.map_query_error(err))
           },
         )
         case exists {
@@ -780,7 +784,7 @@ pub fn migration_status(
     {
       Ok(pair) -> Ok(pair)
       Error(pog.TransactionRolledBack(err)) -> Error(err)
-      Error(pog.TransactionQueryError(err)) -> Error(map_query_error(err))
+      Error(pog.TransactionQueryError(err)) -> Error(codec.map_query_error(err))
     },
   )
   use kagura_status <- result.try(case kagura_schema.migration_status(conn) {
@@ -806,7 +810,7 @@ fn require_current_schema(tx: pog.Connection) -> Result(Nil, StoreError) {
     Ok(pog.Returned(rows: [Some(_), ..], ..)) -> Ok(Nil)
     Ok(pog.Returned(rows: [None, ..], ..)) | Ok(pog.Returned(rows: [], ..)) ->
       Error(StorageFailure("empty_search_path"))
-    Error(err) -> Error(map_query_error(err))
+    Error(err) -> Error(codec.map_query_error(err))
   }
 }
 
@@ -833,26 +837,7 @@ fn validate_migrations(known: List(Migration)) -> Result(Nil, StoreError) {
 fn exec_sql(tx: pog.Connection, sql: String) -> Result(Nil, StoreError) {
   case pog.query(sql) |> pog.execute(tx) {
     Ok(_) -> Ok(Nil)
-    Error(err) -> Error(map_query_error(err))
-  }
-}
-
-fn map_query_error(err: pog.QueryError) -> StoreError {
-  case err {
-    pog.PostgresqlError(code: "40001", ..) -> Retryable("serialization_failure")
-    pog.PostgresqlError(code: "40P01", ..) -> Retryable("deadlock_detected")
-    pog.PostgresqlError(code: "55P03", ..)
-    | pog.PostgresqlError(code: "57014", ..)
-    | pog.PostgresqlError(code: "57P03", ..)
-    | pog.PostgresqlError(code: "57P01", ..)
-    | pog.PostgresqlError(code: "57P02", ..)
-    | pog.PostgresqlError(code: "08000", ..)
-    | pog.PostgresqlError(code: "08003", ..)
-    | pog.PostgresqlError(code: "08006", ..) ->
-      Retryable("pg_transient:" <> err.code)
-    pog.QueryTimeout -> Retryable("query_timeout")
-    pog.ConnectionUnavailable -> Retryable("connection_unavailable")
-    _ -> StorageFailure(codec.format_query_error(err))
+    Error(err) -> Error(codec.map_query_error(err))
   }
 }
 
@@ -877,7 +862,7 @@ fn query_applied_migrations(
     |> pog.execute(conn)
   {
     Ok(pog.Returned(rows:, ..)) -> Ok(rows)
-    Error(err) -> Error(map_query_error(err))
+    Error(err) -> Error(codec.map_query_error(err))
   }
 }
 
@@ -928,7 +913,7 @@ fn apply_migration(
     |> pog.execute(tx)
   {
     Ok(_) -> Ok(Nil)
-    Error(err) -> Error(map_query_error(err))
+    Error(err) -> Error(codec.map_query_error(err))
   }
 }
 
@@ -940,7 +925,7 @@ pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   case
     pog.query(sql) |> pog.timeout(statement_timeout_ms) |> pog.execute(conn)
   {
-    Error(err) -> Error(map_query_error(err))
+    Error(err) -> Error(codec.map_query_error(err))
     Ok(_) ->
       case kagura_schema.truncate_all(conn) {
         Ok(Nil) -> Ok(Nil)

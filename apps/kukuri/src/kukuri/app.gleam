@@ -860,7 +860,7 @@ pub fn migration_status(
 pub fn run_rewrap_keys(
   cfg: RewrapKeysConfig,
 ) -> Result(pg_store.RewrapKeysSummary, AppStartError) {
-  use #(current_protector, fallback_protector) <- result.try(
+  use #(current_protector, fallback_unwrapper) <- result.try(
     adapter.jwe_aes256_gcm_rewrap_protectors(
       cfg.key_encryption_key,
       cfg.previous_key_encryption_keys,
@@ -868,7 +868,7 @@ pub fn run_rewrap_keys(
     |> result.map_error(InvalidKeyEncryptionKey),
   )
   with_single_pg_conn(cfg.database, fn(conn) {
-    pg_store.rewrap_private_keys(conn, current_protector, fallback_protector)
+    pg_store.rewrap_private_keys(conn, current_protector, fallback_unwrapper)
     |> result.map_error(RewrapKeysFailed)
   })
 }
@@ -916,6 +916,15 @@ fn format_store_error(err: store.StoreError) -> String {
   }
 }
 
+fn is_rewrap_decrypt_failure(err: store.StoreError) -> Bool {
+  case err {
+    store.StorageFailure(reason) ->
+      string.starts_with(reason, "failed_to_unwrap_private_key:")
+      && string.ends_with(reason, ":decrypt_failed")
+    _ -> False
+  }
+}
+
 pub fn format_start_error(err: AppStartError) -> String {
   case err {
     InvalidDatabaseConfig(reason) -> "invalid database config: " <> reason
@@ -923,9 +932,13 @@ pub fn format_start_error(err: AppStartError) -> String {
     DatabaseNotReady(e) -> "database not ready: " <> format_store_error(e)
     MigrationFailed(e) -> "migration failed: " <> format_store_error(e)
     RewrapKeysFailed(e) ->
-      "rewrap keys failed: "
-      <> format_store_error(e)
-      <> " (ensure KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS includes every active legacy KEK)"
+      case is_rewrap_decrypt_failure(e) {
+        True ->
+          "rewrap keys failed: "
+          <> format_store_error(e)
+          <> " (ensure KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS includes every active legacy KEK)"
+        False -> "rewrap keys failed: " <> format_store_error(e)
+      }
     InvalidKeyEncryptionKey(reason) -> "invalid key encryption key: " <> reason
     NotifierStartFailed(reason) -> "notifier start failed: " <> reason
     DepsBuildFailed(e) -> "deps build failed: " <> string.inspect(e)

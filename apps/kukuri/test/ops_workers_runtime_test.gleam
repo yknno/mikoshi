@@ -477,6 +477,17 @@ pub fn http_ops_healthz_and_readyz_contract_test() {
   assert !string.contains(r_missing.body, "ops-k1")
   assert !string.contains(r_missing.body, "private_key")
 
+  // Wrong KEK (cannot unwrap active signing key) -> 503 without leaking details
+  let assert Ok(wrong_kp) =
+    adapter.jwe_aes256_gcm_key_protector(deps.crypto.random_bytes(32))
+  let deps_wrong_kek = types.Deps(..deps, key_protector: wrong_kp)
+  let r_wrong_kek =
+    http_ops.handle(deps_wrong_kek, ops_cfg, req_get("/readyz", None))
+  assert r_wrong_kek.status == 503
+  assert decode_json_string_field(r_wrong_kek.body, "status") == "not_ready"
+  assert !string.contains(r_wrong_kek.body, "ops-k1")
+  assert !string.contains(r_wrong_kek.body, "decrypt")
+
   // Store outage -> 503 generic not_ready
   let broken_store =
     store.Store(
@@ -3122,14 +3133,12 @@ pub fn jwe_key_protector_ring_test() {
   assert p5.unwrap_private_key(kid1, w_new) == Ok(der)
   assert result.is_error(p2.unwrap_private_key(kid1, w_new))
 
-  // Single-pass rewrap protectors: fallback unwraps previous KEKs only and refuses to wrap.
+  // Single-pass rewrap protectors: fallback is unwrap-only (KeyUnwrapperPort) for previous KEKs only.
   let assert Ok(#(cur_rw, Some(fb_rw))) =
     adapter.jwe_aes256_gcm_rewrap_protectors(k5, [k2, k1])
   assert fb_rw.unwrap_private_key(kid1, w_old) == Ok(der)
   assert fb_rw.unwrap_private_key(kid1, w_k2) == Ok(der)
   assert result.is_error(fb_rw.unwrap_private_key(kid1, w_new))
-  assert fb_rw.wrap_private_key(kid1, der)
-    == Error("fallback_key_protector_is_unwrap_only")
   assert cur_rw.unwrap_private_key(kid1, w_new) == Ok(der)
   assert result.is_error(cur_rw.unwrap_private_key(kid1, w_old))
   let assert Ok(#(_, None)) = adapter.jwe_aes256_gcm_rewrap_protectors(k5, [])

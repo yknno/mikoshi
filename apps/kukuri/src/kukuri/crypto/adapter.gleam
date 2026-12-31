@@ -13,7 +13,10 @@ import gose/jose/jwk
 import gose/jose/jws
 import kukuri/internal/claim_json
 import kukuri/port/crypto.{type Crypto, type RsaKeyPair, Crypto, RsaKeyPair} as _
-import kukuri/port/key_protector.{type KeyProtectorPort, KeyProtectorPort}
+import kukuri/port/key_protector.{
+  type KeyProtectorPort, type KeyUnwrapperPort, KeyProtectorPort,
+  KeyUnwrapperPort,
+}
 import kukuri_flow.{type PkceChallenge}
 import kukuri_grant/claims.{type JwtTyp}
 import kukuri_keyring.{type PublicKeyJwk, RsaPublicKey}
@@ -421,17 +424,17 @@ pub fn jwe_aes256_gcm_key_protector_ring(
     ])
     |> result.map_error(gose.error_message),
   )
-  Ok(build_key_protector(Some(current_kek), decryptor))
+  Ok(build_key_protector(current_kek, decryptor))
 }
 
-/// Validates a KEK ring once and returns `#(current_protector, fallback_unwrap_only)`.
+/// Validates a KEK ring once and returns `#(current_protector, fallback_unwrapper)`.
 /// `current_protector` wraps and unwraps exclusively with `current_kek_bytes`.
-/// `fallback_unwrap_only` (present when `previous_kek_bytes` is non-empty)
-/// unwraps exclusively with `previous_kek_bytes` and refuses to wrap.
+/// `fallback_unwrapper` (present when `previous_kek_bytes` is non-empty)
+/// unwraps exclusively with `previous_kek_bytes` and has no wrap capability.
 pub fn jwe_aes256_gcm_rewrap_protectors(
   current_kek_bytes: BitArray,
   previous_kek_bytes: List(BitArray),
-) -> Result(#(KeyProtectorPort, option.Option(KeyProtectorPort)), String) {
+) -> Result(#(KeyProtectorPort, option.Option(KeyUnwrapperPort)), String) {
   use #(current_kek, previous_keks) <- result.try(parse_and_validate_keks(
     current_kek_bytes,
     previous_kek_bytes,
@@ -440,8 +443,7 @@ pub fn jwe_aes256_gcm_rewrap_protectors(
     jwe.key_decryptor(gose.Direct, gose.AesGcm(gose.Aes256), keys: [current_kek])
     |> result.map_error(gose.error_message),
   )
-  let current_protector =
-    build_key_protector(Some(current_kek), current_decryptor)
+  let current_protector = build_key_protector(current_kek, current_decryptor)
   case previous_keks {
     [] -> Ok(#(current_protector, None))
     [_, ..] -> {
@@ -453,10 +455,7 @@ pub fn jwe_aes256_gcm_rewrap_protectors(
         )
         |> result.map_error(gose.error_message),
       )
-      Ok(#(
-        current_protector,
-        Some(build_key_protector(None, fallback_decryptor)),
-      ))
+      Ok(#(current_protector, Some(build_key_unwrapper(fallback_decryptor))))
     }
   }
 }
@@ -497,15 +496,11 @@ fn parse_and_validate_keks(
 }
 
 fn build_key_protector(
-  wrap_key: option.Option(gose.Key(String)),
+  current_kek: gose.Key(String),
   decryptor: jwe.Decryptor,
 ) -> KeyProtectorPort {
   KeyProtectorPort(
     wrap_private_key: fn(key_id, private_key_der) {
-      use current_kek <- result.try(case wrap_key {
-        Some(k) -> Ok(k)
-        None -> Error("fallback_key_protector_is_unwrap_only")
-      })
       use _ <- result.try(case bit_array.byte_size(private_key_der) > 0 {
         True -> Ok(Nil)
         False -> Error("empty private key material")
@@ -525,34 +520,48 @@ fn build_key_protector(
       Ok(<<compact:utf8>>)
     },
     unwrap_private_key: fn(expected_key_id, wrapped_bytes) {
-      use compact <- result.try(
-        bit_array.to_string(wrapped_bytes)
-        |> result.replace_error("wrapped private key is not valid UTF-8"),
-      )
-      use parsed <- result.try(
-        jwe.parse_compact(compact) |> result.map_error(gose.error_message),
-      )
-      use _ <- result.try(
-        case
-          !jwe.has_shared_unprotected_header(parsed)
-          && !jwe.has_unprotected_header(parsed)
-        {
-          True -> Ok(Nil)
-          False -> Error("unexpected unprotected header in wrapped private key")
-        },
-      )
-      let expected_kid = mikoshi_kernel.key_id_to_string(expected_key_id)
-      use _ <- result.try(case jwe.kid(parsed) == Ok(expected_kid) {
-        True -> Ok(Nil)
-        False -> Error("wrapped private key kid mismatch")
-      })
-      use _ <- result.try(case jwe.cty(parsed) == Ok("pkcs8-der") {
-        True -> Ok(Nil)
-        False -> Error("wrapped private key cty mismatch")
-      })
-      jwe.decrypt(decryptor, parsed) |> result.map_error(gose.error_message)
+      unwrap_with_decryptor(decryptor, expected_key_id, wrapped_bytes)
     },
   )
+}
+
+fn build_key_unwrapper(decryptor: jwe.Decryptor) -> KeyUnwrapperPort {
+  KeyUnwrapperPort(unwrap_private_key: fn(expected_key_id, wrapped_bytes) {
+    unwrap_with_decryptor(decryptor, expected_key_id, wrapped_bytes)
+  })
+}
+
+fn unwrap_with_decryptor(
+  decryptor: jwe.Decryptor,
+  expected_key_id: KeyId,
+  wrapped_bytes: BitArray,
+) -> Result(BitArray, String) {
+  use compact <- result.try(
+    bit_array.to_string(wrapped_bytes)
+    |> result.replace_error("wrapped private key is not valid UTF-8"),
+  )
+  use parsed <- result.try(
+    jwe.parse_compact(compact) |> result.map_error(gose.error_message),
+  )
+  use _ <- result.try(
+    case
+      !jwe.has_shared_unprotected_header(parsed)
+      && !jwe.has_unprotected_header(parsed)
+    {
+      True -> Ok(Nil)
+      False -> Error("unexpected unprotected header in wrapped private key")
+    },
+  )
+  let expected_kid = mikoshi_kernel.key_id_to_string(expected_key_id)
+  use _ <- result.try(case jwe.kid(parsed) == Ok(expected_kid) {
+    True -> Ok(Nil)
+    False -> Error("wrapped private key kid mismatch")
+  })
+  use _ <- result.try(case jwe.cty(parsed) == Ok("pkcs8-der") {
+    True -> Ok(Nil)
+    False -> Error("wrapped private key cty mismatch")
+  })
+  jwe.decrypt(decryptor, parsed) |> result.map_error(gose.error_message)
 }
 
 /// Pure-Gleam JWE (`dir` + `A256GCM`) envelope key protector binding wrapped
