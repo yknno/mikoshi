@@ -44,6 +44,7 @@ jobs:
           KUKURI_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
           MITAMA_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
           YATA_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
+          MIKOSHI_TEST_DATABASE_URL: postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi
         run: |
           for pkg in \
             kernel \
@@ -58,7 +59,8 @@ jobs:
             domains/account \
             apps/kukuri \
             apps/mitama \
-            apps/yata
+            apps/yata \
+            apps/mikoshi
           do
             echo "::group::$pkg"
             (

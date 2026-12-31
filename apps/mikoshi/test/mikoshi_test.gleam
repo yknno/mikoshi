@@ -1,0 +1,1460 @@
+import envoy
+import exception
+import gleam/bit_array
+import gleam/crypto
+import gleam/dict.{type Dict}
+import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/http.{Get, Post}
+import gleam/http/request
+import gleam/http/response.{type Response}
+import gleam/httpc
+import gleam/int
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import gleam/uri
+import gleeunit
+import kagura
+import kukuri/app as kukuri_app
+import kukuri/config as kukuri_config
+import kukuri/http/internal as kukuri_internal
+import kukuri/http/public as kukuri_public
+import kukuri/http/server as http_server
+import kukuri/observability
+import kukuri/runtime
+import kukuri/usecase/admin_service
+import kukuri/usecase/types as kukuri_types
+import kukuri_grant/claims as grant_claims
+import mikoshi/app as mikoshi_app
+import mikoshi/config.{MikoshiConfig}
+import mikoshi/http/ui
+import mikoshi_contracts
+import mikoshi_kernel
+import mikoshi_kernel/credential
+import mitama_account
+import mitama_account/account
+import mitama_account/claims_projection
+import pog
+import yata/mock_google
+import yata/port as yata_port
+
+const test_issuer = "https://id.example.com"
+
+const test_mitama_aud = "https://id.example.com/mitama"
+
+const test_portal_cid = "mikoshi-portal"
+
+const test_portal_redirect = "https://id.example.com/portal"
+
+const test_operator_token = "op-secret-token-0123456789abcdef0123"
+
+const test_google_cid = "google-client-e2e"
+
+const test_google_secret = "google-secret-e2e"
+
+pub fn main() {
+  gleeunit.main()
+}
+
+fn test_database_url() -> String {
+  case envoy.get("MIKOSHI_TEST_DATABASE_URL") {
+    Ok(url) if url != "" -> url
+    _ -> "postgres://mikoshi:mikoshi@127.0.0.1:5432/mikoshi"
+  }
+}
+
+fn ts(sec: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(t) = mikoshi_kernel.timestamp_from_unix_seconds(sec)
+  t
+}
+
+fn now_unix_seconds() -> Int {
+  let clock = yata_port.system_clock()
+  mikoshi_kernel.timestamp_to_unix_seconds(clock.now())
+}
+
+fn b64url(bytes: BitArray) -> String {
+  bit_array.base64_url_encode(bytes, False)
+}
+
+fn pkce_pair() -> #(String, String) {
+  let verifier = b64url(crypto.strong_random_bytes(32))
+  let challenge = b64url(crypto.hash(crypto.Sha256, <<verifier:utf8>>))
+  #(verifier, challenge)
+}
+
+fn truncate_all_tables(db_url: String) -> Nil {
+  let pool_name = process.new_name("mikoshi_e2e_cleanup")
+  let assert Ok(pog_cfg) = pog.url_config(pool_name, db_url)
+  let assert Ok(started) = pog.start(pog.pool_size(pog_cfg, 1))
+  let conn = started.data
+  let stmts = [
+    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
+    "DELETE FROM kagura_jobs",
+  ]
+  list.each(stmts, fn(sql) {
+    let _ = pog.query(sql) |> pog.execute(conn)
+    Nil
+  })
+  process.unlink(started.pid)
+  process.send_exit(started.pid)
+}
+
+fn start_test_mikoshi(
+  mock: mock_google.MockGoogle,
+) -> #(mikoshi_app.RunningMikoshi, Int, Int, Int) {
+  let db_url = test_database_url()
+  let assert Ok(issuer) = mikoshi_kernel.new_issuer_uri(test_issuer)
+  let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(pub_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 32_768, None)
+  let assert Ok(int_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 32_768, None)
+  let assert Ok(ops_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 16_384, None)
+  let assert Ok(pub_cfg) =
+    kukuri_public.new_config(
+      issuer: issuer,
+      login_ui_url: test_issuer <> "/login",
+      consent_ui_url: test_issuer <> "/consent",
+    )
+  let assert Ok(int_cfg) =
+    kukuri_internal.new_bearer_config(
+      issuer: issuer,
+      login_submission_mode: kukuri_internal.TrustedDirectOnly,
+      credentials: [
+        kukuri_internal.BearerCredential(
+          token: "kukuri-internal-bearer-0123456789abcdef",
+          scopes: [
+            kukuri_internal.AdminControlScope,
+            kukuri_internal.LoginCompletionScope,
+          ],
+        ),
+      ],
+    )
+  let assert Ok(node_id) = kagura.new_node_id("node-mikoshi-e2e")
+  let kukuri_cfg =
+    kukuri_config.AppConfig(
+      usecase_config: kukuri_types.default_config(issuer),
+      database: kukuri_config.DatabaseConfig(
+        database_url: db_url,
+        pool_size: 4,
+        connect_timeout_ms: 5000,
+        auto_migrate: True,
+      ),
+      secrets: runtime.PepperedSecrets(
+        current_client_secret_pepper: <<11:256>>,
+        previous_client_secret_peppers: [],
+        key_encryption_key: <<22:256>>,
+        previous_key_encryption_keys: [],
+      ),
+      notifier_mode: kukuri_config.LocalNotifierMode,
+      node_id: node_id,
+      public_role: Some(kukuri_config.PublicRoleConfig(
+        bind: pub_bind,
+        config: pub_cfg,
+      )),
+      internal_role: Some(kukuri_config.InternalRoleConfig(
+        bind: int_bind,
+        config: int_cfg,
+        login_submission_mode: kukuri_internal.TrustedDirectOnly,
+      )),
+      ops_role: Some(kukuri_config.OpsRoleConfig(bind: ops_bind)),
+      bcl_worker: None,
+      maintenance_worker: None,
+      observability: kukuri_config.ObservabilityConfig(
+        log_format: observability.NoLogFormat,
+        log_level: observability.InfoLevel,
+      ),
+      shutdown: kukuri_config.ShutdownConfig(
+        drain_grace_ms: 0,
+        shutdown_timeout_ms: 2000,
+      ),
+    )
+  let cfg =
+    MikoshiConfig(
+      kukuri: kukuri_cfg,
+      google_client_id: test_google_cid,
+      google_client_secret: test_google_secret,
+      google_endpoints: mock.endpoints,
+      mitama_resource_uri: mitama_aud,
+      operator_bearer_token: Some(test_operator_token),
+      portal_client_id: test_portal_cid,
+      portal_redirect_uri: test_portal_redirect,
+    )
+  let assert Ok(running) = mikoshi_app.start(cfg)
+  let ports = mikoshi_app.listener_ports(running)
+  let assert Some(pub_port) = ports.public_port
+  let assert Some(int_port) = ports.internal_port
+  let assert Some(ops_port) = ports.ops_port
+  #(running, pub_port, int_port, ops_port)
+}
+
+// ---------------------------------------------------------------------------
+// Test-only HTTP + Cookie Jar helpers
+// ---------------------------------------------------------------------------
+
+type CookieJar =
+  Dict(String, String)
+
+fn empty_jar() -> CookieJar {
+  dict.new()
+}
+
+fn update_jar(jar: CookieJar, resp: Response(String)) -> CookieJar {
+  list.fold(resp.headers, jar, fn(acc, hdr) {
+    case string.lowercase(hdr.0) == "set-cookie" {
+      False -> acc
+      True -> {
+        let parts = string.split(hdr.1, ";")
+        case parts {
+          [] -> acc
+          [nv, ..attrs] ->
+            case string.split_once(nv, "=") {
+              Error(Nil) -> acc
+              Ok(#(k, v)) -> {
+                let name = string.trim(k)
+                let val = string.trim(v)
+                let expired =
+                  val == ""
+                  || list.any(attrs, fn(a) {
+                    let lower = string.lowercase(string.trim(a))
+                    lower == "max-age=0"
+                    || string.starts_with(lower, "max-age=-")
+                  })
+                case expired {
+                  True -> dict.delete(acc, name)
+                  False -> dict.insert(acc, name, val)
+                }
+              }
+            }
+        }
+      }
+    }
+  })
+}
+
+fn cookie_header(jar: CookieJar) -> Option(String) {
+  let pairs =
+    dict.to_list(jar)
+    |> list.map(fn(p) { p.0 <> "=" <> p.1 })
+  case pairs {
+    [] -> None
+    _ -> Some(string.join(pairs, "; "))
+  }
+}
+
+fn send_raw(
+  port: Int,
+  method: http.Method,
+  path_and_query: String,
+  jar: CookieJar,
+  extra_headers: List(#(String, String)),
+  body: String,
+) -> #(Response(String), CookieJar) {
+  let url = "http://127.0.0.1:" <> int.to_string(port) <> path_and_query
+  let assert Ok(base) = request.to(url)
+  let req =
+    base
+    |> request.set_method(method)
+    |> request.set_body(body)
+  let req = case cookie_header(jar) {
+    Some(ch) -> request.set_header(req, "cookie", ch)
+    None -> req
+  }
+  let req =
+    list.fold(extra_headers, req, fn(r, h) { request.set_header(r, h.0, h.1) })
+  let http_cfg =
+    httpc.configure()
+    |> httpc.follow_redirects(False)
+    |> httpc.timeout(5000)
+  let assert Ok(resp) = httpc.dispatch(http_cfg, req)
+  #(resp, update_jar(jar, resp))
+}
+
+fn get_json(
+  port: Int,
+  path_and_query: String,
+  jar: CookieJar,
+  extra_headers: List(#(String, String)),
+) -> #(Response(String), CookieJar) {
+  send_raw(
+    port,
+    Get,
+    path_and_query,
+    jar,
+    [#("sec-fetch-site", "same-origin"), ..extra_headers],
+    "",
+  )
+}
+
+fn post_json(
+  port: Int,
+  path: String,
+  jar: CookieJar,
+  extra_headers: List(#(String, String)),
+  payload: json.Json,
+) -> #(Response(String), CookieJar) {
+  send_raw(
+    port,
+    Post,
+    path,
+    jar,
+    [
+      #("content-type", "application/json"),
+      #("origin", test_issuer),
+      #("sec-fetch-site", "same-origin"),
+      ..extra_headers
+    ],
+    json.to_string(payload),
+  )
+}
+
+fn post_form(
+  port: Int,
+  path: String,
+  extra_headers: List(#(String, String)),
+  params: List(#(String, String)),
+) -> Response(String) {
+  let #(resp, _) =
+    send_raw(
+      port,
+      Post,
+      path,
+      empty_jar(),
+      [#("content-type", "application/x-www-form-urlencoded"), ..extra_headers],
+      uri.query_to_string(params),
+    )
+  resp
+}
+
+fn header_val(resp: Response(String), name: String) -> String {
+  let target = string.lowercase(name)
+  let assert Ok(found) =
+    list.find(resp.headers, fn(h) { string.lowercase(h.0) == target })
+  found.1
+}
+
+fn json_string_field(body: String, key: String) -> String {
+  let assert Ok(val) =
+    json.parse(from: body, using: {
+      use v <- decode.field(key, decode.string)
+      decode.success(v)
+    })
+  val
+}
+
+fn json_bool_field(body: String, key: String) -> Bool {
+  let assert Ok(val) =
+    json.parse(from: body, using: {
+      use v <- decode.field(key, decode.bool)
+      decode.success(v)
+    })
+  val
+}
+
+fn json_optional_string_field(body: String, key: String) -> Option(String) {
+  let assert Ok(val) =
+    json.parse(from: body, using: {
+      use v <- decode.field(key, decode.optional(decode.string))
+      decode.success(v)
+    })
+  val
+}
+
+fn path_and_query_of(raw_url: String) -> String {
+  let assert Ok(parsed) = uri.parse(raw_url)
+  case parsed.query {
+    Some(q) if q != "" -> parsed.path <> "?" <> q
+    _ -> parsed.path
+  }
+}
+
+fn query_param(raw_url: String, key: String) -> String {
+  let assert Ok(parsed) = uri.parse(raw_url)
+  let assert Ok(pairs) = uri.parse_query(option.unwrap(parsed.query, ""))
+  let assert Ok(v) = list.key_find(pairs, key)
+  v
+}
+
+fn fragment_param(raw_url: String, key: String) -> String {
+  let assert Ok(parsed) = uri.parse(raw_url)
+  let assert Ok(pairs) = uri.parse_query(option.unwrap(parsed.fragment, ""))
+  let assert Ok(v) = list.key_find(pairs, key)
+  v
+}
+
+// ---------------------------------------------------------------------------
+// Simulated Browser Login + Consent + Token Exchange Helper
+// ---------------------------------------------------------------------------
+
+type LoginTokens {
+  LoginTokens(
+    jar: CookieJar,
+    access_token: String,
+    refresh_token: Option(String),
+  )
+}
+
+fn start_authorize_flow(
+  pub_port: Int,
+  client_id: String,
+  redirect_uri: String,
+  client_secret_opt: Option(String),
+  scopes: String,
+  resource_opt: Option(String),
+  challenge: String,
+  state: String,
+  jar: CookieJar,
+) -> #(Response(String), CookieJar) {
+  let core_params = [
+    #("response_type", "code"),
+    #("client_id", client_id),
+    #("redirect_uri", redirect_uri),
+    #("scope", scopes),
+    #("state", state),
+    #("code_challenge", challenge),
+    #("code_challenge_method", "S256"),
+  ]
+  let base_params = case resource_opt {
+    Some(r) -> [#("resource", r), ..core_params]
+    None -> core_params
+  }
+  case client_secret_opt {
+    None ->
+      send_raw(
+        pub_port,
+        Get,
+        "/oauth/authorize?" <> uri.query_to_string(base_params),
+        jar,
+        [],
+        "",
+      )
+    Some(secret) -> {
+      let basic =
+        "Basic "
+        <> bit_array.base64_encode(<<client_id:utf8, ":", secret:utf8>>, True)
+      let par_resp =
+        post_form(
+          pub_port,
+          "/oauth/par",
+          [#("authorization", basic)],
+          base_params,
+        )
+      assert #(par_resp.status, par_resp.body) == #(201, par_resp.body)
+      let req_uri = json_string_field(par_resp.body, "request_uri")
+      let qs =
+        uri.query_to_string([
+          #("client_id", client_id),
+          #("request_uri", req_uri),
+        ])
+      send_raw(pub_port, Get, "/oauth/authorize?" <> qs, jar, [], "")
+    }
+  }
+}
+
+fn full_browser_login(
+  pub_port: Int,
+  mock: mock_google.MockGoogle,
+  ticket_opt: Option(String),
+  client_id: String,
+  redirect_uri: String,
+  client_secret_opt: Option(String),
+  scopes: String,
+  google_sub: String,
+  google_email: String,
+  initial_jar: CookieJar,
+) -> LoginTokens {
+  // Optionally stage an OnboardingTicket via /login/invite/prepare (Path A).
+  let jar = case ticket_opt {
+    None -> initial_jar
+    Some(raw_ticket) -> {
+      let #(prep_resp, jar1) =
+        post_json(
+          pub_port,
+          "/login/invite/prepare",
+          initial_jar,
+          [],
+          json.object([#("ticket", json.string(raw_ticket))]),
+        )
+      assert prep_resp.status == 200
+      jar1
+    }
+  }
+  let #(verifier, challenge) = pkce_pair()
+  let #(auth_resp, jar2) =
+    start_authorize_flow(
+      pub_port,
+      client_id,
+      redirect_uri,
+      client_secret_opt,
+      scopes,
+      Some(test_mitama_aud),
+      challenge,
+      "st-" <> b64url(crypto.strong_random_bytes(8)),
+      jar,
+    )
+  assert #(auth_resp.status, auth_resp.body) == #(303, "")
+  let login_loc = header_val(auth_resp, "location")
+  let flow_id = query_param(login_loc, "flow_id")
+
+  let #(ctx_resp, jar3) =
+    get_json(pub_port, "/login/context?flow_id=" <> flow_id, jar2, [])
+  assert ctx_resp.status == 200
+  let use_inv = option.is_some(ticket_opt)
+
+  let #(start_resp, jar4) =
+    post_json(
+      pub_port,
+      "/login/google/start",
+      jar3,
+      [],
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("use_invitation", json.bool(use_inv)),
+      ]),
+    )
+  assert start_resp.status == 200
+  let google_url = json_string_field(start_resp.body, "redirect_to")
+  let g_state = query_param(google_url, "state")
+  let g_nonce = query_param(google_url, "nonce")
+  let code_id = "gc-" <> b64url(crypto.strong_random_bytes(8))
+  mock_google.issue_code(
+    mock,
+    code_id,
+    g_nonce,
+    mock_google.default_mock_identity(google_sub, google_email),
+  )
+
+  let cb_qs = uri.query_to_string([#("code", code_id), #("state", g_state)])
+  let #(gcb_resp, jar5) =
+    send_raw(pub_port, Get, "/login/google/callback?" <> cb_qs, jar4, [], "")
+  assert gcb_resp.status == 303
+  let kukuri_cb_loc = header_val(gcb_resp, "location")
+  let #(kcb_resp, jar6) =
+    send_raw(pub_port, Get, path_and_query_of(kukuri_cb_loc), jar5, [], "")
+  assert kcb_resp.status == 303
+  let after_login_loc = header_val(kcb_resp, "location")
+
+  let #(rp_cb_url, jar7) = case string.contains(after_login_loc, "/consent") {
+    False -> #(after_login_loc, jar6)
+    True -> {
+      let csrf = fragment_param(after_login_loc, "csrf_token")
+      let #(cp_resp, jar_c1) =
+        get_json(pub_port, "/oauth/consent?flow_id=" <> flow_id, jar6, [])
+      assert cp_resp.status == 200
+      let #(app_resp, jar_c2) =
+        post_json(
+          pub_port,
+          "/oauth/consent/approve",
+          jar_c1,
+          [#("x-kukuri-csrf-token", csrf)],
+          json.object([#("csrf_token", json.string(csrf))]),
+        )
+      assert app_resp.status == 200
+      #(json_string_field(app_resp.body, "redirect_to"), jar_c2)
+    }
+  }
+  let auth_code = query_param(rp_cb_url, "code")
+  let auth_hdr = case client_secret_opt {
+    None -> []
+    Some(secret) -> [
+      #(
+        "authorization",
+        "Basic "
+          <> bit_array.base64_encode(<<client_id:utf8, ":", secret:utf8>>, True),
+      ),
+    ]
+  }
+  let base_form = [
+    #("grant_type", "authorization_code"),
+    #("code", auth_code),
+    #("redirect_uri", redirect_uri),
+    #("code_verifier", verifier),
+    #("resource", test_mitama_aud),
+  ]
+  let form = case client_secret_opt {
+    None -> [#("client_id", client_id), ..base_form]
+    Some(_) -> base_form
+  }
+  let tok_resp = post_form(pub_port, "/oauth/token", auth_hdr, form)
+  assert tok_resp.status == 200
+  let at = json_string_field(tok_resp.body, "access_token")
+  let rt =
+    json.parse(from: tok_resp.body, using: {
+      use v <- decode.optional_field(
+        "refresh_token",
+        None,
+        decode.optional(decode.string),
+      )
+      decode.success(v)
+    })
+    |> result.unwrap(None)
+  LoginTokens(jar: jar7, access_token: at, refresh_token: rt)
+}
+
+fn obtain_issuer_tokens_via_sso(
+  pub_port: Int,
+  client_id: String,
+  redirect_uri: String,
+  client_secret: String,
+  scopes: String,
+  jar: CookieJar,
+) -> LoginTokens {
+  let #(verifier, challenge) = pkce_pair()
+  let #(auth_resp, jar2) =
+    start_authorize_flow(
+      pub_port,
+      client_id,
+      redirect_uri,
+      Some(client_secret),
+      scopes,
+      None,
+      challenge,
+      "sso-" <> b64url(crypto.strong_random_bytes(8)),
+      jar,
+    )
+  assert #(auth_resp.status, auth_resp.body) == #(303, "")
+  let loc = header_val(auth_resp, "location")
+  let #(rp_cb_url, jar3) = case string.contains(loc, "/consent") {
+    False -> #(loc, jar2)
+    True -> {
+      let flow_id = query_param(loc, "flow_id")
+      let csrf = fragment_param(loc, "csrf_token")
+      let #(cp_resp, jar_c1) =
+        get_json(pub_port, "/oauth/consent?flow_id=" <> flow_id, jar2, [])
+      assert cp_resp.status == 200
+      let #(app_resp, jar_c2) =
+        post_json(
+          pub_port,
+          "/oauth/consent/approve",
+          jar_c1,
+          [#("x-kukuri-csrf-token", csrf)],
+          json.object([#("csrf_token", json.string(csrf))]),
+        )
+      assert app_resp.status == 200
+      #(json_string_field(app_resp.body, "redirect_to"), jar_c2)
+    }
+  }
+  let auth_code = query_param(rp_cb_url, "code")
+  let basic =
+    "Basic "
+    <> bit_array.base64_encode(
+      <<client_id:utf8, ":", client_secret:utf8>>,
+      True,
+    )
+  let tok_resp =
+    post_form(pub_port, "/oauth/token", [#("authorization", basic)], [
+      #("grant_type", "authorization_code"),
+      #("code", auth_code),
+      #("redirect_uri", redirect_uri),
+      #("code_verifier", verifier),
+    ])
+  assert #(tok_resp.status, tok_resp.body) == #(200, tok_resp.body)
+  let at = json_string_field(tok_resp.body, "access_token")
+  let rt =
+    json.parse(from: tok_resp.body, using: {
+      use v <- decode.optional_field(
+        "refresh_token",
+        None,
+        decode.optional(decode.string),
+      )
+      decode.success(v)
+    })
+    |> result.unwrap(None)
+  LoginTokens(jar: jar3, access_token: at, refresh_token: rt)
+}
+
+fn client_credentials_token(
+  pub_port: Int,
+  client_id: String,
+  client_secret: String,
+) -> String {
+  let basic =
+    "Basic "
+    <> bit_array.base64_encode(
+      <<client_id:utf8, ":", client_secret:utf8>>,
+      True,
+    )
+  let resp =
+    post_form(pub_port, "/oauth/token", [#("authorization", basic)], [
+      #("grant_type", "client_credentials"),
+      #("scope", "mitama:access_check"),
+      #("resource", test_mitama_aud),
+    ])
+  assert resp.status == 200
+  json_string_field(resp.body, "access_token")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Minor #13 Round-Trip Test: mitama_account -> kukuri_grant/claims
+// ---------------------------------------------------------------------------
+
+pub fn claims_projection_round_trip_validates_in_kukuri_grant_test() {
+  let assert Ok(sub) = mikoshi_kernel.new_subject("usr_rt_1")
+  let assert Ok(org_id) = mitama_account.new_org_id("org-rt")
+  let assert Ok(email) = mikoshi_contracts.verified_email("Alice@Acme.test")
+  let now = ts(1_700_000_000)
+  let acc =
+    account.Account(
+      subject: sub,
+      ownership: account.OwnedByOrg(org_id),
+      lifecycle: account.AccountActive,
+      profile: account.AccountProfile(
+        display_name: Some("Alice Example"),
+        given_name: Some("Alice"),
+        family_name: Some("Example"),
+        picture_url: Some("https://cdn.example.com/alice.png"),
+        locale: Some("ja-JP"),
+        updated_at: now,
+      ),
+      created_at: now,
+    )
+  let id =
+    account.ExternalIdentity(
+      subject: sub,
+      provider: "google",
+      provider_sub: "g-alice-rt",
+      email: email,
+      linked_at: now,
+      last_login_at: now,
+      unlinked_at: None,
+      unlink_reason: None,
+    )
+  let assert Ok(material) =
+    claims_projection.project_oidc_claims(acc, [id], Some(id))
+  assert grant_claims.validate_oidc_claim_material(material) == Ok(Nil)
+}
+
+// ---------------------------------------------------------------------------
+// 2. UI & Strict-CSP + Mounted Observability Metrics Test
+// ---------------------------------------------------------------------------
+
+pub fn ui_routes_enforce_strict_csp_and_external_assets_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, _int_port, ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  list.each(["/invite", "/login", "/consent", "/portal"], fn(path) {
+    let #(resp, _) = send_raw(pub_port, Get, path, empty_jar(), [], "")
+    assert resp.status == 200
+    assert header_val(resp, "content-security-policy") == ui.strict_csp
+    assert header_val(resp, "cache-control") == "no-store"
+    assert header_val(resp, "x-content-type-options") == "nosniff"
+    assert !string.contains(resp.body, "style=")
+    assert !string.contains(resp.body, "<script>")
+  })
+
+  let #(css, _) =
+    send_raw(pub_port, Get, "/assets/mikoshi.css", empty_jar(), [], "")
+  assert css.status == 200
+  assert string.contains(header_val(css, "content-type"), "text/css")
+
+  let #(js, _) =
+    send_raw(pub_port, Get, "/assets/mikoshi.js", empty_jar(), [], "")
+  assert js.status == 200
+  assert string.contains(js.body, "x-kukuri-csrf-token")
+  assert string.contains(js.body, "/oauth/consent/continue")
+
+  let #(metrics_resp, _) =
+    send_raw(ops_port, Get, "/metrics", empty_jar(), [], "")
+  assert metrics_resp.status == 200
+  assert string.contains(metrics_resp.body, "yata_")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full Completion Scenario 1–5 E2E (Spec v3 §6)
+// ---------------------------------------------------------------------------
+
+pub fn phase2_completion_scenario_1_to_5_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("e2e-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+
+  let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(portal_cid) = mikoshi_kernel.new_client_id(test_portal_cid)
+  let assert Ok(portal_redir) =
+    mikoshi_kernel.new_redirect_uri(test_portal_redirect)
+  let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
+  let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(s_offline) = mikoshi_kernel.new_scope("offline_access")
+  let assert Ok(s_portal) = mikoshi_kernel.new_scope("mitama:portal")
+  let assert Ok(s_check) = mikoshi_kernel.new_scope("mitama:access_check")
+
+  let assert Ok(_) =
+    admin_service.register_public_client(
+      deps: kdeps,
+      id: portal_cid,
+      redirect_uris: [portal_redir],
+      allowed_scopes: [s_openid, s_profile, s_email, s_portal],
+      allowed_resources: [mitama_aud],
+      backchannel_logout_uri: None,
+    )
+
+  let assert Ok(issuer_uri) = mikoshi_kernel.new_issuer_uri(test_issuer)
+  let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer_uri)
+  let assert Ok(rp_a_cid) = mikoshi_kernel.new_client_id("rp-org-a")
+  let assert Ok(rp_a_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rpa.example.com/cb")
+  let assert Ok(#(_, rp_a_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_a_cid,
+      redirect_uris: [rp_a_redir],
+      allowed_scopes: [
+        s_openid,
+        s_profile,
+        s_email,
+        s_offline,
+        s_portal,
+        s_check,
+      ],
+      allowed_resources: [issuer_res, mitama_aud],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rpa-s1",
+    )
+
+  let assert Ok(rp_b_cid) = mikoshi_kernel.new_client_id("rp-org-b")
+  let assert Ok(rp_b_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rpb.example.com/cb")
+  let assert Ok(#(_, rp_b_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_b_cid,
+      redirect_uris: [rp_b_redir],
+      allowed_scopes: [
+        s_openid,
+        s_profile,
+        s_email,
+        s_offline,
+        s_portal,
+        s_check,
+      ],
+      allowed_resources: [issuer_res, mitama_aud],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rpb-s1",
+    )
+
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // Unauthorized operator API call must be rejected with 401.
+  let #(unauth_op, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      [],
+      json.object([
+        #("org_id", json.string("org-nope")),
+        #("name", json.string("Nope")),
+        #("owner_email", json.string("nope@example.com")),
+      ]),
+    )
+  assert unauth_op.status == 401
+
+  // --- Scenario 1: Create Org A, Partner Org X, Org B + Allowlists ---
+  let #(c_a, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-a")),
+        #("name", json.string("Org A")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Alice Owner")),
+        #("owner_email", json.string("owner-a@orga.example")),
+      ]),
+    )
+  assert c_a.status == 201
+  let owner_a_ticket = json_string_field(c_a.body, "onboarding_ticket")
+
+  let #(c_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-x")),
+        #("name", json.string("Partner Firm X")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Xavier Owner")),
+        #("owner_email", json.string("owner-x@orgx.example")),
+      ]),
+    )
+  assert c_x.status == 201
+  let owner_x_ticket = json_string_field(c_x.body, "onboarding_ticket")
+
+  let #(c_b, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-b")),
+        #("name", json.string("Org B")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Bob Owner")),
+        #("owner_email", json.string("owner-b@orgb.example")),
+      ]),
+    )
+  assert c_b.status == 201
+  let owner_b_ticket = json_string_field(c_b.body, "onboarding_ticket")
+
+  let #(al_a, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("rp-org-a")),
+        #("org_id", json.string("org-a")),
+      ]),
+    )
+  assert al_a.status == 200
+  let #(al_b, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("rp-org-b")),
+        #("org_id", json.string("org-b")),
+      ]),
+    )
+  assert al_b.status == 200
+
+  let rp_a_cc =
+    client_credentials_token(pub_port, "rp-org-a", rp_a_sec.raw_secret)
+  let rp_b_cc =
+    client_credentials_token(pub_port, "rp-org-b", rp_b_sec.raw_secret)
+
+  // Onboard Owners A, X, B via Portal (Path A).
+  let owner_a =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_a_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-owner-a",
+      "owner-a@orga.example",
+      empty_jar(),
+    )
+  let owner_x =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_x_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-owner-x",
+      "owner-x@orgx.example",
+      empty_jar(),
+    )
+  let owner_b =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_b_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-owner-b",
+      "owner-b@orgb.example",
+      empty_jar(),
+    )
+
+  // Provision Org X employee (managed account).
+  let #(prov_x_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-x/employees",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_x.access_token)],
+      json.object([
+        #("email", json.string("consultant@orgx.example")),
+        #("display_name", json.string("X Consultant")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_x_emp.status == 201
+  let x_emp_sub = json_string_field(prov_x_emp.body, "subject")
+  let x_emp_ticket = json_string_field(prov_x_emp.body, "onboarding_ticket")
+
+  // Org X employee logs in via RP A (with offline_access so we also get refresh_token!).
+  let x_emp =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(x_emp_ticket),
+      "rp-org-a",
+      "https://rpa.example.com/cb",
+      Some(rp_a_sec.raw_secret),
+      "openid profile email offline_access mitama:portal",
+      "g-x-emp",
+      "consultant@orgx.example",
+      empty_jar(),
+    )
+  let assert Some(x_emp_rt) = x_emp.refresh_token
+
+  // Mitama-audience token must NOT be accepted at /oauth/userinfo (strict RFC 9068 aud separation).
+  let #(ui_wrong_aud, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> x_emp.access_token)],
+      "",
+    )
+  assert ui_wrong_aud.status == 401
+
+  // Obtain an issuer-audience access token via SSO for /oauth/userinfo checks.
+  let x_emp_ui =
+    obtain_issuer_tokens_via_sso(
+      pub_port,
+      "rp-org-a",
+      "https://rpa.example.com/cb",
+      rp_a_sec.raw_secret,
+      "openid profile email offline_access",
+      x_emp.jar,
+    )
+  let #(ui_ok, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> x_emp_ui.access_token)],
+      "",
+    )
+  assert ui_ok.status == 200
+  assert json_string_field(ui_ok.body, "sub") == x_emp_sub
+
+  // --- Scenario 2: Engagements & Invitations (Path A + Path B) ---
+  // Org A creates PartnerOrg(org-x) engagement and invites X's employee (Path A).
+  let #(eng_ax_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/engagements",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([
+        #("partner_kind", json.string("org")),
+        #("partner_org_id", json.string("org-x")),
+        #("label", json.string("Payroll Advisory A-X")),
+      ]),
+    )
+  assert eng_ax_resp.status == 201
+  let eng_ax_id = json_string_field(eng_ax_resp.body, "engagement_id")
+
+  let #(inv_ax, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/invitations",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([
+        #("email", json.string("consultant@orgx.example")),
+        #("role", json.string("member")),
+        #("engagement_id", json.string(eng_ax_id)),
+      ]),
+    )
+  assert inv_ax.status == 201
+  let inv_ax_ticket = json_string_field(inv_ax.body, "onboarding_ticket")
+
+  // Org A creates PartnerIndividual engagement and invites individual auditor (Path A creates SelfOwned!).
+  let #(eng_aud_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/engagements",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([
+        #("partner_kind", json.string("individual")),
+        #("label", json.string("External Audit")),
+      ]),
+    )
+  assert eng_aud_resp.status == 201
+  let eng_aud_id = json_string_field(eng_aud_resp.body, "engagement_id")
+
+  let #(inv_aud, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/invitations",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([
+        #("email", json.string("auditor@freelance.example")),
+        #("role", json.string("member")),
+        #("engagement_id", json.string(eng_aud_id)),
+      ]),
+    )
+  assert inv_aud.status == 201
+  let inv_aud_ticket = json_string_field(inv_aud.body, "onboarding_ticket")
+
+  let auditor =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(inv_aud_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-auditor",
+      "auditor@freelance.example",
+      empty_jar(),
+    )
+  let #(aud_me, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/me",
+      empty_jar(),
+      [#("authorization", "Bearer " <> auditor.access_token)],
+      "",
+    )
+  assert aud_me.status == 200
+  let auditor_sub = json_string_field(aud_me.body, "subject")
+
+  // Org B creates PartnerOrg(org-x) engagement and invites X's employee (accepted via Path B!).
+  let #(eng_bx_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-b/engagements",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_b.access_token)],
+      json.object([
+        #("partner_kind", json.string("org")),
+        #("partner_org_id", json.string("org-x")),
+        #("label", json.string("Payroll Advisory B-X")),
+      ]),
+    )
+  assert eng_bx_resp.status == 201
+  let eng_bx_id = json_string_field(eng_bx_resp.body, "engagement_id")
+
+  let #(inv_bx, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-b/invitations",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_b.access_token)],
+      json.object([
+        #("email", json.string("consultant@orgx.example")),
+        #("role", json.string("member")),
+        #("engagement_id", json.string(eng_bx_id)),
+      ]),
+    )
+  assert inv_bx.status == 201
+  let inv_bx_ticket = json_string_field(inv_bx.body, "onboarding_ticket")
+
+  // X's employee joins Org A via Path A (new login with invite ticket).
+  let _ =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(inv_ax_ticket),
+      "rp-org-a",
+      "https://rpa.example.com/cb",
+      Some(rp_a_sec.raw_secret),
+      "openid profile email offline_access mitama:portal",
+      "g-x-emp",
+      "consultant@orgx.example",
+      empty_jar(),
+    )
+
+  // X's employee joins Org B via Path B (already-authenticated /mitama/invitations/accept!).
+  let #(accept_b, _) =
+    post_json(
+      pub_port,
+      "/mitama/invitations/accept",
+      empty_jar(),
+      [#("authorization", "Bearer " <> x_emp.access_token)],
+      json.object([#("ticket", json.string(inv_bx_ticket))]),
+    )
+  assert accept_b.status == 200
+  assert json_string_field(accept_b.body, "org_id") == "org-b"
+
+  // Allowlist check: rp-org-a CANNOT query org-b (403).
+  let #(cross_org, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_a_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-b")),
+      ]),
+    )
+  assert cross_org.status == 403
+
+  // Allowed checks before engagement end.
+  let #(chk_ax_1, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_a_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-a")),
+      ]),
+    )
+  assert chk_ax_1.status == 200
+  assert json_bool_field(chk_ax_1.body, "allowed") == True
+
+  let #(chk_bx_1, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_b_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-b")),
+      ]),
+    )
+  assert chk_bx_1.status == 200
+  assert json_bool_field(chk_bx_1.body, "allowed") == True
+
+  let #(chk_aud_1, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_a_cc)],
+      json.object([
+        #("subject", json.string(auditor_sub)),
+        #("org_id", json.string("org-a")),
+      ]),
+    )
+  assert chk_aud_1.status == 200
+  assert json_bool_field(chk_aud_1.body, "allowed") == True
+
+  // --- Scenario 3: Org A ends engagement with Partner Org X ---
+  let #(end_ax, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/engagements/" <> eng_ax_id <> "/end",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([]),
+    )
+  assert end_ax.status == 200
+
+  let #(chk_ax_2, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_a_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-a")),
+      ]),
+    )
+  assert chk_ax_2.status == 200
+  assert json_bool_field(chk_ax_2.body, "allowed") == False
+
+  // Same session/token STILL works on Org B and UserInfo!
+  let #(chk_bx_2, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_b_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-b")),
+      ]),
+    )
+  assert chk_bx_2.status == 200
+  assert json_bool_field(chk_bx_2.body, "allowed") == True
+
+  let #(ui_still_ok, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> x_emp_ui.access_token)],
+      "",
+    )
+  assert ui_still_ok.status == 200
+
+  // Individual auditor is unaffected on Org A.
+  let #(chk_aud_2, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_a_cc)],
+      json.object([
+        #("subject", json.string(auditor_sub)),
+        #("org_id", json.string("org-a")),
+      ]),
+    )
+  assert chk_aud_2.status == 200
+  assert json_bool_field(chk_aud_2.body, "allowed") == True
+
+  // --- Scenario 4: Host Org A CANNOT suspend Partner Org X's employee ---
+  let #(bad_susp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-a/employees/" <> x_emp_sub <> "/suspend",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_a.access_token)],
+      json.object([#("reason", json.string("host_should_not_suspend"))]),
+    )
+  assert bad_susp.status == 403
+
+  // --- Scenario 5: Start in-flight login, THEN Partner Org X suspends employee ---
+  let #(_v_inf, ch_inf) = pkce_pair()
+  let #(inf_auth_resp, inf_jar1) =
+    start_authorize_flow(
+      pub_port,
+      "rp-org-b",
+      "https://rpb.example.com/cb",
+      Some(rp_b_sec.raw_secret),
+      "openid profile email",
+      None,
+      ch_inf,
+      "inf-state-01",
+      empty_jar(),
+    )
+  assert #(inf_auth_resp.status, inf_auth_resp.body) == #(303, "")
+  let inf_flow_id =
+    query_param(header_val(inf_auth_resp, "location"), "flow_id")
+  let #(inf_start, inf_jar2) =
+    post_json(
+      pub_port,
+      "/login/google/start",
+      inf_jar1,
+      [],
+      json.object([
+        #("flow_id", json.string(inf_flow_id)),
+        #("use_invitation", json.bool(False)),
+      ]),
+    )
+  assert inf_start.status == 200
+  let inf_g_url = json_string_field(inf_start.body, "redirect_to")
+  let inf_g_state = query_param(inf_g_url, "state")
+  let inf_g_nonce = query_param(inf_g_url, "nonce")
+  mock_google.issue_code(
+    mock,
+    "gc-inflight",
+    inf_g_nonce,
+    mock_google.default_mock_identity("g-x-emp", "consultant@orgx.example"),
+  )
+  let #(inf_gcb, inf_jar3) =
+    send_raw(
+      pub_port,
+      Get,
+      "/login/google/callback?"
+        <> uri.query_to_string([
+        #("code", "gc-inflight"),
+        #("state", inf_g_state),
+      ]),
+      inf_jar2,
+      [],
+      "",
+    )
+  assert inf_gcb.status == 303
+  let inf_kukuri_cb = path_and_query_of(header_val(inf_gcb, "location"))
+
+  // Now Partner Org X suspends X's employee (same PG tx as withdraw_subject!).
+  let #(susp_ok, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-x/employees/" <> x_emp_sub <> "/suspend",
+      empty_jar(),
+      [#("authorization", "Bearer " <> owner_x.access_token)],
+      json.object([#("reason", json.string("security_incident"))]),
+    )
+  assert susp_ok.status == 200
+
+  // 5a) Org B check_access immediately denies.
+  let #(chk_bx_3, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_b_cc)],
+      json.object([
+        #("subject", json.string(x_emp_sub)),
+        #("org_id", json.string("org-b")),
+      ]),
+    )
+  assert chk_bx_3.status == 200
+  assert json_bool_field(chk_bx_3.body, "allowed") == False
+  assert json_optional_string_field(chk_bx_3.body, "reason")
+    == Some("account_not_usable")
+
+  // 5b) Existing issuer-audience access token gets 401 on /oauth/userinfo due to SubjectInactive.
+  let #(ui_revoked, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> x_emp_ui.access_token)],
+      "",
+    )
+  assert ui_revoked.status == 401
+
+  // 5c) Refresh token fails with 400 invalid_grant.
+  let basic_a =
+    "Basic "
+    <> bit_array.base64_encode(
+      <<"rp-org-a":utf8, ":", rp_a_sec.raw_secret:utf8>>,
+      True,
+    )
+  let rt_resp =
+    post_form(pub_port, "/oauth/token", [#("authorization", basic_a)], [
+      #("grant_type", "refresh_token"),
+      #("refresh_token", x_emp_rt),
+      #("resource", test_mitama_aud),
+    ])
+  assert rt_resp.status == 400
+  assert json_string_field(rt_resp.body, "error") == "invalid_grant"
+
+  // 5d) Pre-suspension in-flight login callback is rejected (PR #36 cutoff!).
+  let #(inf_final, inf_jar4) =
+    send_raw(pub_port, Get, inf_kukuri_cb, inf_jar3, [], "")
+  assert dict.get(inf_jar4, credential.session_cookie_name) == Error(Nil)
+  case inf_final.status {
+    303 -> {
+      let loc = header_val(inf_final, "location")
+      assert !string.contains(loc, "/consent")
+      assert !string.contains(loc, "code=")
+    }
+    400 | 401 | 403 -> Nil
+    other ->
+      panic as {
+        "unexpected in-flight callback status: " <> int.to_string(other)
+      }
+  }
+}

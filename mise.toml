@@ -69,6 +69,10 @@ dir = "apps/mitama"
 extends = "pkg:check"
 dir = "apps/yata"
 
+[tasks."check:mikoshi"]
+extends = "pkg:check"
+dir = "apps/mikoshi"
+
 [tasks."test:kernel"]
 extends = "pkg:test"
 dir = "kernel"
@@ -120,6 +124,10 @@ dir = "apps/mitama"
 [tasks."test:yata"]
 extends = "pkg:test"
 dir = "apps/yata"
+
+[tasks."test:mikoshi"]
+extends = "pkg:test"
+dir = "apps/mikoshi"
 
 [tasks."fmt:kernel"]
 extends = "pkg:fmt"
@@ -173,6 +181,10 @@ dir = "apps/mitama"
 extends = "pkg:fmt"
 dir = "apps/yata"
 
+[tasks."fmt:mikoshi"]
+extends = "pkg:fmt"
+dir = "apps/mikoshi"
+
 [tasks.check]
 description = "Download deps, build (--warnings-as-errors), test, and format-check all packages sequentially"
 run = [
@@ -189,6 +201,7 @@ run = [
   { task = "check:kukuri" },
   { task = "check:mitama" },
   { task = "check:yata" },
+  { task = "check:mikoshi" },
 ]
 
 [tasks.test]
@@ -207,6 +220,7 @@ run = [
   { task = "test:kukuri" },
   { task = "test:mitama" },
   { task = "test:yata" },
+  { task = "test:mikoshi" },
 ]
 
 [tasks.fmt]
@@ -225,4 +239,5 @@ run = [
   { task = "fmt:kukuri" },
   { task = "fmt:mitama" },
   { task = "fmt:yata" },
+  { task = "fmt:mikoshi" },
 ]
