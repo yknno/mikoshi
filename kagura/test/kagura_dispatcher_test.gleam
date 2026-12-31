@@ -537,3 +537,198 @@ pub fn dispatcher_purges_its_own_topic_past_retention_test() {
   dispatcher.stop_gracefully(d.data, 2000)
   memory.stop(store)
 }
+
+fn collect_events(
+  subject: process.Subject(dispatcher.DispatcherEvent),
+  timeout_ms: Int,
+  acc: List(dispatcher.DispatcherEvent),
+) -> List(dispatcher.DispatcherEvent) {
+  case process.receive(subject, within: timeout_ms) {
+    Ok(ev) -> collect_events(subject, 100, [ev, ..acc])
+    Error(Nil) -> acc
+  }
+}
+
+fn wait_for_hard_timeout(
+  subject: process.Subject(dispatcher.DispatcherEvent),
+  topic_name: kagura.TopicName,
+  remaining: Int,
+) -> Bool {
+  case remaining <= 0 {
+    True -> False
+    False ->
+      case process.receive(subject, within: 1000) {
+        Ok(dispatcher.JobHardTimedOutEvent(topic: t, attempt: 1, ..)) ->
+          t == topic_name
+        Ok(_) -> wait_for_hard_timeout(subject, topic_name, remaining - 1)
+        Error(Nil) -> False
+      }
+  }
+}
+
+pub fn dispatcher_observer_events_and_panic_resilience_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let topic = make_topic("obs.events", 1)
+  let topic_name = kagura.topic_name(topic)
+  let events = process.new_subject()
+
+  let assert Ok(cfg) =
+    dispatcher.new_config(
+      max_concurrency: 2,
+      batch_size: 2,
+      per_node_partition_cap: None,
+      poll_interval_ms: 5000,
+      reap_interval_ms: 5000,
+      lease_seconds: 10,
+      job_deadline_ms: 150,
+      kill_grace_ms: 50,
+      finalize_budget_ms: 200,
+      max_clock_skew_ms: 1000,
+      drain_timeout_ms: 1000,
+      backoff: backend.default_backoff_policy(),
+    )
+  let cfg_obs =
+    dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+
+  let assert Ok(d) =
+    dispatcher.start(
+      topic: topic,
+      backend: b,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(1000) }),
+      config: cfg_obs,
+      handler: fn(job, _ctx) {
+        case job.payload {
+          "ok" -> kagura.Delivered
+          "retry" ->
+            kagura.RetryableFailure(
+              reason: kagura.error_reason("temp"),
+              retry_after: None,
+            )
+          "release" -> {
+            let assert Ok(delay60) = kagura.delay_seconds(60)
+            kagura.Released(delay: delay60, reason: kagura.error_reason("rel"))
+          }
+          "timeout" -> {
+            process.sleep(600)
+            kagura.Delivered
+          }
+          _ -> kagura.PermanentFailure(reason: kagura.error_reason("boom"))
+        }
+      },
+    )
+
+  let tx = memory.tx_port(store)
+  let assert Ok(_enq_ok) = kagura.enqueue(tx, topic, "ok", ts(1000))
+  dispatcher.trigger_sync(d.data, 1000)
+  let seen1 = collect_events(events, 500, [])
+  assert case seen1 {
+    [
+      dispatcher.JobCompleted(
+        topic: t,
+        job_id: jid,
+        attempt: 1,
+        outcome: dispatcher.OutcomeDelivered,
+        reason: None,
+        duration_ms: dur,
+      ),
+      dispatcher.JobsClaimed(topic: t2, count: 1),
+      ..
+    ] ->
+      t == topic_name
+      && t2 == topic_name
+      && kagura.job_id_to_int(jid) > 0
+      && dur >= 0
+    _ -> False
+  }
+
+  // Permanent failure -> OutcomeDeadLettered
+  let assert Ok(_) = kagura.enqueue(tx, topic, "fail", ts(1000))
+  dispatcher.trigger_sync(d.data, 1000)
+  let seen2 = collect_events(events, 500, [])
+  assert case seen2 {
+    [
+      dispatcher.JobCompleted(
+        outcome: dispatcher.OutcomeDeadLettered,
+        reason: Some(r),
+        ..,
+      ),
+      dispatcher.JobsClaimed(count: 1, ..),
+      ..
+    ] -> kagura.error_reason_to_string(r) == "boom"
+    _ -> False
+  }
+
+  // Released -> OutcomeReleased
+  let assert Ok(_) = kagura.enqueue(tx, topic, "release", ts(1000))
+  dispatcher.trigger_sync(d.data, 1000)
+  let seen3 = collect_events(events, 500, [])
+  assert case seen3 {
+    [
+      dispatcher.JobCompleted(
+        outcome: dispatcher.OutcomeReleased,
+        reason: Some(r),
+        ..,
+      ),
+      dispatcher.JobsClaimed(count: 1, ..),
+      ..
+    ] -> kagura.error_reason_to_string(r) == "rel"
+    _ -> False
+  }
+
+  // Hard timeout -> JobHardTimedOutEvent
+  let assert Ok(_) = kagura.enqueue(tx, topic, "timeout", ts(1000))
+  dispatcher.trigger_sync(d.data, 1000)
+  assert wait_for_hard_timeout(events, topic_name, 5)
+  dispatcher.stop_gracefully(d.data, 2000)
+
+  // Panicking observer must NOT crash dispatcher or prevent delivery!
+  let delivered = process.new_subject()
+  let cfg_panic =
+    dispatcher.with_observer(cfg, fn(_ev) { panic as "observer boom" })
+  let assert Ok(d_panic) =
+    dispatcher.start(
+      topic: topic,
+      backend: b,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(1020) }),
+      config: cfg_panic,
+      handler: fn(job, _ctx) {
+        process.send(delivered, job.payload)
+        kagura.Delivered
+      },
+    )
+  let assert Ok(_) = kagura.enqueue(tx, topic, "survives-panic", ts(1020))
+  dispatcher.trigger_sync(d_panic.data, 1000)
+  assert process.receive(delivered, within: 1000) == Ok("survives-panic")
+  dispatcher.stop_gracefully(d_panic.data, 2000)
+
+  // Backend error event on claim_due
+  let err_events = process.new_subject()
+  let fail_backend =
+    backend.KaguraBackend(..b, claim_due: fn(_) {
+      Error(kagura.BackendRetryable("db_down"))
+    })
+  let cfg_err =
+    dispatcher.with_observer(cfg, fn(ev) { process.send(err_events, ev) })
+  let assert Ok(d_err) =
+    dispatcher.start(
+      topic: topic,
+      backend: fail_backend,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(3000) }),
+      config: cfg_err,
+      handler: fn(_, _) { kagura.Delivered },
+    )
+  dispatcher.trigger_sync(d_err.data, 1000)
+  assert process.receive(err_events, within: 500)
+    == Ok(dispatcher.DispatcherBackendError(
+      topic: topic_name,
+      operation: "claim_due",
+      reason: "db_down",
+    ))
+  dispatcher.stop_gracefully(d_err.data, 2000)
+  memory.stop(store)
+}

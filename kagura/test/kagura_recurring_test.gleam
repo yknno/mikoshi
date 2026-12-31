@@ -296,3 +296,96 @@ pub fn recurring_external_drain_stops_claims_and_trigger_sync_test() {
   notifier.stop_local_notifier(not_started.data)
   memory.stop(store)
 }
+
+pub fn recurring_observer_events_and_panic_resilience_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let assert Ok(tk) = kagura.new_task_key("obs.maint")
+  let assert Ok(n1) = kagura.new_node_id("node-1")
+  let assert Ok(n2) = kagura.new_node_id("node-2")
+  let assert Ok(cfg) =
+    recurring.new_config(
+      task_key: tk,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let events = process.new_subject()
+  let cfg1 = recurring.with_observer(cfg, fn(ev) { process.send(events, ev) })
+
+  // Node 1 claims slot -> SlotCompleted(claimed: True)
+  let assert Ok(r1) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: cfg1,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r1.data, 2000) == Ok(True)
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: True, duration_ms: d)) ->
+      k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r1.data, 2000)
+
+  // Node 2 same slot -> SlotCompleted(claimed: False)
+  let assert Ok(cfg2_base) =
+    recurring.new_config(
+      task_key: tk,
+      node_id: n2,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let cfg2 =
+    recurring.with_observer(cfg2_base, fn(ev) { process.send(events, ev) })
+  let assert Ok(r2) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: cfg2,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r2.data, 2000) == Ok(False)
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: False, duration_ms: d)) ->
+      k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r2.data, 2000)
+
+  // Failing task on next slot -> SlotFailed
+  let assert Ok(r3) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(660) }),
+      config: cfg1,
+      task: fn(_now) { Error(kagura.BackendRetryable("maint_boom")) },
+    )
+  assert recurring.trigger_sync(r3.data, 2000)
+    == Error(kagura.BackendRetryable("maint_boom"))
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotFailed(task_key: k, reason: "maint_boom", duration_ms: d)) ->
+      k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r3.data, 2000)
+
+  // Panicking observer must NOT prevent recurring execution!
+  let cfg_panic = recurring.with_observer(cfg, fn(_ev) { panic as "obs crash" })
+  let assert Ok(r4) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(720) }),
+      config: cfg_panic,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r4.data, 2000) == Ok(True)
+  recurring.stop_gracefully(r4.data, 2000)
+  memory.stop(store)
+}

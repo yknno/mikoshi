@@ -10,8 +10,9 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import kagura.{
-  type ClaimedJob, type Clock, type HandlerOutcome, type JobContext,
-  type KaguraError, type PartitionKey, type PositiveLimit, type Topic,
+  type ClaimedJob, type Clock, type ErrorReason, type HandlerOutcome,
+  type JobContext, type JobId, type KaguraError, type PartitionKey,
+  type PositiveLimit, type Topic, type TopicName, BackendFailure,
   BackendRetryable, ClaimedJob,
 }
 import kagura/backend.{
@@ -55,6 +56,42 @@ fn monotonic_ms() -> Int
 
 type AtomicFlag
 
+/// Resolved terminal or retry outcome emitted after a job finishes finalizing.
+pub type ResolvedOutcomeKind {
+  OutcomeDelivered
+  OutcomeRetried
+  OutcomeReleased
+  OutcomeDeadLettered
+}
+
+/// Structured, payload-free telemetry event emitted by a `Dispatcher`.
+pub type DispatcherEvent {
+  JobsClaimed(topic: TopicName, count: Int)
+  JobCompleted(
+    topic: TopicName,
+    job_id: JobId,
+    attempt: Int,
+    outcome: ResolvedOutcomeKind,
+    reason: Option(ErrorReason),
+    duration_ms: Int,
+  )
+  JobHardTimedOutEvent(
+    topic: TopicName,
+    job_id: JobId,
+    attempt: Int,
+    duration_ms: Int,
+  )
+  JobFinalizeFailed(
+    topic: TopicName,
+    job_id: JobId,
+    attempt: Int,
+    reason: String,
+  )
+  JobsReaped(topic: TopicName, count: Int)
+  JobsPurged(topic: TopicName, count: Int)
+  DispatcherBackendError(topic: TopicName, operation: String, reason: String)
+}
+
 pub opaque type DispatcherConfig {
   DispatcherConfig(
     max_concurrency: Int,
@@ -69,6 +106,7 @@ pub opaque type DispatcherConfig {
     max_clock_skew_ms: Int,
     drain_timeout_ms: Int,
     backoff: BackoffPolicy,
+    on_event: fn(DispatcherEvent) -> Nil,
   )
 }
 
@@ -150,20 +188,31 @@ pub fn new_config(
         required_ms: required_ms,
       ))
   })
-  Ok(DispatcherConfig(
-    max_concurrency: max_concurrency,
-    batch_size: batch_size,
-    per_node_partition_cap: per_node_partition_cap,
-    poll_interval_ms: poll_interval_ms,
-    reap_interval_ms: reap_interval_ms,
-    lease_seconds: lease_seconds,
-    job_deadline_ms: job_deadline_ms,
-    kill_grace_ms: kill_grace_ms,
-    finalize_budget_ms: finalize_budget_ms,
-    max_clock_skew_ms: max_clock_skew_ms,
-    drain_timeout_ms: drain_timeout_ms,
-    backoff: backoff,
-  ))
+  Ok(
+    DispatcherConfig(
+      max_concurrency: max_concurrency,
+      batch_size: batch_size,
+      per_node_partition_cap: per_node_partition_cap,
+      poll_interval_ms: poll_interval_ms,
+      reap_interval_ms: reap_interval_ms,
+      lease_seconds: lease_seconds,
+      job_deadline_ms: job_deadline_ms,
+      kill_grace_ms: kill_grace_ms,
+      finalize_budget_ms: finalize_budget_ms,
+      max_clock_skew_ms: max_clock_skew_ms,
+      drain_timeout_ms: drain_timeout_ms,
+      backoff: backoff,
+      on_event: fn(_) { Nil },
+    ),
+  )
+}
+
+/// Attaches a panic-safe telemetry observer invoked on dispatcher lifecycle events.
+pub fn with_observer(
+  config: DispatcherConfig,
+  on_event: fn(DispatcherEvent) -> Nil,
+) -> DispatcherConfig {
+  DispatcherConfig(..config, on_event: on_event)
 }
 
 pub fn config_drain_timeout_ms(cfg: DispatcherConfig) -> Int {
@@ -180,6 +229,7 @@ type InFlightSlot {
     lease: ExecutionLease,
     partition_key: PartitionKey,
     hard_timer: Timer,
+    started_mono_ms: Int,
   )
 }
 
@@ -437,6 +487,31 @@ fn handle_message(
       case state.purge_in_flight == Some(pid) {
         False -> actor.continue(state)
         True -> {
+          let topic_name = kagura.topic_name(state.topic)
+          case outcome {
+            Ok(backend.PurgeCompleted(counts)) -> {
+              let deleted =
+                counts.finished_jobs_deleted + counts.failed_jobs_deleted
+              case deleted > 0 {
+                True ->
+                  emit_event(
+                    state.config.on_event,
+                    JobsPurged(topic: topic_name, count: deleted),
+                  )
+                False -> Nil
+              }
+            }
+            Ok(backend.PurgeLockBusy) -> Nil
+            Error(err) ->
+              emit_event(
+                state.config.on_event,
+                DispatcherBackendError(
+                  topic: topic_name,
+                  operation: "purge_chunk",
+                  reason: classify_kagura_error(err),
+                ),
+              )
+          }
           let mono = monotonic_ms()
           // With per-topic advisory locks, PurgeLockBusy strictly means another
           // pod is already purging this topic right now, so wait a full interval.
@@ -461,6 +536,16 @@ fn handle_message(
       case dict.get(state.in_flight, pid) {
         Ok(slot) if slot.slot_id == slot_id -> {
           let _ = exception.rescue(fn() { process.kill(pid) })
+          let duration_ms = int.max(monotonic_ms() - slot.started_mono_ms, 0)
+          emit_event(
+            state.config.on_event,
+            JobHardTimedOutEvent(
+              topic: kagura.topic_name(state.topic),
+              job_id: backend.lease_job_id(slot.lease),
+              attempt: backend.lease_attempt(slot.lease),
+              duration_ms: duration_ms,
+            ),
+          )
           let next = remove_slot(state, pid, slot)
           spawn_abnormal_fallback(
             next,
@@ -623,22 +708,38 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
   let now = state.clock.now()
   let requeue_run_at = add_seconds_safe(now, 1)
   let limit = clamped_positive_limit(state.config.batch_size)
+  let topic_name = kagura.topic_name(state.topic)
   case
-    state.backend.reap_expired_leases(
-      kagura.topic_name(state.topic),
-      now,
-      requeue_run_at,
-      limit,
-    )
+    state.backend.reap_expired_leases(topic_name, now, requeue_run_at, limit)
   {
-    Ok(stats) ->
+    Ok(stats) -> {
+      let total_reaped = stats.requeued + stats.failed
+      case total_reaped > 0 {
+        True ->
+          emit_event(
+            state.config.on_event,
+            JobsReaped(topic: topic_name, count: total_reaped),
+          )
+        False -> Nil
+      }
       case
         stats.requeued > 0 && !state.draining && !state.external_is_draining()
       {
         True -> poll_and_dispatch(State(..state, error_backoff_ms: 0))
         False -> State(..state, error_backoff_ms: 0)
       }
-    Error(_) -> increase_error_backoff(state)
+    }
+    Error(err) -> {
+      emit_event(
+        state.config.on_event,
+        DispatcherBackendError(
+          topic: topic_name,
+          operation: "reap_expired_leases",
+          reason: classify_kagura_error(err),
+        ),
+      )
+      increase_error_backoff(state)
+    }
   }
 }
 
@@ -691,9 +792,10 @@ fn poll_and_dispatch(state: State(payload)) -> State(payload) {
       let now = state.clock.now()
       let lease_until = add_seconds_safe(now, state.config.lease_seconds)
       let active_partitions = compute_active_partitions(state.in_flight)
+      let topic_name = kagura.topic_name(state.topic)
       let query =
         backend.ClaimQuery(
-          topic: kagura.topic_name(state.topic),
+          topic: topic_name,
           now: now,
           lease_until: lease_until,
           limit: clamped_positive_limit(take),
@@ -704,16 +806,33 @@ fn poll_and_dispatch(state: State(payload)) -> State(payload) {
           ),
         )
       case state.backend.claim_due(query) {
-        Error(_) -> {
+        Error(err) -> {
+          emit_event(
+            state.config.on_event,
+            DispatcherBackendError(
+              topic: topic_name,
+              operation: "claim_due",
+              reason: classify_kagura_error(err),
+            ),
+          )
           let backed_off = increase_error_backoff(state)
           schedule_poll_ms(backed_off, backed_off.error_backoff_ms)
         }
         Ok(envelopes) -> {
+          let claimed_count = list.length(envelopes)
+          case claimed_count > 0 {
+            True ->
+              emit_event(
+                state.config.on_event,
+                JobsClaimed(topic: topic_name, count: claimed_count),
+              )
+            False -> Nil
+          }
           let reset = State(..state, error_backoff_ms: 0)
           let after_spawn =
             list.fold(envelopes, reset, fn(cur, env) { spawn_worker(cur, env) })
           let next_delay = case
-            list.length(envelopes) == take
+            claimed_count == take
             && dict.size(after_spawn.in_flight)
             < after_spawn.config.max_concurrency
           {
@@ -729,12 +848,15 @@ fn poll_and_dispatch(state: State(payload)) -> State(payload) {
 
 fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
   let slot_id = unique_int()
+  let started_mono_ms = monotonic_ms()
   let self_subject = state.self_subject
   let topic = state.topic
+  let topic_name = kagura.topic_name(topic)
   let backend = state.backend
   let clock = state.clock
   let cfg = state.config
   let handler = state.handler
+  let on_event = cfg.on_event
   let draining_flag = state.draining_flag
   let external_is_draining = state.external_is_draining
   let hard_timeout_ms =
@@ -820,14 +942,41 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
           }
       }
       let finalize_deadline = monotonic_ms() + cfg.finalize_budget_ms
+      let job_id = backend.lease_job_id(env.lease)
+      let attempt = backend.lease_attempt(env.lease)
       case resolve_with_retry(backend, plan, finalize_deadline) {
-        Ok(_) ->
+        Ok(_) -> {
+          let duration_ms = int.max(monotonic_ms() - started_mono_ms, 0)
+          emit_event(
+            on_event,
+            JobCompleted(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              outcome: resolution_kind_to_outcome(backend.resolution_plan_kind(
+                plan,
+              )),
+              reason: backend.resolution_plan_reason(plan),
+              duration_ms: duration_ms,
+            ),
+          )
           process.send(self_subject, WorkerFinalized(worker_self, slot_id))
-        Error(err) ->
+        }
+        Error(err) -> {
+          emit_event(
+            on_event,
+            JobFinalizeFailed(
+              topic: topic_name,
+              job_id: job_id,
+              attempt: attempt,
+              reason: classify_kagura_error(err),
+            ),
+          )
           process.send(
             self_subject,
             WorkerFinalizeFailed(worker_self, slot_id, err),
           )
+        }
       }
     })
 
@@ -843,6 +992,7 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
       lease: env.lease,
       partition_key: env.partition_key,
       hard_timer: hard_timer,
+      started_mono_ms: started_mono_ms,
     )
   State(..state, in_flight: dict.insert(state.in_flight, worker_pid, slot))
 }
@@ -956,5 +1106,35 @@ fn add_seconds_safe(base: Timestamp, delta: Int) -> Timestamp {
   case mikoshi_kernel.timestamp_add_seconds(base, int.max(delta, 0)) {
     Ok(ts) -> ts
     Error(_) -> base
+  }
+}
+
+fn emit_event(
+  on_event: fn(DispatcherEvent) -> Nil,
+  event: DispatcherEvent,
+) -> Nil {
+  let _ = exception.rescue(fn() { on_event(event) })
+  Nil
+}
+
+fn resolution_kind_to_outcome(
+  kind: backend.ResolutionKind,
+) -> ResolvedOutcomeKind {
+  case kind {
+    backend.PlannedComplete -> OutcomeDelivered
+    backend.PlannedRelease -> OutcomeReleased
+    backend.PlannedRetry -> OutcomeRetried
+    backend.PlannedFail -> OutcomeDeadLettered
+  }
+}
+
+fn classify_kagura_error(err: KaguraError) -> String {
+  case err {
+    kagura.InvalidKey(_) -> "invalid_key"
+    kagura.CorruptPayload(_) -> "corrupt_payload"
+    kagura.UnsupportedFutureSchemaVersion(_, _) ->
+      "unsupported_future_schema_version"
+    BackendRetryable(reason) -> reason
+    BackendFailure(reason) -> reason
   }
 }

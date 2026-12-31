@@ -561,12 +561,34 @@ pub fn start_with_drain_check(
   transport: BclTransportPort,
   is_draining: fn() -> Bool,
 ) -> actor.StartResult(BclWorker) {
+  start_with_drain_check_and_observer(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    is_draining,
+    fn(_) { Nil },
+  )
+}
+
+pub fn start_with_drain_check_and_observer(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+  on_event: fn(dispatcher.DispatcherEvent) -> Nil,
+) -> actor.StartResult(BclWorker) {
   dispatcher.start_with_drain_check(
     topic: bcl_topic.topic(),
     backend: kagura_backend,
     notifier: notifier,
     clock: kagura.Clock(now: deps.clock.now),
-    config: to_dispatcher_config(config),
+    config: dispatcher.with_observer(to_dispatcher_config(config), on_event),
     external_is_draining: is_draining,
     handler: fn(claimed, ctx) {
       handle_bcl_job(deps, config, dns, transport, claimed, ctx)
@@ -605,9 +627,31 @@ pub fn supervised_with_drain_check(
   transport: BclTransportPort,
   is_draining: fn() -> Bool,
 ) -> supervision.ChildSpecification(BclWorker) {
+  supervised_with_drain_check_and_observer(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    is_draining,
+    fn(_) { Nil },
+  )
+}
+
+pub fn supervised_with_drain_check_and_observer(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+  on_event: fn(dispatcher.DispatcherEvent) -> Nil,
+) -> supervision.ChildSpecification(BclWorker) {
   let disp_cfg = to_dispatcher_config(config)
   supervision.worker(fn() {
-    start_with_drain_check(
+    start_with_drain_check_and_observer(
       deps,
       kagura_backend,
       notifier,
@@ -615,6 +659,7 @@ pub fn supervised_with_drain_check(
       dns,
       transport,
       is_draining,
+      on_event,
     )
   })
   |> supervision.restart(supervision.Transient)

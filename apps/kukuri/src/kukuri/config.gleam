@@ -11,6 +11,7 @@ import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/public as http_public
 import kukuri/http/server as http_server
+import kukuri/observability
 import kukuri/port/bcl_client
 import kukuri/postgres/store as pg_store
 import kukuri/runtime
@@ -85,6 +86,13 @@ pub type ShutdownConfig {
   ShutdownConfig(drain_grace_ms: Int, shutdown_timeout_ms: Int)
 }
 
+pub type ObservabilityConfig {
+  ObservabilityConfig(
+    log_format: observability.LogFormat,
+    log_level: observability.LogLevel,
+  )
+}
+
 pub type BootstrapKeyConfig {
   BootstrapKeyConfig(
     issuer: IssuerUri,
@@ -106,6 +114,7 @@ pub type AppConfig {
     bcl_worker: Option(bcl_worker.BclWorkerConfig),
     maintenance_worker: Option(maintenance_worker.MaintenanceConfig),
     shutdown: ShutdownConfig,
+    observability: ObservabilityConfig,
   )
 }
 
@@ -207,6 +216,7 @@ pub fn from_lookup(
     True -> parse_maintenance_config(lookup) |> result.map(Some)
   })
   use shutdown <- result.try(parse_shutdown_config(lookup))
+  use obs_cfg <- result.try(parse_observability_config(lookup))
 
   Ok(AppConfig(
     usecase_config: usecase_config,
@@ -220,6 +230,7 @@ pub fn from_lookup(
     bcl_worker: bcl_cfg,
     maintenance_worker: maint_cfg,
     shutdown: shutdown,
+    observability: obs_cfg,
   ))
 }
 
@@ -1043,6 +1054,41 @@ fn parse_shutdown_config(
   Ok(ShutdownConfig(drain_grace_ms: drain_ms, shutdown_timeout_ms: timeout_ms))
 }
 
+fn parse_observability_config(
+  lookup: fn(String) -> Result(String, Nil),
+) -> Result(ObservabilityConfig, ConfigLoadError) {
+  use log_format <- result.try(
+    case lookup_optional_non_empty(lookup, "KUKURI_LOG_FORMAT") {
+      None -> Ok(observability.JsonLogFormat)
+      Some(raw) ->
+        case string.lowercase(raw) {
+          "json" -> Ok(observability.JsonLogFormat)
+          "none" -> Ok(observability.NoLogFormat)
+          _ ->
+            Error(InvalidEnvVar("KUKURI_LOG_FORMAT", "expected json or none"))
+        }
+    },
+  )
+  use log_level <- result.try(
+    case lookup_optional_non_empty(lookup, "KUKURI_LOG_LEVEL") {
+      None -> Ok(observability.InfoLevel)
+      Some(raw) ->
+        case string.lowercase(raw) {
+          "debug" -> Ok(observability.DebugLevel)
+          "info" -> Ok(observability.InfoLevel)
+          "warn" -> Ok(observability.WarnLevel)
+          "error" -> Ok(observability.ErrorLevel)
+          _ ->
+            Error(InvalidEnvVar(
+              "KUKURI_LOG_LEVEL",
+              "expected debug, info, warn, or error",
+            ))
+        }
+    },
+  )
+  Ok(ObservabilityConfig(log_format: log_format, log_level: log_level))
+}
+
 pub fn format_error(err: ConfigLoadError) -> String {
   case err {
     MissingEnvVar(name) -> "missing required environment variable: " <> name
@@ -1114,6 +1160,10 @@ pub fn format_summary_with_ports(
       "roles=" <> string.join(roles, ","),
       "shutdown_drain_ms=" <> int.to_string(cfg.shutdown.drain_grace_ms),
       "shutdown_timeout_ms=" <> int.to_string(cfg.shutdown.shutdown_timeout_ms),
+      "log_format="
+        <> observability.log_format_to_string(cfg.observability.log_format),
+      "log_level="
+        <> observability.log_level_to_string(cfg.observability.log_level),
     ],
     " ",
   )

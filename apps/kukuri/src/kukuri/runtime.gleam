@@ -17,6 +17,7 @@ import kukuri/http/ops as http_ops
 import kukuri/http/public as http_public
 import kukuri/http/server as http_server
 import kukuri/internal/http/wire
+import kukuri/observability
 import kukuri/port/authn.{type AuthnPort}
 import kukuri/port/bcl_client.{type BclTransportPort, type DnsResolverPort}
 import kukuri/port/clock.{type Clock}
@@ -151,7 +152,7 @@ pub fn combine_http_handlers(
   fn(req: Request(String)) {
     case wire.strict_path_segments(req.path) {
       Error(Nil) -> wire.not_found_json()
-      Ok(["healthz"]) | Ok(["readyz"]) ->
+      Ok(["healthz"]) | Ok(["readyz"]) | Ok(["metrics"]) ->
         case ops_config {
           Some(cfg) -> http_ops.handle(deps, cfg, req)
           None -> wire.not_found_json()
@@ -432,7 +433,18 @@ pub fn supervised(
   supervision.ChildSpecification(static_supervisor.Supervisor),
   RuntimeTopologyError,
 ) {
-  use builder <- result.try(build_supervisor(deps, roles))
+  supervised_with_observability(deps, roles, observability.noop())
+}
+
+pub fn supervised_with_observability(
+  deps: Deps,
+  roles: RuntimeRoles,
+  obs: observability.Observability,
+) -> Result(
+  supervision.ChildSpecification(static_supervisor.Supervisor),
+  RuntimeTopologyError,
+) {
+  use builder <- result.try(build_supervisor(deps, roles, obs))
   Ok(static_supervisor.supervised(builder))
 }
 
@@ -443,13 +455,25 @@ pub fn start_supervised(
   Result(actor.Started(static_supervisor.Supervisor), actor.StartError),
   RuntimeTopologyError,
 ) {
-  use builder <- result.try(build_supervisor(deps, roles))
+  start_supervised_with_observability(deps, roles, observability.noop())
+}
+
+pub fn start_supervised_with_observability(
+  deps: Deps,
+  roles: RuntimeRoles,
+  obs: observability.Observability,
+) -> Result(
+  Result(actor.Started(static_supervisor.Supervisor), actor.StartError),
+  RuntimeTopologyError,
+) {
+  use builder <- result.try(build_supervisor(deps, roles, obs))
   Ok(static_supervisor.start(builder))
 }
 
 fn build_supervisor(
   deps: Deps,
   roles: RuntimeRoles,
+  obs: observability.Observability,
 ) -> Result(static_supervisor.Builder, RuntimeTopologyError) {
   use valid <- result.try(validate_roles(roles))
   let sup = static_supervisor.new(static_supervisor.OneForOne)
@@ -458,9 +482,15 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(bind, fn(req) {
-          http_public.handle(deps, cfg, req)
-        }),
+        http_server.supervised(
+          bind,
+          observability.wrap_http_handler(
+            obs,
+            observability.PublicRole,
+            deps.config.issuer,
+            fn(req) { http_public.handle(deps, cfg, req) },
+          ),
+        ),
       )
   }
   let sup = case valid.internal_listener {
@@ -468,9 +498,15 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(bind, fn(req) {
-          http_internal.handle(deps, cfg, req)
-        }),
+        http_server.supervised(
+          bind,
+          observability.wrap_http_handler(
+            obs,
+            observability.InternalRole,
+            deps.config.issuer,
+            fn(req) { http_internal.handle(deps, cfg, req) },
+          ),
+        ),
       )
   }
   let sup = case valid.ops_listener {
@@ -478,7 +514,15 @@ fn build_supervisor(
     Some(#(bind, cfg)) ->
       static_supervisor.add(
         sup,
-        http_server.supervised(bind, fn(req) { http_ops.handle(deps, cfg, req) }),
+        http_server.supervised(
+          bind,
+          observability.wrap_http_handler(
+            obs,
+            observability.OpsRole,
+            deps.config.issuer,
+            fn(req) { http_ops.handle(deps, cfg, req) },
+          ),
+        ),
       )
   }
   let sup = case valid.bcl_worker {
@@ -490,7 +534,7 @@ fn build_supervisor(
       }
       static_supervisor.add(
         sup,
-        bcl_worker.supervised_with_drain_check(
+        bcl_worker.supervised_with_drain_check_and_observer(
           deps,
           role.backend,
           role.notifier,
@@ -498,6 +542,7 @@ fn build_supervisor(
           role.dns,
           role.transport,
           drain_check,
+          observability.dispatcher_observer(obs),
         ),
       )
     }
@@ -511,12 +556,20 @@ fn build_supervisor(
       }
       static_supervisor.add(
         sup,
-        maintenance_worker.supervised_recurring_with_drain_check(
+        maintenance_worker.supervised_recurring_with_observability(
           deps: deps,
           backend: role.backend,
           config: role.config,
           node_id: role.node_id,
           external_is_draining: drain_check,
+          on_event: observability.recurring_observer(obs),
+          on_stats: fn(stats) {
+            observability.record_maintenance_stats(
+              obs,
+              stats.sweep,
+              stats.purge,
+            )
+          },
         ),
       )
     }

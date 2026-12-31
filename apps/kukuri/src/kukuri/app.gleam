@@ -20,8 +20,10 @@ import kukuri/config.{
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
 import kukuri/http/server as http_server
+import kukuri/observability
 import kukuri/port/authn.{type AuthnPort}
 import kukuri/port/bcl_client.{type BclTransportPort, type DnsResolverPort}
+import kukuri/port/bcl_topic
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
 import kukuri/port/store
 import kukuri/port/userinfo_claims.{type UserInfoClaimsPort}
@@ -108,6 +110,7 @@ pub opaque type RunningApp {
     drain_controller: DrainController,
     listener_ports: ListenerPorts,
     deps: Deps,
+    observability: observability.Observability,
     shutdown_config: ShutdownConfig,
   )
 }
@@ -138,6 +141,10 @@ pub fn drain_controller(app: RunningApp) -> DrainController {
 
 pub fn deps(app: RunningApp) -> Deps {
   app.deps
+}
+
+pub fn observability(app: RunningApp) -> observability.Observability {
+  app.observability
 }
 
 pub fn runtime_supervisor_pid(app: RunningApp) -> Pid {
@@ -304,6 +311,8 @@ fn start_with_notifier(
     |> result.map_error(DepsBuildFailed),
   )
   let drain_ctrl = runtime.new_drain_controller()
+  let obs =
+    observability.new(cfg.observability.log_format, cfg.observability.log_level)
 
   let public_port_box = process.new_subject()
   let internal_port_box = process.new_subject()
@@ -356,7 +365,19 @@ fn start_with_notifier(
         http_ops.new_config_with_drain_check(
           issuer: cfg.usecase_config.issuer,
           is_draining: fn() { runtime.is_draining(drain_ctrl) },
-        ),
+        )
+          |> http_ops.with_metrics_renderer(fn() {
+            let bcl_health =
+              kagura_backend.inspect_health(
+                Some(bcl_topic.topic_name()),
+                app_deps.clock.now(),
+              )
+            observability.render_prometheus(
+              observability.metrics(obs),
+              runtime.is_draining(drain_ctrl),
+              [#("bcl", bcl_health)],
+            )
+          }),
       ))
   }
   let bcl_role = case cfg.bcl_worker {
@@ -396,13 +417,15 @@ fn start_with_notifier(
     drain_subject(ops_port_box)
   }
 
-  use started_res <- result.try(case runtime.start_supervised(app_deps, roles) {
-    Ok(res) -> Ok(res)
-    Error(err) -> {
-      drain_port_boxes()
-      Error(InvalidTopology(err))
-    }
-  })
+  use started_res <- result.try(
+    case runtime.start_supervised_with_observability(app_deps, roles, obs) {
+      Ok(res) -> Ok(res)
+      Error(err) -> {
+        drain_port_boxes()
+        Error(InvalidTopology(err))
+      }
+    },
+  )
   use started <- result.try(case started_res {
     Ok(s) -> Ok(s)
     Error(err) -> {
@@ -430,6 +453,7 @@ fn start_with_notifier(
         drain_controller: drain_ctrl,
         listener_ports: ports_info,
         deps: app_deps,
+        observability: obs,
         shutdown_config: cfg.shutdown,
       ))
     Error(err) -> {
