@@ -965,6 +965,44 @@ fn build_repos(
       update_flow_row(conn, flow, transient_box)
     },
     // -----------------------------------------------------------------------
+    // Subject withdrawals (locked between flows and sessions)
+    // -----------------------------------------------------------------------
+    record_subject_withdrawal: fn(subject, now) {
+      use _ <- result.try(ensure_writable(is_read_only))
+      use _ <- result.try(lock_subject_withdrawal(conn, subject, transient_box))
+      let sql =
+        "INSERT INTO subject_withdrawals (subject, withdrawn_at) VALUES ($1, $2::bigint) ON CONFLICT (subject) DO UPDATE SET withdrawn_at = GREATEST(subject_withdrawals.withdrawn_at, EXCLUDED.withdrawn_at)"
+      case
+        pog.query(sql)
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.parameter(pog.int(codec.ts_to_int(now)))
+        |> pog.execute(conn)
+      {
+        Ok(_) -> Ok(Nil)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    get_subject_withdrawn_at: fn(subject) {
+      use _ <- result.try(case is_read_only {
+        True -> Ok(Nil)
+        False -> lock_subject_withdrawal(conn, subject, transient_box)
+      })
+      case
+        pog.query(
+          "SELECT withdrawn_at FROM subject_withdrawals WHERE subject = $1",
+        )
+        |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+        |> pog.returning(decode.at([0], decode.int))
+        |> pog.execute(conn)
+      {
+        Ok(pog.Returned(rows: [], ..)) -> Ok(None)
+        Ok(pog.Returned(rows: [withdrawn_at, ..], ..)) ->
+          codec.ts_from_int("subject_withdrawn_at", withdrawn_at)
+          |> result.map(Some)
+        Error(err) -> Error(exec_err(err))
+      }
+    },
+    // -----------------------------------------------------------------------
     // Sessions (rank 3)
     // -----------------------------------------------------------------------
     get_session: fn(id) {
@@ -1265,7 +1303,7 @@ fn build_repos(
       enqueue_bcl_jobs_kagura(conn, jobs, transient_box, staged_box)
     },
     // -----------------------------------------------------------------------
-    // GC / Purge (5-step child-to-parent order, advisory lock + chunked LIMIT)
+    // GC / Purge (6-step child-to-parent order, advisory lock + chunked LIMIT)
     // -----------------------------------------------------------------------
     purge_expired: fn(cutoff) {
       use _ <- result.try(ensure_writable(is_read_only))
@@ -1277,6 +1315,28 @@ fn build_repos(
 // ---------------------------------------------------------------------------
 // SQL helpers
 // ---------------------------------------------------------------------------
+
+/// Serializes `withdraw_subject` and login callbacks for one subject until the
+/// transaction ends. An advisory lock is used because a subject normally has no
+/// `subject_withdrawals` row to lock. It must be its own statement: under
+/// `READ COMMITTED`, only statements issued after the lock is granted see what
+/// the previous holder committed.
+fn lock_subject_withdrawal(
+  conn: pog.Connection,
+  subject: mikoshi_kernel.Subject,
+  transient_box: Subject(String),
+) -> Result(Nil, StoreError) {
+  case
+    pog.query(
+      "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('kukuri:subject_withdrawal:' || $1::text, 0))",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+    |> pog.execute(conn)
+  {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(map_query_error(err, transient_box))
+  }
+}
 
 fn client_params(query: pog.Query(a), client: Client) -> pog.Query(a) {
   let redirect_uris =
@@ -2250,6 +2310,11 @@ fn purge_expired_chunks_loop(
     "WITH to_delete AS (SELECT subject, client_id FROM consents WHERE expires_at IS NOT NULL AND expires_at <= $1::bigint LIMIT $2::integer FOR UPDATE SKIP LOCKED) DELETE FROM consents c USING to_delete d WHERE c.subject = d.subject AND c.client_id = d.client_id",
   ))
 
+  // 6. Drop withdrawal times that no flow still waiting for a login return predates.
+  use withdrawals_deleted <- result.try(exec_chunk(
+    "WITH oldest_pending AS (SELECT MIN(created_at) AS created_at FROM flows WHERE flow_state IN ('par_staged', 'awaiting_external_login', 'login_completed_pending_return')), to_delete AS (SELECT w.subject FROM subject_withdrawals w WHERE w.withdrawn_at <= $1::bigint AND NOT EXISTS (SELECT 1 FROM oldest_pending o WHERE o.created_at <= w.withdrawn_at) LIMIT $2::integer FOR UPDATE OF w SKIP LOCKED) DELETE FROM subject_withdrawals w USING to_delete d WHERE w.subject = d.subject",
+  ))
+
   let next_acc =
     PurgeStats(
       flows_deleted: acc.flows_deleted + flows_deleted,
@@ -2266,6 +2331,7 @@ fn purge_expired_chunks_loop(
     || grants_deleted >= purge_chunk_limit
     || sessions_deleted >= purge_chunk_limit
     || consents_deleted >= purge_chunk_limit
+    || withdrawals_deleted >= purge_chunk_limit
   case any_full {
     True -> purge_expired_chunks_loop(conn, cutoff_int, transient_box, next_acc)
     False -> Ok(next_acc)

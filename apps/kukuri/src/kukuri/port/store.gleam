@@ -53,6 +53,12 @@ pub type PurgeStats {
 /// PostgreSQL locking & FK contract:
 /// - Live write transactions lock existing rows strictly along the 9-node DAG:
 ///   `Client (1) -> Flow (2) -> Session (3) -> Consent (4) -> Grant (5) -> RefreshToken (6) -> BclOutbox (7) -> Keyring (8) -> PrivateKey (9)`
+/// - The per-subject withdrawal lock sits between `Flow (2)` and `Session (3)`.
+///   `record_subject_withdrawal` and `get_subject_withdrawn_at` both take it
+///   exclusively until the transaction ends (inside write transactions), and it
+///   works even when the subject has no withdrawal row yet. A login callback
+///   therefore either commits its session before `withdraw_subject` lists
+///   sessions, or observes the withdrawal time.
 /// - `get_client` uses a plain `SELECT` (no `FOR UPDATE`) in OAuth/OIDC request
 ///   flows to avoid serializing all traffic per client; `get_client_for_update`
 ///   locks `Client` (rank 1) with `FOR NO KEY UPDATE` in single-table admin
@@ -117,6 +123,8 @@ pub type PurgeStats {
 ///   When `count_attempt` is `False`, `fail_bcl_job` transitions to `BclFailed`
 ///   without incrementing `attempts` (used when dead-lettering an already-exhausted
 ///   reclaimed lease).
+/// - `purge_expired` drops a withdrawal time once it is at or before `cutoff` and
+///   no flow created at or before it is still waiting to return from login.
 /// - `purge_expired` deletes child-to-parent (using `FOR UPDATE SKIP LOCKED` or
 ///   `40P01` deadlock retry in PostgreSQL), removes terminal `BclDelivered` and
 ///   `BclFailed` outbox rows at or before `cutoff`, and scrubs `Rotated.rotation_salt`
@@ -138,6 +146,10 @@ pub type Repositories {
     get_flow: fn(AuthFlowId) -> Result(Option(AuthFlow), StoreError),
     insert_flow: fn(AuthFlow) -> Result(Nil, StoreError),
     update_flow: fn(AuthFlow) -> Result(Nil, StoreError),
+    /// Never moves an already recorded withdrawal time backwards.
+    record_subject_withdrawal: fn(Subject, Timestamp) -> Result(Nil, StoreError),
+    get_subject_withdrawn_at: fn(Subject) ->
+      Result(Option(Timestamp), StoreError),
     get_session: fn(SessionId) -> Result(Option(Session), StoreError),
     list_sessions_by_subject: fn(Subject) -> Result(List(Session), StoreError),
     list_expired_active_sessions: fn(Timestamp, Int) ->

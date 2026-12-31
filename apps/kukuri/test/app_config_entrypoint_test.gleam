@@ -1029,7 +1029,7 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
   let assert Ok(status) = app.migration_status(db_cfg)
   let formatted = kukuri.format_migration_status(status)
   assert formatted
-    == "status=up_to_date kukuri_applied=1 kukuri_pending=none kukuri_unknown=none kagura_applied=1 kagura_pending=none kagura_unknown=none"
+    == "status=up_to_date kukuri_applied=1,2 kukuri_pending=none kukuri_unknown=none kagura_applied=1 kagura_pending=none kagura_unknown=none"
 
   // 2. Bootstrap a real RS256 signing key encrypted under KEK_1.
   let boot_env =

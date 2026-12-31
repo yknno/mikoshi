@@ -584,26 +584,31 @@ pub fn verify_login_callback(
                     verifier_expires_at,
                   )
                 let req = kukuri_flow.flow_request(flow)
-                use #(existing_session, covered) <- result.try(
+                use #(withdrawn_at, existing_session, covered) <- result.try(
                   case valid_and_fresh {
                     True -> {
+                      let subject =
+                        mikoshi_contracts.external_login_subject(login_result)
+                      // Lock order: Flow -> SubjectWithdrawal -> Session.
+                      use withdrawn <- result.try(
+                        repos.get_subject_withdrawn_at(subject)
+                        |> result.map_error(types.Storage),
+                      )
                       use sess <- result.try(resolve_session_by_cookie_hash(
                         deps.crypto,
                         dummy_hash,
                         repos,
                         prehashed_session,
                       ))
-                      let subject =
-                        mikoshi_contracts.external_login_subject(login_result)
                       use is_covered <- result.try(is_consent_covered(
                         repos,
                         subject,
                         req,
                         now,
                       ))
-                      Ok(#(sess, is_covered))
+                      Ok(#(withdrawn, sess, is_covered))
                     }
-                    False -> Ok(#(None, False))
+                    False -> Ok(#(None, None, False))
                   },
                 )
                 use outcome <- result.try(
@@ -612,6 +617,7 @@ pub fn verify_login_callback(
                     presented_cookie_hash: cookie_hash,
                     presented_verifier_hash: verifier_hash,
                     consent_csrf_hash: consent_csrf_hash,
+                    subject_withdrawn_at: withdrawn_at,
                     existing_session: existing_session,
                     new_session_id: new_sid,
                     consent_already_covered: covered,

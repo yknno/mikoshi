@@ -7,6 +7,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
+import gleam/result
 import gleam/string
 import gleeunit
 import gose
@@ -4321,6 +4322,8 @@ fn dummy_repositories() -> store.Repositories {
     get_flow: fn(_) { Error(err) },
     insert_flow: fn(_) { Error(err) },
     update_flow: fn(_) { Error(err) },
+    record_subject_withdrawal: fn(_, _) { Error(err) },
+    get_subject_withdrawn_at: fn(_) { Error(err) },
     get_session: fn(_) { Error(err) },
     list_sessions_by_subject: fn(_) { Error(err) },
     list_expired_active_sessions: fn(_, _) { Error(err) },
@@ -10807,6 +10810,10 @@ fn wrap_spy_store(
               process.send(log, "update_flow")
               repos.update_flow(f)
             },
+            record_subject_withdrawal: fn(subj, at) {
+              process.send(log, "record_subject_withdrawal")
+              repos.record_subject_withdrawal(subj, at)
+            },
             update_session: fn(s) {
               process.send(log, "update_session")
               repos.update_session(s)
@@ -10932,7 +10939,7 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
     )
 
   // 1. Contract A + C: withdraw_subject MUST execute in strict monotonic DAG order:
-  //    Rank 3 (update_session x2) -> Rank 4 (delete_consents_by_subject)
+  //    record_subject_withdrawal -> Rank 3 (update_session x2) -> Rank 4 (delete_consents_by_subject)
   //    -> Rank 5 (update_grant x2) -> Rank 6 (update_refresh_token x2)
   //    -> Rank 7 (enqueue_bcl_jobs).
   let _ = drain_subject(log, [])
@@ -10949,6 +10956,7 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
   assert stats.bcl_jobs_enqueued == 2
   assert drain_subject(log, [])
     == [
+      "record_subject_withdrawal",
       "update_session",
       "update_session",
       "delete_consents_by_subject",
@@ -12611,4 +12619,174 @@ pub fn userinfo_service_claims_port_and_security_test() {
       assert m.category == error_mapping.InternalError
     },
   )
+}
+
+/// Withdrawing a subject stops logins already in progress at every stage before
+/// token issuance, without affecting other subjects or later flows.
+pub fn withdraw_subject_rejects_in_progress_logins_at_every_stage_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let user = sub("user-stop")
+  let start = fn() { start_conf_login(deps, raw_secret) }
+  let login = fn(started: types.AuthStartResult, subject, authenticated_at) {
+    let assert Ok(material) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(result) =
+      authorize_service.complete_external_login(
+        deps,
+        started.auth_flow_id,
+        authn.TrustedDirectLogin(
+          subject: subject,
+          authenticated_at: authenticated_at,
+          amr: ["pwd"],
+          acr: None,
+          claim_material: material,
+        ),
+      )
+    result.verifier
+  }
+  let callback = fn(started: types.AuthStartResult, verifier) {
+    authorize_service.verify_login_callback(
+      deps,
+      started.browser_cookie,
+      verifier,
+      None,
+    )
+  }
+  let approve = fn(
+    started: types.AuthStartResult,
+    returned: types.LoginReturnResult,
+  ) {
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      started.browser_cookie,
+      returned.session_cookie,
+      require_csrf(returned.consent_csrf_token),
+    )
+  }
+
+  // Stage A: the login backend has not reported its result yet.
+  let awaiting_login = start()
+  // Stage B: login completed, browser has not returned to the callback.
+  let login_completed = start()
+  let login_completed_verifier = login(login_completed, user, deps.clock.now())
+  // Stage C: session exists, consent pending.
+  let consent_pending = start()
+  let assert Ok(types.LoginCallbackCompleted(consent_return)) =
+    callback(consent_pending, login(consent_pending, user, deps.clock.now()))
+  // (An already issued code is covered by the R-22 withdrawal test.)
+  let bystander = start()
+  let bystander_verifier =
+    login(bystander, sub("user-bystander"), deps.clock.now())
+
+  let authenticated_before_withdrawal = deps.clock.now()
+  let _ = fake_clock.advance_seconds(clock, 5)
+  let assert Ok(stats) =
+    admin_service.withdraw_subject(
+      deps,
+      user,
+      kukuri_session.AdminRevoked,
+      grant.AdminRevoked,
+    )
+  assert stats.sessions_terminated == 1
+  let _ = fake_clock.advance_seconds(clock, 5)
+
+  // A: the login result was decided before the withdrawal but arrives after it.
+  let late_verifier =
+    login(awaiting_login, user, authenticated_before_withdrawal)
+  let closed = Error(types.Flow(kukuri_flow.FlowAlreadyTerminated))
+  assert callback(awaiting_login, late_verifier) == closed
+  assert callback(login_completed, login_completed_verifier) == closed
+  let assert Ok(Some(rejected_flow)) =
+    types.with_read_tx(deps, fn(repos) {
+      repos.get_flow(login_completed.auth_flow_id)
+      |> result.map_error(types.Storage)
+    })
+  let assert kukuri_flow.FlowTerminated(reason: kukuri_flow.Cancelled, ..) =
+    kukuri_flow.flow_state(rejected_flow)
+  let assert Error(types.Session(kukuri_session.SessionAlreadyTerminated(_))) =
+    approve(consent_pending, consent_return)
+  let assert Ok(types.LoginCallbackCompleted(_)) =
+    callback(bystander, bystander_verifier)
+
+  // After reinstatement, a new flow succeeds even if the external IdP reports an
+  // authentication older than the withdrawal.
+  let resumed = start()
+  let assert Ok(types.LoginCallbackCompleted(resumed_return)) =
+    callback(resumed, login(resumed, user, authenticated_before_withdrawal))
+  let assert Ok(_) = approve(resumed, resumed_return)
+}
+
+/// A flow created in the same second as the withdrawal cannot be ordered, so it is
+/// rejected; purging must not drop the withdrawal while such a flow can return.
+pub fn withdrawal_time_same_second_and_purge_retention_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let user = sub("user-purge")
+  let withdrawn_at = fn() {
+    let assert Ok(found) =
+      types.with_read_tx(deps, fn(repos) {
+        repos.get_subject_withdrawn_at(user) |> result.map_error(types.Storage)
+      })
+    found
+  }
+  let started = start_conf_login(deps, raw_secret)
+  let now = deps.clock.now()
+  let assert Ok(_) =
+    admin_service.withdraw_subject(
+      deps,
+      user,
+      kukuri_session.AdminRevoked,
+      grant.AdminRevoked,
+    )
+  assert withdrawn_at() == Some(now)
+
+  // `cutoff` has reached the withdrawal, but the older flow is still pending.
+  let assert Ok(_) = admin_service.purge_expired(deps, now)
+  assert withdrawn_at() == Some(now)
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login) =
+    authorize_service.complete_external_login(
+      deps,
+      started.auth_flow_id,
+      authn.TrustedDirectLogin(
+        subject: user,
+        authenticated_at: now,
+        amr: ["pwd"],
+        acr: None,
+        claim_material: material,
+      ),
+    )
+  assert authorize_service.verify_login_callback(
+      deps,
+      started.browser_cookie,
+      login.verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.FlowAlreadyTerminated))
+
+  let _ = fake_clock.advance_seconds(clock, 1)
+  let assert Ok(_) = admin_service.purge_expired(deps, now)
+  assert withdrawn_at() == None
+}
+
+fn start_conf_login(
+  deps: types.Deps,
+  raw_secret: String,
+) -> types.AuthStartResult {
+  let req =
+    make_auth_request(
+      cid("conf-app"),
+      cb_uri("https://app.example.com/cb"),
+      [scope("openid"), scope("items:read"), scope("offline_access")],
+      [uri("https://api.example.com")],
+      "pkce-withdraw-0123456789abcdefghij-01234567",
+    )
+  let assert Ok(par) = authorize_service.submit_par(deps, req, Some(raw_secret))
+  let assert Ok(started) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par.request_uri),
+      None,
+    )
+  started
 }

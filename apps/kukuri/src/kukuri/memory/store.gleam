@@ -39,6 +39,7 @@ pub type MemoryDb {
     keyring: Option(Keyring),
     private_keys: Dict(KeyId, BitArray),
     flows: Dict(AuthFlowId, AuthFlow),
+    subject_withdrawals: Dict(UserSubject, Timestamp),
     sessions: Dict(SessionId, Session),
     consents: Dict(#(UserSubject, ClientId), Consent),
     grants: Dict(GrantId, Grant),
@@ -69,6 +70,10 @@ type StoreMessage {
 const rank_client = 1
 
 const rank_flow = 2
+
+/// The withdrawal lock follows every flow lock and precedes every session lock.
+/// It shares the flow rank so the documented ranks 3..9 keep their numbers.
+const rank_subject_withdrawal = rank_flow
 
 const rank_session = 3
 
@@ -201,6 +206,7 @@ fn empty_db() -> MemoryDb {
     keyring: None,
     private_keys: dict.new(),
     flows: dict.new(),
+    subject_withdrawals: dict.new(),
     sessions: dict.new(),
     consents: dict.new(),
     grants: dict.new(),
@@ -485,6 +491,26 @@ fn do_purge_expired(
     })
   let next_flows = dict.from_list(kept_flows)
 
+  // Drop withdrawal times that no flow still waiting for a login return predates.
+  let pending_login_created_ats =
+    dict.values(next_flows)
+    |> list.filter_map(fn(flow) {
+      case kukuri_flow.flow_state(flow) {
+        kukuri_flow.ParStaged(..)
+        | kukuri_flow.AwaitingExternalLogin(..)
+        | kukuri_flow.LoginCompletedPendingReturn(..) ->
+          Ok(kukuri_flow.flow_created_at(flow))
+        _ -> Error(Nil)
+      }
+    })
+  let next_subject_withdrawals =
+    dict.filter(db.subject_withdrawals, fn(_subject, withdrawn_at) {
+      mikoshi_kernel.timestamp_is_after(withdrawn_at, cutoff)
+      || list.any(pending_login_created_ats, fn(created_at) {
+        mikoshi_kernel.timestamp_is_at_or_before(created_at, withdrawn_at)
+      })
+    })
+
   // 4. Purge revoked grants at or before cutoff that have zero surviving refresh tokens or flows.
   let surviving_rt_grant_ids =
     dict.values(next_refresh_tokens)
@@ -582,6 +608,7 @@ fn do_purge_expired(
     MemoryDb(
       ..db,
       flows: next_flows,
+      subject_withdrawals: next_subject_withdrawals,
       sessions: next_sessions,
       consents: next_consents,
       grants: next_grants,
@@ -1063,6 +1090,27 @@ fn build_repos(
           True -> Ok(MemoryDb(..db, flows: dict.insert(db.flows, id, flow)))
         }
       })
+    },
+    record_subject_withdrawal: fn(subject, now) {
+      use _ <- result.try(lock_rank(rank_subject_withdrawal))
+      write(fn(db) {
+        let withdrawn_at = case dict.get(db.subject_withdrawals, subject) {
+          Ok(previous) -> mikoshi_kernel.timestamp_max(previous, now)
+          Error(Nil) -> now
+        }
+        MemoryDb(
+          ..db,
+          subject_withdrawals: dict.insert(
+            db.subject_withdrawals,
+            subject,
+            withdrawn_at,
+          ),
+        )
+      })
+    },
+    get_subject_withdrawn_at: fn(subject) {
+      use _ <- result.try(lock_rank(rank_subject_withdrawal))
+      lookup(read().subject_withdrawals, subject)
     },
     get_session: fn(id) {
       use _ <- result.try(lock_session(id))
