@@ -1996,3 +1996,275 @@ pub fn defects_and_audit_fixes_e2e_test() {
   assert clears_cookie(terminal_err, credential.invite_staging_cookie_name)
   assert !dict.has_key(inv_jar_after_rev, credential.invite_staging_cookie_name)
 }
+
+pub fn round2_security_and_management_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("r2-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // Create org and onboard initial owner A.
+  let #(c_org, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-r2")),
+        #("name", json.string("Round2 Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner A")),
+        #("owner_email", json.string("owner-a@r2.example")),
+      ]),
+    )
+  assert c_org.status == 201
+  let owner_a_ticket = json_string_field(c_org.body, "onboarding_ticket")
+  let owner_a =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_a_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-r2-owner-a",
+      "owner-a@r2.example",
+      empty_jar(),
+    )
+  let owner_a_hdr = [#("authorization", "Bearer " <> owner_a.access_token)]
+
+  // Provision & bind Owner B.
+  let #(prov_b, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("owner-b@r2.example")),
+        #("display_name", json.string("Owner B")),
+        #("role", json.string("owner")),
+      ]),
+    )
+  assert prov_b.status == 201
+  let owner_b_sub = json_string_field(prov_b.body, "subject")
+  let owner_b_ticket = json_string_field(prov_b.body, "onboarding_ticket")
+  let _owner_b =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_b_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-r2-owner-b",
+      "owner-b@r2.example",
+      empty_jar(),
+    )
+
+  // 1) Owner B starts rebind (now unbound with unlinked identity history).
+  // Operator issues recovery invite for outsider -> MUST get a distinct subject.
+  let #(rebind_b, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> owner_b_sub <> "/rebind",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("owner-b-new@r2.example")),
+        #("reason", json.string("rotate")),
+      ]),
+    )
+  assert rebind_b.status == 200
+  let #(rec_out, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-r2/recovery-invitations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Outsider Owner")),
+        #("owner_email", json.string("outsider-owner@r2.example")),
+      ]),
+    )
+  assert rec_out.status == 201
+  let outsider_ticket = json_string_field(rec_out.body, "onboarding_ticket")
+  let outsider =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(outsider_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-r2-outsider",
+      "outsider-owner@r2.example",
+      empty_jar(),
+    )
+  let #(outsider_me, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/me",
+      empty_jar(),
+      [#("authorization", "Bearer " <> outsider.access_token)],
+      "",
+    )
+  assert outsider_me.status == 200
+  assert json_string_field(outsider_me.body, "subject") != owner_b_sub
+
+  // 2) Org suspends employee -> operator upgrades to emergency suspend -> owner cannot resume/reclaim/rebind.
+  let #(prov_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("emp@r2.example")),
+        #("display_name", json.string("Emp")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_emp.status == 201
+  let emp_sub = json_string_field(prov_emp.body, "subject")
+  let emp_ticket = json_string_field(prov_emp.body, "onboarding_ticket")
+  let _emp =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(emp_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-r2-emp",
+      "emp@r2.example",
+      empty_jar(),
+    )
+  let #(org_susp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/suspend",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([#("reason", json.string("leave"))]),
+    )
+  assert org_susp.status == 200
+  let #(op_susp, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> emp_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("escalated"))]),
+    )
+  assert op_susp.status == 200
+
+  let #(try_resume, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/resume",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([]),
+    )
+  assert try_resume.status == 403
+  assert json_string_field(try_resume.body, "error")
+    == "cannot_resume_operator_suspension"
+  let #(try_reclaim, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/reclaim",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([]),
+    )
+  assert try_reclaim.status == 403
+  assert json_string_field(try_reclaim.body, "error")
+    == "account_suspended_by_operator"
+  let #(try_rebind, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/rebind",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([#("email", json.string("emp2@r2.example"))]),
+    )
+  assert try_rebind.status == 403
+  assert json_string_field(try_rebind.body, "error")
+    == "account_suspended_by_operator"
+
+  // 3) Pending invitation email collision returns 409 (not 503).
+  let #(dup_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("pending-dup@r2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert dup_emp.status == 201
+  let #(dup_emp2, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("pending-dup@r2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert dup_emp2.status == 409
+  assert json_string_field(dup_emp2.body, "error") == "conflict"
+
+  // 4) Expired engagement reports active=false, expired=true in management view.
+  let exp_ts = now_unix_seconds() + 1
+  let #(eng_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/engagements",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("partner_kind", json.string("individual")),
+        #("label", json.string("Expiring")),
+        #("ends_at", json.int(exp_ts)),
+      ]),
+    )
+  assert eng_resp.status == 201
+  process.sleep(1500)
+  let #(org_view, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/organizations/org-r2",
+      empty_jar(),
+      owner_a_hdr,
+      "",
+    )
+  assert org_view.status == 200
+  assert string.contains(org_view.body, "\"active\":false")
+  assert string.contains(org_view.body, "\"expired\":true")
+
+  // Portal JS hides operator-suspended buttons, dissolved org mutations, and shows 期限切れ.
+  let #(js_resp, _) =
+    send_raw(pub_port, Get, "/assets/mikoshi.js", empty_jar(), [], "")
+  assert js_resp.status == 200
+  assert string.contains(js_resp.body, "suspended_operator")
+  assert string.contains(js_resp.body, "期限切れ")
+}

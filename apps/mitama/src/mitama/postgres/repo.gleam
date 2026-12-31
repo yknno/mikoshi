@@ -284,6 +284,23 @@ pub fn list_active_partner_engagements_for_org(
   |> result.try(fn(res) { list.try_map(res.rows, decode_engagement_row) })
 }
 
+/// Locks all active engagements where `org_id` is either host or partner in a
+/// single deterministic `id COLLATE "C"` query to avoid reciprocal deadlocks.
+pub fn lock_all_active_engagements_involving_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+) -> Result(List(Engagement), StoreError) {
+  pog.query(
+    "SELECT id, host_org_id, partner_kind, partner_org_id, label, ends_at, created_at, ended_at FROM mitama_engagements WHERE (host_org_id = $1 OR (partner_kind = 'org' AND partner_org_id = $1)) AND ended_at IS NULL ORDER BY id COLLATE \"C\" FOR UPDATE",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.returning(engagement_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, decode_engagement_row) })
+}
+
 pub fn lock_accounts_sorted(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
@@ -563,12 +580,16 @@ pub fn list_managed_accounts_by_org(
   |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
 }
 
-/// Finds an active, never-bound `OwnedByOrg` `OrgOwner` account for `org_id`
-/// so operator owner-recovery can reuse it instead of spawning orphan owners.
+/// Finds an active, **never-bound** `OwnedByOrg` `OrgOwner` account for `org_id`
+/// whose `bind_managed` invitation history matches `normalized_email` exclusively,
+/// so operator owner-recovery never hands an existing owner account (e.g. one
+/// mid-rebind with unlinked identity history or belonging to another email) to
+/// a different person.
 pub fn find_reusable_unbound_owner_account(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   org_id: OrgId,
+  normalized_email: String,
 ) -> Result(Option(Account), StoreError) {
   pog.query(
     "SELECT a.subject, a.owner_org_id, a.status, a.termination_kind, a.display_name, a.given_name, a.family_name, a.picture_url, a.locale, a.profile_updated_at, a.created_at, a.suspended_at, a.suspension_reason, a.suspended_by, a.terminated_at
@@ -576,12 +597,15 @@ pub fn find_reusable_unbound_owner_account(
      JOIN mitama_memberships m ON m.subject = a.subject AND m.org_id = a.owner_org_id AND m.basis = 'home' AND m.role = 'owner' AND m.ended_at IS NULL
      WHERE a.owner_org_id = $1
        AND a.status = 'active'
-       AND NOT EXISTS (SELECT 1 FROM mitama_external_identities e WHERE e.subject = a.subject AND e.unlinked_at IS NULL)
+       AND NOT EXISTS (SELECT 1 FROM mitama_external_identities e WHERE e.subject = a.subject)
+       AND EXISTS (SELECT 1 FROM mitama_invitations i WHERE i.org_id = a.owner_org_id AND i.target_kind = 'bind_managed' AND i.target_subject = a.subject AND i.normalized_email = $2)
+       AND NOT EXISTS (SELECT 1 FROM mitama_invitations i2 WHERE i2.org_id = a.owner_org_id AND i2.target_kind = 'bind_managed' AND i2.target_subject = a.subject AND i2.normalized_email <> $2)
      ORDER BY a.created_at ASC, a.subject COLLATE \"C\"
      LIMIT 1
      FOR UPDATE OF a",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
   |> pog.returning(account_decoder())
   |> pog.execute(conn)
   |> result.map_error(classify)
@@ -1290,6 +1314,62 @@ pub fn list_pending_invitations_by_org(
   |> pog.execute(conn)
   |> result.map_error(classify)
   |> result.try(fn(res) { list.try_map(res.rows, decode_invitation_row) })
+}
+
+pub fn has_live_pending_invitation_for_org_and_email(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  now: Timestamp,
+) -> Result(Bool, StoreError) {
+  pog.query(
+    "SELECT EXISTS (SELECT 1 FROM mitama_invitations WHERE org_id = $1 AND normalized_email = $2 AND state = 'pending' AND expires_at > $3)",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+  |> pog.returning({
+    use exists <- decode.field(0, decode.bool)
+    decode.success(exists)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [exists] -> Ok(exists)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
+}
+
+pub fn has_other_live_pending_invitation_for_org_and_email(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  exclude_subject: Subject,
+  now: Timestamp,
+) -> Result(Bool, StoreError) {
+  pog.query(
+    "SELECT EXISTS (SELECT 1 FROM mitama_invitations WHERE org_id = $1 AND normalized_email = $2 AND state = 'pending' AND expires_at > $3 AND (target_subject IS NULL OR target_subject <> $4))",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(exclude_subject)))
+  |> pog.returning({
+    use exists <- decode.field(0, decode.bool)
+    decode.success(exists)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [exists] -> Ok(exists)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------

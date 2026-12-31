@@ -117,6 +117,7 @@ pub type AccountError {
   AccountAlreadySuspended
   AccountNotSuspended
   AccountIsSuspended
+  AccountSuspendedByOperator
   CannotResumeOperatorSuspension
   AccountAlreadyTerminated
   IdentityAlreadyUnlinked
@@ -330,10 +331,13 @@ pub fn suspend_account(
     True -> Ok(Nil)
     False -> Error(InvalidSuspensionReason)
   })
-  case account.lifecycle {
-    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountSuspended(..) -> Error(AccountAlreadySuspended)
-    AccountActive -> {
+  case account.lifecycle, by {
+    AccountTerminated(..), _ -> Error(AccountAlreadyTerminated)
+    AccountSuspended(by: SuspendedByOperator, ..), SuspendedByOrg ->
+      Error(AccountSuspendedByOperator)
+    AccountSuspended(by: SuspendedByOrg, ..), SuspendedByOrg ->
+      Error(AccountAlreadySuspended)
+    AccountActive, _ | AccountSuspended(..), SuspendedByOperator -> {
       let next =
         Account(
           ..account,
@@ -395,7 +399,9 @@ pub fn reclaim_managed_account(
   })
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountActive | AccountSuspended(..) -> {
+    AccountSuspended(by: SuspendedByOperator, ..) ->
+      Error(AccountSuspendedByOperator)
+    AccountActive | AccountSuspended(by: SuspendedByOrg, ..) -> {
       let next =
         Account(
           ..account,
@@ -438,7 +444,9 @@ pub fn unlink_managed_account_identities(
   }
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountActive | AccountSuspended(..) -> {
+    AccountSuspended(by: SuspendedByOperator, ..) ->
+      Error(AccountSuspendedByOperator)
+    AccountActive | AccountSuspended(by: SuspendedByOrg, ..) -> {
       let unlinked =
         active_identities
         |> list.filter(is_identity_active)

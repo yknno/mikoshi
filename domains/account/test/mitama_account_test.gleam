@@ -2,6 +2,7 @@ import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleeunit
 import mikoshi_contracts
 import mikoshi_kernel
@@ -1090,4 +1091,70 @@ pub fn operator_suspension_and_expire_invitation_test() {
   assert expired.state == invitation.InvitationExpiredState(t2)
   assert invitation.expire_invitation(expired, t2)
     == Error(invitation.InvitationNotPending)
+
+  // Operator emergency suspension can upgrade an org suspension and block org bypasses.
+  let assert Ok(org_pend) =
+    account.suspend_account(managed, "leave", account.SuspendedByOrg, t1)
+  let assert Ok(org_fin) =
+    account.finalize_deactivation(
+      org_pend,
+      account.acknowledge_subject_revocation(org_pend),
+    )
+  // Org can still reclaim/unlink an org-suspended account.
+  assert result.is_ok(account.reclaim_managed_account(
+    org_fin.account,
+    org_id,
+    [ext],
+    t2,
+  ))
+  assert result.is_ok(account.unlink_managed_account_identities(
+    org_fin.account,
+    org_id,
+    [ext],
+    "rebind",
+    t2,
+  ))
+  // Operator upgrades org suspension -> operator suspension.
+  let assert Ok(upgraded_pend) =
+    account.suspend_account(
+      org_fin.account,
+      "escalated",
+      account.SuspendedByOperator,
+      t2,
+    )
+  let assert Ok(upgraded_fin) =
+    account.finalize_deactivation(
+      upgraded_pend,
+      account.acknowledge_subject_revocation(upgraded_pend),
+    )
+  assert upgraded_fin.account.lifecycle
+    == account.AccountSuspended(
+      suspended_at: t2,
+      reason: "escalated",
+      by: account.SuspendedByOperator,
+    )
+  assert account.resume_managed_account(upgraded_fin.account, org_id)
+    == Error(account.CannotResumeOperatorSuspension)
+  assert account.suspend_account(
+      upgraded_fin.account,
+      "org_retry",
+      account.SuspendedByOrg,
+      t2,
+    )
+    == Error(account.AccountSuspendedByOperator)
+  assert account.reclaim_managed_account(
+      upgraded_fin.account,
+      org_id,
+      [ext],
+      t2,
+    )
+    == Error(account.AccountSuspendedByOperator)
+  assert account.unlink_managed_account_identities(
+      upgraded_fin.account,
+      org_id,
+      [ext],
+      "bypass",
+      t2,
+    )
+    == Error(account.AccountSuspendedByOperator)
 }

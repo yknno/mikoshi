@@ -10,6 +10,7 @@ import gleam/result
 import gleam/string
 import mikoshi_kernel
 import mikoshi_kernel/credential
+import mitama/port as mitama_port
 import mitama/service as mitama_service
 import mitama_account
 
@@ -486,6 +487,8 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
     | mitama_service.DomainMembershipError(_)
     | mitama_service.DomainInvitationError(_) ->
       json_error(409, "domain_error", "operation rejected")
+    mitama_service.StorageError(mitama_port.Conflict(_)) ->
+      json_error(409, "conflict", "resource conflict")
     mitama_service.StorageError(_) ->
       json_error(503, "temporarily_unavailable", "storage error")
   }

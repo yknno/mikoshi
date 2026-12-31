@@ -1038,3 +1038,236 @@ pub fn expired_invites_operator_suspend_org_view_and_partner_dissolve_test() {
     oid("org-fix-a"),
   ))
 }
+
+pub fn recovery_reuse_operator_override_pending_dup_and_expired_eng_test() {
+  let conn = start_pg_pool("fixes_round2_pg", 4)
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+
+  // --- 1. Never reuse an initial owner account for a DIFFERENT email ---
+  let assert Ok(org1) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-r2-1")),
+      "Round2 Corp",
+      service.InitialManagedOwner(Some("Init Owner")),
+      "init-owner@r2.test",
+      60,
+    )
+  let assert Some(init_owner_sub) = org1.initial_owner_subject
+  let t1 = ts(1_700_000_120)
+  process.send(set_clock, SetTime(t1))
+
+  // Recovery for a DIFFERENT email must NOT reuse init_owner_sub.
+  let assert Ok(diff_rec) =
+    service.operator_issue_owner_recovery_invitation(
+      deps,
+      oid("org-r2-1"),
+      service.InitialManagedOwner(Some("Different Owner")),
+      "different-owner@r2.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: diff_owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-diff-owner", "different-owner@r2.test", t1),
+      Some(diff_rec.ticket),
+    )
+  assert diff_owner_sub != init_owner_sub
+
+  // Bind a second owner, unlink/rebind that owner (creating unlinked identity history),
+  // and verify operator recovery for both a new email AND the old email never reuses it.
+  let assert Ok(owner2_prov) =
+    service.provision_employee(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      "owner2@r2.test",
+      Some("Owner 2"),
+      membership.OrgOwner,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner2_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-owner2", "owner2@r2.test", t1),
+      Some(owner2_prov.ticket),
+    )
+  let assert Ok(_) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      owner2_sub,
+      "owner2-new@r2.test",
+      "rotate_google",
+      3600,
+    )
+  // Recovery for a completely different email must NOT reuse owner2_sub.
+  let assert Ok(other_rec) =
+    service.operator_issue_owner_recovery_invitation(
+      deps,
+      oid("org-r2-1"),
+      service.InitialManagedOwner(Some("Other Recovery")),
+      "outsider@r2.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: outsider_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-outsider", "outsider@r2.test", t1),
+      Some(other_rec.ticket),
+    )
+  assert outsider_sub != owner2_sub
+  assert outsider_sub != init_owner_sub
+
+  // Recovery even for owner2's old email must NOT reuse owner2_sub (had identity history).
+  let assert Ok(same_old_rec) =
+    service.operator_issue_owner_recovery_invitation(
+      deps,
+      oid("org-r2-1"),
+      service.InitialManagedOwner(Some("Old Email Recovery")),
+      "owner2@r2.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: old_rec_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-old-rec", "owner2@r2.test", t1),
+      Some(same_old_rec.ticket),
+    )
+  assert old_rec_sub != owner2_sub
+
+  // --- 2. Org suspend -> Operator emergency suspend upgrade blocks owner bypasses ---
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      "emp@r2.test",
+      Some("Emp"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp-r2", "emp@r2.test", t1),
+      Some(emp.ticket),
+    )
+  let assert Ok(_) =
+    service.suspend_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+      "temp_leave",
+    )
+  // Operator upgrades org suspension -> operator suspension.
+  let assert Ok(op_susp) =
+    service.operator_emergency_suspend_account(deps, emp_sub, "security_hold")
+  assert op_susp.lifecycle
+    == account.AccountSuspended(
+      suspended_at: t1,
+      reason: "security_hold",
+      by: account.SuspendedByOperator,
+    )
+  // Org owner cannot resume, reclaim, unlink/rebind, or reissue bind invite.
+  assert service.resume_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+    )
+    == Error(service.DomainAccountError(account.CannotResumeOperatorSuspension))
+  assert service.reclaim_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+  assert service.unlink_and_reinvite_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+      "emp-new@r2.test",
+      "bypass",
+      3600,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+  assert service.reissue_managed_bind_invitation(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+      "emp-new@r2.test",
+      3600,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+  assert service.change_member_role(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+      membership.OrgOwner,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+
+  // --- 3. Live pending invitation email collision returns ConflictError (not StorageError) ---
+  let assert Ok(_) =
+    service.invite_collaborator(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "pending-dup@r2.test",
+      3600,
+    )
+  assert service.provision_employee(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      "pending-dup@r2.test",
+      Some("Dup Emp"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("pending_invitation_already_exists"))
+  assert service.invite_collaborator(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "pending-dup@r2.test",
+      3600,
+    )
+    == Error(service.ConflictError("pending_invitation_already_exists"))
+
+  // --- 4. Expired engagement (ends_at <= now, ended_at == None) reports is_active = False ---
+  let assert Ok(exp_eng) =
+    service.create_engagement(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      organization.PartnerIndividual,
+      "Short Contract",
+      Some(ts(1_700_000_200)),
+    )
+  let t2 = ts(1_700_000_250)
+  process.send(set_clock, SetTime(t2))
+  let assert Ok(view) =
+    service.get_organization_management_view(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+    )
+  let assert Ok(es) =
+    list.find(view.engagement_summaries, fn(s) { s.engagement.id == exp_eng.id })
+  assert es.engagement.ended_at == None
+  assert es.is_active == False
+}

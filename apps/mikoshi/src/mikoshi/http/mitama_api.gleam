@@ -12,6 +12,7 @@ import kukuri/usecase/types as kukuri_types
 import kukuri/usecase/userinfo_service
 import mikoshi_kernel.{type ResourceUri, type Subject}
 import mikoshi_kernel/credential
+import mitama/port as mitama_port
 import mitama/service as mitama_service
 import mitama_account
 import mitama_account/access
@@ -338,7 +339,8 @@ fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
       ])
     })
   let engagements =
-    list.map(mo.engagements, fn(eg) {
+    list.map(mo.engagement_summaries, fn(es) {
+      let eg = es.engagement
       let #(partner_kind, partner_org_id) = case eg.partner {
         organization.PartnerOrg(pid) -> #(
           "org",
@@ -354,7 +356,8 @@ fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
         #("label", json.string(eg.label)),
         #("partner_kind", json.string(partner_kind)),
         #("partner_org_id", json.nullable(partner_org_id, json.string)),
-        #("active", json.bool(option.is_none(eg.ended_at))),
+        #("active", json.bool(es.is_active)),
+        #("expired", json.bool(!es.is_active && option.is_none(eg.ended_at))),
         #(
           "ends_at",
           json.nullable(
@@ -1211,6 +1214,12 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
     mitama_service.Unauthenticated ->
       json_error(401, "invalid_token", "account is inactive")
     mitama_service.Forbidden(m) -> json_error(403, "access_denied", m)
+    mitama_service.DomainAccountError(account.AccountSuspendedByOperator) ->
+      json_error(
+        403,
+        "account_suspended_by_operator",
+        "account is suspended by platform operator",
+      )
     mitama_service.DomainAccountError(account.CannotResumeOperatorSuspension) ->
       json_error(
         403,
@@ -1232,6 +1241,8 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
     | mitama_service.DomainMembershipError(_)
     | mitama_service.DomainInvitationError(_) ->
       json_error(409, "domain_error", "operation rejected")
+    mitama_service.StorageError(mitama_port.Conflict(_)) ->
+      json_error(409, "conflict", "resource conflict")
     mitama_service.StorageError(_) ->
       json_error(503, "temporarily_unavailable", "storage error")
   }
