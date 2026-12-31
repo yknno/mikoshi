@@ -4664,7 +4664,7 @@ pub fn pg_schema_versioned_migrations_test() {
     |> pog.execute(conn)
   let assert Ok(status_before) = pg_schema.migration_status(conn)
   assert status_before.kukuri_applied == []
-  assert list.map(status_before.kukuri_pending, fn(m) { m.version }) == [1]
+  assert list.map(status_before.kukuri_pending, fn(m) { m.version }) == [1, 2]
   assert status_before.kagura_applied == []
   assert list.map(status_before.kagura_pending, fn(m) { m.version }) == [1]
   let assert Ok(pog.Returned(rows: [kukuri_exists], ..)) =
@@ -4697,10 +4697,12 @@ pub fn pg_schema_versioned_migrations_test() {
   let assert Ok(status_after) = pg_schema.migration_status(conn)
   assert status_after.kukuri_pending == []
   assert status_after.kagura_pending == []
-  let assert [k_v1] = status_after.kukuri_applied
+  let assert [k_v1, k_v2] = status_after.kukuri_applied
   assert k_v1.version == 1
   assert k_v1.name == "initial_kukuri_schema"
   assert k_v1.applied_at_unix > 0
+  assert k_v2.version == 2
+  assert k_v2.name == "subject_withdrawals"
   let assert [g_v1] = status_after.kagura_applied
   assert g_v1.version == 1
   assert g_v1.name == "initial_kagura_schema"
@@ -4766,7 +4768,7 @@ pub fn pg_schema_versioned_migrations_test() {
   // 4. truncate_all preserves both migration tracking tables.
   let assert Ok(Nil) = pg_schema.truncate_all(conn)
   let assert Ok(status_post_trunc) = pg_schema.migration_status(conn)
-  assert list.length(status_post_trunc.kukuri_applied) == 1
+  assert list.length(status_post_trunc.kukuri_applied) == 2
   assert list.length(status_post_trunc.kagura_applied) == 1
 
   // 4b. Pre-Track-3A upgrade: existing rows preserved when tracking tables are absent.
@@ -4800,7 +4802,8 @@ pub fn pg_schema_versioned_migrations_test() {
     |> pog.execute(conn)
   assert pg_schema.migrate(conn) == Ok(Nil)
   let assert Ok(status_future) = pg_schema.migration_status(conn)
-  assert list.map(status_future.kukuri_applied, fn(a) { a.version }) == [1, 999]
+  assert list.map(status_future.kukuri_applied, fn(a) { a.version })
+    == [1, 2, 999]
   let assert Ok(_) =
     pog.query("DELETE FROM kukuri_schema_migrations WHERE version = 999")
     |> pog.execute(conn)
@@ -5170,4 +5173,159 @@ pub fn codec_map_query_error_classifies_57014_non_retryable_test() {
     == store.Retryable("query_timeout")
   assert codec.map_query_error(pog.ConnectionUnavailable)
     == store.Retryable("connection_unavailable")
+}
+
+/// `withdraw_subject` and a login callback for the same subject are serialized even
+/// when the subject has no withdrawal row yet, so neither order leaves a live session.
+pub fn pg_withdraw_subject_and_login_callback_are_serialized_test() {
+  let conn = start_pg_pool("withdraw_race", 4)
+  let #(deps, clock, _c) =
+    make_pg_deps(
+      conn,
+      1_700_000_000,
+      id_token_claims.default_oidc_id_token_claims(),
+    )
+  let client_id = cid("withdraw-spa")
+  let cb = cb_uri("https://spa.example.com/cb")
+  let assert Ok(_) =
+    admin_service.register_public_client(
+      deps: deps,
+      id: client_id,
+      redirect_uris: [cb],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      backchannel_logout_uri: None,
+    )
+  let completed_login = fn(subject) {
+    let assert Ok(started) =
+      authorize_service.start_public_authorization(
+        deps,
+        make_auth_request(
+          client_id,
+          cb,
+          [scope("openid")],
+          [],
+          "pkce-withdraw-race-0123456789abcdefghij-012",
+        ),
+        None,
+      )
+    let assert Ok(material) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(login) =
+      authorize_service.complete_external_login(
+        deps,
+        started.auth_flow_id,
+        authn.TrustedDirectLogin(
+          subject: subject,
+          authenticated_at: deps.clock.now(),
+          amr: ["pwd"],
+          acr: None,
+          claim_material: material,
+        ),
+      )
+    #(started.browser_cookie, login.verifier)
+  }
+  let callback = fn(d, login: #(_, _)) {
+    authorize_service.verify_login_callback(d, login.0, login.1, None)
+  }
+  let withdraw = fn(d, subject) {
+    admin_service.withdraw_subject(
+      d,
+      subject,
+      kukuri_session.AdminRevoked,
+      grant.AdminRevoked,
+    )
+  }
+  // Runs `first` until it holds the subject lock, starts `second`, waits until
+  // PostgreSQL reports it blocked, then lets `first` finish.
+  let race = fn(first: fn(types.Deps) -> a, second: fn(types.Deps) -> b) {
+    let paused = process.new_subject()
+    let first_done = process.new_subject()
+    let second_done = process.new_subject()
+    let _ =
+      process.spawn_unlinked(fn() {
+        let release = process.new_subject()
+        let pause = fn() {
+          process.send(paused, release)
+          let _ = process.receive(release, within: 5000)
+          Nil
+        }
+        let paused_store =
+          store.Store(..deps.store, run_transaction: fn(body) {
+            deps.store.run_transaction(fn(repos) {
+              body(
+                store.Repositories(
+                  ..repos,
+                  record_subject_withdrawal: fn(subject, now) {
+                    let recorded = repos.record_subject_withdrawal(subject, now)
+                    pause()
+                    recorded
+                  },
+                  get_subject_withdrawn_at: fn(subject) {
+                    let found = repos.get_subject_withdrawn_at(subject)
+                    pause()
+                    found
+                  },
+                ),
+              )
+            })
+          })
+        process.send(first_done, first(types.Deps(..deps, store: paused_store)))
+      })
+    let assert Ok(release) = process.receive(paused, within: 5000)
+    let _ =
+      process.spawn_unlinked(fn() { process.send(second_done, second(deps)) })
+    assert wait_for_ungranted_advisory_lock(conn, 100)
+    process.send(release, Nil)
+    let assert Ok(first_result) = process.receive(first_done, within: 5000)
+    let assert Ok(second_result) = process.receive(second_done, within: 5000)
+    #(first_result, second_result)
+  }
+
+  // Callback wins: the waiting withdrawal sees and terminates the new session.
+  let alice = sub("race-alice")
+  let alice_login = completed_login(alice)
+  let #(alice_callback, alice_withdrawal) =
+    race(callback(_, alice_login), withdraw(_, alice))
+  let assert Ok(types.LoginCallbackCompleted(_)) = alice_callback
+  let assert Ok(types.SubjectWithdrawalStats(sessions_terminated: 1, ..)) =
+    alice_withdrawal
+
+  // Withdrawal wins: the waiting callback sees the withdrawal and is rejected.
+  let bob = sub("race-bob")
+  let bob_login = completed_login(bob)
+  let #(bob_withdrawal, bob_callback) =
+    race(withdraw(_, bob), callback(_, bob_login))
+  let assert Ok(types.SubjectWithdrawalStats(sessions_terminated: 0, ..)) =
+    bob_withdrawal
+  assert bob_callback == Error(types.Flow(kukuri_flow.FlowAlreadyTerminated))
+
+  // A flow started after the withdrawal works again.
+  let withdrawn_at = deps.clock.now()
+  let _ = fake_clock.advance_seconds(clock, 1)
+  let bob_again = completed_login(bob)
+  let assert Ok(types.LoginCallbackCompleted(_)) = callback(deps, bob_again)
+
+  // Recording never moves backwards, and purge keeps the time while an older flow
+  // can still return.
+  let read_withdrawn_at = fn() {
+    let assert Ok(found) =
+      types.with_read_tx(deps, fn(repos) {
+        repos.get_subject_withdrawn_at(bob) |> result.map_error(types.Storage)
+      })
+    found
+  }
+  let assert Ok(Nil) =
+    types.with_tx(deps, fn(repos) {
+      repos.record_subject_withdrawal(bob, ts(1_600_000_000))
+      |> result.map_error(types.Storage)
+    })
+  assert read_withdrawn_at() == Some(withdrawn_at)
+  let _pending = completed_login(sub("race-carol"))
+  let assert Ok(_) = withdraw(deps, bob)
+  let assert Ok(_) = admin_service.purge_expired(deps, deps.clock.now())
+  assert read_withdrawn_at() == Some(deps.clock.now())
+  let _ = fake_clock.advance_seconds(clock, 10_000)
+  let assert Ok(_) = admin_service.purge_expired(deps, deps.clock.now())
+  assert read_withdrawn_at() == None
 }

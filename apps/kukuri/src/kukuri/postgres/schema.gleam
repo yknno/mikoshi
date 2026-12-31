@@ -655,6 +655,13 @@ pub fn migrations() -> List(Migration) {
       name: "initial_kukuri_schema",
       statements: ddl_statements(),
     ),
+    Migration(version: 2, name: "subject_withdrawals", statements: [
+      "CREATE TABLE IF NOT EXISTS subject_withdrawals (
+        subject TEXT COLLATE \"C\" PRIMARY KEY,
+        withdrawn_at BIGINT NOT NULL CHECK (withdrawn_at >= 0)
+      )",
+      "CREATE INDEX IF NOT EXISTS subject_withdrawals_withdrawn_at_idx ON subject_withdrawals (withdrawn_at)",
+    ]),
   ]
 }
 
@@ -921,7 +928,7 @@ fn apply_migration(
 /// Intentionally preserves `kukuri_schema_migrations` and `kagura_schema_migrations`.
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   let sql =
-    "TRUNCATE TABLE refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
+    "TRUNCATE TABLE refresh_tokens, flows, grants, consents, sessions, subject_withdrawals, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
   case
     pog.query(sql) |> pog.timeout(statement_timeout_ms) |> pog.execute(conn)
   {

@@ -603,6 +603,11 @@ pub fn complete_external_login(
 /// - checks one-time verifier expiration and hash; on verifier expiration or
 ///   invalid verifier, returns `LoginReturnRejectedAndTerminated` so callers
 ///   persist the closed flow
+/// - rejects (and terminates) a login whose flow was created at or before
+///   `subject_withdrawn_at`, so a login already in progress when its subject was
+///   withdrawn never yields a session. The comparison uses the flow's creation
+///   time, not `authenticated_at`: an external IdP may legitimately report an
+///   older authentication for a flow started after the subject was reinstated.
 /// - decides session action (new session vs quiet reuse vs switch account + BCL)
 /// - transitions to `AwaitingExternalConsent` or `ConsentSatisfied` (R-03) with
 ///   the resolved `session_id` and `consent_csrf_hash` (R-55)
@@ -611,6 +616,7 @@ pub fn verify_login_return(
   presented_cookie_hash presented_cookie_hash: TokenHash,
   presented_verifier_hash presented_verifier_hash: TokenHash,
   consent_csrf_hash consent_csrf_hash: TokenHash,
+  subject_withdrawn_at subject_withdrawn_at: Option(Timestamp),
   existing_session existing_session: Option(Session),
   new_session_id new_session_id: SessionId,
   consent_already_covered consent_already_covered: Bool,
@@ -641,9 +647,10 @@ pub fn verify_login_return(
                 mikoshi_kernel.timestamp_is_at_or_after(
                   now,
                   verifier_expires_at,
-                )
+                ),
+                predates_withdrawal(flow, subject_withdrawn_at)
               {
-                True ->
+                True, _ ->
                   Ok(
                     LoginReturnRejectedAndTerminated(PendingFlowTermination(
                       flow: terminate_unchecked(
@@ -654,7 +661,14 @@ pub fn verify_login_return(
                       error: VerifierExpired,
                     )),
                   )
-                False -> {
+                False, True ->
+                  Ok(
+                    LoginReturnRejectedAndTerminated(PendingFlowTermination(
+                      flow: terminate_unchecked(flow, now, Cancelled),
+                      error: FlowAlreadyTerminated,
+                    )),
+                  )
+                False, False -> {
                   let effective_now =
                     mikoshi_kernel.timestamp_max(now, flow.created_at)
                   use consent_expires_at <- result.try(add_positive_ttl(
@@ -724,6 +738,18 @@ pub fn verify_login_return(
         expected: LoginCompletedPendingReturnState,
         actual: flow_state_kind(state),
       ))
+  }
+}
+
+fn predates_withdrawal(
+  flow: AuthFlow,
+  subject_withdrawn_at: Option(Timestamp),
+) -> Bool {
+  case subject_withdrawn_at {
+    None -> False
+    // Timestamps have one-second resolution, so a tie is rejected (fail closed).
+    Some(withdrawn_at) ->
+      mikoshi_kernel.timestamp_is_at_or_before(flow.created_at, withdrawn_at)
   }
 }
 

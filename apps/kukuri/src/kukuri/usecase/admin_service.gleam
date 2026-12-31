@@ -701,8 +701,9 @@ pub fn revoke_consent(
 
 /// Withdraws a subject by terminating all active sessions, deleting all stored
 /// consents, revoking all active grants and refresh tokens, and enqueueing BCL
-/// jobs atomically (R-22).
-/// DAG order: `Session -> Consent -> Grant -> RefreshToken -> BclOutbox`.
+/// jobs atomically (R-22). Also records the withdrawal time so that logins already
+/// in progress are rejected at the callback; flows started later are unaffected.
+/// DAG order: `SubjectWithdrawal -> Session -> Consent -> Grant -> RefreshToken -> BclOutbox`.
 pub fn withdraw_subject(
   deps: Deps,
   subject: Subject,
@@ -711,6 +712,10 @@ pub fn withdraw_subject(
 ) -> Result(SubjectWithdrawalStats, UsecaseError) {
   types.with_session_termination_tx(deps, fn(repos) {
     let now = deps.clock.now()
+    use _ <- result.try(
+      repos.record_subject_withdrawal(subject, now)
+      |> result.map_error(types.Storage),
+    )
     use sessions <- result.try(
       repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
     )
