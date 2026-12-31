@@ -541,6 +541,10 @@ pub type LoginCompleteResult {
   LoginCompleteResult(verifier: LoginVerifier)
 }
 
+pub type LoginCancelResult {
+  LoginCancelResult(verifier: LoginVerifier)
+}
+
 pub type LoginReturnResult {
   LoginReturnResult(
     session_id: SessionId,
