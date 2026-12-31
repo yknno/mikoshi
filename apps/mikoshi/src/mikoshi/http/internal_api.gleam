@@ -299,7 +299,7 @@ fn authorize_operator(
   case expected_opt {
     None -> Error(json_error(404, "not_found", "operator API disabled"))
     Some(expected) ->
-      case list.key_find(req.headers, "authorization") {
+      case request.get_header(req, "authorization") {
         Ok(hdr) ->
           case string.split_once(hdr, " ") {
             Ok(#(scheme, presented)) ->

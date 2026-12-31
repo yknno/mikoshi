@@ -1,4 +1,5 @@
 import envoy
+import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -7,6 +8,7 @@ import gleam/result
 import gleeunit
 import mikoshi_contracts
 import mikoshi_kernel
+import mikoshi_kernel/credential
 import mitama/port
 import mitama/postgres/repo
 import mitama/postgres/schema
@@ -778,4 +780,31 @@ pub fn concurrent_suspension_vs_login_and_last_owner_pg_test() {
       }
     })
   assert allowed_count == 1
+}
+
+pub fn missing_invitation_ticket_commits_audit_and_returns_rejected_test() {
+  let conn = start_pg_pool("missing_inv_audit", 2)
+  let t0 = ts(1_700_000_000)
+  let deps = make_deps(conn, port.fixed_clock(t0), None)
+  let assert Ok(tid) =
+    mikoshi_kernel.new_onboarding_ticket_id("inv_does_not_exist")
+  let assert Ok(missing_ticket) =
+    credential.new_onboarding_ticket(tid, "0123456789abcdef0123456789abcdef")
+
+  let res =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-missing-inv", "nobody@example.com", t0),
+      Some(missing_ticket),
+    )
+  assert res
+    == Ok(mikoshi_contracts.LoginRejected(audit_reason: "invitation_not_found"))
+
+  let assert Ok(pog.Returned(rows: [count], ..)) =
+    pog.query(
+      "SELECT COUNT(*)::bigint FROM mitama_audit_events WHERE action = 'login.rejected' AND detail_json->>'reason' = 'invitation_not_found'",
+    )
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(conn)
+  assert count == 1
 }

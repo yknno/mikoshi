@@ -2247,7 +2247,7 @@ fn resolve_with_ticket_tx(
     repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, False)
     |> result.map_error(AbortStorage),
   )
-  use inv_peek <- result.try(case inv_peek_opt {
+  case inv_peek_opt {
     None -> {
       let now = deps.clock.now()
       use _ <- result.try(record_login_rejection(
@@ -2257,204 +2257,217 @@ fn resolve_with_ticket_tx(
         None,
         "invitation_not_found",
       ))
-      Error(AbortDomain(NotFound("invitation_not_found")))
+      Ok(LoginRejected(audit_reason: "invitation_not_found"))
     }
-    Some(i) -> Ok(i)
-  })
-  let now_check = deps.clock.now()
-  case deps.crypto.hash_equal(inv_peek.token_hash, presented_hash) {
-    False -> {
-      use _ <- result.try(record_login_rejection(
-        ctx,
-        now_check,
-        Some(inv_peek.org_id),
-        None,
-        "invalid_ticket_secret",
-      ))
-      Ok(LoginRejected(audit_reason: "invalid_ticket_secret"))
-    }
-    True -> {
-      // M1 Organization
-      use org_opt <- result.try(
-        repo.get_organization(
-          ctx.conn,
-          ctx.classify_error,
-          inv_peek.org_id,
-          True,
-        )
-        |> result.map_error(AbortStorage),
-      )
-      use org <- result.try(case org_opt {
-        None ->
-          Error(AbortStorage(StorageFailure("org_missing_for_invitation")))
-        Some(o) -> Ok(o)
-      })
-      // M2 Engagement (when applicable)
-      use eng_opt <- result.try(case inv_peek.target {
-        JoinOrganization(basis: InviteUnderEngagement(eid), ..) ->
-          repo.get_engagement(ctx.conn, ctx.classify_error, eid, True)
-          |> result.map_error(AbortStorage)
-        _ -> Ok(None)
-      })
-      // M3 Account(s) + M4 Identity (peek bound subject & target subject, lock in sorted COLLATE "C" order)
-      use bound_peek <- result.try(
-        repo.find_active_identity_by_provider_sub(
-          ctx.conn,
-          ctx.classify_error,
-          provider,
-          provider_sub,
-          False,
-        )
-        |> result.map_error(AbortStorage),
-      )
-      let subjects_to_lock =
-        []
-        |> append_opt(option.map(bound_peek, fn(si) { si.identity.subject }))
-        |> append_opt(case inv_peek.target {
-          BindManagedAccount(tsub) -> Some(tsub)
-          JoinOrganization(..) -> None
-        })
-        |> sort_unique_subjects
-      use _ <- result.try(
-        list.try_each(subjects_to_lock, fn(sub) {
-          repo.get_account_for_no_key_update(ctx.conn, ctx.classify_error, sub)
-          |> result.map(fn(_) { Nil })
-        })
-        |> result.map_error(AbortStorage),
-      )
-      // Re-read bound identity & account after M3 lock (prevents race with unlink/bind).
-      use bound_stored_opt <- result.try(
-        repo.find_active_identity_by_provider_sub(
-          ctx.conn,
-          ctx.classify_error,
-          provider,
-          provider_sub,
-          True,
-        )
-        |> result.map_error(AbortStorage),
-      )
-      use bound_pair_opt <- result.try(case bound_stored_opt {
-        None -> Ok(None)
-        Some(si) -> {
-          use acc_opt <- result.try(
-            repo.get_account(
+    Some(inv_peek) -> {
+      let now_check = deps.clock.now()
+      case deps.crypto.hash_equal(inv_peek.token_hash, presented_hash) {
+        False -> {
+          use _ <- result.try(record_login_rejection(
+            ctx,
+            now_check,
+            Some(inv_peek.org_id),
+            None,
+            "invalid_ticket_secret",
+          ))
+          Ok(LoginRejected(audit_reason: "invalid_ticket_secret"))
+        }
+        True -> {
+          // M1 Organization
+          use org_opt <- result.try(
+            repo.get_organization(
               ctx.conn,
               ctx.classify_error,
-              si.identity.subject,
+              inv_peek.org_id,
+              True,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use org <- result.try(case org_opt {
+            None ->
+              Error(AbortStorage(StorageFailure("org_missing_for_invitation")))
+            Some(o) -> Ok(o)
+          })
+          // M2 Engagement (when applicable)
+          use eng_opt <- result.try(case inv_peek.target {
+            JoinOrganization(basis: InviteUnderEngagement(eid), ..) ->
+              repo.get_engagement(ctx.conn, ctx.classify_error, eid, True)
+              |> result.map_error(AbortStorage)
+            _ -> Ok(None)
+          })
+          // M3 Account(s) + M4 Identity (peek bound subject & target subject, lock in sorted COLLATE "C" order)
+          use bound_peek <- result.try(
+            repo.find_active_identity_by_provider_sub(
+              ctx.conn,
+              ctx.classify_error,
+              provider,
+              provider_sub,
               False,
             )
             |> result.map_error(AbortStorage),
           )
-          case acc_opt {
-            None -> Error(AbortStorage(StorageFailure("bound_account_missing")))
-            Some(a) -> Ok(Some(#(a, si)))
-          }
-        }
-      })
-      // If bound identity switched to a subject we didn't lock, retry.
-      case bound_pair_opt {
-        Some(#(acc, _)) -> {
-          let s_str = mikoshi_kernel.subject_to_string(acc.subject)
-          let locked_strs =
-            list.map(subjects_to_lock, mikoshi_kernel.subject_to_string)
-          case list.contains(locked_strs, s_str) {
-            True -> Ok(Nil)
-            False -> Error(AbortStorage(Retryable("bound_subject_changed")))
-          }
-        }
-        None -> Ok(Nil)
-      }
-      |> result.try(fn(_) {
-        // M6 Invitation lock
-        use inv_opt <- result.try(
-          repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
-          |> result.map_error(AbortStorage),
-        )
-        use inv <- result.try(case inv_opt {
-          None -> {
-            let now = deps.clock.now()
-            use _ <- result.try(record_login_rejection(
-              ctx,
-              now,
-              Some(org.id),
-              None,
-              "invitation_not_found",
-            ))
-            Error(AbortDomain(NotFound("invitation_not_found")))
-          }
-          Some(i) -> Ok(i)
-        })
-        let bound_for_domain =
-          option.map(bound_pair_opt, fn(p) { #(p.0, { p.1 }.identity) })
-        let now = deps.clock.now()
-        use input <- result.try(case inv.target {
-          BindManagedAccount(target_subject:) -> {
-            use target_opt <- result.try(
-              repo.get_account(
+          let subjects_to_lock =
+            []
+            |> append_opt(
+              option.map(bound_peek, fn(si) { si.identity.subject }),
+            )
+            |> append_opt(case inv_peek.target {
+              BindManagedAccount(tsub) -> Some(tsub)
+              JoinOrganization(..) -> None
+            })
+            |> sort_unique_subjects
+          use _ <- result.try(
+            list.try_each(subjects_to_lock, fn(sub) {
+              repo.get_account_for_no_key_update(
                 ctx.conn,
                 ctx.classify_error,
-                target_subject,
-                False,
+                sub,
               )
-              |> result.map_error(AbortStorage),
-            )
-            use target <- result.try(case target_opt {
-              None -> Error(AbortStorage(StorageFailure("bind_target_missing")))
-              Some(t) -> Ok(t)
+              |> result.map(fn(_) { Nil })
             })
-            Ok(login_resolution.BindManagedLogin(
-              invitation: inv,
-              org: org,
-              target_account: target,
-              bound: bound_for_domain,
-            ))
-          }
-          JoinOrganization(..) -> {
-            use prev_mem_opt <- result.try(case bound_pair_opt {
-              None -> Ok(None)
-              Some(#(acc, _)) ->
-                repo.get_active_membership(
+            |> result.map_error(AbortStorage),
+          )
+          // Re-read bound identity & account after M3 lock (prevents race with unlink/bind).
+          use bound_stored_opt <- result.try(
+            repo.find_active_identity_by_provider_sub(
+              ctx.conn,
+              ctx.classify_error,
+              provider,
+              provider_sub,
+              True,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use bound_pair_opt <- result.try(case bound_stored_opt {
+            None -> Ok(None)
+            Some(si) -> {
+              use acc_opt <- result.try(
+                repo.get_account(
                   ctx.conn,
                   ctx.classify_error,
-                  org.id,
-                  acc.subject,
-                  True,
+                  si.identity.subject,
+                  False,
                 )
-                |> result.map_error(AbortStorage)
-            })
-            use owners <- result.try(
-              repo.load_owner_snapshots(ctx.conn, ctx.classify_error, org.id)
-              |> result.map_error(AbortStorage),
-            )
-            use new_sub <- result.try(
-              gen_subject(deps)
-              |> result.replace_error(
-                AbortStorage(StorageFailure("subject_generation_failed")),
-              ),
-            )
-            Ok(login_resolution.JoinOrgLogin(
-              invitation: inv,
-              org: org,
-              engagement_opt: eng_opt,
-              bound: bound_for_domain,
-              existing_membership_opt: option.map(prev_mem_opt, fn(sm) {
-                sm.membership
-              }),
-              current_owners: owners,
-              new_subject: new_sub,
-            ))
+                |> result.map_error(AbortStorage),
+              )
+              case acc_opt {
+                None ->
+                  Error(AbortStorage(StorageFailure("bound_account_missing")))
+                Some(a) -> Ok(Some(#(a, si)))
+              }
+            }
+          })
+          // If bound identity switched to a subject we didn't lock, retry.
+          use _ <- result.try(case bound_pair_opt {
+            Some(#(acc, _)) -> {
+              let s_str = mikoshi_kernel.subject_to_string(acc.subject)
+              let locked_strs =
+                list.map(subjects_to_lock, mikoshi_kernel.subject_to_string)
+              case list.contains(locked_strs, s_str) {
+                True -> Ok(Nil)
+                False -> Error(AbortStorage(Retryable("bound_subject_changed")))
+              }
+            }
+            None -> Ok(Nil)
+          })
+          // M5 Membership lock (strictly BEFORE M6 Invitation lock!)
+          use prev_mem_opt <- result.try(case inv_peek.target, bound_pair_opt {
+            JoinOrganization(..), Some(#(acc, _)) ->
+              repo.get_active_membership(
+                ctx.conn,
+                ctx.classify_error,
+                org.id,
+                acc.subject,
+                True,
+              )
+              |> result.map_error(AbortStorage)
+            _, _ -> Ok(None)
+          })
+          // M6 Invitation lock
+          use inv_opt <- result.try(
+            repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
+            |> result.map_error(AbortStorage),
+          )
+          case inv_opt {
+            None -> {
+              let now = deps.clock.now()
+              use _ <- result.try(record_login_rejection(
+                ctx,
+                now,
+                Some(org.id),
+                None,
+                "invitation_not_found",
+              ))
+              Ok(LoginRejected(audit_reason: "invitation_not_found"))
+            }
+            Some(inv) -> {
+              let bound_for_domain =
+                option.map(bound_pair_opt, fn(p) { #(p.0, { p.1 }.identity) })
+              let now = deps.clock.now()
+              use input <- result.try(case inv.target {
+                BindManagedAccount(target_subject:) -> {
+                  use target_opt <- result.try(
+                    repo.get_account(
+                      ctx.conn,
+                      ctx.classify_error,
+                      target_subject,
+                      False,
+                    )
+                    |> result.map_error(AbortStorage),
+                  )
+                  use target <- result.try(case target_opt {
+                    None ->
+                      Error(AbortStorage(StorageFailure("bind_target_missing")))
+                    Some(t) -> Ok(t)
+                  })
+                  Ok(login_resolution.BindManagedLogin(
+                    invitation: inv,
+                    org: org,
+                    target_account: target,
+                    bound: bound_for_domain,
+                  ))
+                }
+                JoinOrganization(..) -> {
+                  use owners <- result.try(
+                    repo.load_owner_snapshots(
+                      ctx.conn,
+                      ctx.classify_error,
+                      org.id,
+                    )
+                    |> result.map_error(AbortStorage),
+                  )
+                  use new_sub <- result.try(
+                    gen_subject(deps)
+                    |> result.replace_error(
+                      AbortStorage(StorageFailure("subject_generation_failed")),
+                    ),
+                  )
+                  Ok(login_resolution.JoinOrgLogin(
+                    invitation: inv,
+                    org: org,
+                    engagement_opt: eng_opt,
+                    bound: bound_for_domain,
+                    existing_membership_opt: option.map(prev_mem_opt, fn(sm) {
+                      sm.membership
+                    }),
+                    current_owners: owners,
+                    new_subject: new_sub,
+                  ))
+                }
+              })
+              let action = login_resolution.resolve_login(identity, input, now)
+              persist_resolution_action(
+                ctx,
+                org.id,
+                inv.id,
+                bound_pair_opt,
+                action,
+                now,
+              )
+            }
           }
-        })
-        let action = login_resolution.resolve_login(identity, input, now)
-        persist_resolution_action(
-          ctx,
-          org.id,
-          inv.id,
-          bound_pair_opt,
-          action,
-          now,
-        )
-      })
+        }
+      }
     }
   }
 }

@@ -47,6 +47,8 @@ pub fn try_handle(
               raw_token,
             )
           {
+            Error(kukuri_types.Storage(_)) ->
+              Some(json_error(503, "temporarily_unavailable", "storage error"))
             Error(_) ->
               Some(json_error(401, "invalid_token", "invalid access token"))
             Ok(verified) -> Some(dispatch(mitama_deps, verified, req))
@@ -269,7 +271,18 @@ fn handle_accept_invitation(
             None -> resp
           }
         }
-        Error(err) -> map_mitama_error(err)
+        Error(err) -> {
+          let resp = map_mitama_error(err)
+          case err, cookie_ticket {
+            mitama_service.InvalidInvitation(_), Some(_) ->
+              response.prepend_header(
+                resp,
+                "set-cookie",
+                yata_http.clear_staged_invite_cookie_header(),
+              )
+            _, _ -> resp
+          }
+        }
       }
   }
 }
@@ -772,7 +785,7 @@ fn require_scope(
 }
 
 fn extract_bearer_token(req: Request(String)) -> Result(String, Nil) {
-  use hdr <- result.try(list.key_find(req.headers, "authorization"))
+  use hdr <- result.try(request.get_header(req, "authorization"))
   use #(scheme, tok) <- result.try(string.split_once(hdr, " "))
   case string.lowercase(scheme) == "bearer" && string.trim(tok) != "" {
     True -> Ok(string.trim(tok))

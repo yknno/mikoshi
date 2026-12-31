@@ -54,14 +54,17 @@ pub fn start(cfg: MikoshiConfig) -> Result(RunningMikoshi, String) {
   let mitama_deps_box = process.new_subject()
   let start_res =
     kukuri_app.start_composed(cfg.kukuri, fn(ctx) {
-      use _ <- result.try(
-        mitama_schema.migrate(ctx.conn)
-        |> result.replace_error("mitama_migration_failed"),
-      )
-      use _ <- result.try(
-        yata_schema.migrate(ctx.conn)
-        |> result.replace_error("yata_migration_failed"),
-      )
+      use _ <- result.try(case cfg.kukuri.database.auto_migrate {
+        False -> Ok(Nil)
+        True -> {
+          use _ <- result.try(
+            mitama_schema.migrate(ctx.conn)
+            |> result.replace_error("mitama_migration_failed"),
+          )
+          yata_schema.migrate(ctx.conn)
+          |> result.replace_error("yata_migration_failed")
+        }
+      })
       let mitama_deps = build_mitama_deps(ctx.conn, ctx.composed_store)
       process.send(mitama_deps_box, mitama_deps)
 

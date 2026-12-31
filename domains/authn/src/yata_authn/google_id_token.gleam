@@ -31,8 +31,8 @@ pub type JwsHeaderInput {
 }
 
 /// Parsed Google OIDC ID Token payload claims fed into pure validation.
-/// Signature verification and strict RFC 8259 duplicate-key JSON parsing
-/// happen in `apps/yata` before invoking `validate_id_token_claims`.
+/// RS256 signature verification and JSON decoding (`gleam_json`) happen in
+/// `apps/yata` before invoking `validate_id_token_claims`.
 pub type GoogleIdTokenClaimsInput {
   GoogleIdTokenClaimsInput(
     iss: String,
