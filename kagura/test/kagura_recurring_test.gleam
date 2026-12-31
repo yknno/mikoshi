@@ -1,8 +1,10 @@
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
-import gleam/option.{Some}
+import gleam/list
+import gleam/option.{None, Some}
 import gleam/otp/actor
+import gleam/string
 import kagura
 import kagura/backend
 import kagura/memory
@@ -371,8 +373,12 @@ pub fn recurring_observer_events_and_panic_resilience_test() {
   assert recurring.trigger_sync(r3.data, 2000)
     == Error(kagura.BackendRetryable("maint_boom"))
   assert case process.receive(events, within: 500) {
-    Ok(recurring.SlotFailed(task_key: k, reason: "maint_boom", duration_ms: d)) ->
-      k == tk && d >= 0
+    Ok(recurring.SlotFailed(
+      task_key: k,
+      reason: "maint_boom",
+      duration_ms: d,
+      crash: None,
+    )) -> k == tk && d >= 0
     _ -> False
   }
   recurring.stop_gracefully(r3.data, 2000)
@@ -390,7 +396,7 @@ pub fn recurring_observer_events_and_panic_resilience_test() {
   assert recurring.trigger_sync(r4.data, 2000) == Ok(False)
   recurring.stop_gracefully(r4.data, 2000)
 
-  // TrappedExit crash reason emitted as SlotFailed("recurring_task_crashed")
+  // Rescued task panic emits SlotFailed("recurring_task_crashed") with secret-safe CrashInfo
   let assert Ok(r5) =
     recurring.start_direct_task(
       backend: b,
@@ -404,7 +410,16 @@ pub fn recurring_observer_events_and_panic_resilience_test() {
       task_key: k,
       reason: "recurring_task_crashed",
       duration_ms: d,
-    )) -> k == tk && d >= 0
+      crash: Some(kagura.CrashInfo(
+        exception_class: "error",
+        exception_kind: "gleam_panic",
+        stacktrace: frames,
+      )),
+    )) ->
+      k == tk
+      && d >= 0
+      && frames != []
+      && list.all(frames, fn(f) { !string.contains(f, "task_boom") })
     _ -> False
   }
   recurring.stop_gracefully(r5.data, 2000)

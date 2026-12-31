@@ -193,18 +193,19 @@ pub fn adapt_handler(
   max_body_bytes: Int,
   handler: fn(Request(String)) -> Response(String),
 ) -> fn(Request(mist.Connection)) -> Response(mist.ResponseData) {
-  adapt_handler_with_observer(max_body_bytes, handler, fn(_, _, _, _) { Nil })
+  adapt_handler_with_observer(max_body_bytes, handler, fn(_, _, _, _, _) { Nil })
 }
 
-/// Adapts a pure `Request(String) -> Response(String)` handler into a
-/// streaming, chunk-safe `mist` handler and invokes `on_response` with
-/// `(method, raw_path, status, duration_ms)` on every request — including
-/// 400 framing/smuggling rejections, 413 body-limit rejections, and rescued
-/// handler panics. Timing starts before framing checks and body streaming.
-pub fn adapt_handler_with_observer(
+fn adapt_handler_with_observer(
   max_body_bytes: Int,
   handler: fn(Request(String)) -> Response(String),
-  on_response: fn(http.Method, String, Int, Int) -> Nil,
+  on_response: fn(
+    http.Method,
+    String,
+    Int,
+    Int,
+    Option(observability.PanicInfo),
+  ) -> Nil,
 ) -> fn(Request(mist.Connection)) -> Response(mist.ResponseData) {
   fn(req) {
     let start_ms = observability.monotonic_ms()
@@ -276,27 +277,34 @@ pub fn adapt_handler_with_observer(
       // RFC 9112 §6.3: requests without Content-Length or Transfer-Encoding have no body.
       Ok(None), Ok(None) -> Ok("")
     }
-    let resp = case body_result {
-      Error(err_resp) -> response.set_header(err_resp, "connection", "close")
+    let #(resp, panic_info) = case body_result {
+      Error(err_resp) -> #(
+        response.set_header(err_resp, "connection", "close"),
+        None,
+      )
       Ok(body_str) ->
         case
-          exception.rescue(fn() { handler(request.set_body(req, body_str)) })
+          observability.rescue_safe(fn() {
+            handler(request.set_body(req, body_str))
+          })
         {
-          Ok(r) -> r
-          Error(_) ->
+          Ok(r) -> #(r, None)
+          Error(info) -> #(
             wire.oauth_error_json(
               500,
               "server_error",
               "internal server error",
               False,
             )
-            |> wire.with_security_headers
+              |> wire.with_security_headers,
+            Some(info),
+          )
         }
     }
     let duration_ms = int.max(observability.monotonic_ms() - start_ms, 0)
     let _ =
       exception.rescue(fn() {
-        on_response(req.method, req.path, resp.status, duration_ms)
+        on_response(req.method, req.path, resp.status, duration_ms, panic_info)
       })
     response.map(resp, fn(body) { mist.Bytes(bytes_tree.from_string(body)) })
   }
@@ -365,7 +373,13 @@ fn read_chunks_loop(
 fn build_mist_with_observer(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
-  on_response: fn(http.Method, String, Int, Int) -> Nil,
+  on_response: fn(
+    http.Method,
+    String,
+    Int,
+    Int,
+    Option(observability.PanicInfo),
+  ) -> Nil,
 ) -> mist.Builder(mist.Connection, mist.ResponseData) {
   adapt_handler_with_observer(config.max_body_bytes, handler, on_response)
   |> mist.new
@@ -381,17 +395,8 @@ pub fn start(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
 ) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
-  start_with_observer(config, handler, fn(_, _, _, _) { Nil })
-}
-
-/// Starts the `mist` HTTP listener with a low-overhead request observer invoked
-/// on every request including 400/413 framing errors and rescued panics.
-pub fn start_with_observer(
-  config: BindConfig,
-  handler: fn(Request(String)) -> Response(String),
-  on_response: fn(http.Method, String, Int, Int) -> Nil,
-) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
-  build_mist_with_observer(config, handler, on_response) |> mist.start
+  build_mist_with_observer(config, handler, fn(_, _, _, _, _) { Nil })
+  |> mist.start
 }
 
 /// Returns a supervisor child spec for the `mist` HTTP listener. See
@@ -401,16 +406,22 @@ pub fn supervised(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
 ) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
-  supervised_with_observer(config, handler, fn(_, _, _, _) { Nil })
+  supervised_with_observer(config, handler, fn(_, _, _, _, _) { Nil })
 }
 
 /// Returns a supervisor child spec for the `mist` HTTP listener with a request
 /// observer invoked on every request including 400/413 framing errors and
-/// rescued panics.
+/// rescued panics (with secret-safe `PanicInfo`).
 pub fn supervised_with_observer(
   config: BindConfig,
   handler: fn(Request(String)) -> Response(String),
-  on_response: fn(http.Method, String, Int, Int) -> Nil,
+  on_response: fn(
+    http.Method,
+    String,
+    Int,
+    Int,
+    Option(observability.PanicInfo),
+  ) -> Nil,
 ) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
   build_mist_with_observer(config, handler, on_response) |> mist.supervised
 }

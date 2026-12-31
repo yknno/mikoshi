@@ -555,7 +555,7 @@ pub fn start_with_drain_check(
   )
 }
 
-pub fn start_with_drain_check_and_observer(
+fn start_with_drain_check_and_observer(
   deps: Deps,
   kagura_backend: KaguraBackend,
   notifier: NotifierPort,

@@ -1,6 +1,5 @@
 import exception
 import gleam/dict.{type Dict}
-import gleam/erlang/atom
 import gleam/erlang/process.{
   type ExitMessage, type Pid, type Subject, type Timer,
 }
@@ -89,6 +88,7 @@ pub type DispatcherEvent {
     attempt: Int,
     reason: String,
     duration_ms: Int,
+    crash: Option(kagura.CrashInfo),
   )
   JobFinalizeFailed(
     topic: TopicName,
@@ -263,10 +263,12 @@ type Message {
     duration_ms: Int,
   )
   WorkerFinalizeFailed(pid: Pid, slot_id: Int, err: KaguraError)
+  WorkerCrashed(pid: Pid, slot_id: Int, crash: kagura.CrashInfo)
   PurgeFinished(
     pid: Pid,
     outcome: Result(backend.LeaderPurgeOutcome, KaguraError),
   )
+  PurgeCrashed(pid: Pid)
   JobHardTimedOut(pid: Pid, slot_id: Int)
   TrappedExit(ExitMessage)
   DrainRequested(reply: Option(Subject(Nil)))
@@ -534,6 +536,33 @@ fn handle_message(
       // Do NOT overwrite a possibly-Delivered job; leave recovery to Lifeline.
       maybe_finish_drain_or_schedule_backoff(next)
     }
+    WorkerCrashed(pid, slot_id, crash) ->
+      case dict.get(state.in_flight, pid) {
+        Ok(slot) if slot.slot_id == slot_id -> {
+          let duration_ms = int.max(monotonic_ms() - slot.started_mono_ms, 0)
+          let next = remove_slot(state, pid, slot)
+          let reason = "worker_crashed_abnormally"
+          emit_event(
+            state.config.on_event,
+            JobWorkerCrashed(
+              topic: kagura.topic_name(state.topic),
+              job_id: backend.lease_job_id(slot.lease),
+              attempt: backend.lease_attempt(slot.lease),
+              reason: reason,
+              duration_ms: duration_ms,
+              crash: Some(crash),
+            ),
+          )
+          spawn_abnormal_fallback(
+            next,
+            slot.lease,
+            slot.started_mono_ms,
+            kagura.error_reason(reason),
+          )
+          maybe_finish_drain_or_poll(next)
+        }
+        _ -> actor.continue(state)
+      }
     PurgeFinished(pid, outcome) ->
       case state.purge_in_flight == Some(pid) {
         False -> actor.continue(state)
@@ -580,6 +609,30 @@ fn handle_message(
               ..state,
               purge_in_flight: None,
               next_purge_mono_ms: next_purge,
+            )
+          case cleared.draining && all_work_done(cleared) {
+            True -> finish_stop(cleared)
+            False -> actor.continue(cleared)
+          }
+        }
+      }
+    PurgeCrashed(pid) ->
+      case state.purge_in_flight == Some(pid) {
+        False -> actor.continue(state)
+        True -> {
+          emit_event(
+            state.config.on_event,
+            DispatcherBackendError(
+              topic: kagura.topic_name(state.topic),
+              operation: "purge_chunk",
+              reason: "purge_crashed_abnormally",
+            ),
+          )
+          let cleared =
+            State(
+              ..state,
+              purge_in_flight: None,
+              next_purge_mono_ms: monotonic_ms() + purge_interval_ms,
             )
           case cleared.draining && all_work_done(cleared) {
             True -> finish_stop(cleared)
@@ -657,6 +710,7 @@ fn handle_message(
                       attempt: backend.lease_attempt(slot.lease),
                       reason: reason,
                       duration_ms: duration_ms,
+                      crash: None,
                     ),
                   )
                   spawn_abnormal_fallback(
@@ -857,9 +911,9 @@ fn maybe_spawn_purge(state: State(payload)) -> State(payload) {
       let clock = state.clock
       let pid =
         process.spawn(fn() {
+          let worker_self = process.self()
           case
-            exception.rescue(fn() {
-              let worker_self = process.self()
+            kagura.rescue_safe(fn() {
               let now = clock.now()
               let outcome =
                 backend.purge_chunk(
@@ -878,11 +932,7 @@ fn maybe_spawn_purge(state: State(payload)) -> State(payload) {
             })
           {
             Ok(Nil) -> Nil
-            Error(_) ->
-              process.send_abnormal_exit(process.self(), #(
-                atom.create("shutdown"),
-                atom.create("purge_panicked"),
-              ))
+            Error(_) -> process.send(self_subject, PurgeCrashed(worker_self))
           }
         })
       State(..state, purge_in_flight: Some(pid))
@@ -969,9 +1019,9 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
 
   let worker_pid =
     process.spawn(fn() {
+      let worker_self = process.self()
       case
-        exception.rescue(fn() {
-          let worker_self = process.self()
+        kagura.rescue_safe(fn() {
           let is_draining = fn() {
             get_atomic_flag(draining_flag) || external_is_draining()
           }
@@ -1085,11 +1135,8 @@ fn spawn_worker(state: State(payload), env: ClaimedEnvelope) -> State(payload) {
         })
       {
         Ok(Nil) -> Nil
-        Error(_) ->
-          process.send_abnormal_exit(process.self(), #(
-            atom.create("shutdown"),
-            atom.create("worker_panicked"),
-          ))
+        Error(crash) ->
+          process.send(self_subject, WorkerCrashed(worker_self, slot_id, crash))
       }
     })
 

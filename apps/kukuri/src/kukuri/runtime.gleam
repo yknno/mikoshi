@@ -433,18 +433,7 @@ pub fn supervised(
   supervision.ChildSpecification(static_supervisor.Supervisor),
   RuntimeTopologyError,
 ) {
-  supervised_with_observability(deps, roles, observability.noop())
-}
-
-pub fn supervised_with_observability(
-  deps: Deps,
-  roles: RuntimeRoles,
-  obs: observability.Observability,
-) -> Result(
-  supervision.ChildSpecification(static_supervisor.Supervisor),
-  RuntimeTopologyError,
-) {
-  use builder <- result.try(build_supervisor(deps, roles, obs))
+  use builder <- result.try(build_supervisor(deps, roles, observability.noop()))
   Ok(static_supervisor.supervised(builder))
 }
 
@@ -485,7 +474,7 @@ fn build_supervisor(
         http_server.supervised_with_observer(
           bind,
           fn(req) { http_public.handle(deps, cfg, req) },
-          fn(method, path, status, duration_ms) {
+          fn(method, path, status, duration_ms, panic_info) {
             observability.observe_http_exchange(
               obs,
               observability.PublicRole,
@@ -494,6 +483,7 @@ fn build_supervisor(
               path,
               status,
               duration_ms,
+              panic_info,
             )
           },
         ),
@@ -507,7 +497,7 @@ fn build_supervisor(
         http_server.supervised_with_observer(
           bind,
           fn(req) { http_internal.handle(deps, cfg, req) },
-          fn(method, path, status, duration_ms) {
+          fn(method, path, status, duration_ms, panic_info) {
             observability.observe_http_exchange(
               obs,
               observability.InternalRole,
@@ -516,6 +506,7 @@ fn build_supervisor(
               path,
               status,
               duration_ms,
+              panic_info,
             )
           },
         ),
@@ -529,7 +520,7 @@ fn build_supervisor(
         http_server.supervised_with_observer(
           bind,
           fn(req) { http_ops.handle(deps, cfg, req) },
-          fn(method, path, status, duration_ms) {
+          fn(method, path, status, duration_ms, panic_info) {
             observability.observe_http_exchange(
               obs,
               observability.OpsRole,
@@ -538,6 +529,7 @@ fn build_supervisor(
               path,
               status,
               duration_ms,
+              panic_info,
             )
           },
         ),

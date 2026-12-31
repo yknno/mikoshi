@@ -2,9 +2,11 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor
+import gleam/string
 import kagura
 import kagura/backend
 import kagura/dispatcher
@@ -849,8 +851,16 @@ pub fn dispatcher_observer_events_and_panic_resilience_test() {
           dispatcher.JobWorkerCrashed(
             topic: t,
             reason: "worker_crashed_abnormally",
+            crash: Some(kagura.CrashInfo(
+              exception_class: "error",
+              exception_kind: "gleam_panic",
+              stacktrace: frames,
+            )),
             ..,
-          ) -> t == topic_name
+          ) ->
+            t == topic_name
+            && frames != []
+            && list.all(frames, fn(f) { !string.contains(f, "worker_boom") })
           _ -> False
         }
       })
@@ -1155,4 +1165,37 @@ pub fn dispatcher_observer_events_and_panic_resilience_test() {
     dispatcher.stop_gracefully(d_panic.data, 2000)
     memory.stop(store)
   }
+}
+
+fn secret_panic_helper(_secret_token: String) -> String {
+  panic as "secret-panic-message-xyz"
+}
+
+fn secret_let_assert_helper(value: Result(String, String)) -> String {
+  let assert Ok(s) = value
+  s
+}
+
+pub fn rescue_safe_hides_secret_message_and_args_test() {
+  let token = "Bearer super-secret-arg-999"
+  let assert Error(kagura.CrashInfo(
+    exception_class: "error",
+    exception_kind: "gleam_panic",
+    stacktrace: panic_frames,
+  )) = kagura.rescue_safe(fn() { secret_panic_helper(token) })
+  assert panic_frames != []
+  assert list.all(panic_frames, fn(f) {
+    !string.contains(f, "secret-panic-message-xyz")
+    && !string.contains(f, "super-secret-arg-999")
+  })
+
+  let assert Error(kagura.CrashInfo(
+    exception_class: "error",
+    exception_kind: "gleam_let_assert",
+    stacktrace: assert_frames,
+  )) = kagura.rescue_safe(fn() { secret_let_assert_helper(Error(token)) })
+  assert assert_frames != []
+  assert list.all(assert_frames, fn(f) {
+    !string.contains(f, "super-secret-arg-999")
+  })
 }

@@ -369,7 +369,7 @@ fn start_with_notifier(
         )
           |> http_ops.with_metrics_renderer(fn() {
             let bcl_health = case
-              exception.rescue(fn() {
+              observability.rescue_safe(fn() {
                 kagura_backend.inspect_health(
                   Some(bcl_topic.topic_name()),
                   app_deps.clock.now(),
@@ -377,8 +377,14 @@ fn start_with_notifier(
               })
             {
               Ok(res) -> res
-              Error(_) ->
+              Error(panic_info) -> {
+                observability.log_panic(
+                  observability.logger(obs),
+                  "metrics_queue_health",
+                  panic_info,
+                )
                 Error(kagura.BackendFailure("inspect_health_panicked"))
+              }
             }
             observability.render_prometheus(
               observability.metrics(obs),

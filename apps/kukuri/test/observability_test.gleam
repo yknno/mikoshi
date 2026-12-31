@@ -94,6 +94,12 @@ fn decode_int_field(body: String, field: String) -> Int {
   v
 }
 
+fn decode_str_list_field(body: String, field: String) -> List(String) {
+  let assert Ok(v) =
+    json.parse(body, decode.at([field], decode.list(decode.string)))
+  v
+}
+
 fn collect_lines(
   subject: process.Subject(String),
   acc: List(String),
@@ -232,157 +238,255 @@ fn sample_bcl_job() -> kukuri_session.BackChannelLogoutJob {
   )
 }
 
+const canonical_role_routes = [
+  #(observability.OpsRole, "/healthz"),
+  #(observability.OpsRole, "/readyz"),
+  #(observability.OpsRole, "/metrics"),
+  #(observability.OpsRole, "/unknown-ops-path"),
+  #(observability.PublicRole, "/.well-known/openid-configuration"),
+  #(observability.PublicRole, "/.well-known/oauth-authorization-server"),
+  #(observability.PublicRole, "/.well-known/jwks.json"),
+  #(observability.PublicRole, "/oauth/authorize"),
+  #(observability.PublicRole, "/oauth/par"),
+  #(observability.PublicRole, "/oauth/token"),
+  #(observability.PublicRole, "/oauth/userinfo"),
+  #(observability.PublicRole, "/oauth/revoke"),
+  #(observability.PublicRole, "/oauth/logout"),
+  #(observability.PublicRole, "/oauth/login/callback"),
+  #(observability.PublicRole, "/oauth/login/extend"),
+  #(observability.PublicRole, "/oauth/login/cancel"),
+  #(observability.PublicRole, "/oauth/consent"),
+  #(observability.PublicRole, "/oauth/consent/approve"),
+  #(observability.PublicRole, "/oauth/consent/deny"),
+  #(observability.PublicRole, "/oauth/consent/continue"),
+  #(observability.PublicRole, "/oauth/consent/extend"),
+  #(observability.PublicRole, "/unknown-public-path"),
+  #(observability.InternalRole, "/internal/login/complete"),
+  #(observability.InternalRole, "/internal/login/extend"),
+  #(observability.InternalRole, "/internal/login/cancel"),
+  #(observability.InternalRole, "/internal/keyring"),
+  #(observability.InternalRole, "/internal/keyring/init"),
+  #(observability.InternalRole, "/internal/keyring/keys"),
+  #(observability.InternalRole, "/internal/keyring/promote"),
+  #(observability.InternalRole, "/internal/keyring/retire"),
+  #(observability.InternalRole, "/internal/keyring/revoke"),
+  #(observability.InternalRole, "/internal/clients"),
+  #(observability.InternalRole, "/internal/clients/public"),
+  #(observability.InternalRole, "/internal/clients/confidential"),
+  #(observability.InternalRole, "/internal/clients/metadata"),
+  #(observability.InternalRole, "/internal/clients/secrets/rotate"),
+  #(observability.InternalRole, "/internal/clients/secrets/replace"),
+  #(observability.InternalRole, "/internal/clients/secrets/complete"),
+  #(observability.InternalRole, "/internal/clients/secrets/cancel"),
+  #(observability.InternalRole, "/internal/sessions/terminate"),
+  #(observability.InternalRole, "/internal/consents/revoke"),
+  #(observability.InternalRole, "/internal/subjects/withdraw"),
+  #(observability.InternalRole, "/internal/queue/health"),
+  #(observability.InternalRole, "/internal/queue/dlq"),
+  #(observability.InternalRole, "/internal/queue/dlq/replay"),
+  #(observability.InternalRole, "/internal/queue/dlq/discard"),
+  #(observability.InternalRole, "/unknown-internal-path"),
+]
+
 pub fn observability_route_classification_and_cardinality_safety_test() {
   let root_iss = iss("https://id.example.com")
   let pref_iss = iss("https://id.example.com/tenant1")
 
-  assert observability.classify_http_route(root_iss, "/healthz") == "/healthz"
-  assert observability.classify_http_route(root_iss, "/readyz") == "/readyz"
-  assert observability.classify_http_route(root_iss, "/metrics") == "/metrics"
-  assert observability.classify_http_route(
+  // All 47 canonical (role, route) pairs flow through observe_http_exchange.
+  let obs_all = observability.noop()
+  assert list.length(canonical_role_routes) == 47
+  list.each(canonical_role_routes, fn(pair) {
+    let #(role, path) = pair
+    observability.observe_http_exchange(
+      obs_all,
+      role,
       root_iss,
-      "/.well-known/openid-configuration",
+      Get,
+      path,
+      200,
+      1,
+      None,
     )
-    == "/.well-known/openid-configuration"
-  // RFC 8414 root and path-inserted forms.
-  assert observability.classify_http_route(
-      root_iss,
-      "/.well-known/oauth-authorization-server",
-    )
-    == "/.well-known/oauth-authorization-server"
-  assert observability.classify_http_route(
-      pref_iss,
-      "/.well-known/oauth-authorization-server/tenant1",
-    )
-    == "/.well-known/oauth-authorization-server"
-  // Wrong prefix placement must NOT match RFC 8414 (404 in http/public.gleam).
-  assert observability.classify_http_route(
-      pref_iss,
-      "/tenant1/.well-known/oauth-authorization-server",
-    )
-    == "other"
-  assert observability.classify_http_route(root_iss, "/oauth/token")
-    == "/oauth/token"
-  assert observability.classify_http_route(
-      root_iss,
-      "/internal/queue/dlq/replay",
-    )
-    == "/internal/queue/dlq/replay"
-  assert observability.classify_http_route(root_iss, "/internal/login/cancel")
-    == "/internal/login/cancel"
-
-  // Path-prefixed issuer maps cleanly to canonical low-cardinality routes.
-  assert observability.classify_http_route(pref_iss, "/tenant1/oauth/token")
-    == "/oauth/token"
-  assert observability.classify_http_route(
-      pref_iss,
-      "/tenant1/internal/queue/health",
-    )
-    == "/internal/queue/health"
-  assert observability.classify_http_route(pref_iss, "/metrics") == "/metrics"
-
-  // Arbitrary / secret-bearing / malformed paths always collapse to "other".
-  assert observability.classify_http_route(
-      root_iss,
-      "/oauth/unknown/secret-token-123",
-    )
-    == "other"
-  assert observability.classify_http_route(pref_iss, "/oauth/token") == "other"
-  assert observability.classify_http_route(root_iss, "/oauth//token") == "other"
-
-  // Role-aware classification enforces strict cross-role isolation.
-  assert observability.classify_http_route_for_role(
-      observability.PublicRole,
-      root_iss,
-      "/.well-known/oauth-authorization-server",
-    )
-    == "/.well-known/oauth-authorization-server"
-  assert observability.classify_http_route_for_role(
-      observability.PublicRole,
-      pref_iss,
-      "/.well-known/oauth-authorization-server/tenant1",
-    )
-    == "/.well-known/oauth-authorization-server"
-  assert observability.classify_http_route_for_role(
-      observability.PublicRole,
-      pref_iss,
-      "/tenant1/.well-known/oauth-authorization-server",
-    )
-    == "other"
-  assert observability.classify_http_route_for_role(
-      observability.PublicRole,
-      root_iss,
-      "/healthz",
-    )
-    == "other"
-  assert observability.classify_http_route_for_role(
-      observability.PublicRole,
-      root_iss,
-      "/internal/keyring",
-    )
-    == "other"
-  assert observability.classify_http_route_for_role(
-      observability.InternalRole,
-      root_iss,
-      "/oauth/token",
-    )
-    == "other"
-  assert observability.classify_http_route_for_role(
-      observability.OpsRole,
-      root_iss,
-      "/oauth/token",
-    )
-    == "other"
-  assert observability.classify_http_route_for_role(
-      observability.OpsRole,
-      root_iss,
-      "/metrics",
-    )
-    == "/metrics"
-
-  // Bijection check: all 47 (role, route) pairs are unique and round-trip cleanly.
-  let all_pairs = observability.all_role_routes()
-  assert list.length(all_pairs) == 47
-  assert set.size(set.from_list(all_pairs)) == 47
-  let obs = observability.noop()
-  let m = observability.metrics(obs)
-  list.each(all_pairs, fn(pair) {
-    let #(role, route) = pair
-    observability.record_http_request(m, role, route, 200, 1)
   })
-  let rendered = observability.render_prometheus(m, False, [])
+  let rendered_all =
+    observability.render_prometheus(observability.metrics(obs_all), False, [])
   let req_lines =
-    rendered
+    rendered_all
     |> string.split("\n")
     |> list.filter(fn(l) {
       string.starts_with(l, "kukuri_http_requests_total{")
     })
   assert list.length(req_lines) == 47
-  list.each(all_pairs, fn(pair) {
-    let #(role, route) = pair
+  list.each(canonical_role_routes, fn(pair) {
+    let #(role, path) = pair
+    let expected_route = case string.starts_with(path, "/unknown-") {
+      True -> "other"
+      False -> path
+    }
     let prefix =
       "kukuri_http_requests_total{role=\""
       <> role_label_str(role)
       <> "\",route=\""
-      <> route
+      <> expected_route
       <> "\",status_class=\"2xx\"}"
-    assert find_metric_value(rendered, prefix) == Ok("1")
+    assert find_metric_value(rendered_all, prefix) == Ok("1")
   })
 
-  // Canonical HTTP methods collapse arbitrary methods to "OTHER".
-  assert observability.canonical_http_method(Get) == "GET"
-  assert observability.canonical_http_method(Head) == "HEAD"
-  assert observability.canonical_http_method(Post) == "POST"
-  assert observability.canonical_http_method(Put) == "PUT"
-  assert observability.canonical_http_method(Delete) == "DELETE"
-  assert observability.canonical_http_method(Connect) == "CONNECT"
-  assert observability.canonical_http_method(Options) == "OPTIONS"
-  assert observability.canonical_http_method(Trace) == "TRACE"
-  assert observability.canonical_http_method(Patch) == "PATCH"
-  assert observability.canonical_http_method(Other("PROPFIND")) == "OTHER"
+  // Path-prefixed RFC 8414, wrong-prefix rejection, and cross-role isolation.
+  let lines_box = process.new_subject()
+  let obs_dbg =
+    observability.new_with_sink(
+      observability.JsonLogFormat,
+      observability.DebugLevel,
+      fn() { 1_700_000_000_001 },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
+    )
+  // Valid path-inserted RFC 8414 -> /.well-known/oauth-authorization-server
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    pref_iss,
+    Get,
+    "/.well-known/oauth-authorization-server/tenant1",
+    200,
+    2,
+    None,
+  )
+  // Wrong prefix placement -> "other"
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    pref_iss,
+    Get,
+    "/tenant1/.well-known/oauth-authorization-server",
+    404,
+    2,
+    None,
+  )
+  // Cross-role isolation -> "other"
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    root_iss,
+    Get,
+    "/healthz",
+    404,
+    1,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    root_iss,
+    Get,
+    "/internal/keyring",
+    404,
+    1,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.InternalRole,
+    root_iss,
+    Post,
+    "/oauth/token",
+    404,
+    1,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.OpsRole,
+    root_iss,
+    Post,
+    "/oauth/token",
+    404,
+    1,
+    None,
+  )
+  // Malformed / secret-bearing paths -> "other"
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    root_iss,
+    Get,
+    "/oauth//token",
+    404,
+    1,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    pref_iss,
+    Post,
+    "/tenant1/oauth/token",
+    200,
+    1,
+    None,
+  )
+  // Canonical HTTP methods including Other -> "OTHER"
+  let methods = [
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Other("PROPFIND"),
+  ]
+  list.each(methods, fn(m) {
+    observability.observe_http_exchange(
+      obs_dbg,
+      observability.PublicRole,
+      root_iss,
+      m,
+      "/oauth/token",
+      200,
+      1,
+      None,
+    )
+  })
+  let all_lines = collect_lines(lines_box, [])
+  assert list.length(all_lines) == 18
+  let routes = list.map(all_lines, fn(l) { decode_str_field(l, "route") })
+  assert list.take(routes, 8)
+    == [
+      "/.well-known/oauth-authorization-server",
+      "other",
+      "other",
+      "other",
+      "other",
+      "other",
+      "other",
+      "/oauth/token",
+    ]
+  let logged_methods =
+    all_lines
+    |> list.drop(8)
+    |> list.map(fn(l) { decode_str_field(l, "method") })
+  assert logged_methods
+    == [
+      "GET",
+      "HEAD",
+      "POST",
+      "PUT",
+      "DELETE",
+      "CONNECT",
+      "OPTIONS",
+      "TRACE",
+      "PATCH",
+      "OTHER",
+    ]
 }
 
-pub fn observability_structured_json_logging_and_redaction_test() {
+pub fn observability_quiet_info_level_and_panic_logging_test() {
   let issuer = iss("https://id.example.com")
   let lines_box = process.new_subject()
   let obs_info =
@@ -390,142 +494,291 @@ pub fn observability_structured_json_logging_and_redaction_test() {
       observability.JsonLogFormat,
       observability.InfoLevel,
       fn() { 1_700_000_000_123 },
-      fn(line) { process.send(lines_box, line) },
-    )
-
-  // Public request carrying query secrets, Authorization, Cookie, unknown path, and custom method.
-  let wrapped_pub =
-    observability.wrap_http_handler(
-      obs_info,
-      observability.PublicRole,
-      issuer,
-      fn(_req) { response.new(200) |> response.set_body("ok") },
-    )
-  let secret_req =
-    request.new()
-    |> request.set_method(Other("CUSTOM"))
-    |> request.set_path("/oauth/unknown/super-secret-path")
-    |> request.set_query([
-      #("code", "super-secret-code"),
-      #("state", "priv-state"),
-    ])
-    |> request.set_header("authorization", "Bearer top-secret-bearer")
-    |> request.set_header("cookie", "__Host-kukuri_session=secret-cookie")
-  let _ = wrapped_pub(secret_req)
-
-  // Ops probes at <400 are suppressed at InfoLevel; 503 logs at WarnLevel.
-  let wrapped_ops =
-    observability.wrap_http_handler(
-      obs_info,
-      observability.OpsRole,
-      issuer,
-      fn(req) {
-        case req.path {
-          "/healthz" -> response.new(200)
-          _ -> response.new(503)
-        }
+      fn(line) {
+        process.send(lines_box, line)
+        True
       },
     )
-  let _ = wrapped_ops(request.new() |> request.set_path("/healthz"))
-  let _ = wrapped_ops(request.new() |> request.set_path("/readyz"))
 
-  // Non-probe 5xx logs at ErrorLevel.
-  let wrapped_int_502 =
-    observability.wrap_http_handler(
-      obs_info,
-      observability.InternalRole,
-      issuer,
-      fn(_) { response.new(502) },
-    )
-  let _ =
-    wrapped_int_502(request.new() |> request.set_path("/internal/queue/health"))
+  // Quiet-by-default: normal 2xx/3xx/4xx HTTP and routine worker events emit 0 lines at InfoLevel.
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    200,
+    5,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Get,
+    "/oauth/authorize",
+    303,
+    4,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    400,
+    3,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Get,
+    "/oauth/unknown/secret-token-123",
+    404,
+    2,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    413,
+    2,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.OpsRole,
+    issuer,
+    Get,
+    "/healthz",
+    200,
+    1,
+    None,
+  )
+  let bcl_obs = observability.bcl_dispatcher_observer(obs_info)
+  let topic = bcl_topic.topic_name()
+  let assert Ok(jid) = kagura.new_job_id(7)
+  bcl_obs(dispatcher.JobsClaimed(topic: topic, count: 1))
+  bcl_obs(dispatcher.JobCompleted(
+    topic: topic,
+    job_id: jid,
+    attempt: 1,
+    outcome: dispatcher.OutcomeDelivered,
+    reason: None,
+    duration_ms: 10,
+  ))
+  bcl_obs(dispatcher.JobCompleted(
+    topic: topic,
+    job_id: jid,
+    attempt: 1,
+    outcome: dispatcher.OutcomeReleased,
+    reason: None,
+    duration_ms: 5,
+  ))
+  bcl_obs(dispatcher.JobsPurged(
+    topic: topic,
+    finished_deleted: 2,
+    failed_deleted: 1,
+  ))
+  let maint_obs = observability.maintenance_recurring_observer(obs_info)
+  let assert Ok(tk) = kagura.new_task_key("kukuri.maintenance")
+  maint_obs(recurring.SlotCompleted(
+    task_key: tk,
+    claimed: True,
+    duration_ms: 10,
+  ))
+  maint_obs(recurring.SlotCompleted(
+    task_key: tk,
+    claimed: False,
+    duration_ms: 2,
+  ))
+  maint_obs(recurring.SlotsPurged(task_key: tk, count: 3))
+  observability.record_maintenance_stats(
+    obs_info,
+    types.ExpiredSessionSweepStats(
+      sessions_expired: 1,
+      grants_revoked: 1,
+      bcl_jobs_enqueued: 1,
+    ),
+    store.PurgeStats(
+      flows_deleted: 1,
+      sessions_deleted: 1,
+      grants_deleted: 1,
+      refresh_tokens_deleted: 1,
+      bcl_jobs_deleted: 1,
+      consents_deleted: 1,
+    ),
+  )
+  assert collect_lines(lines_box, []) == []
 
-  // Panicking handler is rescued to safe 500 JSON with security headers & ErrorLevel log.
-  let wrapped_panic =
-    observability.wrap_http_handler(
-      obs_info,
-      observability.PublicRole,
-      issuer,
-      fn(_) { panic as "handler-secret-leak" },
-    )
-  let panic_resp =
-    wrapped_panic(
-      request.new()
-      |> request.set_method(Post)
-      |> request.set_path("/oauth/token")
-      |> request.set_header("authorization", "Bearer hidden-secret"),
-    )
-  assert panic_resp.status == 500
-  assert response.get_header(panic_resp, "x-content-type-options")
-    == Ok("nosniff")
-  assert !string.contains(panic_resp.body, "handler-secret-leak")
-  assert !string.contains(panic_resp.body, "hidden-secret")
-
-  let info_lines = collect_lines(lines_box, [])
-  assert list.length(info_lines) == 4
-  let assert [pub_line, ready_line, int_502_line, panic_line] = info_lines
-  assert decode_int_field(pub_line, "ts_ms") == 1_700_000_000_123
-  assert decode_str_field(pub_line, "level") == "info"
-  assert decode_str_field(pub_line, "event") == "http_request"
-  assert decode_str_field(pub_line, "role") == "public"
-  assert decode_str_field(pub_line, "method") == "OTHER"
-  assert decode_str_field(pub_line, "route") == "other"
-  assert decode_int_field(pub_line, "status") == 200
-  assert decode_int_field(pub_line, "duration_ms") >= 0
-  assert !string.contains(pub_line, "super-secret")
-  assert !string.contains(pub_line, "priv-state")
-  assert !string.contains(pub_line, "top-secret-bearer")
-  assert !string.contains(pub_line, "secret-cookie")
-
+  // Actionable Warn/Error events DO emit at InfoLevel.
+  observability.observe_http_exchange(
+    obs_info,
+    observability.OpsRole,
+    issuer,
+    Get,
+    "/readyz",
+    503,
+    4,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.InternalRole,
+    issuer,
+    Get,
+    "/internal/queue/health",
+    502,
+    4,
+    None,
+  )
+  let assert Error(panic_info) =
+    observability.rescue_safe(fn() { panic as "secret-msg-999" })
+  observability.log_panic(
+    observability.logger(obs_info),
+    "metrics_queue_health",
+    panic_info,
+  )
+  bcl_obs(dispatcher.JobCompleted(
+    topic: topic,
+    job_id: jid,
+    attempt: 1,
+    outcome: dispatcher.OutcomeRetried,
+    reason: None,
+    duration_ms: 10,
+  ))
+  bcl_obs(dispatcher.JobFinalizeFailed(
+    topic: topic,
+    job_id: jid,
+    attempt: 2,
+    reason: "bad\nreason\t" <> string.repeat("x", 200),
+  ))
+  bcl_obs(dispatcher.JobWorkerCrashed(
+    topic: topic,
+    job_id: jid,
+    attempt: 2,
+    reason: "worker_crashed_abnormally",
+    duration_ms: 12,
+    crash: Some(panic_info),
+  ))
+  maint_obs(recurring.SlotFailed(
+    task_key: tk,
+    reason: "db\r\ndown",
+    duration_ms: 12,
+    crash: Some(panic_info),
+  ))
+  let warn_err_lines = collect_lines(lines_box, [])
+  assert list.length(warn_err_lines) == 7
+  let assert [
+    ready_line,
+    int_502_line,
+    panic_line,
+    retry_line,
+    fin_fail_line,
+    worker_crash_line,
+    rec_fail_line,
+  ] = warn_err_lines
   assert decode_str_field(ready_line, "level") == "warn"
-  assert decode_str_field(ready_line, "route") == "/readyz"
   assert decode_int_field(ready_line, "status") == 503
-
   assert decode_str_field(int_502_line, "level") == "error"
-  assert decode_str_field(int_502_line, "route") == "/internal/queue/health"
   assert decode_int_field(int_502_line, "status") == 502
-
   assert decode_str_field(panic_line, "level") == "error"
-  assert decode_str_field(panic_line, "route") == "/oauth/token"
-  assert decode_int_field(panic_line, "status") == 500
-  assert !string.contains(panic_line, "handler-secret-leak")
-  assert !string.contains(panic_line, "hidden-secret")
+  assert decode_str_field(panic_line, "event") == "panic"
+  assert decode_str_field(panic_line, "component") == "metrics_queue_health"
+  assert decode_str_field(panic_line, "exception_class") == "error"
+  assert decode_str_field(panic_line, "exception_kind") == "gleam_panic"
+  assert decode_str_list_field(panic_line, "stacktrace") != []
+  assert !string.contains(panic_line, "secret-msg-999")
+  assert decode_str_field(retry_line, "level") == "warn"
+  assert decode_str_field(fin_fail_line, "level") == "error"
+  let clipped = decode_str_field(fin_fail_line, "reason")
+  assert string.length(clipped) == 128
+  assert !string.contains(clipped, "\n")
+  assert !string.contains(clipped, "\t")
+  assert decode_str_field(worker_crash_line, "level") == "error"
+  assert decode_str_field(worker_crash_line, "exception_kind") == "gleam_panic"
+  assert decode_str_list_field(worker_crash_line, "stacktrace") != []
+  assert decode_str_field(rec_fail_line, "level") == "error"
+  assert decode_str_field(rec_fail_line, "reason") == "db__down"
+  assert decode_str_field(rec_fail_line, "exception_kind") == "gleam_panic"
+  assert decode_str_list_field(rec_fail_line, "stacktrace") != []
 
-  let panic_metrics =
-    observability.render_prometheus(observability.metrics(obs_info), False, [])
-  assert find_metric_value(
-      panic_metrics,
-      "kukuri_http_requests_total{role=\"public\",route=\"/oauth/token\",status_class=\"5xx\"}",
-    )
-    == Ok("1")
-
-  // DebugLevel includes 200 ops probes.
-  let obs_debug =
+  // DebugLevel DOES emit routine HTTP, BCL, and maintenance events.
+  let obs_dbg =
     observability.new_with_sink(
       observability.JsonLogFormat,
       observability.DebugLevel,
       fn() { 1_700_000_000_200 },
-      fn(line) { process.send(lines_box, line) },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
     )
-  let wrapped_ops_dbg =
-    observability.wrap_http_handler(
-      obs_debug,
-      observability.OpsRole,
-      issuer,
-      fn(_) { response.new(200) },
-    )
-  let _ = wrapped_ops_dbg(request.new() |> request.set_path("/healthz"))
-  let assert [dbg_line] = collect_lines(lines_box, [])
-  assert decode_str_field(dbg_line, "level") == "debug"
-  assert decode_str_field(dbg_line, "route") == "/healthz"
+  observability.observe_http_exchange(
+    obs_dbg,
+    observability.PublicRole,
+    issuer,
+    Get,
+    "/oauth/token",
+    200,
+    5,
+    None,
+  )
+  observability.record_maintenance_stats(
+    obs_dbg,
+    types.ExpiredSessionSweepStats(
+      sessions_expired: 0,
+      grants_revoked: 0,
+      bcl_jobs_enqueued: 0,
+    ),
+    store.PurgeStats(
+      flows_deleted: 0,
+      sessions_deleted: 0,
+      grants_deleted: 0,
+      refresh_tokens_deleted: 0,
+      bcl_jobs_deleted: 0,
+      consents_deleted: 0,
+    ),
+  )
+  let dbg_lines = collect_lines(lines_box, [])
+  assert list.length(dbg_lines) == 2
+  assert list.all(dbg_lines, fn(l) { decode_str_field(l, "level") == "debug" })
 
-  // Panicking now_ms() falls back to ts_ms=0 and panicking sink does not escape.
+  // Log overload drop counted through the real log_lifecycle path when sink returns False.
+  let obs_drop =
+    observability.new_with_sink(
+      observability.JsonLogFormat,
+      observability.ErrorLevel,
+      fn() { 1 },
+      fn(_) { False },
+    )
+  observability.log_lifecycle(
+    observability.logger(obs_drop),
+    observability.ErrorLevel,
+    "drop_me",
+    [],
+  )
+  let drop_rendered =
+    observability.render_prometheus(observability.metrics(obs_drop), False, [])
+  assert find_metric_value(drop_rendered, "kukuri_logs_dropped_total")
+    == Ok("1")
+
+  // Panicking now_ms() falls back to ts_ms=0 and panicking sink counts as dropped.
   let obs_bad_clock =
     observability.new_with_sink(
       observability.JsonLogFormat,
       observability.InfoLevel,
       fn() { panic as "clock boom" },
-      fn(line) { process.send(lines_box, line) },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
     )
   observability.log_lifecycle(
     observability.logger(obs_bad_clock),
@@ -535,6 +788,7 @@ pub fn observability_structured_json_logging_and_redaction_test() {
   )
   let assert [clock_line] = collect_lines(lines_box, [])
   assert decode_int_field(clock_line, "ts_ms") == 0
+
   let obs_bad_sink =
     observability.new_with_sink(
       observability.JsonLogFormat,
@@ -548,6 +802,14 @@ pub fn observability_structured_json_logging_and_redaction_test() {
     "sink_test",
     [],
   )
+  let bad_sink_rendered =
+    observability.render_prometheus(
+      observability.metrics(obs_bad_sink),
+      False,
+      [],
+    )
+  assert find_metric_value(bad_sink_rendered, "kukuri_logs_dropped_total")
+    == Ok("1")
 
   // NoLogFormat emits nothing.
   let obs_none =
@@ -555,7 +817,10 @@ pub fn observability_structured_json_logging_and_redaction_test() {
       observability.NoLogFormat,
       observability.DebugLevel,
       fn() { 1 },
-      fn(line) { process.send(lines_box, line) },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
     )
   observability.log_lifecycle(
     observability.logger(obs_none),
@@ -564,32 +829,6 @@ pub fn observability_structured_json_logging_and_redaction_test() {
     [],
   )
   assert collect_lines(lines_box, []) == []
-
-  // Control characters and oversized reasons are sanitized & clipped.
-  let topic = bcl_topic.topic_name()
-  let assert Ok(jid) = kagura.new_job_id(7)
-  let assert Ok(tk) = kagura.new_task_key("kukuri.maintenance")
-  let long_reason = "bad\nreason\t" <> string.repeat("x", 200)
-  observability.dispatcher_observer(obs_info)(dispatcher.JobFinalizeFailed(
-    topic: topic,
-    job_id: jid,
-    attempt: 2,
-    reason: long_reason,
-  ))
-  observability.recurring_observer(obs_info)(recurring.SlotFailed(
-    task_key: tk,
-    reason: "db\r\ndown",
-    duration_ms: 12,
-  ))
-  let assert [disp_line, rec_line] = collect_lines(lines_box, [])
-  assert decode_str_field(disp_line, "event") == "kagura_dispatcher"
-  assert decode_str_field(disp_line, "level") == "error"
-  let clipped = decode_str_field(disp_line, "reason")
-  assert string.length(clipped) == 128
-  assert !string.contains(clipped, "\n")
-  assert !string.contains(clipped, "\t")
-  assert decode_str_field(rec_line, "event") == "kagura_recurring"
-  assert decode_str_field(rec_line, "reason") == "db__down"
 }
 
 pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
@@ -647,37 +886,60 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
     "# HELP kukuri_kagura_queue_max_due_lag_seconds",
   )
 
-  let obs = observability.noop()
+  let obs =
+    observability.new_with_sink(
+      observability.JsonLogFormat,
+      observability.ErrorLevel,
+      fn() { 1 },
+      fn(_) { False },
+    )
+  observability.log_lifecycle(
+    observability.logger(obs),
+    observability.ErrorLevel,
+    "drop_one",
+    [],
+  )
   let m = observability.metrics(obs)
-  observability.record_log_dropped(m)
-  observability.record_http_request(
-    m,
+  observability.observe_http_exchange(
+    obs,
     observability.PublicRole,
+    issuer,
+    Post,
     "/oauth/token",
     200,
     12,
+    None,
   )
-  observability.record_http_request(
-    m,
+  observability.observe_http_exchange(
+    obs,
     observability.PublicRole,
+    issuer,
+    Post,
     "/oauth/token",
     200,
     120,
+    None,
   )
   // >5000ms bucket test on OpsRole.
-  observability.record_http_request(
-    m,
+  observability.observe_http_exchange(
+    obs,
     observability.OpsRole,
+    issuer,
+    Get,
     "/metrics",
     200,
     7500,
+    None,
   )
-  observability.record_http_request(
-    m,
+  observability.observe_http_exchange(
+    obs,
     observability.InternalRole,
+    issuer,
+    Get,
     "/internal/queue/health",
     503,
     1500,
+    None,
   )
 
   // Guarded BCL observer ignores foreign topic and records all 15 BCL events.
@@ -740,6 +1002,7 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
     attempt: 1,
     reason: "worker_crashed_abnormally",
     duration_ms: 5,
+    crash: None,
   ))
   bcl_obs(dispatcher.JobFinalizeFailed(
     topic: topic,
@@ -784,7 +1047,12 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
     claimed: False,
     duration_ms: 2,
   ))
-  maint_obs(recurring.SlotFailed(task_key: tk, reason: "boom", duration_ms: 5))
+  maint_obs(recurring.SlotFailed(
+    task_key: tk,
+    reason: "boom",
+    duration_ms: 5,
+    crash: None,
+  ))
   maint_obs(recurring.SlotPurgeFailed(task_key: tk, reason: "purge_err"))
   maint_obs(recurring.SlotsPurged(task_key: tk, count: 4))
   maint_obs(recurring.SlotsPurged(task_key: tk, count: -2))
@@ -836,7 +1104,7 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
   assert_prometheus_families_contiguous(rendered)
 
   assert find_metric_value(rendered, "kukuri_process_draining") == Ok("0")
-  assert find_metric_value(rendered, "kukuri_logs_dropped_total") == Ok("1")
+  assert find_metric_value(rendered, "kukuri_logs_dropped_total") == Ok("8")
   assert find_metric_value(
       rendered,
       "kukuri_http_requests_total{role=\"public\",route=\"/oauth/token\",status_class=\"2xx\"}",
@@ -1158,7 +1426,10 @@ pub fn observability_http_server_framing_and_panic_test() {
       observability.JsonLogFormat,
       observability.InfoLevel,
       fn() { 1_700_000_000_500 },
-      fn(line) { process.send(lines_box, line) },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
     )
   let port_box = process.new_subject()
   let assert Ok(bind) =
@@ -1169,26 +1440,31 @@ pub fn observability_http_server_framing_and_panic_test() {
       on_listen: Some(fn(p, _, _) { process.send(port_box, p) }),
     )
   let assert Ok(started) =
-    http_server.start_with_observer(
-      bind,
-      fn(req) {
-        case req.path {
-          "/oauth/par" -> panic as "server-handler-boom"
-          _ -> response.new(200) |> response.set_body("ok")
-        }
-      },
-      fn(method, path, status, duration_ms) {
-        observability.observe_http_exchange(
-          obs,
-          observability.PublicRole,
-          issuer,
-          method,
-          path,
-          status,
-          duration_ms,
-        )
-      },
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(
+      http_server.supervised_with_observer(
+        bind,
+        fn(req) {
+          case req.path {
+            "/oauth/par" -> panic as "secret-panic-token-xyz"
+            _ -> response.new(200) |> response.set_body("ok")
+          }
+        },
+        fn(method, path, status, duration_ms, panic_info) {
+          observability.observe_http_exchange(
+            obs,
+            observability.PublicRole,
+            issuer,
+            method,
+            path,
+            status,
+            duration_ms,
+            panic_info,
+          )
+        },
+      ),
     )
+    |> static_supervisor.start
   use <- exception.defer(fn() { stop_supervisor_ffi(started.pid, 5000) })
   let assert Ok(port) = process.receive(port_box, within: 5000)
 
@@ -1234,9 +1510,15 @@ pub fn observability_http_server_framing_and_panic_test() {
     |> request.set_host("127.0.0.1")
     |> request.set_port(port)
     |> request.set_path("/oauth/par")
+    |> request.set_query([#("code", "secret-query-code-abc")])
+    |> request.set_header("authorization", "Bearer secret-bearer-def")
   let assert Ok(panic_resp) = httpc.send(panic_req)
   assert panic_resp.status == 500
-  assert !string.contains(panic_resp.body, "server-handler-boom")
+  assert response.get_header(panic_resp, "x-content-type-options")
+    == Ok("nosniff")
+  assert !string.contains(panic_resp.body, "secret-panic-token-xyz")
+  assert !string.contains(panic_resp.body, "secret-query-code-abc")
+  assert !string.contains(panic_resp.body, "secret-bearer-def")
 
   let rendered =
     observability.render_prometheus(observability.metrics(obs), False, [])
@@ -1256,13 +1538,25 @@ pub fn observability_http_server_framing_and_panic_test() {
     )
     == Ok("1")
 
+  // At InfoLevel, only the 500 panic request is logged — with class, kind, and
+  // argument-free stacktrace, and zero leaked secrets.
   let lines = collect_lines(lines_box, [])
-  assert list.length(lines) == 4
-  let assert Some(panic_log) =
-    list.find(lines, fn(l) { decode_int_field(l, "status") == 500 })
-    |> option.from_result
+  assert list.length(lines) == 1
+  let assert [panic_log] = lines
   assert decode_str_field(panic_log, "level") == "error"
+  assert decode_str_field(panic_log, "event") == "http_request"
   assert decode_str_field(panic_log, "route") == "/oauth/par"
+  assert decode_int_field(panic_log, "status") == 500
+  assert decode_str_field(panic_log, "exception_class") == "error"
+  assert decode_str_field(panic_log, "exception_kind") == "gleam_panic"
+  let frames = decode_str_list_field(panic_log, "stacktrace")
+  assert frames != []
+  assert list.all(frames, fn(f) {
+    string.contains(f, ":") && string.contains(f, "/")
+  })
+  assert !string.contains(panic_log, "secret-panic-token-xyz")
+  assert !string.contains(panic_log, "secret-query-code-abc")
+  assert !string.contains(panic_log, "secret-bearer-def")
 }
 
 pub fn observability_workers_integration_test() {
@@ -1275,95 +1569,91 @@ pub fn observability_workers_integration_test() {
   let b = memory.backend(mem)
   let tx = memory.tx_port(mem)
   let nport = notifier.noop_notifier()
+  let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1_700_000_000)
+  let assert Ok(_) =
+    kagura.enqueue(tx, bcl_topic.topic(), sample_bcl_job(), now)
 
-  // Live BCL worker emits JobsClaimed + JobCompleted(OutcomeDeadLettered) via bcl_dispatcher_observer.
   let assert Ok(bcl_cfg) =
     bcl_worker.new_config(
-      poll_interval_ms: 5000,
+      poll_interval_ms: 25,
       batch_size: 2,
       lease_seconds: 10,
       base_backoff_seconds: 1,
       max_backoff_seconds: 5,
       request_timeout_ms: 500,
     )
+  let assert Ok(maint_cfg) =
+    maintenance_worker.new_config(
+      poll_interval_ms: 25,
+      session_sweep_limit: 10,
+      purge_retention_seconds: 60,
+    )
+  let assert Ok(node_id) = kagura.new_node_id("obs-maint-node")
   let dns =
     bcl_client.DnsResolverPort(resolve_host: fn(_, _) { Error("unused") })
   let transport =
     bcl_client.BclTransportPort(send_pinned_https: fn(_) {
       Error(bcl_client.ConnectionFailed("unused"))
     })
-  let assert Ok(bcl_started) =
-    bcl_worker.start_with_drain_check_and_observer(
-      deps,
-      b,
-      nport,
-      bcl_cfg,
-      dns,
-      transport,
-      fn() { False },
-      observability.bcl_dispatcher_observer(obs),
+  let roles =
+    runtime.RuntimeRoles(
+      public_listener: None,
+      internal_listener: None,
+      ops_listener: None,
+      bcl_worker: Some(runtime.BclWorkerRole(
+        backend: b,
+        notifier: nport,
+        config: bcl_cfg,
+        dns: dns,
+        transport: transport,
+        drain_controller: None,
+      )),
+      maintenance_worker: Some(runtime.MaintenanceWorkerRole(
+        backend: b,
+        config: maint_cfg,
+        node_id: node_id,
+        drain_controller: None,
+      )),
     )
-  let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1_700_000_000)
-  let assert Ok(_) =
-    kagura.enqueue(tx, bcl_topic.topic(), sample_bcl_job(), now)
-  bcl_worker.trigger_sync(bcl_started.data, 2000)
-  let _ = wait_until_bcl_idle(b, now, 50)
-  bcl_worker.stop(bcl_started.data, 2000)
+  let assert Ok(Ok(sup_started)) =
+    runtime.start_supervised_with_observability(deps, roles, obs)
+  use <- exception.defer(fn() { stop_supervisor_ffi(sup_started.pid, 5000) })
 
-  // Live maintenance worker emits SlotFailed via maintenance_recurring_observer.
-  let assert Ok(maint_cfg) =
-    maintenance_worker.new_config(
-      poll_interval_ms: 5000,
-      session_sweep_limit: 10,
-      purge_retention_seconds: 60,
-    )
-  let assert Ok(node_id) = kagura.new_node_id("obs-maint-node")
-  let assert Ok(maint_started) =
-    maintenance_worker.start_recurring_with_observability(
-      deps: deps,
-      backend: b,
-      config: maint_cfg,
-      node_id: node_id,
-      external_is_draining: fn() { False },
-      on_event: observability.maintenance_recurring_observer(obs),
-      on_stats: fn(stats) {
-        observability.record_maintenance_stats(obs, stats.sweep, stats.purge)
-      },
-    )
-  let _ = recurring.trigger_sync(maint_started.data, 2000)
-  recurring.stop_gracefully(maint_started.data, 2000)
-
-  let rendered =
-    observability.render_prometheus(observability.metrics(obs), False, [])
-  assert find_metric_value(rendered, "kukuri_bcl_jobs_total{event=\"claimed\"}")
-    == Ok("1")
-  assert find_metric_value(
-      rendered,
-      "kukuri_bcl_jobs_total{event=\"released\"}",
-    )
-    == Ok("1")
-  assert find_metric_value(
-      rendered,
-      "kukuri_maintenance_runs_total{outcome=\"failed\"}",
-    )
-    == Ok("1")
+  assert wait_until_metrics(obs, 100)
 }
 
-fn wait_until_bcl_idle(
-  b: backend.KaguraBackend,
-  now: mikoshi_kernel.Timestamp,
+fn wait_until_metrics(
+  obs: observability.Observability,
   remaining: Int,
 ) -> Bool {
   case remaining <= 0 {
     True -> False
-    False ->
-      case b.inspect_health(Some(bcl_topic.topic_name()), now) {
-        Ok(h) if h.leased_active == 0 && h.ready_total >= 1 -> True
-        _ -> {
+    False -> {
+      let rendered =
+        observability.render_prometheus(observability.metrics(obs), False, [])
+      let claimed_ok =
+        find_metric_value(rendered, "kukuri_bcl_jobs_total{event=\"claimed\"}")
+        == Ok("1")
+      let released_ok =
+        find_metric_value(rendered, "kukuri_bcl_jobs_total{event=\"released\"}")
+        == Ok("1")
+      let maint_failed_ok = case
+        find_metric_value(
+          rendered,
+          "kukuri_maintenance_runs_total{outcome=\"failed\"}",
+        )
+      {
+        Ok(raw) -> raw != "0"
+        Error(Nil) -> False
+      }
+      case claimed_ok && released_ok && maint_failed_ok {
+        True -> True
+        False -> {
           process.sleep(20)
-          wait_until_bcl_idle(b, now, remaining - 1)
+          wait_until_metrics(obs, remaining - 1)
         }
       }
+    }
   }
 }
 

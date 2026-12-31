@@ -1,5 +1,4 @@
 import exception
-import gleam/erlang/atom
 import gleam/erlang/process.{
   type ExitMessage, type Pid, type Subject, type Timer,
 }
@@ -46,7 +45,12 @@ pub type RecurringStepOutcome {
 /// Structured, payload-free telemetry event emitted by a `RecurringTask`.
 pub type RecurringEvent {
   SlotCompleted(task_key: TaskKey, claimed: Bool, duration_ms: Int)
-  SlotFailed(task_key: TaskKey, reason: String, duration_ms: Int)
+  SlotFailed(
+    task_key: TaskKey,
+    reason: String,
+    duration_ms: Int,
+    crash: Option(kagura.CrashInfo),
+  )
   SlotsPurged(task_key: TaskKey, count: Int)
   SlotPurgeFailed(task_key: TaskKey, reason: String)
 }
@@ -159,6 +163,7 @@ type Message {
   Tick
   TriggerSync(reply: Subject(Result(Bool, KaguraError)))
   RunFinished(pid: Pid, outcome: Result(Bool, KaguraError))
+  RunCrashed(pid: Pid, crash: kagura.CrashInfo)
   TrappedExit(ExitMessage)
   DrainRequested(reply: Option(Subject(Nil)))
   DrainTimedOut
@@ -443,12 +448,46 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
                   task_key: state.config.task_key,
                   reason: classify_kagura_error(err),
                   duration_ms: duration_ms,
+                  crash: None,
                 ),
               )
           }
           list.each(list.reverse(state.waiters), fn(w) {
             process.send(w, outcome)
           })
+          let cleared =
+            State(..state, in_flight: None, run_started_mono_ms: 0, waiters: [])
+          case cleared.draining {
+            True -> finish_stop(cleared)
+            False -> {
+              let t =
+                process.send_after(
+                  cleared.self_subject,
+                  cleared.config.poll_interval_ms,
+                  Tick,
+                )
+              actor.continue(State(..cleared, tick_timer: Some(t)))
+            }
+          }
+        }
+      }
+    RunCrashed(pid, crash) ->
+      case state.in_flight == Some(pid) {
+        False -> actor.continue(state)
+        True -> {
+          let duration_ms =
+            int.max(monotonic_ms() - state.run_started_mono_ms, 0)
+          emit_event(
+            state.config.on_event,
+            SlotFailed(
+              task_key: state.config.task_key,
+              reason: "recurring_task_crashed",
+              duration_ms: duration_ms,
+              crash: Some(crash),
+            ),
+          )
+          let err = Error(kagura.BackendRetryable("recurring_task_crashed"))
+          list.each(list.reverse(state.waiters), fn(w) { process.send(w, err) })
           let cleared =
             State(..state, in_flight: None, run_started_mono_ms: 0, waiters: [])
           case cleared.draining {
@@ -485,6 +524,7 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
                   task_key: state.config.task_key,
                   reason: reason,
                   duration_ms: duration_ms,
+                  crash: None,
                 ),
               )
               let err = Error(kagura.BackendFailure(reason))
@@ -527,6 +567,7 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
                 monotonic_ms() - state.run_started_mono_ms,
                 0,
               ),
+              crash: None,
             ),
           )
           Nil
@@ -549,9 +590,9 @@ fn spawn_run(state: State) -> State {
   let started_mono_ms = monotonic_ms()
   let pid =
     process.spawn(fn() {
+      let worker_self = process.self()
       case
-        exception.rescue(fn() {
-          let worker_self = process.self()
+        kagura.rescue_safe(fn() {
           let is_draining = fn() {
             get_atomic_flag(draining_flag) || external_is_draining()
           }
@@ -560,11 +601,8 @@ fn spawn_run(state: State) -> State {
         })
       {
         Ok(Nil) -> Nil
-        Error(_) ->
-          process.send_abnormal_exit(process.self(), #(
-            atom.create("shutdown"),
-            atom.create("recurring_task_panicked"),
-          ))
+        Error(crash) ->
+          process.send(self_subject, RunCrashed(worker_self, crash))
       }
     })
   State(

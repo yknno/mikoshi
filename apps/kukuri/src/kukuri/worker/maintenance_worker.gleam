@@ -156,37 +156,12 @@ pub fn start_recurring(
   node_id node_id: kagura.NodeId,
   external_is_draining external_is_draining: fn() -> Bool,
 ) -> actor.StartResult(RecurringTask) {
-  start_recurring_with_observability(
-    deps: deps,
-    backend: backend,
-    config: config,
-    node_id: node_id,
-    external_is_draining: external_is_draining,
-    on_event: fn(_) { Nil },
-    on_stats: fn(_) { Nil },
-  )
-}
-
-/// Starts a leaderless `kagura/recurring` maintenance task wired to drain
-/// and telemetry hooks.
-pub fn start_recurring_with_observability(
-  deps deps: Deps,
-  backend backend: KaguraBackend,
-  config config: MaintenanceConfig,
-  node_id node_id: kagura.NodeId,
-  external_is_draining external_is_draining: fn() -> Bool,
-  on_event on_event: fn(recurring.RecurringEvent) -> Nil,
-  on_stats on_stats: fn(MaintenanceTickStats) -> Nil,
-) -> actor.StartResult(RecurringTask) {
   recurring.start_direct_task_with_drain_check(
     backend: backend,
     clock: kagura.Clock(now: deps.clock.now),
-    config: recurring.with_observer(
-      to_recurring_config(config, node_id),
-      on_event,
-    ),
+    config: to_recurring_config(config, node_id),
     external_is_draining: external_is_draining,
-    task: fn(_slot_now) { run_recurring_step(deps, config, on_stats) },
+    task: fn(_slot_now) { run_recurring_step(deps, config, fn(_) { Nil }) },
   )
 }
 

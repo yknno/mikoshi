@@ -1,12 +1,10 @@
 import exception
 import gleam/bit_array
 import gleam/http
-import gleam/http/request.{type Request}
-import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import kagura
 import kagura/backend
@@ -68,13 +66,23 @@ fn get_counter(ref: CountersRef, idx: Int) -> Int
 pub fn monotonic_ms() -> Int
 
 @external(erlang, "observability_ffi", "unix_ms")
-pub fn unix_ms() -> Int
+fn unix_ms() -> Int
 
 @external(erlang, "observability_ffi", "emit_stdout_async")
 fn emit_stdout_async(line: String) -> Bool
 
 @external(erlang, "observability_ffi", "flush_stdout")
 pub fn flush_stdout() -> Nil
+
+/// Secret-safe exception metadata re-exported from `kagura`.
+pub type PanicInfo =
+  kagura.CrashInfo
+
+/// Runs `thunk` rescuing any exception without capturing exception messages,
+/// thrown values, tuple payloads, or stack-frame call arguments.
+pub fn rescue_safe(thunk: fn() -> a) -> Result(a, PanicInfo) {
+  kagura.rescue_safe(thunk)
+}
 
 pub type LogFormat {
   JsonLogFormat
@@ -99,7 +107,8 @@ pub opaque type Logger {
     format: LogFormat,
     min_level: LogLevel,
     now_ms: fn() -> Int,
-    sink: fn(String) -> Nil,
+    sink: fn(String) -> Bool,
+    metrics_ref: CountersRef,
   )
 }
 
@@ -116,45 +125,35 @@ pub opaque type Observability {
 /// overload drops in `kukuri_logs_dropped_total`), or dropping logs when
 /// `format == NoLogFormat`.
 pub fn new(format: LogFormat, level: LogLevel) -> Observability {
+  new_with_sink(format, level, unix_ms, emit_stdout_async)
+}
+
+/// Creates an `Observability` instance with an injected clock and sink for
+/// deterministic unit tests. Returning `False` from `sink` increments
+/// `kukuri_logs_dropped_total`.
+pub fn new_with_sink(
+  format: LogFormat,
+  level: LogLevel,
+  now_ms: fn() -> Int,
+  sink: fn(String) -> Bool,
+) -> Observability {
   let ref = new_counters(total_counter_slots)
-  let sink = case format {
-    JsonLogFormat -> fn(line) {
-      case emit_stdout_async(line) {
-        True -> Nil
-        False -> add_counter(ref, logs_dropped_slot, 1)
-      }
-    }
-    NoLogFormat -> fn(_) { Nil }
-  }
   Observability(
     metrics: Metrics(ref: ref),
     logger: Logger(
       format: format,
       min_level: level,
-      now_ms: unix_ms,
+      now_ms: now_ms,
       sink: sink,
+      metrics_ref: ref,
     ),
-  )
-}
-
-/// Creates an `Observability` instance with an injected clock and sink for
-/// deterministic unit tests.
-pub fn new_with_sink(
-  format: LogFormat,
-  level: LogLevel,
-  now_ms: fn() -> Int,
-  sink: fn(String) -> Nil,
-) -> Observability {
-  Observability(
-    metrics: Metrics(ref: new_counters(total_counter_slots)),
-    logger: Logger(format: format, min_level: level, now_ms: now_ms, sink: sink),
   )
 }
 
 /// Creates an `Observability` instance that suppresses logs while still
 /// maintaining a fresh lock-free metrics registry.
 pub fn noop() -> Observability {
-  new_with_sink(NoLogFormat, ErrorLevel, fn() { 0 }, fn(_) { Nil })
+  new_with_sink(NoLogFormat, ErrorLevel, fn() { 0 }, fn(_) { True })
 }
 
 pub fn metrics(obs: Observability) -> Metrics {
@@ -172,45 +171,13 @@ fn add_non_negative(ref: CountersRef, idx: Int, delta: Int) -> Nil {
   }
 }
 
-/// Increments the overload log-drop counter (`kukuri_logs_dropped_total`).
-pub fn record_log_dropped(metrics: Metrics) -> Nil {
-  add_counter(metrics.ref, logs_dropped_slot, 1)
-}
-
 // ---------------------------------------------------------------------------
 // Low-cardinality route classification (never includes query/tokens/raw paths)
 // ---------------------------------------------------------------------------
 
-/// Classifies a request path into a canonical low-cardinality route string
-/// across all roles (ops, public including RFC 8414, and internal).
-pub fn classify_http_route(issuer: IssuerUri, path: String) -> String {
-  case wire.strict_path_segments(path) {
-    Error(Nil) -> "other"
-    Ok(["healthz"]) -> "/healthz"
-    Ok(["readyz"]) -> "/readyz"
-    Ok(["metrics"]) -> "/metrics"
-    Ok(segments) -> {
-      let issuer_prefix = wire.issuer_path_segments(issuer)
-      let rfc8414_path =
-        list.append(
-          [".well-known", "oauth-authorization-server"],
-          issuer_prefix,
-        )
-      case segments == rfc8414_path {
-        True -> "/.well-known/oauth-authorization-server"
-        False ->
-          case wire.strip_prefix_segments(segments, issuer_prefix) {
-            Error(Nil) -> "other"
-            Ok(rel) -> classify_issuer_relative_route(rel)
-          }
-      }
-    }
-  }
-}
-
 /// Classifies a request path strictly within the routes owned by `role` so
 /// Prometheus metrics and structured JSON logs always agree on cross-role paths.
-pub fn classify_http_route_for_role(
+fn classify_http_route_for_role(
   role: HttpRole,
   issuer: IssuerUri,
   path: String,
@@ -250,13 +217,6 @@ pub fn classify_http_route_for_role(
           }
         }
       }
-  }
-}
-
-fn classify_issuer_relative_route(rel: List(String)) -> String {
-  case classify_public_relative_route(rel) {
-    "other" -> classify_internal_relative_route(rel)
-    matched -> matched
   }
 }
 
@@ -314,21 +274,6 @@ fn classify_internal_relative_route(rel: List(String)) -> String {
     ["internal", "queue", "dlq", "replay"] -> "/internal/queue/dlq/replay"
     ["internal", "queue", "dlq", "discard"] -> "/internal/queue/dlq/discard"
     _ -> "other"
-  }
-}
-
-/// Returns all 47 canonical `(role, route)` entries in slot-index order.
-pub fn all_role_routes() -> List(#(HttpRole, String)) {
-  collect_role_routes(0, [])
-}
-
-fn collect_role_routes(
-  idx: Int,
-  acc: List(#(HttpRole, String)),
-) -> List(#(HttpRole, String)) {
-  case idx >= http_role_route_count {
-    True -> list.reverse(acc)
-    False -> collect_role_routes(idx + 1, [role_route_for_index(idx), ..acc])
   }
 }
 
@@ -448,7 +393,7 @@ fn role_route_for_index(idx: Int) -> #(HttpRole, String) {
 
 /// Maps HTTP methods to the 9 standard uppercase tokens, collapsing arbitrary
 /// `http.Other(_)` values to `"OTHER"` to keep log cardinality bounded.
-pub fn canonical_http_method(method: http.Method) -> String {
+fn canonical_http_method(method: http.Method) -> String {
   case method {
     http.Get -> "GET"
     http.Head -> "HEAD"
@@ -516,7 +461,7 @@ fn find_bucket(bounds: List(Int), duration_ms: Int, idx: Int) -> Int {
 // Recording helpers (lock-free, panic-safe)
 // ---------------------------------------------------------------------------
 
-pub fn record_http_request(
+fn record_http_request(
   metrics: Metrics,
   role: HttpRole,
   route: String,
@@ -540,7 +485,7 @@ pub fn record_http_request(
 
 /// Records low-cardinality Prometheus metrics and emits a structured JSON log
 /// for a single HTTP exchange (never logging query strings, headers, cookies,
-/// tokens, or request bodies).
+/// tokens, request bodies, or raw exception messages/arguments).
 pub fn observe_http_exchange(
   obs: Observability,
   role: HttpRole,
@@ -549,48 +494,20 @@ pub fn observe_http_exchange(
   path: String,
   status: Int,
   duration_ms: Int,
+  panic_info: Option(PanicInfo),
 ) -> Nil {
   let route = classify_http_route_for_role(role, issuer, path)
   let method_str = canonical_http_method(method)
   record_http_request(obs.metrics, role, route, status, duration_ms)
-  log_http_request(obs.logger, role, method_str, route, status, duration_ms)
-}
-
-/// Wraps a pure `Request(String) -> Response(String)` handler to rescue panics
-/// into a safe 500 JSON response, record low-cardinality Prometheus metrics, and
-/// emit structured JSON logs without ever logging query strings, headers,
-/// cookies, tokens, or request bodies.
-pub fn wrap_http_handler(
-  obs: Observability,
-  role: HttpRole,
-  issuer: IssuerUri,
-  handler: fn(Request(String)) -> Response(String),
-) -> fn(Request(String)) -> Response(String) {
-  fn(req) {
-    let start = monotonic_ms()
-    let resp = case exception.rescue(fn() { handler(req) }) {
-      Ok(r) -> r
-      Error(_) ->
-        wire.oauth_error_json(
-          500,
-          "server_error",
-          "internal server error",
-          False,
-        )
-        |> wire.with_security_headers
-    }
-    let duration_ms = int.max(monotonic_ms() - start, 0)
-    observe_http_exchange(
-      obs,
-      role,
-      issuer,
-      req.method,
-      req.path,
-      resp.status,
-      duration_ms,
-    )
-    resp
-  }
+  log_http_request(
+    obs.logger,
+    role,
+    method_str,
+    route,
+    status,
+    duration_ms,
+    panic_info,
+  )
 }
 
 /// Guarded dispatcher observer that records events only for the canonical BCL
@@ -622,7 +539,7 @@ fn dispatcher_event_topic(ev: dispatcher.DispatcherEvent) -> kagura.TopicName {
   }
 }
 
-pub fn dispatcher_observer(
+fn dispatcher_observer(
   obs: Observability,
 ) -> fn(dispatcher.DispatcherEvent) -> Nil {
   fn(ev) {
@@ -644,9 +561,9 @@ pub fn dispatcher_observer(
         duration_ms:,
       ) -> {
         let #(slot_offset, outcome_str, level) = case outcome {
-          dispatcher.OutcomeDelivered -> #(1, "delivered", InfoLevel)
+          dispatcher.OutcomeDelivered -> #(1, "delivered", DebugLevel)
           dispatcher.OutcomeRetried -> #(2, "retried", WarnLevel)
-          dispatcher.OutcomeReleased -> #(3, "released", InfoLevel)
+          dispatcher.OutcomeReleased -> #(3, "released", DebugLevel)
           dispatcher.OutcomeDeadLettered -> #(4, "dead_lettered", ErrorLevel)
           dispatcher.OutcomeStaleLease -> #(5, "lease_lost", WarnLevel)
         }
@@ -687,16 +604,19 @@ pub fn dispatcher_observer(
         attempt:,
         reason:,
         duration_ms:,
+        crash:,
       ) -> {
         add_counter(obs.metrics.ref, bcl_base + 7, 1)
-        log_lifecycle(obs.logger, ErrorLevel, "kagura_dispatcher", [
+        let base_fields = [
           #("topic", json.string(kagura.topic_name_to_string(topic))),
           #("kind", json.string("job_worker_crashed")),
           #("job_id", json.int(kagura.job_id_to_int(job_id))),
           #("attempt", json.int(attempt)),
           #("reason", json.string(sanitize_reason(reason))),
           #("duration_ms", json.int(int.max(duration_ms, 0))),
-        ])
+        ]
+        let fields = append_optional_panic(base_fields, crash)
+        log_lifecycle(obs.logger, ErrorLevel, "kagura_dispatcher", fields)
       }
       dispatcher.JobFinalizeFailed(topic:, job_id:, attempt:, reason:) -> {
         add_counter(obs.metrics.ref, bcl_base + 8, 1)
@@ -731,7 +651,7 @@ pub fn dispatcher_observer(
       dispatcher.JobsPurged(topic:, finished_deleted:, failed_deleted:) -> {
         add_non_negative(obs.metrics.ref, bcl_base + 12, finished_deleted)
         add_non_negative(obs.metrics.ref, bcl_base + 13, failed_deleted)
-        log_lifecycle(obs.logger, InfoLevel, "kagura_dispatcher", [
+        log_lifecycle(obs.logger, DebugLevel, "kagura_dispatcher", [
           #("topic", json.string(kagura.topic_name_to_string(topic))),
           #("kind", json.string("jobs_purged")),
           #("finished_deleted", json.int(finished_deleted)),
@@ -775,35 +695,37 @@ fn recurring_event_task_key(ev: recurring.RecurringEvent) -> kagura.TaskKey {
   }
 }
 
-pub fn recurring_observer(
+fn recurring_observer(
   obs: Observability,
 ) -> fn(recurring.RecurringEvent) -> Nil {
   fn(ev) {
     case ev {
       recurring.SlotCompleted(task_key:, claimed:, duration_ms:) -> {
-        let #(offset, outcome_str, level) = case claimed {
-          True -> #(0, "succeeded", InfoLevel)
-          False -> #(2, "skipped_not_leader", DebugLevel)
+        let #(offset, outcome_str) = case claimed {
+          True -> #(0, "succeeded")
+          False -> #(2, "skipped_not_leader")
         }
         add_counter(obs.metrics.ref, maint_run_base + offset, 1)
-        log_lifecycle(obs.logger, level, "kagura_recurring", [
+        log_lifecycle(obs.logger, DebugLevel, "kagura_recurring", [
           #("task_key", json.string(kagura.task_key_to_string(task_key))),
           #("outcome", json.string(outcome_str)),
           #("duration_ms", json.int(int.max(duration_ms, 0))),
         ])
       }
-      recurring.SlotFailed(task_key:, reason:, duration_ms:) -> {
+      recurring.SlotFailed(task_key:, reason:, duration_ms:, crash:) -> {
         add_counter(obs.metrics.ref, maint_run_base + 1, 1)
-        log_lifecycle(obs.logger, ErrorLevel, "kagura_recurring", [
+        let base_fields = [
           #("task_key", json.string(kagura.task_key_to_string(task_key))),
           #("outcome", json.string("failed")),
           #("reason", json.string(sanitize_reason(reason))),
           #("duration_ms", json.int(int.max(duration_ms, 0))),
-        ])
+        ]
+        let fields = append_optional_panic(base_fields, crash)
+        log_lifecycle(obs.logger, ErrorLevel, "kagura_recurring", fields)
       }
       recurring.SlotsPurged(task_key:, count:) -> {
         add_non_negative(obs.metrics.ref, maint_item_base + 8, count)
-        log_lifecycle(obs.logger, InfoLevel, "kagura_recurring", [
+        log_lifecycle(obs.logger, DebugLevel, "kagura_recurring", [
           #("task_key", json.string(kagura.task_key_to_string(task_key))),
           #("outcome", json.string("slots_purged")),
           #("count", json.int(count)),
@@ -842,20 +764,7 @@ pub fn record_maintenance_stats(
     purge.refresh_tokens_deleted,
   )
   add_non_negative(obs.metrics.ref, maint_item_base + 7, purge.consents_deleted)
-  let total =
-    sweep.sessions_expired
-    + sweep.grants_revoked
-    + sweep.bcl_jobs_enqueued
-    + purge.flows_deleted
-    + purge.sessions_deleted
-    + purge.grants_deleted
-    + purge.refresh_tokens_deleted
-    + purge.consents_deleted
-  let level = case total > 0 {
-    True -> InfoLevel
-    False -> DebugLevel
-  }
-  log_lifecycle(obs.logger, level, "maintenance_sweep", [
+  log_lifecycle(obs.logger, DebugLevel, "maintenance_sweep", [
     #("sessions_expired", json.int(sweep.sessions_expired)),
     #("grants_revoked", json.int(sweep.grants_revoked)),
     #("bcl_jobs_enqueued", json.int(sweep.bcl_jobs_enqueued)),
@@ -871,30 +780,67 @@ pub fn record_maintenance_stats(
 // Structured JSON logging
 // ---------------------------------------------------------------------------
 
-pub fn log_http_request(
+fn panic_fields(info: PanicInfo) -> List(#(String, json.Json)) {
+  [
+    #("exception_class", json.string(info.exception_class)),
+    #("exception_kind", json.string(info.exception_kind)),
+    #("stacktrace", json.array(info.stacktrace, json.string)),
+  ]
+}
+
+fn append_optional_panic(
+  fields: List(#(String, json.Json)),
+  panic_info: Option(PanicInfo),
+) -> List(#(String, json.Json)) {
+  case panic_info {
+    None -> fields
+    Some(info) -> list.append(fields, panic_fields(info))
+  }
+}
+
+/// Logs a rescued panic outside HTTP/worker observers using only whitelisted
+/// exception metadata and argument-free stack frames.
+pub fn log_panic(
+  logger: Logger,
+  component: String,
+  panic_info: PanicInfo,
+) -> Nil {
+  log_lifecycle(
+    logger,
+    ErrorLevel,
+    "panic",
+    [#("component", json.string(sanitize_reason(component)))]
+      |> append_optional_panic(Some(panic_info)),
+  )
+}
+
+fn log_http_request(
   logger: Logger,
   role: HttpRole,
   method: String,
   route: String,
   status: Int,
   duration_ms: Int,
+  panic_info: Option(PanicInfo),
 ) -> Nil {
   let is_ops_probe =
     role == OpsRole
     && { route == "/healthz" || route == "/readyz" || route == "/metrics" }
-  let level = case status >= 500, is_ops_probe, status < 400 {
-    True, True, _ -> WarnLevel
-    True, False, _ -> ErrorLevel
-    False, True, True -> DebugLevel
-    False, _, _ -> InfoLevel
+  let level = case panic_info, status >= 500, is_ops_probe {
+    Some(_), _, _ -> ErrorLevel
+    None, True, True -> WarnLevel
+    None, True, False -> ErrorLevel
+    None, False, _ -> DebugLevel
   }
-  log_lifecycle(logger, level, "http_request", [
+  let base_fields = [
     #("role", json.string(role_label(role))),
     #("method", json.string(method)),
     #("route", json.string(route)),
     #("status", json.int(status)),
     #("duration_ms", json.int(int.max(duration_ms, 0))),
-  ])
+  ]
+  let fields = append_optional_panic(base_fields, panic_info)
+  log_lifecycle(logger, level, "http_request", fields)
 }
 
 pub fn log_lifecycle(
@@ -921,8 +867,11 @@ pub fn log_lifecycle(
           ]),
         )
         |> json.to_string
-      let _ = exception.rescue(fn() { logger.sink(line) })
-      Nil
+      case exception.rescue(fn() { logger.sink(line) }) {
+        Ok(True) -> Nil
+        Ok(False) | Error(_) ->
+          add_counter(logger.metrics_ref, logs_dropped_slot, 1)
+      }
     }
     _, _ -> Nil
   }
