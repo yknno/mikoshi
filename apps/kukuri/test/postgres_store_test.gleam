@@ -5017,3 +5017,102 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
       "failed_to_unwrap_private_key:rw-kid:kid_mismatch",
     ))
 }
+
+pub fn pg_migrate_and_rewrap_survive_lock_wait_beyond_5s_test() {
+  let conn = start_pg_pool("wait_5s", 6)
+  let c = adapter.default_crypto()
+  let kek1 = c.random_bytes(32)
+  let kek2 = c.random_bytes(32)
+  let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(kek1)
+  let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(kek2)
+  let der = <<"mock-pkcs8-der-5s":utf8>>
+  let assert Ok(w1) = p1.wrap_private_key(kid("rw-5s"), der)
+
+  // Ensure schema is up to date and private_keys is empty before concurrent holds.
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let s = pg_store.new_store(conn)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.delete_private_key(kid("rw-5s"))
+    })
+
+  // Hold both locks concurrently for 5500ms (> pgo_pool's hardcoded 5000ms default)
+  // so total wall time added is ~5.5s.
+  let mig_held = process.new_subject()
+  let mig_holder_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      let assert Ok(Nil) =
+        kagura_pg.transaction_with_timeout(conn, 15_000, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "SELECT 1 FROM pg_advisory_xact_lock(1801545586::integer, 3::integer)",
+            )
+            |> pog.returning(decode.at([0], decode.int))
+            |> pog.execute(tx)
+          process.send(mig_held, release)
+          let _ = process.receive(release, within: 10_000)
+          Ok(Nil)
+        })
+      process.send(mig_holder_done, Nil)
+    })
+
+  let rw_held = process.new_subject()
+  let rw_holder_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      let assert Ok(Nil) =
+        kagura_pg.transaction_with_timeout(conn, 15_000, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ('rw-5s', $1::bytea)",
+            )
+            |> pog.parameter(pog.bytea(w1))
+            |> pog.execute(tx)
+          process.send(rw_held, release)
+          let _ = process.receive(release, within: 10_000)
+          Ok(Nil)
+        })
+      process.send(rw_holder_done, Nil)
+    })
+
+  let assert Ok(mig_release) = process.receive(mig_held, within: 5000)
+  let assert Ok(rw_release) = process.receive(rw_held, within: 5000)
+
+  let mig_waiter_done = process.new_subject()
+  let rw_waiter_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(mig_waiter_done, pg_schema.migrate(conn))
+    })
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        rw_waiter_done,
+        pg_store.rewrap_private_keys(conn, p2, Some(p1)),
+      )
+    })
+
+  assert wait_for_ungranted_advisory_lock(conn, 50)
+  process.sleep(5500)
+  assert process.receive(mig_waiter_done, within: 0) == Error(Nil)
+  assert process.receive(rw_waiter_done, within: 0) == Error(Nil)
+
+  process.send(mig_release, Nil)
+  process.send(rw_release, Nil)
+  assert process.receive(mig_holder_done, within: 5000) == Ok(Nil)
+  assert process.receive(rw_holder_done, within: 5000) == Ok(Nil)
+  assert process.receive(mig_waiter_done, within: 5000) == Ok(Ok(Nil))
+  assert process.receive(rw_waiter_done, within: 5000)
+    == Ok(
+      Ok(pg_store.RewrapKeysSummary(total: 1, rewrapped: 1, already_current: 0)),
+    )
+
+  let assert Ok(Some(rw_after)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-5s"))
+    })
+  assert p2.unwrap_private_key(kid("rw-5s"), rw_after) == Ok(der)
+}

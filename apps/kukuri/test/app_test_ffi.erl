@@ -9,6 +9,7 @@
     stop_capture_logs_with_default_formatter/0,
     default_handler_formatter_module/0,
     log_listener_like_report/1,
+    log_term_for_redaction_test/1,
     log/2
 ]).
 
@@ -79,4 +80,9 @@ log_listener_like_report(Password) ->
     Data = {data, self(), #{host => "h", password => Password}, none},
     logger:error("state ~p", [{connected, Data}]),
     logger:error(#{state => Data, opts => [{password, Password}], tail => [a | b]}),
+    nil.
+
+log_term_for_redaction_test(Term) ->
+    logger:error("term ~p", [Term]),
+    logger:error(#{term => Term}),
     nil.

@@ -66,6 +66,12 @@ fn stop_capture_logs() -> List(String)
 @external(erlang, "app_test_ffi", "log_listener_like_report")
 fn log_listener_like_report(password: String) -> Nil
 
+@external(erlang, "app_test_ffi", "log_term_for_redaction_test")
+fn log_term_for_redaction_test(term: a) -> Nil
+
+@external(erlang, "log_redaction_ffi", "install")
+fn install_log_redaction() -> Nil
+
 fn test_database_url() -> String {
   envoy.get("KUKURI_TEST_DATABASE_URL")
   |> result.lazy_or(fn() { envoy.get("DATABASE_URL") })
@@ -1122,4 +1128,75 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
     |> request.set_path("/readyz")
   let assert Ok(resp) = httpc.send(req)
   assert resp.status == 200
+}
+
+pub fn log_redaction_masks_real_gleam_config_secrets_test() {
+  install_log_redaction()
+
+  let kek_cur = <<"KEK-CUR-SECRET-0123456789ABCDEF!">>
+  let kek_old = <<"KEK-OLD-SECRET-0123456789ABCDEF!">>
+  let pep_cur = <<"PEP-CUR-SECRET-0123456789ABCDEF!">>
+  let pep_old = <<"PEP-OLD-SECRET-0123456789ABCDEF!">>
+  let db_pw = "db-secret-pw-999"
+  let db_url = "postgres://mikoshi:" <> db_pw <> "@127.0.0.1:5432/mikoshi"
+  let bearer_token = "bearer-secret-token-0123456789abcdef"
+
+  let env =
+    base_valid_env()
+    |> with_override("KUKURI_DATABASE_URL", db_url)
+    |> with_override(
+      "KUKURI_CLIENT_SECRET_PEPPER",
+      adapter.base64url_encode(pep_cur),
+    )
+    |> with_override(
+      "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+      adapter.base64url_encode(pep_old),
+    )
+    |> with_override(
+      "KUKURI_KEY_ENCRYPTION_KEY",
+      adapter.base64url_encode(kek_cur),
+    )
+    |> with_override(
+      "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+      adapter.base64url_encode(kek_old),
+    )
+
+  let assert Ok(app_cfg) = config.from_lookup(map_lookup(env))
+  let assert Ok(rewrap_cfg) =
+    config.rewrap_keys_config_from_lookup(map_lookup(env))
+  let assert Ok(boot_cfg) =
+    config.bootstrap_key_config_from_lookup(map_lookup(env))
+  let secrets = app_cfg.secrets
+  let cred =
+    http_internal.BearerCredential(token: bearer_token, scopes: [
+      http_internal.AdminControlScope,
+    ])
+
+  capture_logs()
+  let logs = {
+    use <- exception.on_crash(fn() {
+      let _ = stop_capture_logs()
+      Nil
+    })
+    log_term_for_redaction_test(app_cfg)
+    log_term_for_redaction_test(rewrap_cfg)
+    log_term_for_redaction_test(boot_cfg)
+    log_term_for_redaction_test(secrets)
+    log_term_for_redaction_test(cred)
+    stop_capture_logs()
+  }
+  let all = string.concat(logs)
+
+  assert string.contains(all, "[REDACTED]")
+  assert string.contains(all, "peppered_secrets")
+  assert string.contains(all, "rewrap_keys_config")
+  assert string.contains(all, "database_config")
+  assert string.contains(all, "bearer_credential")
+
+  assert !string.contains(all, "KEK-CUR-SECRET")
+  assert !string.contains(all, "KEK-OLD-SECRET")
+  assert !string.contains(all, "PEP-CUR-SECRET")
+  assert !string.contains(all, "PEP-OLD-SECRET")
+  assert !string.contains(all, db_pw)
+  assert !string.contains(all, bearer_token)
 }

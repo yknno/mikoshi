@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -17,6 +18,33 @@ import kagura/backend.{
 }
 import mikoshi_kernel.{type Timestamp}
 import pog
+
+@external(erlang, "pg_tx_ffi", "with_checked_out")
+fn with_checked_out_ffi(
+  conn: pog.Connection,
+  timeout_ms: Int,
+  fun: fn(pog.Connection) -> Result(a, pog.TransactionError(e)),
+) -> Result(Result(a, pog.TransactionError(e)), pog.QueryError)
+
+/// Runs `callback` inside a `pog.transaction` using an explicit `pgo_pool`
+/// checkout/holder deadline (`timeout_ms`) instead of `pgo_pool`'s 5000ms
+/// default, so server-side `SET LOCAL lock_timeout` / `statement_timeout`
+/// values > 5s are respected instead of getting forcibly disconnected at 5s.
+pub fn transaction_with_timeout(
+  conn: pog.Connection,
+  timeout_ms: Int,
+  callback: fn(pog.Connection) -> Result(a, e),
+) -> Result(a, pog.TransactionError(e)) {
+  let safe_timeout = int.max(timeout_ms, 100)
+  case
+    with_checked_out_ffi(conn, safe_timeout, fn(single_conn) {
+      pog.transaction(single_conn, callback)
+    })
+  {
+    Ok(tx_res) -> tx_res
+    Error(query_err) -> Error(pog.TransactionQueryError(query_err))
+  }
+}
 
 /// Why a query failed in a way that may succeed later. `kagura` only reports the
 /// reason; whether to re-run the surrounding transaction is the caller's policy.

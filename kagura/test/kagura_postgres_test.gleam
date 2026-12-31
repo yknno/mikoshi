@@ -943,3 +943,52 @@ fn wait_for_ungranted_advisory_lock(
     }
   }
 }
+
+pub fn schema_migrate_survives_lock_wait_beyond_5s_test() {
+  case envoy.get("KAGURA_TEST_DATABASE_URL") {
+    Error(Nil) -> Nil
+    Ok(url) -> {
+      let assert Ok(direct_cfg) = notifier.direct_pg_config_from_url(url)
+      let pool_name = process.new_name("kagura_mig_5s_pool")
+      let assert Ok(pog_cfg) =
+        notifier.pog_config_from_direct(pool_name, direct_cfg, 3)
+      let assert Ok(started) = pog.start(pog_cfg)
+      use <- exception.defer(fn() { kagura_test_support.shutdown(started.pid) })
+      let conn = pog.named_connection(pool_name)
+      let assert Ok(Nil) = schema.migrate(conn)
+
+      let adv_held = process.new_subject()
+      let adv_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let adv_release = process.new_subject()
+          let assert Ok(Nil) =
+            postgres.transaction_with_timeout(conn, 15_000, fn(tx) {
+              let assert Ok(_) =
+                pog.query(
+                  "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('kagura:schema:migrate', 0))",
+                )
+                |> pog.returning(decode.at([0], decode.int))
+                |> pog.execute(tx)
+              process.send(adv_held, adv_release)
+              let _ = process.receive(adv_release, within: 10_000)
+              Ok(Nil)
+            })
+          process.send(adv_done, Nil)
+        })
+      let assert Ok(adv_release) = process.receive(adv_held, within: 5000)
+      let waiter_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          process.send(waiter_done, schema.migrate(conn))
+        })
+      assert wait_for_ungranted_advisory_lock(conn, 50)
+      // Hold lock longer than pgo_pool's hardcoded 5000ms default checkout deadline.
+      process.sleep(5500)
+      assert process.receive(waiter_done, within: 0) == Error(Nil)
+      process.send(adv_release, Nil)
+      assert process.receive(adv_done, within: 5000) == Ok(Nil)
+      assert process.receive(waiter_done, within: 5000) == Ok(Ok(Nil))
+    }
+  }
+}

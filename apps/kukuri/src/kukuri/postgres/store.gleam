@@ -2303,6 +2303,8 @@ pub type RewrapKeysSummary {
   RewrapKeysSummary(total: Int, rewrapped: Int, already_current: Int)
 }
 
+const rewrap_tx_timeout_ms = 60_000
+
 /// Atomically re-wraps every row in `private_keys` that cannot be unwrapped by
 /// `current_protector` using `fallback_protector`, verifying a round-trip unwrap
 /// before updating.
@@ -2311,6 +2313,8 @@ pub type RewrapKeysSummary {
 /// Rank 9; compatible with `FOR SHARE` reads from `get_private_key`, blocks
 /// concurrent inserts/updates/deletes so no phantom row can slip past the
 /// snapshot) and sets server-side `lock_timeout` / `statement_timeout`.
+/// Uses an explicit `pgo_pool` holder deadline (`rewrap_tx_timeout_ms`) so
+/// waits exceeding `pgo_pool`'s 5s default are not forcibly disconnected.
 /// Operators must run `rewrap-keys` after rolling all serving pods onto the
 /// new current KEK as their write key.
 pub fn rewrap_private_keys(
@@ -2324,7 +2328,7 @@ pub fn rewrap_private_keys(
     decode.success(#(key_id_raw, wrapped_bytes))
   }
   case
-    pog.transaction(conn, fn(tx) {
+    kagura_pg.transaction_with_timeout(conn, rewrap_tx_timeout_ms, fn(tx) {
       use _ <- result.try(exec_rewrap_sql(
         tx,
         "SET LOCAL lock_timeout = '15000ms'",
@@ -2454,14 +2458,21 @@ fn exec_rewrap_sql(tx: pog.Connection, sql: String) -> Result(Nil, StoreError) {
 }
 
 fn map_rewrap_query_error(err: pog.QueryError) -> StoreError {
-  case transient_reason(err) {
-    Some(reason) -> Retryable(reason)
-    None ->
-      case err {
-        pog.QueryTimeout -> Retryable("query_timeout")
-        pog.ConnectionUnavailable -> Retryable("connection_unavailable")
-        _ -> StorageFailure(codec.format_query_error(err))
-      }
+  case err {
+    pog.PostgresqlError(code: "40001", ..) -> Retryable("serialization_failure")
+    pog.PostgresqlError(code: "40P01", ..) -> Retryable("deadlock_detected")
+    pog.PostgresqlError(code: "55P03", ..)
+    | pog.PostgresqlError(code: "57014", ..)
+    | pog.PostgresqlError(code: "57P03", ..)
+    | pog.PostgresqlError(code: "57P01", ..)
+    | pog.PostgresqlError(code: "57P02", ..)
+    | pog.PostgresqlError(code: "08000", ..)
+    | pog.PostgresqlError(code: "08003", ..)
+    | pog.PostgresqlError(code: "08006", ..) ->
+      Retryable("pg_transient:" <> err.code)
+    pog.QueryTimeout -> Retryable("query_timeout")
+    pog.ConnectionUnavailable -> Retryable("connection_unavailable")
+    _ -> StorageFailure(codec.format_query_error(err))
   }
 }
 

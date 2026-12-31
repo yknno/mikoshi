@@ -40,6 +40,14 @@ redact(Map) when is_map(Map) ->
         end,
         Map
     );
+redact({peppered_secrets, _, _, _, _}) ->
+    {peppered_secrets, ?REDACTED, ?REDACTED, ?REDACTED, ?REDACTED};
+redact({rewrap_keys_config, DbConfig, _, _}) ->
+    {rewrap_keys_config, redact(DbConfig), ?REDACTED, ?REDACTED};
+redact({database_config, _, PoolSize, ConnectTimeoutMs, AutoMigrate}) ->
+    {database_config, ?REDACTED, PoolSize, ConnectTimeoutMs, AutoMigrate};
+redact({bearer_credential, _, Scopes}) ->
+    {bearer_credential, ?REDACTED, redact(Scopes)};
 redact({Key, Value}) ->
     case is_secret_key(Key) of
         true -> {Key, ?REDACTED};

@@ -6,9 +6,14 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/set
 import kagura.{type KaguraError, BackendFailure, BackendRetryable}
+import kagura/postgres as kagura_pg
 import pog
 
 const migrate_advisory_lock_timeout_ms = 30_000
+
+const migrate_tx_timeout_ms = 120_000
+
+const status_tx_timeout_ms = 20_000
 
 const statement_timeout_ms = 15_000
 
@@ -180,7 +185,7 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, KaguraError) {
   let known = migrations()
   use _ <- result.try(validate_migrations(known))
   case
-    pog.transaction(conn, fn(tx) {
+    kagura_pg.transaction_with_timeout(conn, migrate_tx_timeout_ms, fn(tx) {
       use _ <- result.try(exec_sql(
         tx,
         "SET LOCAL lock_timeout = '"
@@ -248,7 +253,7 @@ pub fn migration_status(
   let known = migrations()
   use _ <- result.try(validate_migrations(known))
   case
-    pog.transaction(conn, fn(tx) {
+    kagura_pg.transaction_with_timeout(conn, status_tx_timeout_ms, fn(tx) {
       use _ <- result.try(exec_sql(tx, "SET TRANSACTION READ ONLY"))
       use _ <- result.try(exec_sql(
         tx,
@@ -425,6 +430,7 @@ fn map_query_error(err: pog.QueryError) -> KaguraError {
     pog.PostgresqlError(code: "40P01", ..) ->
       BackendRetryable("deadlock_detected")
     pog.PostgresqlError(code: "55P03", ..)
+    | pog.PostgresqlError(code: "57014", ..)
     | pog.PostgresqlError(code: "57P03", ..)
     | pog.PostgresqlError(code: "57P01", ..)
     | pog.PostgresqlError(code: "57P02", ..)
