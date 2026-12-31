@@ -383,8 +383,8 @@ fn complete_par_to_code_with_cookie(
         claim_material: material,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -721,8 +721,8 @@ pub fn scenario_happy_path_and_consent_skip_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -835,8 +835,8 @@ pub fn scenario_happy_path_and_consent_skip_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       deps,
       start2.browser_cookie,
       login2.verifier,
@@ -1129,8 +1129,8 @@ pub fn scenario_replay_detected_even_when_audience_omitted_or_invalid_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -1570,8 +1570,8 @@ pub fn scenario_logout_code_rejection_and_account_switch_bcl_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret_b) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_b)) =
+    authorize_service.verify_login_callback(
       deps,
       start_b.browser_cookie,
       login_b.verifier,
@@ -1648,7 +1648,7 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     )
   let assert Ok(wrong_cookie) =
     credential.new_flow_browser_cookie(par1.auth_flow_id, "wrong-cookie")
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       wrong_cookie,
       login1.verifier,
@@ -1656,8 +1656,8 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     )
     == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
   // Retrying with the real cookie succeeds because the flow was NOT terminated.
-  let assert Ok(_) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(_)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -1688,14 +1688,14 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
     )
   let assert Ok(wrong_verifier) =
     credential.new_login_verifier(par_inv.auth_flow_id, "wrong-verifier")
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       start_inv.browser_cookie,
       wrong_verifier,
       None,
     )
     == Error(types.Flow(kukuri_flow.InvalidVerifier))
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       start_inv.browser_cookie,
       login_inv.verifier,
@@ -1736,7 +1736,7 @@ pub fn scenario_csrf_and_verifier_expiry_terminate_flow_test() {
       ),
     )
   let _ = fake_clock.advance_seconds(clock, 60)
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       start2.browser_cookie,
       login2.verifier,
@@ -1791,8 +1791,8 @@ pub fn scenario_public_client_flow_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -1953,7 +1953,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
   let stray_subject = process.new_subject()
   assert process.receive(stray_subject, within: 0) == Error(Nil)
 
-  // 3. Read failure on get_consent during verify_login_return fails closed.
+  // 3. Read failure on get_consent during verify_login_callback fails closed.
   let #(deps, _clock, _client, raw_secret) = setup_env()
   let cb = cb_uri("https://app.example.com/cb")
   let api = uri("https://api.example.com")
@@ -1994,7 +1994,7 @@ pub fn store_error_propagation_and_panic_rollback_test() {
         Error(store.StorageFailure("consent_read_failed"))
       })
     })
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       types.Deps(..deps, store: bad_consent_store),
       started.browser_cookie,
       login.verifier,
@@ -2003,8 +2003,8 @@ pub fn store_error_propagation_and_panic_rollback_test() {
     == Error(types.Storage(store.StorageFailure("consent_read_failed")))
 
   // 4. Write failure on save_grant during exchange_authorization_code fails closed and rolls back.
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       started.browser_cookie,
       login.verifier,
@@ -2427,8 +2427,8 @@ pub fn scenario_authorization_and_token_guard_rejections_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret_nc) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_nc)) =
+    authorize_service.verify_login_callback(
       deps,
       start_nc.browser_cookie,
       login_nc.verifier,
@@ -3259,8 +3259,8 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -3341,8 +3341,8 @@ pub fn scenario_stage4_token_claims_profiles_and_r66_test() {
         claim_material: material,
       ),
     )
-  let assert Ok(ret_iss) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_iss)) =
+    authorize_service.verify_login_callback(
       deps,
       start_iss.browser_cookie,
       login_iss.verifier,
@@ -3620,7 +3620,7 @@ pub fn config_ttl_validation_startup_and_entrypoints_test() {
       ),
     )
     |> result_error_eq(expected_err)
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       bad_deps,
       dummy_flow_cookie,
       dummy_verifier,
@@ -3749,8 +3749,8 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
         claim_material: mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -3807,8 +3807,8 @@ pub fn custom_id_token_claims_di_and_reserved_guard_test() {
         claim_material: mat,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       buggy_deps,
       start2.browser_cookie,
       login2.verifier,
@@ -4206,8 +4206,8 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       authn.SignedLoginAssertion("yata:ok:historical"),
     )
   let _ = fake_clock.advance_seconds(clock, 30)
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       started.browser_cookie,
       login.verifier,
@@ -4251,8 +4251,8 @@ pub fn authn_port_di_and_auth_time_preservation_test() {
       par2.auth_flow_id,
       authn.SignedLoginAssertion("yata:ok:skew+4"),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       deps,
       started2.browser_cookie,
       login2.verifier,
@@ -4647,8 +4647,8 @@ pub fn store_retry_safety_actors_and_crypto_rollback_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       started.browser_cookie,
       login.verifier,
@@ -5074,8 +5074,8 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -5315,8 +5315,8 @@ pub fn scenario_stage5_hash_lookups_sso_cascade_outbox_and_gc_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(sw_ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(sw_ret)) =
+    authorize_service.verify_login_callback(
       deps,
       sw_start.browser_cookie,
       sw_login.verifier,
@@ -5592,7 +5592,7 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     )
 
   // R-65: Presenting tab B's FlowBrowserCookie to tab A fails without killing tab A.
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       start_b.browser_cookie,
       login_a.verifier,
@@ -5617,8 +5617,8 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
 
   // Tab A still succeeds after the rejected cross-tab cookie attempt.
-  let assert Ok(ret_a) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_a)) =
+    authorize_service.verify_login_callback(
       deps,
       start_a.browser_cookie,
       login_a.verifier,
@@ -5703,8 +5703,8 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
   // does NOT trigger SwitchAccountTerminateOld — victim A's session remains active!
   let assert Ok(forged_sess_cookie) =
     credential.new_session_cookie(ret_a.session_id, "forged-session-secret")
-  let assert Ok(ret_b) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_b)) =
+    authorize_service.verify_login_callback(
       deps,
       start_b.browser_cookie,
       login_b.verifier,
@@ -5864,7 +5864,7 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     )
     == Error(types.Flow(kukuri_flow.InvalidAuthorizationCode))
 
-  // Anti-oracle: Forged verify_login_return & approve_consent_and_issue_code against missing
+  // Anti-oracle: Forged verify_login_callback & approve_consent_and_issue_code against missing
   // and wrong-state flows return uniform LoginCsrfMismatch / ConsentCookieMismatch.
   let assert Ok(missing_fid) = mikoshi_kernel.new_auth_flow_id("flow-missing")
   let assert Ok(missing_cookie) =
@@ -5873,7 +5873,7 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
     credential.new_login_verifier(missing_fid, "missing-verifier-secret")
   let assert Ok(missing_csrf) =
     credential.new_consent_csrf_token(missing_fid, "missing-csrf-secret")
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       missing_cookie,
       missing_verifier,
@@ -5895,7 +5895,7 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       par_staged.auth_flow_id,
       "staged-csrf-secret",
     )
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       staged_cookie,
       staged_verifier,
@@ -5939,8 +5939,8 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_skip_lr) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_skip_lr)) =
+    authorize_service.verify_login_callback(
       deps,
       start_skip_lr.browser_cookie,
       login_skip_lr.verifier,
@@ -5976,15 +5976,15 @@ pub fn composite_credentials_typed_cookies_and_anti_oracle_test() {
       start_c.auth_flow_id,
       "wrong-cookie-secret",
     )
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       wrong_secret_cookie_c,
       login_c.verifier,
       None,
     )
     == Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
-  let assert Ok(ret_c) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_c)) =
+    authorize_service.verify_login_callback(
       deps,
       start_c.browser_cookie,
       login_c.verifier,
@@ -6069,8 +6069,8 @@ pub fn purge_expired_consent_satisfied_flow_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -6229,8 +6229,8 @@ pub fn stage6a_consent_prompt_denial_duplicate_and_extension_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -6858,8 +6858,8 @@ pub fn stage6a_review_fixes_regression_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -6915,8 +6915,8 @@ pub fn stage6a_review_fixes_regression_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_b) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_b)) =
+    authorize_service.verify_login_callback(
       deps,
       start_b.browser_cookie,
       login_b.verifier,
@@ -7315,7 +7315,7 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       None,
     )
 
-  // Path B: expired active session hit during verify_login_return.
+  // Path B: expired active session hit during verify_login_callback.
   // Use short session_idle_ttl_seconds = 10s so verifier (60s) stays valid when session expires.
   let req_b = make_auth_request(cid("conf-app"), cb, scopes, [api], pkce)
   let assert Ok(empty_mat) = mikoshi_contracts.new_claim_material(1, dict.new())
@@ -7385,8 +7385,8 @@ pub fn stage6b_expired_session_bcl_r20_test() {
       ),
     )
   let _ = fake_clock.advance_seconds(clock2, 10)
-  let assert Ok(ret_b2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_b2)) =
+    authorize_service.verify_login_callback(
       deps2,
       start_b2.browser_cookie,
       login_b2.verifier,
@@ -8059,8 +8059,8 @@ pub fn stage6c_sso_id_token_user_claims_di_test() {
         claim_material: alice_claims,
       ),
     )
-  let assert Ok(ret_a) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_a)) =
+    authorize_service.verify_login_callback(
       deps,
       start_a.browser_cookie,
       login_a.verifier,
@@ -8203,8 +8203,8 @@ pub fn stage6c_sso_id_token_user_claims_di_test() {
         claim_material: alice_claims,
       ),
     )
-  let assert Ok(ret_ea) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_ea)) =
+    authorize_service.verify_login_callback(
       deps,
       start_ea.browser_cookie,
       login_ea.verifier,
@@ -8429,8 +8429,8 @@ pub fn stage6c_cookie_directives_and_browser_error_mapping_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -8492,8 +8492,8 @@ pub fn stage6c_cookie_directives_and_browser_error_mapping_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_sw) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_sw)) =
+    authorize_service.verify_login_callback(
       deps,
       start_sw.browser_cookie,
       login_sw.verifier,
@@ -8505,7 +8505,7 @@ pub fn stage6c_cookie_directives_and_browser_error_mapping_test() {
       session_cookie: types.SetSessionCookie(ret_sw.session_cookie),
     )
 
-  // 5. Same-subject reuse through verify_login_return -> KeepSessionCookie.
+  // 5. Same-subject reuse through verify_login_callback -> KeepSessionCookie.
   let assert Ok(par_re) =
     authorize_service.submit_par(deps, req, Some(raw_secret))
   let assert Ok(start_re) =
@@ -8527,8 +8527,8 @@ pub fn stage6c_cookie_directives_and_browser_error_mapping_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_re) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_re)) =
+    authorize_service.verify_login_callback(
       deps,
       start_re.browser_cookie,
       login_re.verifier,
@@ -8912,8 +8912,8 @@ pub fn stage6c_zero_crypto_inside_transactions_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -9354,8 +9354,8 @@ pub fn stage6c_code_exchange_keyring_deferral_and_key_change_retry_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       no_key_deps,
       start1.browser_cookie,
       login1.verifier,
@@ -9731,8 +9731,8 @@ pub fn stage6d_pre_http_completion_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -9785,8 +9785,8 @@ pub fn stage6d_pre_http_completion_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       deps,
       start2.browser_cookie,
       login2.verifier,
@@ -10301,8 +10301,8 @@ pub fn stage6d_review_fixes_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -10999,7 +10999,7 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
   let assert Ok(jwks_after_rev) = admin_service.public_jwks(deps)
   assert list.map(jwks_after_rev, fn(entry) { entry.kid }) == [kid("key-2")]
 
-  // 3. Contract D: verify_login_return with invalid verifier commits FlowTerminated via CommitPenalty.
+  // 3. Contract D: verify_login_callback with invalid verifier commits FlowTerminated via CommitPenalty.
   let req = make_auth_request(cid("conf-app"), cb, [scope("openid")], [], pkce)
   let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
   let assert Ok(par) =
@@ -11026,7 +11026,7 @@ pub fn contract_brackets_enforce_monotonic_dag_order_and_penalty_verdicts_test()
   let assert Ok(wrong_verifier) =
     credential.new_login_verifier(par.auth_flow_id, "wrong-secret-0123456789")
   let _ = drain_subject(log, [])
-  assert authorize_service.verify_login_return(
+  assert authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       wrong_verifier,

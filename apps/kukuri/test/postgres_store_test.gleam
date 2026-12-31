@@ -690,8 +690,8 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
       ),
     )
 
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -859,8 +859,8 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_amr) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_amr)) =
+    authorize_service.verify_login_callback(
       deps,
       start_amr.browser_cookie,
       login_amr.verifier,
@@ -1409,8 +1409,8 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -2248,8 +2248,8 @@ pub fn stage6d_pre_http_completion_postgres_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -2302,8 +2302,8 @@ pub fn stage6d_pre_http_completion_postgres_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       deps,
       start2.browser_cookie,
       login2.verifier,
@@ -3509,8 +3509,8 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
           claim_material: material,
         ),
       )
-    let assert Ok(ret) =
-      authorize_service.verify_login_return(
+    let assert Ok(types.LoginCallbackCompleted(ret)) =
+      authorize_service.verify_login_callback(
         deps,
         start.browser_cookie,
         login.verifier,
@@ -4289,8 +4289,8 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
           claim_material: empty_mat,
         ),
       )
-    let assert Ok(ret) =
-      authorize_service.verify_login_return(
+    let assert Ok(types.LoginCallbackCompleted(ret)) =
+      authorize_service.verify_login_callback(
         deps,
         started.browser_cookie,
         login_done.verifier,

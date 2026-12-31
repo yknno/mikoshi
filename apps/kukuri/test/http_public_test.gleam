@@ -2141,8 +2141,8 @@ pub fn http_public_consent_continue_conflict_session_and_csrf_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(deps, fc2_obj, l2.verifier, None)
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(deps, fc2_obj, l2.verifier, None)
   let sess2_pair =
     credential.session_cookie_name
     <> "="
