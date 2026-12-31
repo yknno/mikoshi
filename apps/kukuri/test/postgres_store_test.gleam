@@ -5683,6 +5683,7 @@ pub fn start_composed_mounts_route_child_and_metrics_test() {
           configure_supervisor: fn(sup) {
             static_supervisor.add(sup, child_spec)
           },
+          extra_maintenance_hook: None,
         )
       Ok(app.AppComposition(
         ports: ports,

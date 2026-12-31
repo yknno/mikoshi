@@ -954,6 +954,13 @@ fn with_single_pg_conn(
   }
 }
 
+pub fn with_database_connection(
+  db: DatabaseConfig,
+  f: fn(pog.Connection) -> Result(a, AppStartError),
+) -> Result(a, AppStartError) {
+  with_single_pg_conn(db, f)
+}
+
 pub fn run_migrations(db: DatabaseConfig) -> Result(Nil, AppStartError) {
   with_single_pg_conn(db, fn(conn) {
     pg_schema.migrate(conn) |> result.map_error(MigrationFailed)

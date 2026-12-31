@@ -40,6 +40,7 @@ pub fn default_google_endpoints() -> GoogleProviderEndpoints {
 pub type YataConfig {
   YataConfig(
     issuer_origin: String,
+    base_path: String,
     google_client_id: String,
     google_client_secret: String,
     callback_url: String,

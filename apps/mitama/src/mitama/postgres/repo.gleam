@@ -9,17 +9,19 @@ import gleam/string
 import mikoshi_contracts
 import mikoshi_kernel.{type Subject, type Timestamp, type TokenHash}
 import mitama/port.{type StoreError, Conflict, Retryable, StorageFailure}
+import mitama/postgres/schema
 import mitama_account.{type EngagementId, type InvitationId, type OrgId}
 import mitama_account/account.{
   type Account, type AccountLifecycle, type ExternalIdentity,
-  type TerminationKind, Account, AccountActive, AccountProfile, AccountSuspended,
-  AccountTerminated, ExternalIdentity, OwnedByOrg, ReclaimedByOrg, SelfOwned,
+  type SuspensionAuthority, type TerminationKind, Account, AccountActive,
+  AccountProfile, AccountSuspended, AccountTerminated, ExternalIdentity,
+  OwnedByOrg, ReclaimedByOrg, SelfOwned, SuspendedByOperator, SuspendedByOrg,
   WithdrawnBySelf,
 }
 import mitama_account/invitation.{
   type Invitation, type InvitationState, BindManagedAccount, Invitation,
-  InvitationAccepted, InvitationPending, InvitationRevoked, InviteDirect,
-  InviteUnderEngagement, JoinOrganization,
+  InvitationAccepted, InvitationExpiredState, InvitationPending,
+  InvitationRevoked, InviteDirect, InviteUnderEngagement, JoinOrganization,
 }
 import mitama_account/membership.{
   type Membership, type OrgRole, type OwnerSnapshot, DirectMembership,
@@ -235,21 +237,114 @@ pub fn update_engagement_ended(
   |> result.map_error(classify)
 }
 
+/// Ends active engagements hosted by OTHER organizations where `partner_org_id`
+/// equals the dissolving organization, returning the ended engagement IDs.
+pub fn end_partner_engagements_for_dissolved_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  dissolved_org_id: OrgId,
+  ended_at: Timestamp,
+) -> Result(List(EngagementId), StoreError) {
+  pog.query(
+    "UPDATE mitama_engagements SET ended_at = $2 WHERE partner_kind = 'org' AND partner_org_id = $1 AND ended_at IS NULL RETURNING id",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(dissolved_org_id)))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(ended_at)))
+  |> pog.returning({
+    use id <- decode.field(0, decode.string)
+    decode.success(id)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, parse_eng_id) })
+}
+
 // ---------------------------------------------------------------------------
 // M3: Accounts (with owner-org lock-order discipline)
 // ---------------------------------------------------------------------------
 
+pub fn list_active_partner_engagements_for_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  partner_org_id: OrgId,
+  for_update: Bool,
+) -> Result(List(Engagement), StoreError) {
+  let lock = case for_update {
+    True -> " FOR UPDATE"
+    False -> ""
+  }
+  pog.query(
+    "SELECT id, host_org_id, partner_kind, partner_org_id, label, ends_at, created_at, ended_at FROM mitama_engagements WHERE partner_kind = 'org' AND partner_org_id = $1 AND ended_at IS NULL ORDER BY id COLLATE \"C\""
+    <> lock,
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(partner_org_id)))
+  |> pog.returning(engagement_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, decode_engagement_row) })
+}
+
+pub fn lock_accounts_sorted(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(Account), StoreError) {
+  let sorted =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+    |> list.sort(string.compare)
+  case sorted {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR UPDATE",
+      )
+      |> pog.parameter(pog.array(pog.text, sorted))
+      |> pog.returning(account_decoder())
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
+  }
+}
+
+/// Locks `mitama_accounts` rows for `subjects` with `FOR NO KEY UPDATE` in sorted order.
+pub fn lock_accounts_no_key_update_sorted(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(Account), StoreError) {
+  let sorted =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+    |> list.sort(string.compare)
+  case sorted {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR NO KEY UPDATE",
+      )
+      |> pog.parameter(pog.array(pog.text, sorted))
+      |> pog.returning(account_decoder())
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
+  }
+}
+
 /// Spec v3 §3.2 lock-order protocol:
 /// 1. Pre-read active `OrgOwner` org IDs for `subject`.
 /// 2. Union with `extra_org_ids`, lock ALL organizations in `ORDER BY id COLLATE "C" FOR UPDATE` (M1).
-/// 3. Lock `mitama_accounts` row for `subject` `FOR UPDATE` (M3).
+/// 3. Lock `mitama_accounts` rows for `target_subject` and `extra_subjects` in sorted order (M3).
 /// 4. Re-read active `OrgOwner` org IDs; if any new org appeared, return `Retryable`
 ///    so the caller's transaction retries cleanly with the expanded org set.
-pub fn lock_orgs_and_account_for_owner_check(
+pub fn lock_orgs_and_accounts_for_owner_check(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   extra_org_ids: List(OrgId),
   target_subject: Subject,
+  extra_subjects: List(Subject),
 ) -> Result(#(List(Organization), Option(Account), List(OrgId)), StoreError) {
   use pre_owner_orgs <- result.try(list_active_owner_org_ids(
     conn,
@@ -262,7 +357,12 @@ pub fn lock_orgs_and_account_for_owner_check(
     classify,
     all_org_ids,
   ))
-  use acc_opt <- result.try(get_account(conn, classify, target_subject, True))
+  use locked_accs <- result.try(
+    lock_accounts_sorted(conn, classify, [target_subject, ..extra_subjects]),
+  )
+  let acc_opt =
+    list.find(locked_accs, fn(a) { a.subject == target_subject })
+    |> option.from_result
   use post_owner_orgs <- result.try(list_active_owner_org_ids(
     conn,
     classify,
@@ -277,6 +377,21 @@ pub fn lock_orgs_and_account_for_owner_check(
     True -> Error(Retryable("owner_org_set_changed_during_lock"))
     False -> Ok(#(locked_orgs, acc_opt, post_owner_orgs))
   }
+}
+
+pub fn lock_orgs_and_account_for_owner_check(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  extra_org_ids: List(OrgId),
+  target_subject: Subject,
+) -> Result(#(List(Organization), Option(Account), List(OrgId)), StoreError) {
+  lock_orgs_and_accounts_for_owner_check(
+    conn,
+    classify,
+    extra_org_ids,
+    target_subject,
+    [],
+  )
 }
 
 pub fn list_active_owner_org_ids(
@@ -311,10 +426,10 @@ pub fn insert_account(
     OwnedByOrg(oid) -> Some(mitama_account.org_id_to_string(oid))
     SelfOwned -> None
   }
-  let #(status, term_kind, susp_at, susp_reason, term_at) =
+  let #(status, term_kind, susp_at, susp_reason, susp_by, term_at) =
     encode_lifecycle(acc.lifecycle)
   pog.query(
-    "INSERT INTO mitama_accounts (subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, terminated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    "INSERT INTO mitama_accounts (subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(acc.subject)))
   |> pog.parameter(pog.nullable(pog.text, owner_org))
@@ -333,6 +448,7 @@ pub fn insert_account(
   )
   |> pog.parameter(opt_ts_param(susp_at))
   |> pog.parameter(pog.nullable(pog.text, susp_reason))
+  |> pog.parameter(pog.nullable(pog.text, susp_by))
   |> pog.parameter(opt_ts_param(term_at))
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
@@ -367,7 +483,7 @@ fn get_account_with_lock(
   lock: String,
 ) -> Result(Option(Account), StoreError) {
   pog.query(
-    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, terminated_at FROM mitama_accounts WHERE subject = $1"
+    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = $1"
     <> lock,
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
@@ -382,10 +498,10 @@ pub fn update_account(
   classify: fn(pog.QueryError) -> StoreError,
   acc: Account,
 ) -> Result(Nil, StoreError) {
-  let #(status, term_kind, susp_at, susp_reason, term_at) =
+  let #(status, term_kind, susp_at, susp_reason, susp_by, term_at) =
     encode_lifecycle(acc.lifecycle)
   pog.query(
-    "UPDATE mitama_accounts SET status = $2, termination_kind = $3, display_name = $4, given_name = $5, family_name = $6, picture_url = $7, locale = $8, profile_updated_at = $9, suspended_at = $10, suspension_reason = $11, terminated_at = $12 WHERE subject = $1",
+    "UPDATE mitama_accounts SET status = $2, termination_kind = $3, display_name = $4, given_name = $5, family_name = $6, picture_url = $7, locale = $8, profile_updated_at = $9, suspended_at = $10, suspension_reason = $11, suspended_by = $12, terminated_at = $13 WHERE subject = $1",
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(acc.subject)))
   |> pog.parameter(pog.text(status))
@@ -400,6 +516,7 @@ pub fn update_account(
   )
   |> pog.parameter(opt_ts_param(susp_at))
   |> pog.parameter(pog.nullable(pog.text, susp_reason))
+  |> pog.parameter(pog.nullable(pog.text, susp_by))
   |> pog.parameter(opt_ts_param(term_at))
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
@@ -437,13 +554,38 @@ pub fn list_managed_accounts_by_org(
   org_id: OrgId,
 ) -> Result(List(Account), StoreError) {
   pog.query(
-    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, terminated_at FROM mitama_accounts WHERE owner_org_id = $1 ORDER BY subject COLLATE \"C\"",
+    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE owner_org_id = $1 ORDER BY subject COLLATE \"C\"",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
   |> pog.returning(account_decoder())
   |> pog.execute(conn)
   |> result.map_error(classify)
   |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
+}
+
+/// Finds an active, never-bound `OwnedByOrg` `OrgOwner` account for `org_id`
+/// so operator owner-recovery can reuse it instead of spawning orphan owners.
+pub fn find_reusable_unbound_owner_account(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+) -> Result(Option(Account), StoreError) {
+  pog.query(
+    "SELECT a.subject, a.owner_org_id, a.status, a.termination_kind, a.display_name, a.given_name, a.family_name, a.picture_url, a.locale, a.profile_updated_at, a.created_at, a.suspended_at, a.suspension_reason, a.suspended_by, a.terminated_at
+     FROM mitama_accounts a
+     JOIN mitama_memberships m ON m.subject = a.subject AND m.org_id = a.owner_org_id AND m.basis = 'home' AND m.role = 'owner' AND m.ended_at IS NULL
+     WHERE a.owner_org_id = $1
+       AND a.status = 'active'
+       AND NOT EXISTS (SELECT 1 FROM mitama_external_identities e WHERE e.subject = a.subject AND e.unlinked_at IS NULL)
+     ORDER BY a.created_at ASC, a.subject COLLATE \"C\"
+     LIMIT 1
+     FOR UPDATE OF a",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.returning(account_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(first_decoded_account)
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +731,79 @@ pub fn has_active_managed_identity_with_email(
       _ -> Error(StorageFailure("exists_query_failed"))
     }
   })
+}
+
+pub fn has_other_active_managed_identity_with_email(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  exclude_subject: Subject,
+) -> Result(Bool, StoreError) {
+  pog.query(
+    "SELECT EXISTS (SELECT 1 FROM mitama_external_identities e JOIN mitama_accounts a ON a.subject = e.subject WHERE a.owner_org_id = $1 AND a.status <> 'terminated' AND a.subject <> $3 AND e.unlinked_at IS NULL AND e.normalized_email = $2)",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(exclude_subject)))
+  |> pog.returning({
+    use exists <- decode.field(0, decode.bool)
+    decode.success(exists)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [exists] -> Ok(exists)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
+}
+
+pub fn list_accounts_by_subjects(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(Account), StoreError) {
+  let strs =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+  case strs {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\"",
+      )
+      |> pog.parameter(pog.array(pog.text, strs))
+      |> pog.returning(account_decoder())
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
+  }
+}
+
+pub fn list_active_identities_by_subjects(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(StoredIdentity), StoreError) {
+  let strs =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+  case strs {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT id, subject, provider, provider_sub, email, normalized_email, email_verified, linked_at, last_login_at, unlinked_at, unlink_reason FROM mitama_external_identities WHERE subject = ANY($1::text[]) AND unlinked_at IS NULL ORDER BY subject COLLATE \"C\", last_login_at DESC, id DESC",
+      )
+      |> pog.parameter(pog.array(pog.text, strs))
+      |> pog.returning(identity_decoder())
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, decode_identity_row) })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +1138,24 @@ pub fn revoke_pending_bind_invitations_for_subject(
   |> result.map_error(classify)
 }
 
+pub fn revoke_pending_invitations_for_org_and_email(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  now: Timestamp,
+) -> Result(Nil, StoreError) {
+  pog.query(
+    "UPDATE mitama_invitations SET state = 'revoked', resolved_at = $3 WHERE org_id = $1 AND normalized_email = $2 AND state = 'pending'",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+  |> pog.execute(conn)
+  |> result.map(fn(_) { Nil })
+  |> result.map_error(classify)
+}
+
 pub fn revoke_pending_invitations_for_engagement(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
@@ -937,6 +1170,27 @@ pub fn revoke_pending_invitations_for_engagement(
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
   |> result.map_error(classify)
+}
+
+pub fn revoke_pending_invitations_for_engagements(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  eng_ids: List(EngagementId),
+  now: Timestamp,
+) -> Result(Nil, StoreError) {
+  let ids = list.map(eng_ids, mitama_account.engagement_id_to_string)
+  case ids {
+    [] -> Ok(Nil)
+    _ ->
+      pog.query(
+        "UPDATE mitama_invitations SET state = 'revoked', resolved_at = $2 WHERE engagement_id = ANY($1::text[]) AND state = 'pending'",
+      )
+      |> pog.parameter(pog.array(pog.text, ids))
+      |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+      |> pog.execute(conn)
+      |> result.map(fn(_) { Nil })
+      |> result.map_error(classify)
+  }
 }
 
 pub fn revoke_pending_invitations_for_org(
@@ -955,15 +1209,83 @@ pub fn revoke_pending_invitations_for_org(
   |> result.map_error(classify)
 }
 
+/// Marks elapsed `pending` invitations (`expires_at <= now`) in `org_id` as
+/// `expired` so partial unique indexes stop blocking re-invitations.
+pub fn expire_elapsed_pending_invitations_for_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  now: Timestamp,
+) -> Result(Int, StoreError) {
+  pog.query(
+    "UPDATE mitama_invitations SET state = 'expired', resolved_at = $2 WHERE org_id = $1 AND state = 'pending' AND expires_at <= $2",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+  |> pog.execute(conn)
+  |> result.map(fn(r) { r.count })
+  |> result.map_error(classify)
+}
+
+/// Periodic maintenance sweep across all organizations guarded by mitama's
+/// dedicated purge advisory lock `(1835627617, 2)`.
+pub fn expire_all_elapsed_pending_invitations(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  now: Timestamp,
+) -> Result(Int, StoreError) {
+  let #(lock_class, lock_obj) = schema.purge_advisory_lock_key()
+  let tx_res =
+    pog.transaction(conn, fn(tx) {
+      use locked <- result.try(
+        pog.query("SELECT pg_try_advisory_xact_lock($1, $2)::bool AS acquired")
+        |> pog.parameter(pog.int(lock_class))
+        |> pog.parameter(pog.int(lock_obj))
+        |> pog.returning({
+          use b <- decode.field(0, decode.bool)
+          decode.success(b)
+        })
+        |> pog.execute(tx)
+        |> result.map_error(classify)
+        |> result.try(fn(r) {
+          case r.rows {
+            [b] -> Ok(b)
+            _ -> Error(StorageFailure("advisory_try_lock_failed"))
+          }
+        }),
+      )
+      case locked {
+        False -> Ok(0)
+        True ->
+          pog.query(
+            "UPDATE mitama_invitations SET state = 'expired', resolved_at = $1 WHERE state = 'pending' AND expires_at <= $1",
+          )
+          |> pog.parameter(
+            pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)),
+          )
+          |> pog.execute(tx)
+          |> result.map(fn(r) { r.count })
+          |> result.map_error(classify)
+      }
+    })
+  case tx_res {
+    Ok(count) -> Ok(count)
+    Error(pog.TransactionRolledBack(err)) -> Error(err)
+    Error(pog.TransactionQueryError(qerr)) -> Error(classify(qerr))
+  }
+}
+
 pub fn list_pending_invitations_by_org(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   org_id: OrgId,
+  now: Timestamp,
 ) -> Result(List(Invitation), StoreError) {
   pog.query(
-    "SELECT id, org_id, target_kind, target_subject, engagement_id, normalized_email, role, token_hash, expires_at, state, invited_by, accepted_by, created_at, resolved_at FROM mitama_invitations WHERE org_id = $1 AND state = 'pending' ORDER BY created_at DESC, id COLLATE \"C\"",
+    "SELECT id, org_id, target_kind, target_subject, engagement_id, normalized_email, role, token_hash, expires_at, state, invited_by, accepted_by, created_at, resolved_at FROM mitama_invitations WHERE org_id = $1 AND state = 'pending' AND expires_at > $2 ORDER BY created_at DESC, id COLLATE \"C\"",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
   |> pog.returning(invitation_decoder())
   |> pog.execute(conn)
   |> result.map_error(classify)
@@ -1110,24 +1432,35 @@ fn encode_lifecycle(
   Option(String),
   Option(Timestamp),
   Option(String),
+  Option(String),
   Option(Timestamp),
 ) {
   case lc {
-    AccountActive -> #("active", None, None, None, None)
-    AccountSuspended(suspended_at:, reason:) -> #(
-      "suspended",
-      None,
-      Some(suspended_at),
-      Some(reason),
-      None,
-    )
+    AccountActive -> #("active", None, None, None, None, None)
+    AccountSuspended(suspended_at:, reason:, by:) -> {
+      let by_str = case by {
+        SuspendedByOrg -> "org"
+        SuspendedByOperator -> "operator"
+      }
+      #("suspended", None, Some(suspended_at), Some(reason), Some(by_str), None)
+    }
     AccountTerminated(terminated_at:, kind:) -> {
       let kind_str = case kind {
         ReclaimedByOrg -> "reclaimed"
         WithdrawnBySelf -> "withdrawn"
       }
-      #("terminated", Some(kind_str), None, None, Some(terminated_at))
+      #("terminated", Some(kind_str), None, None, None, Some(terminated_at))
     }
+  }
+}
+
+fn decode_suspension_authority(
+  raw: String,
+) -> Result(SuspensionAuthority, StoreError) {
+  case raw {
+    "org" -> Ok(SuspendedByOrg)
+    "operator" -> Ok(SuspendedByOperator)
+    _ -> Error(StorageFailure("invalid_suspension_authority_in_db"))
   }
 }
 
@@ -1164,6 +1497,11 @@ fn encode_invitation_state(
       Some(resolved_at),
     )
     InvitationRevoked(resolved_at:) -> #("revoked", None, Some(resolved_at))
+    InvitationExpiredState(resolved_at:) -> #(
+      "expired",
+      None,
+      Some(resolved_at),
+    )
   }
 }
 
@@ -1352,6 +1690,7 @@ type AccountRow {
     created_at: Int,
     suspended_at: Option(Int),
     suspension_reason: Option(String),
+    suspended_by: Option(String),
     terminated_at: Option(Int),
   )
 }
@@ -1370,7 +1709,8 @@ fn account_decoder() -> decode.Decoder(AccountRow) {
   use created_at <- decode.field(10, decode.int)
   use suspended_at <- decode.field(11, decode.optional(decode.int))
   use suspension_reason <- decode.field(12, decode.optional(decode.string))
-  use terminated_at <- decode.field(13, decode.optional(decode.int))
+  use suspended_by <- decode.field(13, decode.optional(decode.string))
+  use terminated_at <- decode.field(14, decode.optional(decode.int))
   decode.success(AccountRow(
     subject:,
     owner_org_id:,
@@ -1385,6 +1725,7 @@ fn account_decoder() -> decode.Decoder(AccountRow) {
     created_at:,
     suspended_at:,
     suspension_reason:,
+    suspended_by:,
     terminated_at:,
   ))
 }
@@ -1402,21 +1743,23 @@ fn decode_account_row(row: AccountRow) -> Result(Account, StoreError) {
       row.status,
       row.suspended_at,
       row.suspension_reason,
+      row.suspended_by,
       row.terminated_at,
       row.termination_kind
     {
-      "active", None, None, None, None -> Ok(AccountActive)
-      "suspended", Some(sa), Some(reason), None, None ->
-        parse_ts(sa)
-        |> result.map(fn(ts) {
-          AccountSuspended(suspended_at: ts, reason: reason)
-        })
-      "terminated", _, _, Some(ta), Some(tk) -> {
+      "active", None, None, None, None, None -> Ok(AccountActive)
+      "suspended", Some(sa), Some(reason), Some(sb), None, None -> {
+        use ts <- result.try(parse_ts(sa))
+        use by <- result.try(decode_suspension_authority(sb))
+        Ok(AccountSuspended(suspended_at: ts, reason: reason, by: by))
+      }
+      "terminated", _, _, _, Some(ta), Some(tk) -> {
         use ts <- result.try(parse_ts(ta))
         use kind <- result.try(decode_termination_kind(tk))
         Ok(AccountTerminated(terminated_at: ts, kind: kind))
       }
-      _, _, _, _, _ -> Error(StorageFailure("invalid_account_lifecycle_in_db"))
+      _, _, _, _, _, _ ->
+        Error(StorageFailure("invalid_account_lifecycle_in_db"))
     },
   )
   Ok(Account(
@@ -1676,6 +2019,8 @@ fn decode_invitation_row(row: InvitationRow) -> Result(Invitation, StoreError) {
       Ok(InvitationAccepted(accepted_by: sub, resolved_at: ts))
     }
     "revoked", None, Some(ra) -> parse_ts(ra) |> result.map(InvitationRevoked)
+    "expired", None, Some(ra) ->
+      parse_ts(ra) |> result.map(InvitationExpiredState)
     _, _, _ -> Error(StorageFailure("invalid_invitation_state_in_db"))
   })
   use invited_by <- result.try(case row.invited_by {

@@ -27,6 +27,7 @@ import kukuri/port/userinfo_claims.{type UserInfoClaimsPort}
 import kukuri/usecase/types.{type Config, type Deps, type UsecaseError}
 import kukuri/worker/bcl_worker
 import kukuri/worker/maintenance_worker
+import mikoshi_kernel
 
 /// Mandatory 256-bit secrets required to construct production `Deps`.
 /// Prevents falling back to ephemeral unpeppered `adapter.default_crypto()` (L-4).
@@ -265,6 +266,9 @@ pub type RuntimeExtensions {
     has_extra_children: Bool,
     configure_supervisor: fn(static_supervisor.Builder) ->
       static_supervisor.Builder,
+    extra_maintenance_hook: Option(
+      fn(mikoshi_kernel.Timestamp) -> Result(Nil, String),
+    ),
   )
 }
 
@@ -274,6 +278,7 @@ pub fn empty_extensions() -> RuntimeExtensions {
     wrap_internal_handler: None,
     has_extra_children: False,
     configure_supervisor: fn(sup) { sup },
+    extra_maintenance_hook: None,
   )
 }
 
@@ -649,12 +654,13 @@ fn build_supervisor_with_extensions(
       }
       static_supervisor.add(
         sup,
-        maintenance_worker.supervised_recurring_with_observability(
+        maintenance_worker.supervised_recurring_with_observability_and_hook(
           deps: deps,
           backend: role.backend,
           config: role.config,
           node_id: role.node_id,
           external_is_draining: drain_check,
+          extra_hook: extensions.extra_maintenance_hook,
           on_event: observability.maintenance_recurring_observer(obs),
           on_stats: fn(stats) {
             observability.record_maintenance_stats(

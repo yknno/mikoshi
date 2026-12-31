@@ -1,3 +1,4 @@
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
@@ -24,34 +25,52 @@ const scope_access_check = "mitama:access_check"
 
 const scope_portal = "mitama:portal"
 
-/// Handles public Bearer-authenticated `/mitama/*` APIs using `kukuri`'s
-/// generic RFC 9068 `at+jwt` verifier (`userinfo_service.verify_access_token`)
+/// Handles public Bearer-authenticated `<base_path>/mitama/*` APIs using
+/// `kukuri`'s generic RFC 9068 `at+jwt` verifier (`userinfo_service.verify_access_token`)
 /// scoped to `aud = https://<issuer>/mitama`.
 pub fn try_handle(
+  base_path: String,
   kukuri_deps: kukuri_types.Deps,
   mitama_deps: mitama_service.MitamaDeps,
   mitama_audience: ResourceUri,
   req: Request(String),
 ) -> Option(Response(String)) {
-  case string.starts_with(req.path, "/mitama/") {
-    False -> None
-    True ->
-      case extract_bearer_token(req) {
-        Error(Nil) ->
-          Some(json_error(401, "invalid_token", "missing bearer token"))
-        Ok(raw_token) ->
-          case
-            userinfo_service.verify_access_token(
-              kukuri_deps,
-              mitama_audience,
-              raw_token,
-            )
-          {
-            Error(kukuri_types.Storage(_)) ->
-              Some(json_error(503, "temporarily_unavailable", "storage error"))
-            Error(_) ->
-              Some(json_error(401, "invalid_token", "invalid access token"))
-            Ok(verified) -> Some(dispatch(mitama_deps, verified, req))
+  case strip_base_path(req.path, base_path) {
+    Error(Nil) -> None
+    Ok(rel_path) ->
+      case string.starts_with(rel_path, "/mitama/") {
+        False -> None
+        True ->
+          case extract_bearer_token(req) {
+            Error(Nil) ->
+              Some(json_error(401, "invalid_token", "missing bearer token"))
+            Ok(raw_token) ->
+              case
+                userinfo_service.verify_access_token(
+                  kukuri_deps,
+                  mitama_audience,
+                  raw_token,
+                )
+              {
+                Error(kukuri_types.Storage(_)) ->
+                  Some(json_error(
+                    503,
+                    "temporarily_unavailable",
+                    "storage error",
+                  ))
+                Error(_) ->
+                  Some(json_error(401, "invalid_token", "invalid access token"))
+                Ok(verified) ->
+                  case req.method {
+                    Post ->
+                      case require_json_content_type(req) {
+                        Error(resp) -> Some(resp)
+                        Ok(Nil) ->
+                          Some(dispatch(mitama_deps, verified, rel_path, req))
+                      }
+                    _ -> Some(dispatch(mitama_deps, verified, rel_path, req))
+                  }
+              }
           }
       }
   }
@@ -60,16 +79,28 @@ pub fn try_handle(
 fn dispatch(
   deps: mitama_service.MitamaDeps,
   tok: userinfo_service.VerifiedAccessToken,
+  rel_path: String,
   req: Request(String),
 ) -> Response(String) {
   let segments =
-    req.path
+    rel_path
     |> string.split("/")
     |> list.filter(fn(s) { s != "" })
   case req.method, segments {
     Post, ["mitama", "access", "check"] ->
       require_scope(tok, scope_access_check, fn() {
-        handle_check_access(deps, tok.client_id, req)
+        case
+          mikoshi_kernel.subject_to_string(tok.subject)
+          == mikoshi_kernel.client_id_to_string(tok.client_id)
+        {
+          True -> handle_check_access(deps, tok.client_id, req)
+          False ->
+            json_error(
+              403,
+              "access_denied",
+              "access check requires client credentials token",
+            )
+        }
       })
     _, _ ->
       require_scope(tok, scope_portal, fn() {
@@ -86,6 +117,8 @@ fn dispatch_portal(
 ) -> Response(String) {
   case req.method, segments {
     Get, ["mitama", "me"] -> handle_me(deps, actor)
+    Get, ["mitama", "organizations", raw_org] ->
+      handle_get_org_view(deps, actor, raw_org)
     Post, ["mitama", "invitations", "accept"] ->
       handle_accept_invitation(deps, actor, req)
     Post, ["mitama", "me", "withdraw"] -> handle_withdraw_self(deps, actor)
@@ -93,6 +126,8 @@ fn dispatch_portal(
       handle_leave(deps, actor, raw_org)
     Post, ["mitama", "organizations", raw_org, "employees"] ->
       handle_provision_employee(deps, actor, raw_org, req)
+    Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "reinvite"]
+    -> handle_reinvite_employee(deps, actor, raw_org, raw_sub, req)
     Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "suspend"]
     -> handle_suspend_employee(deps, actor, raw_org, raw_sub, req)
     Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "resume"]
@@ -191,22 +226,7 @@ fn handle_me(
             ),
           ])
         })
-      let managed_orgs =
-        list.map(summary.managed_orgs, fn(mo) {
-          json.object([
-            #(
-              "org_id",
-              json.string(mitama_account.org_id_to_string(mo.organization.id)),
-            ),
-            #("name", json.string(mo.organization.name)),
-            #("member_count", json.int(list.length(mo.memberships))),
-            #("engagement_count", json.int(list.length(mo.engagements))),
-            #(
-              "pending_invitation_count",
-              json.int(list.length(mo.pending_invitations)),
-            ),
-          ])
-        })
+      let managed_orgs = list.map(summary.managed_orgs, serialize_managed_org)
       json_response(
         200,
         json.object([
@@ -225,65 +245,296 @@ fn handle_me(
   }
 }
 
+fn handle_get_org_view(
+  deps: mitama_service.MitamaDeps,
+  actor: Subject,
+  raw_org: String,
+) -> Response(String) {
+  case mitama_account.new_org_id(raw_org) {
+    Error(_) -> json_error(400, "invalid_request", "invalid org_id")
+    Ok(org_id) ->
+      case
+        mitama_service.get_organization_management_view(deps, actor, org_id)
+      {
+        Error(err) -> map_mitama_error(err)
+        Ok(mo) -> json_response(200, serialize_managed_org(mo))
+      }
+  }
+}
+
+fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
+  let employees =
+    list.map(mo.employee_summaries, fn(e) {
+      json.object([
+        #(
+          "subject",
+          json.string(mikoshi_kernel.subject_to_string(e.account.subject)),
+        ),
+        #(
+          "display_name",
+          json.nullable(e.account.profile.display_name, json.string),
+        ),
+        #("role", json.string(role_str(e.role))),
+        #("status", json.string(lifecycle_status_str(e.account.lifecycle))),
+        #("is_bound", json.bool(e.is_bound)),
+        #("active_email", json.nullable(e.active_email, json.string)),
+        #(
+          "pending_invitation_id",
+          json.nullable(
+            option.map(
+              e.pending_invitation_id,
+              mitama_account.invitation_id_to_string,
+            ),
+            json.string,
+          ),
+        ),
+        #(
+          "pending_invitation_email",
+          json.nullable(e.pending_invitation_email, json.string),
+        ),
+        #(
+          "pending_invitation_expires_at",
+          json.nullable(
+            option.map(
+              e.pending_invitation_expires_at,
+              mikoshi_kernel.timestamp_to_unix_seconds,
+            ),
+            json.int,
+          ),
+        ),
+      ])
+    })
+  let members =
+    list.map(mo.member_summaries, fn(m) {
+      json.object([
+        #(
+          "subject",
+          json.string(mikoshi_kernel.subject_to_string(m.membership.subject)),
+        ),
+        #("display_name", json.nullable(m.display_name, json.string)),
+        #("active_email", json.nullable(m.active_email, json.string)),
+        #("basis", json.string(basis_str(m.membership.basis))),
+        #(
+          "engagement_id",
+          json.nullable(
+            case m.membership.basis {
+              membership.UnderEngagement(eid) ->
+                Some(mitama_account.engagement_id_to_string(eid))
+              _ -> None
+            },
+            json.string,
+          ),
+        ),
+        #("role", json.string(role_str(m.membership.role))),
+        #(
+          "owner_org_id",
+          json.nullable(
+            option.map(m.owner_org_id, mitama_account.org_id_to_string),
+            json.string,
+          ),
+        ),
+        #("is_bound", json.bool(m.is_bound)),
+        #("account_status", json.string(m.account_status)),
+      ])
+    })
+  let engagements =
+    list.map(mo.engagements, fn(eg) {
+      let #(partner_kind, partner_org_id) = case eg.partner {
+        organization.PartnerOrg(pid) -> #(
+          "org",
+          Some(mitama_account.org_id_to_string(pid)),
+        )
+        organization.PartnerIndividual -> #("individual", None)
+      }
+      json.object([
+        #(
+          "engagement_id",
+          json.string(mitama_account.engagement_id_to_string(eg.id)),
+        ),
+        #("label", json.string(eg.label)),
+        #("partner_kind", json.string(partner_kind)),
+        #("partner_org_id", json.nullable(partner_org_id, json.string)),
+        #("active", json.bool(option.is_none(eg.ended_at))),
+        #(
+          "ends_at",
+          json.nullable(
+            option.map(eg.ends_at, mikoshi_kernel.timestamp_to_unix_seconds),
+            json.int,
+          ),
+        ),
+        #(
+          "ended_at",
+          json.nullable(
+            option.map(eg.ended_at, mikoshi_kernel.timestamp_to_unix_seconds),
+            json.int,
+          ),
+        ),
+      ])
+    })
+  let pending_invitations =
+    list.map(mo.pending_invitations, fn(iv) {
+      let #(kind, target_subject, role_opt, eng_opt) = case iv.target {
+        invitation.BindManagedAccount(sub) -> #(
+          "bind_managed",
+          Some(mikoshi_kernel.subject_to_string(sub)),
+          None,
+          None,
+        )
+        invitation.JoinOrganization(invitation.InviteDirect, role) -> #(
+          "join_direct",
+          None,
+          Some(role_str(role)),
+          None,
+        )
+        invitation.JoinOrganization(invitation.InviteUnderEngagement(eid), role) -> #(
+          "join_engagement",
+          None,
+          Some(role_str(role)),
+          Some(mitama_account.engagement_id_to_string(eid)),
+        )
+      }
+      json.object([
+        #(
+          "invitation_id",
+          json.string(mitama_account.invitation_id_to_string(iv.id)),
+        ),
+        #("email", json.string(iv.normalized_email)),
+        #("kind", json.string(kind)),
+        #("target_subject", json.nullable(target_subject, json.string)),
+        #("role", json.nullable(role_opt, json.string)),
+        #("engagement_id", json.nullable(eng_opt, json.string)),
+        #(
+          "expires_at",
+          json.int(mikoshi_kernel.timestamp_to_unix_seconds(iv.expires_at)),
+        ),
+      ])
+    })
+  json.object([
+    #(
+      "org_id",
+      json.string(mitama_account.org_id_to_string(mo.organization.id)),
+    ),
+    #("name", json.string(mo.organization.name)),
+    #("dissolved", json.bool(option.is_some(mo.organization.dissolved_at))),
+    #("member_count", json.int(list.length(mo.memberships))),
+    #("engagement_count", json.int(list.length(mo.engagements))),
+    #("pending_invitation_count", json.int(list.length(mo.pending_invitations))),
+    #("employees", json.preprocessed_array(employees)),
+    #("members", json.preprocessed_array(members)),
+    #("engagements", json.preprocessed_array(engagements)),
+    #("pending_invitations", json.preprocessed_array(pending_invitations)),
+  ])
+}
+
 fn handle_accept_invitation(
   deps: mitama_service.MitamaDeps,
   actor: Subject,
   req: Request(String),
 ) -> Response(String) {
-  let body_ticket =
-    json.parse(from: req.body, using: {
-      use ticket <- decode.optional_field(
-        "ticket",
-        None,
-        decode.optional(decode.string),
-      )
-      decode.success(ticket)
-    })
-    |> result.unwrap(None)
-    |> option.then(fn(raw) {
-      credential.parse_onboarding_ticket(raw) |> option.from_result
-    })
-  let cookie_ticket = yata_http.read_staged_invite_cookie(req)
-  let ticket_opt = option.or(body_ticket, cookie_ticket)
-  case ticket_opt {
-    None -> json_error(400, "invalid_request", "invitation ticket is required")
-    Some(ticket) ->
-      case mitama_service.accept_invitation_authenticated(deps, actor, ticket) {
-        Ok(mem) -> {
-          let resp =
-            json_response(
-              200,
-              json.object([
-                #(
-                  "org_id",
-                  json.string(mitama_account.org_id_to_string(mem.org_id)),
-                ),
-                #("role", json.string(role_str(mem.role))),
-              ]),
-            )
-          case cookie_ticket {
-            Some(_) ->
-              response.prepend_header(
-                resp,
-                "set-cookie",
-                yata_http.clear_staged_invite_cookie_header(),
-              )
-            None -> resp
+  let obj_decoder = decode.dict(decode.string, decode.dynamic)
+  case json.parse(from: req.body, using: obj_decoder) {
+    Error(_) -> json_error(400, "invalid_request", "invalid JSON body")
+    Ok(obj) ->
+      case dict.get(obj, "ticket") {
+        // Explicit ticket field present: validate strictly, never fall back to
+        // cookie and never clear the staged invite cookie.
+        Ok(dyn) ->
+          case decode.run(dyn, decode.string) {
+            Error(_) ->
+              json_error(400, "invalid_request", "ticket must be a string")
+            Ok(raw) ->
+              case credential.parse_onboarding_ticket(raw) {
+                Error(_) ->
+                  json_error(
+                    400,
+                    "invalid_request",
+                    "invalid invitation ticket",
+                  )
+                Ok(ticket) ->
+                  case
+                    mitama_service.accept_invitation_authenticated(
+                      deps,
+                      actor,
+                      ticket,
+                    )
+                  {
+                    Ok(mem) -> accept_success_response(mem)
+                    Error(err) -> map_mitama_error(err)
+                  }
+              }
           }
-        }
-        Error(err) -> {
-          let resp = map_mitama_error(err)
-          case err, cookie_ticket {
-            mitama_service.InvalidInvitation(_), Some(_) ->
-              response.prepend_header(
-                resp,
-                "set-cookie",
-                yata_http.clear_staged_invite_cookie_header(),
+        // Key absent: use staged cookie if present.
+        Error(Nil) ->
+          case yata_http.read_staged_invite_cookie(req) {
+            None ->
+              json_error(
+                400,
+                "invalid_request",
+                "invitation ticket is required",
               )
-            _, _ -> resp
+            Some(ticket) ->
+              case
+                mitama_service.accept_invitation_authenticated(
+                  deps,
+                  actor,
+                  ticket,
+                )
+              {
+                Ok(mem) ->
+                  accept_success_response(mem)
+                  |> response.prepend_header(
+                    "set-cookie",
+                    yata_http.clear_staged_invite_cookie_header(),
+                  )
+                Error(err) -> {
+                  let resp = map_mitama_error(err)
+                  case err {
+                    mitama_service.InvalidInvitation(reason) ->
+                      case is_terminal_invitation_error(reason) {
+                        True ->
+                          response.prepend_header(
+                            resp,
+                            "set-cookie",
+                            yata_http.clear_staged_invite_cookie_header(),
+                          )
+                        False -> resp
+                      }
+                    mitama_service.ConflictError("organization_dissolved") ->
+                      response.prepend_header(
+                        resp,
+                        "set-cookie",
+                        yata_http.clear_staged_invite_cookie_header(),
+                      )
+                    _ -> resp
+                  }
+                }
+              }
           }
-        }
       }
+  }
+}
+
+fn accept_success_response(mem: membership.Membership) -> Response(String) {
+  json_response(
+    200,
+    json.object([
+      #("org_id", json.string(mitama_account.org_id_to_string(mem.org_id))),
+      #("role", json.string(role_str(mem.role))),
+    ]),
+  )
+}
+
+fn is_terminal_invitation_error(reason: String) -> Bool {
+  case reason {
+    "invitation_not_found"
+    | "invalid_ticket_secret"
+    | "invitation_unavailable"
+    | "invitation_not_pending"
+    | "invitation_expired"
+    | "organization_dissolved"
+    | "organization_not_active"
+    | "engagement_not_active" -> True
+    _ -> False
   }
 }
 
@@ -381,6 +632,62 @@ fn handle_provision_employee(
             Error(err) -> map_mitama_error(err)
           }
       }
+  }
+}
+
+fn handle_reinvite_employee(
+  deps: mitama_service.MitamaDeps,
+  actor: Subject,
+  raw_org: String,
+  raw_sub: String,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use email <- decode.field("email", decode.string)
+    use ttl <- decode.optional_field(
+      "invite_ttl_seconds",
+      mitama_service.default_invite_ttl_seconds,
+      decode.int,
+    )
+    decode.success(#(email, ttl))
+  }
+  case
+    mitama_account.new_org_id(raw_org),
+    mikoshi_kernel.new_subject(raw_sub),
+    json.parse(from: req.body, using: decoder)
+  {
+    Ok(org_id), Ok(target), Ok(#(email, ttl)) ->
+      case
+        mitama_service.reissue_managed_bind_invitation(
+          deps,
+          actor,
+          org_id,
+          target,
+          email,
+          ttl,
+        )
+      {
+        Ok(issued) ->
+          json_response(
+            201,
+            json.object([
+              #(
+                "invitation_id",
+                json.string(mitama_account.invitation_id_to_string(
+                  issued.invitation.id,
+                )),
+              ),
+              #(
+                "onboarding_ticket",
+                json.string(credential.onboarding_ticket_to_string(
+                  issued.ticket,
+                )),
+              ),
+            ]),
+          )
+        Error(err) -> map_mitama_error(err)
+      }
+    _, _, _ -> json_error(400, "invalid_request", "invalid request")
   }
 }
 
@@ -785,11 +1092,75 @@ fn require_scope(
 }
 
 fn extract_bearer_token(req: Request(String)) -> Result(String, Nil) {
-  use hdr <- result.try(request.get_header(req, "authorization"))
+  use hdr <- result.try(get_single_header(req, "authorization"))
   use #(scheme, tok) <- result.try(string.split_once(hdr, " "))
   case string.lowercase(scheme) == "bearer" && string.trim(tok) != "" {
     True -> Ok(string.trim(tok))
     False -> Error(Nil)
+  }
+}
+
+fn strip_base_path(path: String, base_path: String) -> Result(String, Nil) {
+  case base_path {
+    "" -> Ok(path)
+    prefix ->
+      case path == prefix {
+        True -> Ok("/")
+        False ->
+          case string.starts_with(path, prefix <> "/") {
+            True -> Ok(string.drop_start(path, string.length(prefix)))
+            False -> Error(Nil)
+          }
+      }
+  }
+}
+
+fn get_single_header(
+  req: Request(String),
+  name: String,
+) -> Result(String, Nil) {
+  let target = string.lowercase(name)
+  let matches =
+    list.filter_map(req.headers, fn(h) {
+      case string.lowercase(h.0) == target {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+  case matches {
+    [single] -> Ok(single)
+    _ -> Error(Nil)
+  }
+}
+
+fn require_json_content_type(
+  req: Request(String),
+) -> Result(Nil, Response(String)) {
+  case get_single_header(req, "content-type") {
+    Ok(ct) -> {
+      let media =
+        ct
+        |> string.split(";")
+        |> list.first
+        |> result.unwrap("")
+        |> string.trim
+        |> string.lowercase
+      case media == "application/json" {
+        True -> Ok(Nil)
+        False ->
+          Error(json_error(
+            415,
+            "unsupported_media_type",
+            "content-type must be application/json",
+          ))
+      }
+    }
+    Error(Nil) ->
+      Error(json_error(
+        415,
+        "unsupported_media_type",
+        "content-type must be application/json",
+      ))
   }
 }
 
@@ -808,6 +1179,24 @@ fn role_str(role: membership.OrgRole) -> String {
   }
 }
 
+fn basis_str(basis: membership.MembershipBasis) -> String {
+  case basis {
+    membership.HomeMembership -> "home"
+    membership.DirectMembership -> "direct"
+    membership.UnderEngagement(_) -> "engagement"
+  }
+}
+
+fn lifecycle_status_str(lc: account.AccountLifecycle) -> String {
+  case lc {
+    account.AccountActive -> "active"
+    account.AccountSuspended(by: account.SuspendedByOperator, ..) ->
+      "suspended_operator"
+    account.AccountSuspended(by: account.SuspendedByOrg, ..) -> "suspended_org"
+    account.AccountTerminated(..) -> "terminated"
+  }
+}
+
 fn denial_str(reason: access.AccessDenialReason) -> String {
   case reason {
     access.AccountNotUsable -> "account_not_usable"
@@ -822,6 +1211,12 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
     mitama_service.Unauthenticated ->
       json_error(401, "invalid_token", "account is inactive")
     mitama_service.Forbidden(m) -> json_error(403, "access_denied", m)
+    mitama_service.DomainAccountError(account.CannotResumeOperatorSuspension) ->
+      json_error(
+        403,
+        "cannot_resume_operator_suspension",
+        "operator suspension can only be lifted by platform operator",
+      )
     mitama_service.EntityNotFound(m) -> json_error(404, "not_found", m)
     mitama_service.InvalidInput(m) | mitama_service.InvalidInvitation(m) ->
       json_error(400, "invalid_request", m)

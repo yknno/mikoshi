@@ -195,6 +195,7 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
     yata_http.YataHttpDeps(
       config: port.YataConfig(
         issuer_origin: "https://id.example.com",
+        base_path: "",
         google_client_id: "google-client-test",
         google_client_secret: "google-secret-test",
         callback_url: "https://id.example.com/login/google/callback",
@@ -236,6 +237,7 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
     |> request.set_path("/login/invite/prepare")
     |> request.set_header("origin", "https://id.example.com")
     |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_header("content-type", "application/json")
     |> request.set_body(
       json.object([
         #("ticket", json.string(credential.onboarding_ticket_to_string(ticket))),
@@ -255,6 +257,7 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
     |> request.set_path("/login/google/start")
     |> request.set_header("origin", "https://id.example.com")
     |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_header("content-type", "application/json")
     |> request.set_header(
       "cookie",
       flow_cname
@@ -279,9 +282,8 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
   assert parse_query_val(redirect_to, "prompt") == "select_account"
   assert parse_query_val(redirect_to, "login_hint") == "alice@acme.test"
   let #(att_cname, att_cval) = find_attempt_cookie(start_resp.headers)
-  // Staging invite cookie must be cleared once bound into yata_login_attempts.
-  assert extract_cookie_value(start_resp.headers, "__Host-yata_invite")
-    == Some("")
+  // Staging invite cookie MUST be preserved on start so wrong-account retries keep it.
+  assert extract_cookie_value(start_resp.headers, "__Host-yata_invite") == None
 
   // 3) Forged/wrong cookie on callback returns 403 WITHOUT consuming attempt!
   let bad_cb_req =
@@ -293,7 +295,7 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
   let assert Some(bad_cb_resp) = yata_http.try_handle(deps, bad_cb_req)
   assert bad_cb_resp.status == 403
 
-  // 4) Legitimate browser callback succeeds and forwards unmasked OnboardingTicket!
+  // 4) Legitimate browser callback succeeds, forwards OnboardingTicket, and clears invite cookie.
   mock_google.issue_code(
     mock,
     "c1",
@@ -313,6 +315,8 @@ pub fn yata_invited_flow_non_destructive_csrf_and_replay_test() {
   assert ok_cb_resp.status == 303
   let assert Ok(loc) = list.key_find(ok_cb_resp.headers, "location")
   assert string.starts_with(loc, "/oauth/login/callback?verifier=")
+  assert extract_cookie_value(ok_cb_resp.headers, "__Host-yata_invite")
+    == Some("")
   assert process.receive(resolved_tickets, within: 500) == Ok(Some(ticket))
   assert result.is_ok(process.receive(completed_box, within: 500))
 
@@ -398,6 +402,7 @@ pub fn yata_google_cancel_vs_mitama_reject_test() {
     yata_http.YataHttpDeps(
       config: port.YataConfig(
         issuer_origin: "https://id.example.com",
+        base_path: "",
         google_client_id: "google-client-test",
         google_client_secret: "google-secret-test",
         callback_url: "https://id.example.com/login/google/callback",
@@ -435,6 +440,7 @@ pub fn yata_google_cancel_vs_mitama_reject_test() {
       |> request.set_path("/login/google/start")
       |> request.set_header("origin", "https://id.example.com")
       |> request.set_header("sec-fetch-site", "same-origin")
+      |> request.set_header("content-type", "application/json")
       |> request.set_header("cookie", fc_name <> "=" <> fc_val)
       |> request.set_body(
         json.object([#("flow_id", json.string(flow_id))]) |> json.to_string,
@@ -448,7 +454,7 @@ pub fn yata_google_cancel_vs_mitama_reject_test() {
     #(fc_name, fc_val, ac_name, ac_val, state, nonce)
   }
 
-  // 1) mitama rejection renders uniform 403 HTML WITHOUT calling cancel_login prematurely.
+  // 1) mitama rejection renders uniform 403 HTML with viewport, #error-msg, and retry link.
   let #(fc1_n, fc1_v, ac1_n, ac1_v, st1, nc1) = start_once("flow-rej")
   mock_google.issue_code(
     mock,
@@ -468,6 +474,10 @@ pub fn yata_google_cancel_vs_mitama_reject_test() {
   let assert Some(rej_resp) = yata_http.try_handle(deps, rej_req)
   assert rej_resp.status == 403
   assert string.contains(rej_resp.body, "data-page=\"login-rejected\"")
+  assert string.contains(rej_resp.body, "name=\"viewport\"")
+  assert string.contains(rej_resp.body, "id=\"error-msg\"")
+  assert string.contains(rej_resp.body, "/login?flow_id=flow-rej")
+  assert extract_cookie_value(rej_resp.headers, "__Host-yata_invite") == None
   assert !string.contains(rej_resp.body, "unregistered_identity")
   assert process.receive(cancelled_box, within: 50) == Error(Nil)
 
@@ -490,4 +500,164 @@ pub fn yata_google_cancel_vs_mitama_reject_test() {
 
   let _ = attempt.new_attempt
   let _ = bit_array.byte_size
+}
+
+pub fn yata_flow_check_before_resolve_headers_cookies_and_base_path_test() {
+  let conn = start_pg_pool("hardening_bp")
+  let t0 = ts(1_700_000_000)
+  let #(_set_clock, clock) = new_fake_clock(t0)
+  let mock =
+    mock_google.start("google-client-test", fn() {
+      mikoshi_kernel.timestamp_to_unix_seconds(clock.now())
+    })
+  let assert Ok(jwks) =
+    jwks_actor.start_unsupervised(mock.endpoints, clock, None)
+
+  let ticket = make_ticket("inv_bp", "super-secret-bp-0123456789abcdef")
+  let assert Ok(sub_alice) = mikoshi_kernel.new_subject("usr_bp")
+  let assert Ok(mat) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let resolver_called = process.new_subject()
+  let extend_count = process.new_subject()
+  process.send(extend_count, True)
+
+  let deps_bp =
+    yata_http.YataHttpDeps(
+      config: port.YataConfig(
+        issuer_origin: "https://id.example.com",
+        base_path: "/idp",
+        google_client_id: "google-client-test",
+        google_client_secret: "google-secret-test",
+        callback_url: "https://id.example.com/idp/login/google/callback",
+        portal_authorize_url: "https://id.example.com/idp/portal?autostart=1",
+        endpoints: mock.endpoints,
+      ),
+      conn: conn,
+      jwks: jwks,
+      inspector: port.OnboardingInspectorPort(inspect: fn(tk) {
+        case tk == ticket {
+          False -> Error(port.OnboardingTicketInvalid)
+          True ->
+            Ok(mikoshi_contracts.AuthCeremonySpec(
+              ticket: tk,
+              allowed_methods: [mikoshi_contracts.ExternalOidc("google")],
+              expected_email_hint: Some("alice@acme.test"),
+              notice: mikoshi_contracts.ManagedAccountBindingNotice("Acme"),
+              expires_at: ts(1_700_003_600),
+            ))
+        }
+      }),
+      resolver: port.AccountResolverPort(resolve: fn(_, _) {
+        process.send(resolver_called, True)
+        Ok(mikoshi_contracts.LoginAllowed(
+          subject: sub_alice,
+          claim_material: mat,
+        ))
+      }),
+      flow: port.LoginFlowPort(
+        extend_login: fn(_fc) {
+          // Succeed on first call (/start), fail on second call (/callback).
+          case process.receive(extend_count, within: 0) {
+            Ok(_) -> Ok(port.FlowExtensionInfo(ts(1_700_000_600), 600))
+            Error(Nil) -> Error(port.FlowCsrfRejected)
+          }
+        },
+        complete_login: fn(_, _) { Error(port.FlowOpFailed("unused")) },
+        cancel_login: fn(_) { Error(port.FlowOpFailed("unused")) },
+      ),
+      clock: clock,
+      crypto: port.default_attempt_crypto(),
+      metrics: None,
+    )
+
+  // Mixed-case Sec-Fetch-Site: cross-site is rejected with 403 (I1).
+  let cross_req =
+    request.new()
+    |> request.set_method(Post)
+    |> request.set_path("/idp/login/invite/prepare")
+    |> request.set_header("Origin", "https://id.example.com")
+    |> request.set_header("Sec-Fetch-Site", "cross-site")
+    |> request.set_header("Content-Type", "application/json")
+    |> request.set_body("{}")
+  let assert Some(cross_resp) = yata_http.try_handle(deps_bp, cross_req)
+  assert cross_resp.status == 403
+
+  // Missing Content-Type: application/json returns 415 (I1).
+  let ct_req =
+    request.new()
+    |> request.set_method(Post)
+    |> request.set_path("/idp/login/invite/prepare")
+    |> request.set_header("origin", "https://id.example.com")
+    |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_body("{}")
+  let assert Some(ct_resp) = yata_http.try_handle(deps_bp, ct_req)
+  assert ct_resp.status == 415
+
+  // Duplicate __Host-yata_invite cookie is rejected (I1).
+  let raw_tk = credential.onboarding_ticket_to_string(ticket)
+  let dup_req =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_path("/idp/login/invite/current")
+    |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_header(
+      "cookie",
+      "__Host-yata_invite=" <> raw_tk <> "; __Host-yata_invite=other",
+    )
+  let assert Some(dup_resp) = yata_http.try_handle(deps_bp, dup_req)
+  assert dup_resp.status == 200
+  assert string.contains(dup_resp.body, "\"has_invitation\":false")
+
+  // Non-matching path outside base_path returns None (C6).
+  let root_req =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_path("/login/invite/current")
+  assert yata_http.try_handle(deps_bp, root_req) == None
+
+  // Forged/rejected FlowBrowserCookie on callback MUST NOT call resolver.resolve (C4).
+  let #(fc_n, fc_v) = make_flow_cookie("flow-bp")
+  let start_req =
+    request.new()
+    |> request.set_method(Post)
+    |> request.set_path("/idp/login/google/start")
+    |> request.set_header("origin", "https://id.example.com")
+    |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_header("content-type", "application/json")
+    |> request.set_header(
+      "cookie",
+      fc_n <> "=" <> fc_v <> "; __Host-yata_invite=" <> raw_tk,
+    )
+    |> request.set_body(
+      json.object([
+        #("flow_id", json.string("flow-bp")),
+        #("use_invitation", json.bool(True)),
+      ])
+      |> json.to_string,
+    )
+  let assert Some(start_resp) = yata_http.try_handle(deps_bp, start_req)
+  assert start_resp.status == 200
+  let assert Ok(redir) =
+    json.parse(start_resp.body, decode.at(["redirect_to"], decode.string))
+  let state = parse_query_val(redir, "state")
+  let nonce = parse_query_val(redir, "nonce")
+  let #(ac_n, ac_v) = find_attempt_cookie(start_resp.headers)
+  mock_google.issue_code(
+    mock,
+    "c-bp",
+    nonce,
+    mock_google.default_mock_identity("g-bp", "alice@acme.test"),
+  )
+  let cb_req =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_path("/idp/login/google/callback")
+    |> request.set_query([#("code", "c-bp"), #("state", state)])
+    |> request.set_header(
+      "cookie",
+      fc_n <> "=" <> fc_v <> "; " <> ac_n <> "=" <> ac_v,
+    )
+  let assert Some(cb_resp) = yata_http.try_handle(deps_bp, cb_req)
+  assert cb_resp.status == 403
+  assert string.contains(cb_resp.body, "/idp/assets/mikoshi.css")
+  assert process.receive(resolver_called, within: 50) == Error(Nil)
 }

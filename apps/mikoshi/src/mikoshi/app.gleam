@@ -1,20 +1,28 @@
 import gleam/erlang/process
+import gleam/http/request
+import gleam/http/response
+import gleam/json
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
 import gleam/uri
 import kukuri/app as kukuri_app
+import kukuri/bcl/transport as bcl_transport
+import kukuri/config as kukuri_config
 import kukuri/port/authn
 import kukuri/port/bcl_client
 import kukuri/port/id_token_claims
 import kukuri/port/store as kukuri_store
 import kukuri/port/userinfo_claims
+import kukuri/postgres/schema as kukuri_pg_schema
 import kukuri/postgres/store as kukuri_pg_store
 import kukuri/runtime
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/types as kukuri_types
+import kukuri_client
 import kukuri_flow
 import kukuri_grant/claims as grant_claims
 import kukuri_grant/grant
@@ -26,6 +34,7 @@ import mikoshi/http/ui
 import mikoshi_contracts
 import mikoshi_kernel
 import mitama/port as mitama_port
+import mitama/postgres/repo as mitama_repo
 import mitama/postgres/schema as mitama_schema
 import mitama/service as mitama_service
 import mitama_account/account
@@ -35,12 +44,74 @@ import yata/jwks_actor
 import yata/metrics as yata_metrics
 import yata/port as yata_port
 import yata/postgres/schema as yata_schema
+import yata/postgres/store as yata_store
 
 pub type RunningMikoshi {
   RunningMikoshi(
     kukuri_app: kukuri_app.RunningApp,
     mitama_deps: mitama_service.MitamaDeps,
   )
+}
+
+pub type AllMigrationStatus {
+  AllMigrationStatus(
+    kukuri: kukuri_pg_schema.SchemaMigrationStatus,
+    mitama: mitama_schema.MitamaMigrationStatus,
+    yata: yata_schema.YataMigrationStatus,
+  )
+}
+
+/// Runs migrations sequentially for `kukuri` (incl. `kagura`), `mitama`, and `yata`.
+pub fn run_all_migrations(
+  db: kukuri_config.DatabaseConfig,
+) -> Result(Nil, String) {
+  kukuri_app.with_database_connection(db, fn(conn) {
+    use _ <- result.try(
+      kukuri_pg_schema.migrate(conn)
+      |> result.map_error(kukuri_app.MigrationFailed),
+    )
+    use _ <- result.try(
+      mitama_schema.migrate(conn)
+      |> result.map_error(fn(e) {
+        kukuri_app.ExtensionInitFailed(
+          "mitama_migration_failed:" <> string.inspect(e),
+        )
+      }),
+    )
+    yata_schema.migrate(conn)
+    |> result.map_error(fn(e) {
+      kukuri_app.ExtensionInitFailed("yata_migration_failed:" <> e)
+    })
+  })
+  |> result.map_error(kukuri_app.format_start_error)
+}
+
+/// Reads migration status across `kukuri` (incl. `kagura`), `mitama`, and `yata`.
+pub fn all_migration_status(
+  db: kukuri_config.DatabaseConfig,
+) -> Result(AllMigrationStatus, String) {
+  kukuri_app.with_database_connection(db, fn(conn) {
+    use k_status <- result.try(
+      kukuri_pg_schema.migration_status(conn)
+      |> result.map_error(kukuri_app.MigrationFailed),
+    )
+    use m_status <- result.try(
+      mitama_schema.migration_status(conn)
+      |> result.map_error(fn(e) {
+        kukuri_app.ExtensionInitFailed(
+          "mitama_migration_status_failed:" <> string.inspect(e),
+        )
+      }),
+    )
+    use y_status <- result.try(
+      yata_schema.migration_status(conn)
+      |> result.map_error(fn(e) {
+        kukuri_app.ExtensionInitFailed("yata_migration_status_failed:" <> e)
+      }),
+    )
+    Ok(AllMigrationStatus(kukuri: k_status, mitama: m_status, yata: y_status))
+  })
+  |> result.map_error(kukuri_app.format_start_error)
 }
 
 /// Starts `kukuri`, `mitama`, and `yata` inside a single BEAM supervision tree
@@ -53,170 +124,10 @@ pub fn start(cfg: MikoshiConfig) -> Result(RunningMikoshi, String) {
   use yata_cfg <- result.try(config.derive_yata_config(cfg))
   let mitama_deps_box = process.new_subject()
   let start_res =
-    kukuri_app.start_composed(cfg.kukuri, fn(ctx) {
-      use _ <- result.try(case cfg.kukuri.database.auto_migrate {
-        False -> Ok(Nil)
-        True -> {
-          use _ <- result.try(
-            mitama_schema.migrate(ctx.conn)
-            |> result.replace_error("mitama_migration_failed"),
-          )
-          yata_schema.migrate(ctx.conn)
-          |> result.replace_error("yata_migration_failed")
-        }
-      })
-      let mitama_deps = build_mitama_deps(ctx.conn, ctx.composed_store)
-      process.send(mitama_deps_box, mitama_deps)
-
-      let jwks_name = process.new_name("mikoshi_yata_jwks")
-      let metrics_name = process.new_name("mikoshi_yata_metrics")
-      let jwks_handle = jwks_actor.handle_from_name(jwks_name)
-      let metrics_handle =
-        yata_metrics.MetricsHandle(process.named_subject(metrics_name))
-      let clock = yata_port.system_clock()
-
-      let id_token_port =
-        id_token_claims.oidc_id_token_claims_with_active_user_loader(fn(sub) {
-          case mitama_service.load_active_subject_claims(mitama_deps, sub) {
-            Ok(mat) -> Ok(mat)
-            Error(mikoshi_contracts.SubjectInactive) ->
-              Error(id_token_claims.SubjectInactive)
-            Error(mikoshi_contracts.ClaimsTemporarilyUnavailable(msg)) ->
-              Error(id_token_claims.TemporarilyUnavailable(msg))
-            Error(mikoshi_contracts.MalformedSubjectClaims(msg)) ->
-              Error(
-                id_token_claims.InvalidClaims(grant_claims.InvalidIdTokenClaim(
-                  msg,
-                )),
-              )
-          }
-        })
-      let userinfo_port =
-        userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(sub) {
-          case mitama_service.load_active_subject_claims(mitama_deps, sub) {
-            Ok(mat) -> Ok(mat)
-            Error(mikoshi_contracts.SubjectInactive) ->
-              Error(userinfo_claims.SubjectInactive)
-            Error(mikoshi_contracts.ClaimsTemporarilyUnavailable(msg)) ->
-              Error(userinfo_claims.TemporarilyUnavailable(msg))
-            Error(mikoshi_contracts.MalformedSubjectClaims(msg)) ->
-              Error(
-                userinfo_claims.InvalidClaims(
-                  grant_claims.InvalidUserClaimValue("subject_claims", msg),
-                ),
-              )
-          }
-        })
-      let ports =
-        kukuri_app.AppPorts(
-          authn: authn.trusted_in_process_authn(),
-          id_token_claims: id_token_port,
-          userinfo_claims: userinfo_port,
-          dns: bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
-            Error("dns_not_configured")
-          }),
-          bcl_transport: bcl_client.BclTransportPort(send_pinned_https: fn(_) {
-            Error(bcl_client.ConnectionFailed("bcl_not_configured"))
-          }),
-        )
-
-      let ext =
-        runtime.RuntimeExtensions(
-          wrap_public_handler: Some(fn(kukuri_deps, next) {
-            let flow_port = build_login_flow_port(kukuri_deps)
-            let yata_deps =
-              yata_http.YataHttpDeps(
-                config: yata_cfg,
-                conn: ctx.conn,
-                jwks: jwks_handle,
-                inspector: yata_port.OnboardingInspectorPort(inspect: fn(tk) {
-                  case
-                    mitama_service.inspect_onboarding_ticket(mitama_deps, tk)
-                  {
-                    Ok(spec) -> Ok(spec)
-                    Error(mitama_service.TicketStorageError(_)) ->
-                      Error(yata_port.OnboardingTicketUnavailable("storage"))
-                    Error(_) -> Error(yata_port.OnboardingTicketInvalid)
-                  }
-                }),
-                resolver: yata_port.AccountResolverPort(
-                  resolve: fn(identity, ticket_opt) {
-                    mitama_service.resolve_external_login(
-                      mitama_deps,
-                      identity,
-                      ticket_opt,
-                    )
-                    |> result.replace_error("resolver_storage_error")
-                  },
-                ),
-                flow: flow_port,
-                clock: clock,
-                crypto: yata_port.default_attempt_crypto(),
-                metrics: Some(metrics_handle),
-              )
-            fn(req) {
-              case
-                ui.try_handle(
-                  cfg.portal_client_id,
-                  cfg.portal_redirect_uri,
-                  mikoshi_kernel.resource_uri_to_string(cfg.mitama_resource_uri),
-                  req,
-                )
-              {
-                Some(resp) -> resp
-                None ->
-                  case yata_http.try_handle(yata_deps, req) {
-                    Some(resp) -> resp
-                    None ->
-                      case
-                        mitama_api.try_handle(
-                          kukuri_deps,
-                          mitama_deps,
-                          cfg.mitama_resource_uri,
-                          req,
-                        )
-                      {
-                        Some(resp) -> resp
-                        None -> next(req)
-                      }
-                  }
-              }
-            }
-          }),
-          wrap_internal_handler: Some(fn(_kukuri_deps, next) {
-            fn(req) {
-              case
-                internal_api.try_handle(
-                  mitama_deps,
-                  cfg.operator_bearer_token,
-                  req,
-                )
-              {
-                Some(resp) -> resp
-                None -> next(req)
-              }
-            }
-          }),
-          has_extra_children: True,
-          configure_supervisor: fn(sup) {
-            sup
-            |> static_supervisor.add(yata_metrics.child_spec(metrics_name))
-            |> static_supervisor.add(jwks_actor.child_spec(
-              jwks_name,
-              yata_cfg.endpoints,
-              clock,
-              Some(metrics_handle),
-            ))
-          },
-        )
-      Ok(kukuri_app.AppComposition(
-        ports: ports,
-        runtime_extensions: ext,
-        extra_metrics_renderer: Some(fn() {
-          yata_metrics.render_prometheus(metrics_handle)
-        }),
-      ))
-    })
+    kukuri_app.start_composed(
+      cfg.kukuri,
+      build_composition_fn(cfg, yata_cfg, mitama_deps_box),
+    )
   case start_res {
     Error(err) -> Error(kukuri_app.format_start_error(err))
     Ok(running) ->
@@ -225,6 +136,329 @@ pub fn start(cfg: MikoshiConfig) -> Result(RunningMikoshi, String) {
           Ok(RunningMikoshi(kukuri_app: running, mitama_deps: mitama_deps))
         Error(Nil) -> Error("missing_mitama_deps")
       }
+  }
+}
+
+/// Starts `mikoshi` and waits for `SIGTERM` (or unexpected supervisor/notifier exit).
+pub fn start_and_await_shutdown(
+  cfg: MikoshiConfig,
+  on_ready: fn(RunningMikoshi) -> Nil,
+) -> Result(String, String) {
+  use yata_cfg <- result.try(config.derive_yata_config(cfg))
+  let mitama_deps_box = process.new_subject()
+  kukuri_app.start_composed_and_await_shutdown(
+    cfg.kukuri,
+    build_composition_fn(cfg, yata_cfg, mitama_deps_box),
+    fn(running) {
+      case process.receive(mitama_deps_box, within: 1000) {
+        Ok(mitama_deps) ->
+          on_ready(RunningMikoshi(kukuri_app: running, mitama_deps: mitama_deps))
+        Error(Nil) -> Nil
+      }
+    },
+  )
+  |> result.map_error(fn(err) {
+    case err {
+      kukuri_app.StartupFailed(e) -> kukuri_app.format_start_error(e)
+      kukuri_app.ShutdownWaitFailed(m) -> m
+    }
+  })
+}
+
+fn build_composition_fn(
+  cfg: MikoshiConfig,
+  yata_cfg: yata_port.YataConfig,
+  mitama_deps_box: process.Subject(mitama_service.MitamaDeps),
+) -> fn(kukuri_app.AppCompositionContext) ->
+  Result(kukuri_app.AppComposition, String) {
+  fn(ctx: kukuri_app.AppCompositionContext) {
+    use _ <- result.try(case cfg.kukuri.database.auto_migrate {
+      False -> Ok(Nil)
+      True -> {
+        use _ <- result.try(
+          mitama_schema.migrate(ctx.conn)
+          |> result.replace_error("mitama_migration_failed"),
+        )
+        yata_schema.migrate(ctx.conn)
+        |> result.replace_error("yata_migration_failed")
+      }
+    })
+    use _ <- result.try(ensure_portal_client_seeded(cfg, ctx.store))
+    use bcl_t <- result.try(case cfg.kukuri.bcl_worker {
+      Some(_) ->
+        bcl_transport.erlang_https_transport()
+        |> result.map_error(fn(r) { "bcl_transport_init_failed:" <> r })
+      None ->
+        Ok(
+          bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+            Error(bcl_client.ConnectionFailed("bcl_worker_disabled"))
+          }),
+        )
+    })
+
+    let mitama_deps = build_mitama_deps(ctx.conn, ctx.composed_store)
+    process.send(mitama_deps_box, mitama_deps)
+
+    let jwks_name = process.new_name("mikoshi_yata_jwks")
+    let metrics_name = process.new_name("mikoshi_yata_metrics")
+    let jwks_handle = jwks_actor.handle_from_name(jwks_name)
+    let metrics_handle =
+      yata_metrics.MetricsHandle(process.named_subject(metrics_name))
+    let clock = yata_port.system_clock()
+
+    let id_token_port =
+      id_token_claims.oidc_id_token_claims_with_active_user_loader(fn(sub) {
+        case mitama_service.load_active_subject_claims(mitama_deps, sub) {
+          Ok(mat) -> Ok(mat)
+          Error(mikoshi_contracts.SubjectInactive) ->
+            Error(id_token_claims.SubjectInactive)
+          Error(mikoshi_contracts.ClaimsTemporarilyUnavailable(msg)) ->
+            Error(id_token_claims.TemporarilyUnavailable(msg))
+          Error(mikoshi_contracts.MalformedSubjectClaims(msg)) ->
+            Error(
+              id_token_claims.InvalidClaims(grant_claims.InvalidIdTokenClaim(
+                msg,
+              )),
+            )
+        }
+      })
+    let userinfo_port =
+      userinfo_claims.oidc_userinfo_claims_with_active_user_loader(fn(sub) {
+        case mitama_service.load_active_subject_claims(mitama_deps, sub) {
+          Ok(mat) -> Ok(mat)
+          Error(mikoshi_contracts.SubjectInactive) ->
+            Error(userinfo_claims.SubjectInactive)
+          Error(mikoshi_contracts.ClaimsTemporarilyUnavailable(msg)) ->
+            Error(userinfo_claims.TemporarilyUnavailable(msg))
+          Error(mikoshi_contracts.MalformedSubjectClaims(msg)) ->
+            Error(
+              userinfo_claims.InvalidClaims(grant_claims.InvalidUserClaimValue(
+                "subject_claims",
+                msg,
+              )),
+            )
+        }
+      })
+    let ports =
+      kukuri_app.AppPorts(
+        authn: authn.trusted_in_process_authn(),
+        id_token_claims: id_token_port,
+        userinfo_claims: userinfo_port,
+        dns: bcl_transport.erlang_dns_resolver(),
+        bcl_transport: bcl_t,
+      )
+
+    let ext =
+      runtime.RuntimeExtensions(
+        wrap_public_handler: Some(fn(kukuri_deps, next) {
+          let flow_port = build_login_flow_port(kukuri_deps)
+          let yata_deps =
+            yata_http.YataHttpDeps(
+              config: yata_cfg,
+              conn: ctx.conn,
+              jwks: jwks_handle,
+              inspector: yata_port.OnboardingInspectorPort(inspect: fn(tk) {
+                case mitama_service.inspect_onboarding_ticket(mitama_deps, tk) {
+                  Ok(spec) -> Ok(spec)
+                  Error(mitama_service.TicketStorageError(_)) ->
+                    Error(yata_port.OnboardingTicketUnavailable("storage"))
+                  Error(_) -> Error(yata_port.OnboardingTicketInvalid)
+                }
+              }),
+              resolver: yata_port.AccountResolverPort(
+                resolve: fn(identity, ticket_opt) {
+                  mitama_service.resolve_external_login(
+                    mitama_deps,
+                    identity,
+                    ticket_opt,
+                  )
+                  |> result.replace_error("resolver_storage_error")
+                },
+              ),
+              flow: flow_port,
+              clock: clock,
+              crypto: yata_port.default_attempt_crypto(),
+              metrics: Some(metrics_handle),
+            )
+          fn(req) {
+            case
+              ui.try_handle(
+                yata_cfg.base_path,
+                cfg.portal_client_id,
+                cfg.portal_redirect_uri,
+                mikoshi_kernel.resource_uri_to_string(cfg.mitama_resource_uri),
+                req,
+              )
+            {
+              Some(resp) -> resp
+              None ->
+                case yata_http.try_handle(yata_deps, req) {
+                  Some(resp) -> resp
+                  None ->
+                    case
+                      mitama_api.try_handle(
+                        yata_cfg.base_path,
+                        kukuri_deps,
+                        mitama_deps,
+                        cfg.mitama_resource_uri,
+                        req,
+                      )
+                    {
+                      Some(resp) -> resp
+                      None -> next(req)
+                    }
+                }
+            }
+          }
+        }),
+        wrap_internal_handler: Some(fn(_kukuri_deps, next) {
+          fn(req: request.Request(String)) {
+            case is_blocked_internal_login_path(req.path, yata_cfg.base_path) {
+              True ->
+                response.new(404)
+                |> response.set_header(
+                  "content-type",
+                  "application/json; charset=utf-8",
+                )
+                |> response.set_header("cache-control", "no-store")
+                |> response.set_header("x-content-type-options", "nosniff")
+                |> response.set_body(
+                  json.to_string(
+                    json.object([
+                      #("error", json.string("not_found")),
+                      #(
+                        "error_description",
+                        json.string(
+                          "external login completion endpoint is disabled in mikoshi",
+                        ),
+                      ),
+                    ]),
+                  ),
+                )
+              False ->
+                case
+                  internal_api.try_handle(
+                    yata_cfg.base_path,
+                    mitama_deps,
+                    cfg.operator_bearer_token,
+                    req,
+                  )
+                {
+                  Some(resp) -> resp
+                  None -> next(req)
+                }
+            }
+          }
+        }),
+        has_extra_children: True,
+        configure_supervisor: fn(sup) {
+          sup
+          |> static_supervisor.add(yata_metrics.child_spec(metrics_name))
+          |> static_supervisor.add(jwks_actor.child_spec(
+            jwks_name,
+            yata_cfg.endpoints,
+            clock,
+            Some(metrics_handle),
+          ))
+        },
+        extra_maintenance_hook: Some(fn(now) {
+          use _ <- result.try(
+            yata_store.purge_expired(ctx.conn, now)
+            |> result.map_error(fn(e) {
+              "yata_purge_failed:" <> string.inspect(e)
+            }),
+          )
+          mitama_repo.expire_all_elapsed_pending_invitations(
+            ctx.conn,
+            mitama_port.classify_pg_error,
+            now,
+          )
+          |> result.map(fn(_) { Nil })
+          |> result.map_error(fn(e) {
+            "mitama_expire_invites_failed:" <> string.inspect(e)
+          })
+        }),
+      )
+    Ok(kukuri_app.AppComposition(
+      ports: ports,
+      runtime_extensions: ext,
+      extra_metrics_renderer: Some(fn() {
+        yata_metrics.render_prometheus(metrics_handle)
+      }),
+    ))
+  }
+}
+
+fn ensure_portal_client_seeded(
+  cfg: MikoshiConfig,
+  store: kukuri_store.Store,
+) -> Result(Nil, String) {
+  use portal_cid <- result.try(
+    mikoshi_kernel.new_client_id(cfg.portal_client_id)
+    |> result.replace_error("invalid_portal_client_id"),
+  )
+  use portal_redir <- result.try(
+    mikoshi_kernel.new_redirect_uri(cfg.portal_redirect_uri)
+    |> result.replace_error("invalid_portal_redirect_uri"),
+  )
+  use s_openid <- result.try(
+    mikoshi_kernel.new_scope("openid") |> result.replace_error("invalid_scope"),
+  )
+  use s_profile <- result.try(
+    mikoshi_kernel.new_scope("profile") |> result.replace_error("invalid_scope"),
+  )
+  use s_email <- result.try(
+    mikoshi_kernel.new_scope("email") |> result.replace_error("invalid_scope"),
+  )
+  use s_portal <- result.try(
+    mikoshi_kernel.new_scope("mitama:portal")
+    |> result.replace_error("invalid_scope"),
+  )
+  let tx_res =
+    store.run_transaction(fn(repos) {
+      case repos.get_client_for_update(portal_cid) {
+        Error(_) -> Error(kukuri_store.AbortTransaction)
+        Ok(Some(_)) -> Ok(Nil)
+        Ok(None) ->
+          case
+            kukuri_client.new_client(
+              id: portal_cid,
+              redirect_uris: [portal_redir],
+              allowed_scopes: [s_openid, s_profile, s_email, s_portal],
+              allowed_resources: [cfg.mitama_resource_uri],
+              profile: kukuri_client.PublicClient,
+              backchannel_logout_uri: None,
+            )
+          {
+            Error(_) -> Error(kukuri_store.AbortTransaction)
+            Ok(client) ->
+              repos.insert_client(client)
+              |> result.replace_error(kukuri_store.AbortTransaction)
+          }
+      }
+    })
+  case tx_res {
+    Ok(Nil) -> Ok(Nil)
+    Error(_) -> Error("portal_client_seed_failed")
+  }
+}
+
+fn is_blocked_internal_login_path(path: String, base_path: String) -> Bool {
+  let rel = case base_path {
+    "" -> path
+    prefix ->
+      case string.starts_with(path, prefix <> "/") {
+        True -> string.drop_start(path, string.length(prefix))
+        False -> path
+      }
+  }
+  let segments =
+    rel
+    |> string.split("/")
+    |> list.filter(fn(s) { s != "" })
+  case segments {
+    ["internal", "login", ..] -> True
+    _ -> False
   }
 }
 

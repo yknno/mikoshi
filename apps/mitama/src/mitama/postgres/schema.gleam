@@ -25,6 +25,15 @@ pub type AppliedMigration {
   AppliedMigration(version: Int, name: String, applied_at_unix: Int)
 }
 
+pub type MitamaMigrationStatus {
+  MitamaMigrationStatus(
+    applied_versions: List(Int),
+    pending_versions: List(Int),
+    current_version: Int,
+    target_version: Int,
+  )
+}
+
 pub fn migrations() -> List(Migration) {
   [
     Migration(
@@ -32,6 +41,27 @@ pub fn migrations() -> List(Migration) {
       name: "initial_mitama_schema",
       statements: v1_ddl_statements(),
     ),
+    Migration(
+      version: 2,
+      name: "suspended_by_and_expired_invitation_state",
+      statements: v2_ddl_statements(),
+    ),
+  ]
+}
+
+pub fn v2_ddl_statements() -> List(String) {
+  [
+    "ALTER TABLE mitama_accounts ADD COLUMN IF NOT EXISTS suspended_by TEXT CHECK (suspended_by IS NULL OR suspended_by IN ('org', 'operator'))",
+    "UPDATE mitama_accounts SET suspended_by = 'org' WHERE status = 'suspended' AND suspended_by IS NULL",
+    "ALTER TABLE mitama_accounts DROP CONSTRAINT IF EXISTS mitama_accounts_status_chk",
+    "ALTER TABLE mitama_accounts ADD CONSTRAINT mitama_accounts_status_chk CHECK (
+      (status = 'active' AND suspended_at IS NULL AND suspension_reason IS NULL AND suspended_by IS NULL AND terminated_at IS NULL AND termination_kind IS NULL)
+      OR (status = 'suspended' AND suspended_at IS NOT NULL AND suspension_reason IS NOT NULL AND suspended_by IS NOT NULL AND terminated_at IS NULL AND termination_kind IS NULL)
+      OR (status = 'terminated' AND terminated_at IS NOT NULL AND termination_kind IS NOT NULL)
+    )",
+    "ALTER TABLE mitama_invitations DROP CONSTRAINT IF EXISTS mitama_invitations_state_check",
+    "ALTER TABLE mitama_invitations DROP CONSTRAINT IF EXISTS mitama_invitations_state_chk",
+    "ALTER TABLE mitama_invitations ADD CONSTRAINT mitama_invitations_state_chk CHECK (state IN ('pending', 'accepted', 'revoked', 'expired'))",
   ]
 }
 
@@ -243,6 +273,54 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
     Error(pog.TransactionQueryError(qerr)) ->
       Error(port.classify_pg_error(qerr))
   }
+}
+
+pub fn migration_status(
+  conn: pog.Connection,
+) -> Result(MitamaMigrationStatus, StoreError) {
+  let all_versions = list.map(migrations(), fn(m) { m.version })
+  let target =
+    list.fold(all_versions, 0, fn(acc, v) {
+      case v > acc {
+        True -> v
+        False -> acc
+      }
+    })
+  use exists <- result.try(
+    pog.query("SELECT to_regclass('mitama_schema_migrations') IS NOT NULL")
+    |> pog.returning({
+      use b <- decode.field(0, decode.bool)
+      decode.success(b)
+    })
+    |> pog.execute(conn)
+    |> result.map_error(port.classify_pg_error)
+    |> result.try(fn(r) {
+      case r.rows {
+        [b] -> Ok(b)
+        _ -> Error(StorageFailure("regclass_query_failed"))
+      }
+    }),
+  )
+  use applied <- result.try(case exists {
+    False -> Ok([])
+    True -> list_applied_tx(conn)
+  })
+  let applied_versions = list.map(applied, fn(a) { a.version })
+  let pending_versions =
+    list.filter(all_versions, fn(v) { !list.contains(applied_versions, v) })
+  let current =
+    list.fold(applied_versions, 0, fn(acc, v) {
+      case v > acc {
+        True -> v
+        False -> acc
+      }
+    })
+  Ok(MitamaMigrationStatus(
+    applied_versions: applied_versions,
+    pending_versions: pending_versions,
+    current_version: current,
+    target_version: target,
+  ))
 }
 
 pub fn purge_advisory_lock_key() -> #(Int, Int) {

@@ -96,7 +96,12 @@ pub fn usability_and_deactivation_receipt_test() {
 
   // Suspend produces opaque pending deactivation requiring receipt.
   let assert Ok(pending_suspend) =
-    account.suspend_account(acc, "leave_of_absence", ts(1_700_000_100))
+    account.suspend_account(
+      acc,
+      "leave_of_absence",
+      account.SuspendedByOrg,
+      ts(1_700_000_100),
+    )
   let receipt = account.acknowledge_subject_revocation(pending_suspend)
   let assert Ok(finalized_suspend) =
     account.finalize_deactivation(pending_suspend, receipt)
@@ -108,6 +113,7 @@ pub fn usability_and_deactivation_receipt_test() {
     account.suspend_account(
       account.create_managed_account(sub("u-other"), org_id, None, t0),
       "test",
+      account.SuspendedByOrg,
       ts(1_700_000_100),
     )
   let other_receipt = account.acknowledge_subject_revocation(other_pending)
@@ -818,7 +824,14 @@ fn run_steps(
                   {
                     Error(_) -> a
                     Ok(Nil) ->
-                      case account.suspend_account(a, "seq", now) {
+                      case
+                        account.suspend_account(
+                          a,
+                          "seq",
+                          account.SuspendedByOrg,
+                          now,
+                        )
+                      {
                         Error(_) -> a
                         Ok(p) ->
                           case
@@ -1005,4 +1018,76 @@ fn assert_all_invariants(
   // Invariant 6: active org always retains >= 1 usable OrgOwner.
   let owners = owner_snapshots(accounts, identities, memberships)
   assert membership.count_usable_owners(owners) >= 1
+}
+
+pub fn operator_suspension_and_expire_invitation_test() {
+  let org_id = oid("org-op")
+  let t0 = ts(1_700_000_000)
+  let t1 = ts(1_700_000_100)
+  let t2 = ts(1_700_000_200)
+  let managed =
+    account.create_managed_account(sub("u-op-emp"), org_id, Some("Emp"), t0)
+  let assert Ok(email) = mikoshi_contracts.verified_email("op-emp@acme.test")
+  let ext =
+    account.link_external_identity(
+      managed.subject,
+      make_verified_identity("g-op-emp", email, t0),
+      t0,
+    )
+
+  // Org owner cannot resume an operator emergency suspension.
+  let assert Ok(op_pend) =
+    account.suspend_account(
+      managed,
+      "compromised",
+      account.SuspendedByOperator,
+      t1,
+    )
+  let assert Ok(op_fin) =
+    account.finalize_deactivation(
+      op_pend,
+      account.acknowledge_subject_revocation(op_pend),
+    )
+  assert account.resume_managed_account(op_fin.account, org_id)
+    == Error(account.CannotResumeOperatorSuspension)
+  assert !account.is_usable_account(op_fin.account, [ext])
+
+  // Platform operator can resume an operator emergency suspension.
+  let assert Ok(op_resumed) = account.operator_resume_account(op_fin.account)
+  assert account.is_usable_account(op_resumed, [ext])
+
+  // Self-owned account suspended by operator cannot self-withdraw.
+  let self_acc =
+    account.create_self_owned_account(
+      sub("u-op-self"),
+      make_verified_identity("g-op-self", email, t0),
+      t0,
+    )
+  let assert Ok(self_pend) =
+    account.suspend_account(self_acc, "abuse", account.SuspendedByOperator, t1)
+  let assert Ok(self_fin) =
+    account.finalize_deactivation(
+      self_pend,
+      account.acknowledge_subject_revocation(self_pend),
+    )
+  assert account.withdraw_self_account(self_fin.account, [ext], t2)
+    == Error(account.AccountIsSuspended)
+
+  // Expire invitation transitions Pending -> ExpiredState.
+  let assert Ok(org) = organization.create_organization(org_id, "Acme", t0)
+  let assert Ok(inv) =
+    invitation.create_bind_managed_invitation(
+      id: iid("inv-exp"),
+      org: org,
+      target_account: managed,
+      email: "op-emp@acme.test",
+      token_hash: hash(9),
+      expires_at: t1,
+      invited_by: None,
+      created_at: t0,
+    )
+  let assert Ok(expired) = invitation.expire_invitation(inv, t2)
+  assert expired.state == invitation.InvitationExpiredState(t2)
+  assert invitation.expire_invitation(expired, t2)
+    == Error(invitation.InvitationNotPending)
 }

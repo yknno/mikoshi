@@ -84,6 +84,17 @@ pub fn run_once(
   deps: Deps,
   config: MaintenanceConfig,
 ) -> Result(MaintenanceTickStats, UsecaseError) {
+  run_once_with_hook(deps, config, None)
+}
+
+/// Runs one maintenance pass and optionally invokes a composition-root hook
+/// (for example purging `yata_login_attempts` and expiring elapsed `mitama`
+/// invitations) using the current `deps.clock.now()` timestamp.
+pub fn run_once_with_hook(
+  deps: Deps,
+  config: MaintenanceConfig,
+  extra_hook: Option(fn(mikoshi_kernel.Timestamp) -> Result(Nil, String)),
+) -> Result(MaintenanceTickStats, UsecaseError) {
   use sweep <- result.try(admin_service.sweep_expired_sessions(
     deps,
     config.session_sweep_limit,
@@ -98,6 +109,18 @@ pub fn run_once(
   let assert Ok(cutoff) =
     mikoshi_kernel.timestamp_from_unix_seconds(cutoff_unix)
   use purge <- result.try(admin_service.purge_expired(deps, cutoff))
+  use _ <- result.try(case extra_hook {
+    None -> Ok(Nil)
+    Some(hook) ->
+      case exception.rescue(fn() { hook(now) }) {
+        Ok(Ok(Nil)) -> Ok(Nil)
+        Ok(Error(reason)) -> Error(types.Storage(store.Retryable(reason)))
+        Error(_) ->
+          Error(
+            types.Storage(store.Retryable("extra_maintenance_hook_panicked")),
+          )
+      }
+  })
   Ok(MaintenanceTickStats(sweep: sweep, purge: purge))
 }
 
@@ -133,9 +156,10 @@ fn map_usecase_error_to_kagura(err: UsecaseError) -> kagura.KaguraError {
 fn run_recurring_step(
   deps: Deps,
   config: MaintenanceConfig,
+  extra_hook: Option(fn(mikoshi_kernel.Timestamp) -> Result(Nil, String)),
   on_stats: fn(MaintenanceTickStats) -> Nil,
 ) -> Result(recurring.RecurringStepOutcome, kagura.KaguraError) {
-  case run_once(deps, config) {
+  case run_once_with_hook(deps, config, extra_hook) {
     Ok(stats) -> {
       let _ = exception.rescue(fn() { on_stats(stats) })
       case stats.sweep.sessions_expired >= config.session_sweep_limit {
@@ -161,7 +185,9 @@ pub fn start_recurring(
     clock: kagura.Clock(now: deps.clock.now),
     config: to_recurring_config(config, node_id),
     external_is_draining: external_is_draining,
-    task: fn(_slot_now) { run_recurring_step(deps, config, fn(_) { Nil }) },
+    task: fn(_slot_now) {
+      run_recurring_step(deps, config, None, fn(_) { Nil })
+    },
   )
 }
 
@@ -213,6 +239,33 @@ pub fn supervised_recurring_with_observability(
   on_event on_event: fn(recurring.RecurringEvent) -> Nil,
   on_stats on_stats: fn(MaintenanceTickStats) -> Nil,
 ) -> supervision.ChildSpecification(RecurringTask) {
+  supervised_recurring_with_observability_and_hook(
+    deps: deps,
+    backend: backend,
+    config: config,
+    node_id: node_id,
+    external_is_draining: external_is_draining,
+    extra_hook: None,
+    on_event: on_event,
+    on_stats: on_stats,
+  )
+}
+
+/// Returns a supervised child specification for the leaderless
+/// `kagura/recurring` maintenance task wired to drain, telemetry, and an
+/// optional composition-root maintenance hook.
+pub fn supervised_recurring_with_observability_and_hook(
+  deps deps: Deps,
+  backend backend: KaguraBackend,
+  config config: MaintenanceConfig,
+  node_id node_id: kagura.NodeId,
+  external_is_draining external_is_draining: fn() -> Bool,
+  extra_hook extra_hook: Option(
+    fn(mikoshi_kernel.Timestamp) -> Result(Nil, String),
+  ),
+  on_event on_event: fn(recurring.RecurringEvent) -> Nil,
+  on_stats on_stats: fn(MaintenanceTickStats) -> Nil,
+) -> supervision.ChildSpecification(RecurringTask) {
   recurring.supervised_direct_task_with_drain_check(
     backend: backend,
     clock: kagura.Clock(now: deps.clock.now),
@@ -221,7 +274,9 @@ pub fn supervised_recurring_with_observability(
       on_event,
     ),
     external_is_draining: external_is_draining,
-    task: fn(_slot_now) { run_recurring_step(deps, config, on_stats) },
+    task: fn(_slot_now) {
+      run_recurring_step(deps, config, extra_hook, on_stats)
+    },
   )
 }
 

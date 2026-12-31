@@ -13,29 +13,43 @@ import mikoshi_kernel/credential
 import mitama/service as mitama_service
 import mitama_account
 
-/// Handles operator-only `/internal/mitama/*` endpoints authenticated with the
-/// configured Bearer token using constant-time comparison.
+/// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
+/// with the configured Bearer token using constant-time comparison.
 pub fn try_handle(
+  base_path: String,
   mitama_deps: mitama_service.MitamaDeps,
   operator_token_opt: Option(String),
   req: Request(String),
 ) -> Option(Response(String)) {
-  case string.starts_with(req.path, "/internal/mitama/") {
-    False -> None
-    True ->
-      case authorize_operator(operator_token_opt, req) {
-        Error(resp) -> Some(resp)
-        Ok(Nil) -> Some(dispatch(mitama_deps, req))
+  case strip_base_path(req.path, base_path) {
+    Error(Nil) -> None
+    Ok(rel_path) ->
+      case string.starts_with(rel_path, "/internal/mitama/") {
+        False -> None
+        True ->
+          case authorize_operator(operator_token_opt, req) {
+            Error(resp) -> Some(resp)
+            Ok(Nil) ->
+              case req.method {
+                Post ->
+                  case require_json_content_type(req) {
+                    Error(resp) -> Some(resp)
+                    Ok(Nil) -> Some(dispatch(mitama_deps, rel_path, req))
+                  }
+                _ -> Some(dispatch(mitama_deps, rel_path, req))
+              }
+          }
       }
   }
 }
 
 fn dispatch(
   deps: mitama_service.MitamaDeps,
+  rel_path: String,
   req: Request(String),
 ) -> Response(String) {
   let segments =
-    req.path
+    rel_path
     |> string.split("/")
     |> list.filter(fn(s) { s != "" })
   case req.method, segments {
@@ -43,11 +57,15 @@ fn dispatch(
       handle_create_org(deps, req)
     Post, ["internal", "mitama", "accounts", raw_sub, "suspend"] ->
       handle_emergency_suspend(deps, raw_sub, req)
+    Post, ["internal", "mitama", "accounts", raw_sub, "resume"] ->
+      handle_operator_resume(deps, raw_sub, req)
     Post,
       ["internal", "mitama", "organizations", raw_org, "recovery-invitations"]
     -> handle_owner_recovery(deps, raw_org, req)
     Post, ["internal", "mitama", "access-check-clients"] ->
       handle_allow_access_check(deps, req)
+    Post, ["internal", "mitama", "access-check-clients", "revoke"] ->
+      handle_revoke_access_check(deps, req)
     _, _ -> json_error(404, "not_found", "unknown internal mitama endpoint")
   }
 }
@@ -292,6 +310,72 @@ fn handle_allow_access_check(
   }
 }
 
+fn handle_operator_resume(
+  deps: mitama_service.MitamaDeps,
+  raw_sub: String,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use reason <- decode.field("reason", decode.string)
+    decode.success(reason)
+  }
+  case
+    mikoshi_kernel.new_subject(raw_sub),
+    json.parse(from: req.body, using: decoder)
+  {
+    Error(_), _ -> json_error(400, "invalid_request", "invalid subject")
+    _, Error(_) -> json_error(400, "invalid_request", "reason is required")
+    Ok(subject), Ok(reason) ->
+      case mitama_service.operator_resume_account(deps, subject, reason) {
+        Ok(acc) ->
+          json_response(
+            200,
+            json.object([
+              #(
+                "subject",
+                json.string(mikoshi_kernel.subject_to_string(acc.subject)),
+              ),
+              #("status", json.string("active")),
+            ]),
+          )
+        Error(err) -> map_mitama_error(err)
+      }
+  }
+}
+
+fn handle_revoke_access_check(
+  deps: mitama_service.MitamaDeps,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use client_id <- decode.field("client_id", decode.string)
+    use org_id <- decode.field("org_id", decode.string)
+    decode.success(#(client_id, org_id))
+  }
+  case json.parse(from: req.body, using: decoder) {
+    Error(_) -> json_error(400, "invalid_request", "invalid JSON body")
+    Ok(#(raw_cid, raw_oid)) ->
+      case
+        mikoshi_kernel.new_client_id(raw_cid),
+        mitama_account.new_org_id(raw_oid)
+      {
+        Ok(cid), Ok(oid) ->
+          case
+            mitama_service.operator_revoke_access_check_client(deps, cid, oid)
+          {
+            Ok(Nil) ->
+              json_response(
+                200,
+                json.object([#("status", json.string("revoked"))]),
+              )
+            Error(err) -> map_mitama_error(err)
+          }
+        _, _ ->
+          json_error(400, "invalid_request", "invalid client_id or org_id")
+      }
+  }
+}
+
 fn authorize_operator(
   expected_opt: Option(String),
   req: Request(String),
@@ -299,7 +383,7 @@ fn authorize_operator(
   case expected_opt {
     None -> Error(json_error(404, "not_found", "operator API disabled"))
     Some(expected) ->
-      case request.get_header(req, "authorization") {
+      case get_single_header(req, "authorization") {
         Ok(hdr) ->
           case string.split_once(hdr, " ") {
             Ok(#(scheme, presented)) ->
@@ -315,6 +399,70 @@ fn authorize_operator(
           }
         Error(Nil) -> Error(json_error(401, "invalid_token", "unauthorized"))
       }
+  }
+}
+
+fn strip_base_path(path: String, base_path: String) -> Result(String, Nil) {
+  case base_path {
+    "" -> Ok(path)
+    prefix ->
+      case path == prefix {
+        True -> Ok("/")
+        False ->
+          case string.starts_with(path, prefix <> "/") {
+            True -> Ok(string.drop_start(path, string.length(prefix)))
+            False -> Error(Nil)
+          }
+      }
+  }
+}
+
+fn get_single_header(
+  req: Request(String),
+  name: String,
+) -> Result(String, Nil) {
+  let target = string.lowercase(name)
+  let matches =
+    list.filter_map(req.headers, fn(h) {
+      case string.lowercase(h.0) == target {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+  case matches {
+    [single] -> Ok(single)
+    _ -> Error(Nil)
+  }
+}
+
+fn require_json_content_type(
+  req: Request(String),
+) -> Result(Nil, Response(String)) {
+  case get_single_header(req, "content-type") {
+    Ok(ct) -> {
+      let media =
+        ct
+        |> string.split(";")
+        |> list.first
+        |> result.unwrap("")
+        |> string.trim
+        |> string.lowercase
+      case media == "application/json" {
+        True -> Ok(Nil)
+        False ->
+          Error(json_error(
+            415,
+            "unsupported_media_type",
+            "content-type must be application/json",
+          ))
+      }
+    }
+    Error(Nil) ->
+      Error(json_error(
+        415,
+        "unsupported_media_type",
+        "content-type must be application/json",
+      ))
   }
 }
 

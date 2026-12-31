@@ -118,6 +118,63 @@ pub fn migrate(conn: pog.Connection) -> Result(Nil, String) {
   }
 }
 
+pub type YataMigrationStatus {
+  YataMigrationStatus(
+    applied_versions: List(Int),
+    pending_versions: List(Int),
+    current_version: Int,
+    target_version: Int,
+  )
+}
+
+pub fn migration_status(
+  conn: pog.Connection,
+) -> Result(YataMigrationStatus, String) {
+  let all_versions = list.map(migrations(), fn(m) { m.version })
+  let target =
+    list.fold(all_versions, 0, fn(acc, v) {
+      case v > acc {
+        True -> v
+        False -> acc
+      }
+    })
+  use exists <- result.try(
+    pog.query("SELECT to_regclass('yata_schema_migrations') IS NOT NULL")
+    |> pog.returning({
+      use b <- decode.field(0, decode.bool)
+      decode.success(b)
+    })
+    |> pog.execute(conn)
+    |> result.replace_error("regclass_query_failed")
+    |> result.try(fn(r) {
+      case r.rows {
+        [b] -> Ok(b)
+        _ -> Error("regclass_query_failed")
+      }
+    }),
+  )
+  use applied <- result.try(case exists {
+    False -> Ok([])
+    True -> list_applied_tx(conn)
+  })
+  let applied_versions = list.map(applied, fn(a) { a.version })
+  let pending_versions =
+    list.filter(all_versions, fn(v) { !list.contains(applied_versions, v) })
+  let current =
+    list.fold(applied_versions, 0, fn(acc, v) {
+      case v > acc {
+        True -> v
+        False -> acc
+      }
+    })
+  Ok(YataMigrationStatus(
+    applied_versions: applied_versions,
+    pending_versions: pending_versions,
+    current_version: current,
+    target_version: target,
+  ))
+}
+
 pub fn purge_advisory_lock_key() -> #(Int, Int) {
   #(migrate_advisory_lock_class, purge_advisory_lock_obj)
 }

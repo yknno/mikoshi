@@ -612,7 +612,7 @@ pub fn concurrent_suspension_vs_login_and_last_owner_pg_test() {
             repo.get_account(tx_conn, port.classify_pg_error, emp_sub, True)
           let assert Ok(_) =
             pog.query(
-              "UPDATE mitama_accounts SET status = 'suspended', suspended_at = 1700000050, suspension_reason = 'lock_test' WHERE subject = $1",
+              "UPDATE mitama_accounts SET status = 'suspended', suspended_at = 1700000050, suspension_reason = 'lock_test', suspended_by = 'org' WHERE subject = $1",
             )
             |> pog.parameter(
               pog.text(mikoshi_kernel.subject_to_string(emp_sub)),
@@ -807,4 +807,234 @@ pub fn missing_invitation_ticket_commits_audit_and_returns_rejected_test() {
     |> pog.returning(decode.at([0], decode.int))
     |> pog.execute(conn)
   assert count == 1
+}
+
+pub fn expired_invites_operator_suspend_org_view_and_partner_dissolve_test() {
+  let conn = start_pg_pool("fixes_pg", 4)
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+
+  // --- 1. Expired initial owner invite -> recovery reuses unbound owner account ---
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-fix-a")),
+      "Fix Acme",
+      service.InitialManagedOwner(Some("Initial Owner")),
+      "owner@fix.test",
+      60,
+    )
+  let assert Some(initial_owner_sub) = org_a.initial_owner_subject
+
+  // Advance past expiry; initial invite fails.
+  let t1 = ts(1_700_000_120)
+  process.send(set_clock, SetTime(t1))
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-owner", "owner@fix.test", t1),
+      Some(org_a.initial_ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("invitation_unavailable"))
+
+  // Operator recovery re-invite for the same email reuses the unbound initial owner.
+  let assert Ok(recovery) =
+    service.operator_issue_owner_recovery_invitation(
+      deps,
+      oid("org-fix-a"),
+      service.InitialManagedOwner(Some("Recovered")),
+      "owner@fix.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: bound_owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-owner", "owner@fix.test", t1),
+      Some(recovery.ticket),
+    )
+  assert bound_owner_sub == initial_owner_sub
+
+  // --- 2. Expired employee & collaborator invites + reissue + maintenance sweep ---
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      "emp@fix.test",
+      Some("Pending Emp"),
+      membership.OrgMember,
+      60,
+    )
+  let assert Ok(collab_exp) =
+    service.invite_collaborator(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "collab@gmail.com",
+      60,
+    )
+
+  // Before expiry, management view shows both pending invitations and unbound employee.
+  let assert Ok(view_before) =
+    service.get_organization_management_view(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+    )
+  assert list.length(view_before.pending_invitations) == 2
+  assert list.any(view_before.employee_summaries, fn(e) {
+    e.account.subject == emp.account.subject
+    && !e.is_bound
+    && e.pending_invitation_email == Some("emp@fix.test")
+  })
+
+  // Advance past expiry: management view excludes expired invites (M1).
+  let t2 = ts(1_700_000_240)
+  process.send(set_clock, SetTime(t2))
+  let assert Ok(view_after_exp) =
+    service.get_organization_management_view(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+    )
+  assert view_after_exp.pending_invitations == []
+
+  // Maintenance sweep marks elapsed pending invites 'expired'.
+  let assert Ok(expired_count) =
+    repo.expire_all_elapsed_pending_invitations(
+      conn,
+      port.classify_pg_error,
+      t2,
+    )
+  assert expired_count == 2
+  let assert Ok(Some(reloaded_collab)) =
+    repo.get_invitation(
+      conn,
+      port.classify_pg_error,
+      collab_exp.invitation.id,
+      False,
+    )
+  assert reloaded_collab.state == invitation.InvitationExpiredState(t2)
+
+  // Reissuing bind invite for unbound employee succeeds without withdraw_subject.
+  let assert Ok(reissued) =
+    service.reissue_managed_bind_invitation(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      emp.account.subject,
+      "emp@fix.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp", "emp@fix.test", t2),
+      Some(reissued.ticket),
+    )
+  assert emp_sub == emp.account.subject
+
+  // Re-inviting same collaborator email succeeds.
+  let assert Ok(collab_new) =
+    service.invite_collaborator(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "collab@gmail.com",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: collab_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-collab", "collab@gmail.com", t2),
+      Some(collab_new.ticket),
+    )
+
+  // --- 3. Operator emergency suspend vs org resume & self-withdraw block (C1) ---
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, emp_sub, "compromised")
+  assert service.resume_managed_account(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      emp_sub,
+    )
+    == Error(service.DomainAccountError(account.CannotResumeOperatorSuspension))
+  let assert Ok(_) = service.operator_resume_account(deps, emp_sub, "cleared")
+  assert result.is_ok(service.load_active_subject_claims(deps, emp_sub))
+
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, collab_sub, "abuse")
+  assert service.withdraw_self(deps, collab_sub)
+    == Error(service.Unauthenticated)
+  let assert Ok(_) =
+    service.operator_resume_account(deps, collab_sub, "cleared")
+  assert result.is_ok(service.withdraw_self(deps, collab_sub))
+
+  // --- 4. Dissolving partner org closes host org's PartnerOrg engagement & pending invites (M2) ---
+  let assert Ok(org_x) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-fix-x")),
+      "Fix Partner",
+      service.InitialManagedOwner(None),
+      "ox@partner.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: ox_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-ox", "ox@partner.test", t2),
+      Some(org_x.initial_ticket),
+    )
+  let assert Ok(eng) =
+    service.create_engagement(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      organization.PartnerOrg(oid("org-fix-x")),
+      "Contract X",
+      None,
+    )
+  let assert Ok(partner_inv) =
+    service.invite_collaborator(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      invitation.InviteUnderEngagement(eng.id),
+      membership.OrgMember,
+      "ox@partner.test",
+      3600,
+    )
+  let assert Ok(_) =
+    service.dissolve_organization(deps, ox_sub, oid("org-fix-x"))
+  let assert Ok(Some(reloaded_eng)) =
+    repo.get_engagement(conn, port.classify_pg_error, eng.id, False)
+  assert option.is_some(reloaded_eng.ended_at)
+  let assert Ok(Some(reloaded_pinv)) =
+    repo.get_invitation(
+      conn,
+      port.classify_pg_error,
+      partner_inv.invitation.id,
+      False,
+    )
+  assert reloaded_pinv.state == invitation.InvitationRevoked(t2)
+
+  // Reclaim employee then dissolve org-fix-a cleanly (no orphan initial owner!).
+  let assert Ok(_) =
+    service.reclaim_managed_account(
+      deps,
+      bound_owner_sub,
+      oid("org-fix-a"),
+      emp_sub,
+    )
+  assert result.is_ok(service.dissolve_organization(
+    deps,
+    bound_owner_sub,
+    oid("org-fix-a"),
+  ))
 }

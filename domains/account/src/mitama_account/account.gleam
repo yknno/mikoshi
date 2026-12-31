@@ -17,12 +17,23 @@ pub type TerminationKind {
   WithdrawnBySelf
 }
 
+/// Authority that placed an account into `AccountSuspended`.
+/// An organization owner may only resume `SuspendedByOrg` suspensions.
+pub type SuspensionAuthority {
+  SuspendedByOrg
+  SuspendedByOperator
+}
+
 /// Lifecycle state orthogonal to whether an `ExternalIdentity` is currently linked.
 /// A managed employee awaiting initial bind or re-bind is `OwnedByOrg` + `AccountActive`
 /// + zero active `ExternalIdentity` rows.
 pub type AccountLifecycle {
   AccountActive
-  AccountSuspended(suspended_at: Timestamp, reason: String)
+  AccountSuspended(
+    suspended_at: Timestamp,
+    reason: String,
+    by: SuspensionAuthority,
+  )
   AccountTerminated(terminated_at: Timestamp, kind: TerminationKind)
 }
 
@@ -105,6 +116,8 @@ pub type AccountError {
   AccountNotSelfOwned
   AccountAlreadySuspended
   AccountNotSuspended
+  AccountIsSuspended
+  CannotResumeOperatorSuspension
   AccountAlreadyTerminated
   IdentityAlreadyUnlinked
   InvalidDeactivationReceipt
@@ -309,6 +322,7 @@ pub fn is_owned_by_org(account: Account, org_id: OrgId) -> Bool {
 pub fn suspend_account(
   account: Account,
   reason: String,
+  by: SuspensionAuthority,
   now: Timestamp,
 ) -> Result(PendingAccountDeactivation, AccountError) {
   let clean_reason = string.trim(reason)
@@ -323,7 +337,11 @@ pub fn suspend_account(
       let next =
         Account(
           ..account,
-          lifecycle: AccountSuspended(suspended_at: now, reason: clean_reason),
+          lifecycle: AccountSuspended(
+            suspended_at: now,
+            reason: clean_reason,
+            by: by,
+          ),
         )
       Ok(PendingAccountDeactivation(
         action: SuspendAccount,
@@ -343,6 +361,21 @@ pub fn resume_managed_account(
     True -> Ok(Nil)
     False -> Error(AccountNotManagedByOrg)
   })
+  case account.lifecycle {
+    AccountSuspended(by: SuspendedByOrg, ..) ->
+      Ok(Account(..account, lifecycle: AccountActive))
+    AccountSuspended(by: SuspendedByOperator, ..) ->
+      Error(CannotResumeOperatorSuspension)
+    AccountActive -> Error(AccountNotSuspended)
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+  }
+}
+
+/// Resumes an account suspended by either an organization owner or a platform operator.
+/// Authorization (operator-only) is enforced by the caller.
+pub fn operator_resume_account(
+  account: Account,
+) -> Result(Account, AccountError) {
   case account.lifecycle {
     AccountSuspended(..) -> Ok(Account(..account, lifecycle: AccountActive))
     AccountActive -> Error(AccountNotSuspended)
@@ -437,7 +470,8 @@ pub fn withdraw_self_account(
   })
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountActive | AccountSuspended(..) -> {
+    AccountSuspended(..) -> Error(AccountIsSuspended)
+    AccountActive -> {
       let next =
         Account(
           ..account,

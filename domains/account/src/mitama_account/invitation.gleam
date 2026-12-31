@@ -27,6 +27,7 @@ pub type InvitationState {
   InvitationPending
   InvitationAccepted(accepted_by: Subject, resolved_at: Timestamp)
   InvitationRevoked(resolved_at: Timestamp)
+  InvitationExpiredState(resolved_at: Timestamp)
 }
 
 pub type Invitation {
@@ -163,7 +164,9 @@ pub fn is_invitation_pending_and_unexpired(
 ) -> Bool {
   case inv.state {
     InvitationPending -> mikoshi_kernel.timestamp_is_before(now, inv.expires_at)
-    InvitationAccepted(..) | InvitationRevoked(..) -> False
+    InvitationAccepted(..)
+    | InvitationRevoked(..)
+    | InvitationExpiredState(..) -> False
   }
 }
 
@@ -173,8 +176,9 @@ pub fn accept_invitation(
   now: Timestamp,
 ) -> Result(Invitation, InvitationError) {
   case inv.state {
-    InvitationAccepted(..) | InvitationRevoked(..) ->
-      Error(InvitationNotPending)
+    InvitationAccepted(..)
+    | InvitationRevoked(..)
+    | InvitationExpiredState(..) -> Error(InvitationNotPending)
     InvitationPending ->
       case mikoshi_kernel.timestamp_is_before(now, inv.expires_at) {
         False -> Error(InvitationExpired)
@@ -199,8 +203,26 @@ pub fn revoke_invitation(
   case inv.state {
     InvitationPending ->
       Ok(Invitation(..inv, state: InvitationRevoked(resolved_at: now)))
-    InvitationAccepted(..) | InvitationRevoked(..) ->
-      Error(InvitationNotPending)
+    InvitationAccepted(..)
+    | InvitationRevoked(..)
+    | InvitationExpiredState(..) -> Error(InvitationNotPending)
+  }
+}
+
+pub fn expire_invitation(
+  inv: Invitation,
+  now: Timestamp,
+) -> Result(Invitation, InvitationError) {
+  case inv.state {
+    InvitationAccepted(..)
+    | InvitationRevoked(..)
+    | InvitationExpiredState(..) -> Error(InvitationNotPending)
+    InvitationPending ->
+      case mikoshi_kernel.timestamp_is_before(now, inv.expires_at) {
+        True -> Error(InvalidInvitationExpiry)
+        False ->
+          Ok(Invitation(..inv, state: InvitationExpiredState(resolved_at: now)))
+      }
   }
 }
 
@@ -219,8 +241,9 @@ pub fn to_auth_ceremony_spec(
   })
   use _ <- result.try(case inv.state {
     InvitationPending -> Ok(Nil)
-    InvitationAccepted(..) | InvitationRevoked(..) ->
-      Error(InvitationNotPending)
+    InvitationAccepted(..)
+    | InvitationRevoked(..)
+    | InvitationExpiredState(..) -> Error(InvitationNotPending)
   })
   use _ <- result.try(
     case mikoshi_kernel.timestamp_is_before(now, inv.expires_at) {

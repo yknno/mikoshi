@@ -27,7 +27,9 @@ import kukuri/observability
 import kukuri/runtime
 import kukuri/usecase/admin_service
 import kukuri/usecase/types as kukuri_types
+import kukuri/worker/bcl_worker
 import kukuri_grant/claims as grant_claims
+import mikoshi
 import mikoshi/app as mikoshi_app
 import mikoshi/config.{MikoshiConfig}
 import mikoshi/http/ui
@@ -781,25 +783,12 @@ pub fn phase2_completion_scenario_1_to_5_e2e_test() {
   let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
 
   let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
-  let assert Ok(portal_cid) = mikoshi_kernel.new_client_id(test_portal_cid)
-  let assert Ok(portal_redir) =
-    mikoshi_kernel.new_redirect_uri(test_portal_redirect)
   let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
   let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
   let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
   let assert Ok(s_offline) = mikoshi_kernel.new_scope("offline_access")
   let assert Ok(s_portal) = mikoshi_kernel.new_scope("mitama:portal")
   let assert Ok(s_check) = mikoshi_kernel.new_scope("mitama:access_check")
-
-  let assert Ok(_) =
-    admin_service.register_public_client(
-      deps: kdeps,
-      id: portal_cid,
-      redirect_uris: [portal_redir],
-      allowed_scopes: [s_openid, s_profile, s_email, s_portal],
-      allowed_resources: [mitama_aud],
-      backchannel_logout_uri: None,
-    )
 
   let assert Ok(issuer_uri) = mikoshi_kernel.new_issuer_uri(test_issuer)
   let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer_uri)
@@ -1457,4 +1446,553 @@ pub fn phase2_completion_scenario_1_to_5_e2e_test() {
         "unexpected in-flight callback status: " <> int.to_string(other)
       }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Regression & Audit Fix Tests (6 user-reported defects + C1–C6, I1–I8)
+// ---------------------------------------------------------------------------
+
+pub fn cli_parse_command_and_base_path_ui_test() {
+  assert mikoshi.parse_command([]) == Ok(mikoshi.ServeCommand)
+  assert mikoshi.parse_command(["serve"]) == Ok(mikoshi.ServeCommand)
+  assert mikoshi.parse_command(["migrate"]) == Ok(mikoshi.MigrateCommand)
+  assert mikoshi.parse_command(["migrate", "--status"])
+    == Ok(mikoshi.MigrateStatusCommand)
+  assert mikoshi.parse_command(["check-config"])
+    == Ok(mikoshi.CheckConfigCommand)
+  assert mikoshi.parse_command(["bootstrap-key", "k1"])
+    == Ok(mikoshi.BootstrapKeyCommand(key_id: "k1"))
+  assert mikoshi.parse_command(["rewrap-keys"]) == Ok(mikoshi.RewrapKeysCommand)
+  assert mikoshi.parse_command(["--help"]) == Ok(mikoshi.HelpCommand)
+  assert result.is_error(mikoshi.parse_command(["bootstrap-key", "--bad"]))
+  assert result.is_error(mikoshi.parse_command(["bootstrap-key"]))
+  assert result.is_error(mikoshi.parse_command(["unknown"]))
+
+  let req_unprefixed =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_path("/portal")
+  assert ui.try_handle(
+      "/idp",
+      test_portal_cid,
+      "https://id.example.com/idp/portal",
+      "https://id.example.com/idp/mitama",
+      req_unprefixed,
+    )
+    == None
+
+  let req_prefixed =
+    request.new()
+    |> request.set_method(Get)
+    |> request.set_path("/idp/portal")
+  let assert Some(resp) =
+    ui.try_handle(
+      "/idp",
+      test_portal_cid,
+      "https://id.example.com/idp/portal",
+      "https://id.example.com/idp/mitama",
+      req_prefixed,
+    )
+  assert resp.status == 200
+  assert string.contains(resp.body, "data-base-path=\"/idp\"")
+  assert string.contains(resp.body, "href=\"/idp/assets/mikoshi.css\"")
+  assert string.contains(resp.body, "src=\"/idp/assets/mikoshi.js\"")
+}
+
+pub fn migrations_and_bcl_worker_startup_test() {
+  truncate_all_tables(test_database_url())
+  let db =
+    kukuri_config.DatabaseConfig(
+      database_url: test_database_url(),
+      pool_size: 2,
+      connect_timeout_ms: 5000,
+      auto_migrate: False,
+    )
+  let assert Ok(Nil) = mikoshi_app.run_all_migrations(db)
+  let assert Ok(status) = mikoshi_app.all_migration_status(db)
+  assert status.mitama.pending_versions == []
+  assert status.yata.pending_versions == []
+  assert status.mitama.applied_versions != []
+  assert status.yata.applied_versions != []
+
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let assert Ok(issuer) = mikoshi_kernel.new_issuer_uri(test_issuer)
+  let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(pub_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 32_768, None)
+  let assert Ok(int_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 32_768, None)
+  let assert Ok(pub_cfg) =
+    kukuri_public.new_config(
+      issuer: issuer,
+      login_ui_url: test_issuer <> "/login",
+      consent_ui_url: test_issuer <> "/consent",
+    )
+  let assert Ok(int_cfg) =
+    kukuri_internal.new_bearer_config(
+      issuer: issuer,
+      login_submission_mode: kukuri_internal.TrustedDirectOnly,
+      credentials: [
+        kukuri_internal.BearerCredential(
+          token: "kukuri-internal-bearer-0123456789abcdef",
+          scopes: [
+            kukuri_internal.AdminControlScope,
+            kukuri_internal.LoginCompletionScope,
+          ],
+        ),
+      ],
+    )
+  let assert Ok(node_id) = kagura.new_node_id("node-mikoshi-bcl-test")
+  let kukuri_cfg =
+    kukuri_config.AppConfig(
+      usecase_config: kukuri_types.default_config(issuer),
+      database: kukuri_config.DatabaseConfig(
+        database_url: test_database_url(),
+        pool_size: 4,
+        connect_timeout_ms: 5000,
+        auto_migrate: True,
+      ),
+      secrets: runtime.PepperedSecrets(
+        current_client_secret_pepper: <<11:256>>,
+        previous_client_secret_peppers: [],
+        key_encryption_key: <<22:256>>,
+        previous_key_encryption_keys: [],
+      ),
+      notifier_mode: kukuri_config.LocalNotifierMode,
+      node_id: node_id,
+      public_role: Some(kukuri_config.PublicRoleConfig(
+        bind: pub_bind,
+        config: pub_cfg,
+      )),
+      internal_role: Some(kukuri_config.InternalRoleConfig(
+        bind: int_bind,
+        config: int_cfg,
+        login_submission_mode: kukuri_internal.TrustedDirectOnly,
+      )),
+      ops_role: None,
+      bcl_worker: Some(bcl_worker.default_config()),
+      maintenance_worker: None,
+      observability: kukuri_config.ObservabilityConfig(
+        log_format: observability.NoLogFormat,
+        log_level: observability.InfoLevel,
+      ),
+      shutdown: kukuri_config.ShutdownConfig(
+        drain_grace_ms: 0,
+        shutdown_timeout_ms: 2000,
+      ),
+    )
+  let cfg =
+    MikoshiConfig(
+      kukuri: kukuri_cfg,
+      google_client_id: test_google_cid,
+      google_client_secret: test_google_secret,
+      google_endpoints: mock.endpoints,
+      mitama_resource_uri: mitama_aud,
+      operator_bearer_token: Some(test_operator_token),
+      portal_client_id: test_portal_cid,
+      portal_redirect_uri: test_portal_redirect,
+    )
+  let assert Ok(running) = mikoshi_app.start(cfg)
+  mikoshi_app.shutdown(running)
+}
+
+fn clears_cookie(resp: Response(String), cookie_name: String) -> Bool {
+  list.any(resp.headers, fn(h) {
+    string.lowercase(h.0) == "set-cookie"
+    && string.starts_with(h.1, cookie_name <> "=")
+    && string.contains(string.lowercase(h.1), "max-age=0")
+  })
+}
+
+pub fn defects_and_audit_fixes_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("fix-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+
+  let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
+  let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(s_portal) = mikoshi_kernel.new_scope("mitama:portal")
+  let assert Ok(s_check) = mikoshi_kernel.new_scope("mitama:access_check")
+  let assert Ok(rp_cid) = mikoshi_kernel.new_client_id("rp-fix")
+  let assert Ok(rp_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rpfix.example.com/cb")
+  let assert Ok(#(_, rp_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_cid,
+      redirect_uris: [rp_redir],
+      allowed_scopes: [s_openid, s_profile, s_email, s_portal, s_check],
+      allowed_resources: [mitama_aud],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rpfix-s1",
+    )
+
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // Internal login bypass endpoints must be blocked (404).
+  let #(blocked_login, _) =
+    post_json(
+      int_port,
+      "/internal/login/complete",
+      empty_jar(),
+      [#("authorization", "Bearer kukuri-internal-bearer-0123456789abcdef")],
+      json.object([]),
+    )
+  assert blocked_login.status == 404
+
+  // Duplicate Authorization header must be rejected (401).
+  let #(dup_op_auth, _) =
+    send_raw(
+      int_port,
+      Post,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      [
+        #("authorization", "Bearer " <> test_operator_token),
+        #("authorization", "Bearer wrong"),
+        #("content-type", "application/json"),
+      ],
+      "{}",
+    )
+  assert dup_op_auth.status == 401
+
+  // Non-JSON content-type on POST must be rejected (415).
+  let #(bad_ct_op, _) =
+    send_raw(
+      int_port,
+      Post,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      [
+        #("authorization", "Bearer " <> test_operator_token),
+        #("content-type", "text/plain"),
+      ],
+      "{}",
+    )
+  assert bad_ct_op.status == 415
+
+  // Create org & onboard initial owner via auto-seeded mikoshi-portal.
+  let #(c_org, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-fix")),
+        #("name", json.string("Fix Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Fix Owner")),
+        #("owner_email", json.string("owner@fix.example")),
+      ]),
+    )
+  assert c_org.status == 201
+  let owner_ticket = json_string_field(c_org.body, "onboarding_ticket")
+
+  let owner =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-fix-owner",
+      "owner@fix.example",
+      empty_jar(),
+    )
+  let owner_hdr = [#("authorization", "Bearer " <> owner.access_token)]
+
+  // Duplicate Authorization & non-JSON content-type on /mitama/* too.
+  let #(dup_mitama, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/me",
+      empty_jar(),
+      [
+        #("authorization", "Bearer " <> owner.access_token),
+        #("authorization", "Bearer extra"),
+      ],
+      "",
+    )
+  assert dup_mitama.status == 401
+  let #(bad_ct_mitama, _) =
+    send_raw(
+      pub_port,
+      Post,
+      "/mitama/organizations/org-fix/employees",
+      empty_jar(),
+      [
+        #("authorization", "Bearer " <> owner.access_token),
+        #("content-type", "text/plain"),
+      ],
+      "{}",
+    )
+  assert bad_ct_mitama.status == 415
+
+  // Provision employee and then reissue bind invitation (User #1).
+  let #(prov, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-fix/employees",
+      empty_jar(),
+      owner_hdr,
+      json.object([
+        #("email", json.string("emp@fix.example")),
+        #("display_name", json.string("Fix Emp")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov.status == 201
+  let emp_sub = json_string_field(prov.body, "subject")
+
+  let #(reinv, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-fix/employees/" <> emp_sub <> "/reinvite",
+      empty_jar(),
+      owner_hdr,
+      json.object([#("email", json.string("emp@fix.example"))]),
+    )
+  assert reinv.status == 201
+  let emp_ticket = json_string_field(reinv.body, "onboarding_ticket")
+
+  // GET /mitama/me and GET /mitama/organizations/org-fix include rich lists (User #6).
+  let #(me_resp, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), owner_hdr, "")
+  assert me_resp.status == 200
+  assert string.contains(me_resp.body, "\"employees\"")
+  assert string.contains(me_resp.body, "\"members\"")
+  assert string.contains(me_resp.body, "\"engagements\"")
+  assert string.contains(me_resp.body, "\"pending_invitations\"")
+  let #(org_view, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/organizations/org-fix",
+      empty_jar(),
+      owner_hdr,
+      "",
+    )
+  assert org_view.status == 200
+  assert string.contains(org_view.body, emp_sub)
+  assert string.contains(org_view.body, "emp@fix.example")
+
+  // Onboard employee via RP that also holds mitama:access_check scope.
+  let emp =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(emp_ticket),
+      "rp-fix",
+      "https://rpfix.example.com/cb",
+      Some(rp_sec.raw_secret),
+      "openid profile email mitama:portal mitama:access_check",
+      "g-fix-emp",
+      "emp@fix.example",
+      empty_jar(),
+    )
+
+  // End-user access token must NOT call POST /mitama/access/check (I7).
+  let #(user_chk, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> emp.access_token)],
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-fix")),
+      ]),
+    )
+  assert user_chk.status == 403
+
+  // Allowlist grant -> CC works -> revoke -> CC gets 403 (I7).
+  let #(grant_al, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("rp-fix")),
+        #("org_id", json.string("org-fix")),
+      ]),
+    )
+  assert grant_al.status == 200
+  let rp_cc = client_credentials_token(pub_port, "rp-fix", rp_sec.raw_secret)
+  let #(cc_ok, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_cc)],
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-fix")),
+      ]),
+    )
+  assert cc_ok.status == 200
+  assert json_bool_field(cc_ok.body, "allowed") == True
+
+  let #(rev_al, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients/revoke",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("rp-fix")),
+        #("org_id", json.string("org-fix")),
+      ]),
+    )
+  assert rev_al.status == 200
+  let #(cc_denied, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> rp_cc)],
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-fix")),
+      ]),
+    )
+  assert cc_denied.status == 403
+
+  // Operator emergency suspend cannot be lifted by org owner; operator resume lifts it (User #2).
+  let #(op_susp, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> emp_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("trust_safety"))]),
+    )
+  assert op_susp.status == 200
+  let #(owner_resume_fail, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-fix/employees/" <> emp_sub <> "/resume",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert owner_resume_fail.status == 403
+  assert json_string_field(owner_resume_fail.body, "error")
+    == "cannot_resume_operator_suspension"
+  let #(op_resume_ok, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> emp_sub <> "/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("cleared"))]),
+    )
+  assert op_resume_ok.status == 200
+  assert json_string_field(op_resume_ok.body, "status") == "active"
+
+  // Advance past the suspension Unix second so the new login satisfies PR #36's
+  // strict `flow.created_at > withdrawn_at` cutoff.
+  process.sleep(1100)
+  // Re-login employee so we have a fresh active token for Path B cookie tests.
+  let emp2 =
+    full_browser_login(
+      pub_port,
+      mock,
+      None,
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-fix-emp",
+      "emp@fix.example",
+      empty_jar(),
+    )
+
+  // Path B invite cookie semantics (User #5, C3).
+  let #(collab_inv, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-fix/invitations",
+      empty_jar(),
+      owner_hdr,
+      json.object([
+        #("email", json.string("other@fix.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert collab_inv.status == 201
+  let collab_inv_id = json_string_field(collab_inv.body, "invitation_id")
+  let collab_ticket = json_string_field(collab_inv.body, "onboarding_ticket")
+
+  let #(prep, inv_jar) =
+    post_json(
+      pub_port,
+      "/login/invite/prepare",
+      empty_jar(),
+      [],
+      json.object([#("ticket", json.string(collab_ticket))]),
+    )
+  assert prep.status == 200
+  assert dict.has_key(inv_jar, credential.invite_staging_cookie_name)
+
+  // Explicit invalid ticket in JSON body does NOT fall back to or clear cookie.
+  let #(explicit_bad, _) =
+    post_json(
+      pub_port,
+      "/mitama/invitations/accept",
+      inv_jar,
+      [#("authorization", "Bearer " <> emp2.access_token)],
+      json.object([#("ticket", json.string("not-a-valid-ticket"))]),
+    )
+  assert explicit_bad.status == 400
+  assert !clears_cookie(explicit_bad, credential.invite_staging_cookie_name)
+
+  // Wrong-account Path B attempt preserves __Host-yata_invite cookie.
+  let #(wrong_acc, inv_jar_after_mismatch) =
+    post_json(
+      pub_port,
+      "/mitama/invitations/accept",
+      inv_jar,
+      [#("authorization", "Bearer " <> emp2.access_token)],
+      json.object([]),
+    )
+  assert wrong_acc.status == 400
+  assert !clears_cookie(wrong_acc, credential.invite_staging_cookie_name)
+  assert dict.has_key(
+    inv_jar_after_mismatch,
+    credential.invite_staging_cookie_name,
+  )
+
+  // Revoke invitation -> terminal error DOES clear __Host-yata_invite cookie.
+  let #(rev_inv, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-fix/invitations/" <> collab_inv_id <> "/revoke",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert rev_inv.status == 200
+  let #(terminal_err, inv_jar_after_rev) =
+    post_json(
+      pub_port,
+      "/mitama/invitations/accept",
+      inv_jar,
+      [#("authorization", "Bearer " <> emp2.access_token)],
+      json.object([]),
+    )
+  assert terminal_err.status == 400
+  assert clears_cookie(terminal_err, credential.invite_staging_cookie_name)
+  assert !dict.has_key(inv_jar_after_rev, credential.invite_staging_cookie_name)
 }

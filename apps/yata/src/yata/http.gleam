@@ -51,19 +51,23 @@ pub type YataHttpDeps {
   )
 }
 
-/// Handles `yata`-owned `/login/*` HTTP routes, returning `None` for any other path.
+/// Handles `yata`-owned `<base_path>/login/*` HTTP routes, returning `None` for any other path.
 pub fn try_handle(
   deps: YataHttpDeps,
   req: Request(String),
 ) -> Option(Response(String)) {
-  case req.method, req.path {
-    Post, "/login/invite/prepare" -> Some(handle_invite_prepare(deps, req))
-    Get, "/login/invite/current" -> Some(handle_invite_current(deps, req))
-    Post, "/login/invite/clear" -> Some(handle_invite_clear(deps, req))
-    Get, "/login/context" -> Some(handle_login_context(deps, req))
-    Post, "/login/google/start" -> Some(handle_google_start(deps, req))
-    Get, "/login/google/callback" -> Some(handle_google_callback(deps, req))
-    _, _ -> None
+  case strip_base_path(req.path, deps.config.base_path) {
+    Error(Nil) -> None
+    Ok(rel_path) ->
+      case req.method, rel_path {
+        Post, "/login/invite/prepare" -> Some(handle_invite_prepare(deps, req))
+        Get, "/login/invite/current" -> Some(handle_invite_current(deps, req))
+        Post, "/login/invite/clear" -> Some(handle_invite_clear(deps, req))
+        Get, "/login/context" -> Some(handle_login_context(deps, req))
+        Post, "/login/google/start" -> Some(handle_google_start(deps, req))
+        Get, "/login/google/callback" -> Some(handle_google_callback(deps, req))
+        _, _ -> None
+      }
   }
 }
 
@@ -93,55 +97,64 @@ fn handle_invite_prepare(
 ) -> Response(String) {
   case verify_same_origin_post(deps.config.issuer_origin, req) {
     Error(resp) -> resp
-    Ok(Nil) -> {
-      let decoder = {
-        use raw_ticket <- decode.field("ticket", decode.string)
-        decode.success(raw_ticket)
-      }
-      case json.parse(from: req.body, using: decoder) {
-        Error(_) -> json_error(400, "invalid_request", "invalid ticket payload")
-        Ok(raw_ticket) ->
-          case credential.parse_onboarding_ticket(raw_ticket) {
+    Ok(Nil) ->
+      case require_json_content_type(req) {
+        Error(resp) -> resp
+        Ok(Nil) -> {
+          let decoder = {
+            use raw_ticket <- decode.field("ticket", decode.string)
+            decode.success(raw_ticket)
+          }
+          case json.parse(from: req.body, using: decoder) {
             Error(_) ->
-              json_error(400, "invalid_invitation", "invitation is unavailable")
-            Ok(ticket) ->
-              case deps.inspector.inspect(ticket) {
-                Error(port.OnboardingTicketInvalid) ->
+              json_error(400, "invalid_request", "invalid ticket payload")
+            Ok(raw_ticket) ->
+              case credential.parse_onboarding_ticket(raw_ticket) {
+                Error(_) ->
                   json_error(
                     400,
                     "invalid_invitation",
                     "invitation is unavailable",
                   )
-                Error(port.OnboardingTicketUnavailable(_)) ->
-                  json_error(
-                    503,
-                    "temporarily_unavailable",
-                    "unable to verify invitation",
-                  )
-                Ok(spec) -> {
-                  let cookie_header =
-                    set_host_cookie_header(
-                      credential.invite_staging_cookie_name,
-                      credential.onboarding_ticket_to_string(ticket),
-                      invite_ttl_seconds,
-                    )
-                  json_response(
-                    200,
-                    json.object([
-                      #("status", json.string("ok")),
-                      #(
-                        "portal_authorize_url",
-                        json.string(deps.config.portal_authorize_url),
-                      ),
-                      #("ceremony", encode_ceremony_spec(spec)),
-                    ]),
-                  )
-                  |> response.prepend_header("set-cookie", cookie_header)
-                }
+                Ok(ticket) ->
+                  case deps.inspector.inspect(ticket) {
+                    Error(port.OnboardingTicketInvalid) ->
+                      json_error(
+                        400,
+                        "invalid_invitation",
+                        "invitation is unavailable",
+                      )
+                    Error(port.OnboardingTicketUnavailable(_)) ->
+                      json_error(
+                        503,
+                        "temporarily_unavailable",
+                        "unable to verify invitation",
+                      )
+                    Ok(spec) -> {
+                      let cookie_header =
+                        set_host_cookie_header(
+                          credential.invite_staging_cookie_name,
+                          credential.onboarding_ticket_to_string(ticket),
+                          invite_ttl_seconds,
+                        )
+                      json_response(
+                        200,
+                        json.object([
+                          #("status", json.string("ok")),
+                          #(
+                            "portal_authorize_url",
+                            json.string(deps.config.portal_authorize_url),
+                          ),
+                          #("ceremony", encode_ceremony_spec(spec)),
+                        ]),
+                      )
+                      |> response.prepend_header("set-cookie", cookie_header)
+                    }
+                  }
               }
           }
+        }
       }
-    }
   }
 }
 
@@ -288,41 +301,47 @@ fn handle_google_start(
 ) -> Response(String) {
   case verify_same_origin_post(deps.config.issuer_origin, req) {
     Error(resp) -> resp
-    Ok(Nil) -> {
-      let decoder = {
-        use raw_flow_id <- decode.field("flow_id", decode.string)
-        use use_invitation <- decode.optional_field(
-          "use_invitation",
-          False,
-          decode.bool,
-        )
-        decode.success(#(raw_flow_id, use_invitation))
-      }
-      case json.parse(from: req.body, using: decoder) {
-        Error(_) -> json_error(400, "invalid_request", "invalid start payload")
-        Ok(#(raw_flow_id, use_invitation)) ->
-          case mikoshi_kernel.new_auth_flow_id(raw_flow_id) {
-            Error(_) -> json_error(400, "invalid_request", "invalid flow_id")
-            Ok(flow_id) ->
-              case read_flow_cookie(req, flow_id) {
-                None ->
-                  json_error(
-                    400,
-                    "flow_expired",
-                    "authorization flow is expired or missing",
-                  )
-                Some(flow_cookie) ->
-                  start_google_attempt(
-                    deps,
-                    req,
-                    flow_id,
-                    flow_cookie,
-                    use_invitation,
-                  )
+    Ok(Nil) ->
+      case require_json_content_type(req) {
+        Error(resp) -> resp
+        Ok(Nil) -> {
+          let decoder = {
+            use raw_flow_id <- decode.field("flow_id", decode.string)
+            use use_invitation <- decode.optional_field(
+              "use_invitation",
+              False,
+              decode.bool,
+            )
+            decode.success(#(raw_flow_id, use_invitation))
+          }
+          case json.parse(from: req.body, using: decoder) {
+            Error(_) ->
+              json_error(400, "invalid_request", "invalid start payload")
+            Ok(#(raw_flow_id, use_invitation)) ->
+              case mikoshi_kernel.new_auth_flow_id(raw_flow_id) {
+                Error(_) ->
+                  json_error(400, "invalid_request", "invalid flow_id")
+                Ok(flow_id) ->
+                  case read_flow_cookie(req, flow_id) {
+                    None ->
+                      json_error(
+                        400,
+                        "flow_expired",
+                        "authorization flow is expired or missing",
+                      )
+                    Some(flow_cookie) ->
+                      start_google_attempt(
+                        deps,
+                        req,
+                        flow_id,
+                        flow_cookie,
+                        use_invitation,
+                      )
+                  }
               }
           }
+        }
       }
-    }
   }
 }
 
@@ -340,58 +359,77 @@ fn start_google_attempt(
       json_error(403, "access_denied", "invalid flow cookie")
     Error(port.FlowOpFailed(_)) ->
       json_error(500, "server_error", "failed to extend login flow")
-    Ok(_) -> {
-      let invite_res = case use_invitation {
-        False -> Ok(#(None, None))
+    Ok(ext) ->
+      case ext.remaining_seconds <= 0 {
         True ->
-          case read_staged_invite_cookie(req) {
-            None ->
-              Error(json_error(
-                400,
-                "invalid_invitation",
-                "invitation is unavailable",
-              ))
-            Some(ticket) ->
-              case deps.inspector.inspect(ticket) {
-                Ok(spec) ->
-                  case
-                    list.contains(spec.allowed_methods, ExternalOidc("google"))
-                  {
-                    True -> Ok(#(Some(ticket), spec.expected_email_hint))
-                    False ->
+          json_error(
+            400,
+            "flow_expired",
+            "authorization flow is expired or closed",
+          )
+        False -> {
+          let ttl_seconds = int.min(attempt_ttl_seconds, ext.remaining_seconds)
+          let invite_res = case use_invitation {
+            False -> Ok(#(None, None))
+            True ->
+              case read_staged_invite_cookie(req) {
+                None ->
+                  Error(json_error(
+                    400,
+                    "invalid_invitation",
+                    "invitation is unavailable",
+                  ))
+                Some(ticket) ->
+                  case deps.inspector.inspect(ticket) {
+                    Ok(spec) ->
+                      case
+                        list.contains(
+                          spec.allowed_methods,
+                          ExternalOidc("google"),
+                        )
+                      {
+                        True -> Ok(#(Some(ticket), spec.expected_email_hint))
+                        False ->
+                          Error(json_error(
+                            400,
+                            "method_not_allowed",
+                            "google sign-in is not allowed for this invitation",
+                          ))
+                      }
+                    Error(port.OnboardingTicketInvalid) ->
+                      Error(
+                        json_error(
+                          400,
+                          "invalid_invitation",
+                          "invitation is unavailable",
+                        )
+                        |> response.prepend_header(
+                          "set-cookie",
+                          clear_staged_invite_cookie_header(),
+                        ),
+                      )
+                    Error(port.OnboardingTicketUnavailable(_)) ->
                       Error(json_error(
-                        400,
-                        "method_not_allowed",
-                        "google sign-in is not allowed for this invitation",
+                        503,
+                        "temporarily_unavailable",
+                        "unable to verify invitation",
                       ))
                   }
-                Error(port.OnboardingTicketInvalid) ->
-                  Error(
-                    json_error(
-                      400,
-                      "invalid_invitation",
-                      "invitation is unavailable",
-                    )
-                    |> response.prepend_header(
-                      "set-cookie",
-                      clear_staged_invite_cookie_header(),
-                    ),
-                  )
-                Error(port.OnboardingTicketUnavailable(_)) ->
-                  Error(json_error(
-                    503,
-                    "temporarily_unavailable",
-                    "unable to verify invitation",
-                  ))
               }
           }
+          case invite_res {
+            Error(resp) -> resp
+            Ok(#(ticket_opt, login_hint_opt)) ->
+              create_and_redirect_attempt(
+                deps,
+                flow_id,
+                ticket_opt,
+                login_hint_opt,
+                ttl_seconds,
+              )
+          }
+        }
       }
-      case invite_res {
-        Error(resp) -> resp
-        Ok(#(ticket_opt, login_hint_opt)) ->
-          create_and_redirect_attempt(deps, flow_id, ticket_opt, login_hint_opt)
-      }
-    }
   }
 }
 
@@ -400,6 +438,7 @@ fn create_and_redirect_attempt(
   flow_id: AuthFlowId,
   ticket_opt: Option(OnboardingTicket),
   login_hint_opt: Option(String),
+  ttl_seconds: Int,
 ) -> Response(String) {
   let raw_attempt_id = port.random_attempt_id()
   let cookie_secret = port.random_token_secret()
@@ -419,7 +458,7 @@ fn create_and_redirect_attempt(
       |> result.replace_error("invalid_state_token"),
     )
     use expires_at <- result.try(
-      mikoshi_kernel.timestamp_add_seconds(now, attempt_ttl_seconds)
+      mikoshi_kernel.timestamp_add_seconds(now, ttl_seconds)
       |> result.replace_error("invalid_expiry"),
     )
     use att <- result.try(
@@ -472,23 +511,15 @@ fn create_and_redirect_attempt(
         set_host_cookie_header(
           attempt_cookie_name,
           credential.login_attempt_cookie_to_string(attempt_cookie),
-          attempt_ttl_seconds,
+          ttl_seconds,
         )
-      let base_resp =
-        json_response(
-          200,
-          json.object([#("redirect_to", json.string(redirect_to))]),
-        )
-        |> response.prepend_header("set-cookie", attempt_cookie_hdr)
-      case ticket_opt {
-        Some(_) ->
-          response.prepend_header(
-            base_resp,
-            "set-cookie",
-            clear_staged_invite_cookie_header(),
-          )
-        None -> base_resp
-      }
+      // Preserve __Host-yata_invite until callback returns LoginAllowed so
+      // failing with the wrong account lets the user switch accounts and retry.
+      json_response(
+        200,
+        json.object([#("redirect_to", json.string(redirect_to))]),
+      )
+      |> response.prepend_header("set-cookie", attempt_cookie_hdr)
     }
   }
 }
@@ -510,18 +541,29 @@ fn handle_google_callback(
   let code_opt = list.key_find(params, "code") |> option.from_result
   let err_opt = list.key_find(params, "error") |> option.from_result
   case state_opt {
-    None -> render_generic_error(400, "ログインを開始し直してください。")
+    None -> render_generic_error(deps.config.base_path, 400, "ログインを開始し直してください。")
     Some(raw_state) ->
       case credential.parse_login_state_token(raw_state) {
-        Error(_) -> render_generic_error(400, "ログインを開始し直してください。")
+        Error(_) ->
+          render_generic_error(deps.config.base_path, 400, "ログインを開始し直してください。")
         Ok(state_token) -> {
           let attempt_id = credential.login_state_token_attempt_id(state_token)
           case credential.login_attempt_cookie_name(attempt_id) {
-            Error(_) -> render_generic_error(400, "ログインを開始し直してください。")
+            Error(_) ->
+              render_generic_error(
+                deps.config.base_path,
+                400,
+                "ログインを開始し直してください。",
+              )
             Ok(attempt_cookie_name) ->
               case read_attempt_cookie(req, attempt_cookie_name) {
                 // Missing or malformed cookie: non-destructive 403 (do NOT consume attempt!).
-                None -> render_generic_error(403, "ログインを続行できませんでした。")
+                None ->
+                  render_generic_error(
+                    deps.config.base_path,
+                    403,
+                    "ログインを続行できませんでした。",
+                  )
                 Some(attempt_cookie) ->
                   consume_and_complete_callback(
                     deps,
@@ -564,20 +606,24 @@ fn consume_and_complete_callback(
   {
     // Non-destructive CSRF rejection: leave attempt pending & do not clear legit cookie.
     Error(attempt_store.AttemptCsrfRejected) ->
-      render_generic_error(403, "ログインを続行できませんでした。")
+      render_generic_error(deps.config.base_path, 403, "ログインを続行できませんでした。")
     Error(attempt_store.AttemptExpiredError)
     | Error(attempt_store.AttemptAlreadyConsumedError)
     | Error(attempt_store.AttemptNotFound) ->
-      render_generic_error(400, "ログインの有効期限が切れました。")
+      render_generic_error(deps.config.base_path, 400, "ログインの有効期限が切れました。")
       |> response.prepend_header("set-cookie", clear_attempt_hdr)
     Error(attempt_store.AttemptStorageFailure(_)) ->
-      render_generic_error(503, "一時的なエラーが発生しました。")
+      render_generic_error(deps.config.base_path, 503, "一時的なエラーが発生しました。")
       |> response.prepend_header("set-cookie", clear_attempt_hdr)
     Ok(consumed) -> {
       let flow_id = attempt.attempt_auth_flow_id(consumed.attempt)
       case read_flow_cookie(req, flow_id) {
         None ->
-          render_generic_error(400, "ログインの有効期限が切れました。アプリからやり直してください。")
+          render_generic_error(
+            deps.config.base_path,
+            400,
+            "ログインの有効期限が切れました。アプリからやり直してください。",
+          )
           |> response.prepend_header("set-cookie", clear_attempt_hdr)
         Some(flow_cookie) ->
           case err_opt, code_opt {
@@ -588,11 +634,19 @@ fn consume_and_complete_callback(
                   redirect_303(rp_url)
                   |> response.prepend_header("set-cookie", clear_attempt_hdr)
                 Error(_) ->
-                  render_generic_error(400, "ログインをキャンセルしました。アプリからやり直してください。")
+                  render_generic_error(
+                    deps.config.base_path,
+                    400,
+                    "ログインをキャンセルしました。アプリからやり直してください。",
+                  )
                   |> response.prepend_header("set-cookie", clear_attempt_hdr)
               }
             None, None ->
-              render_generic_error(400, "ログインを続行できませんでした。")
+              render_generic_error(
+                deps.config.base_path,
+                400,
+                "ログインを続行できませんでした。",
+              )
               |> response.prepend_header("set-cookie", clear_attempt_hdr)
             None, Some(code) ->
               exchange_verify_and_resolve(
@@ -631,7 +685,11 @@ fn exchange_verify_and_resolve(
   case token_res {
     Error(_) -> {
       record_google_err(deps.metrics)
-      render_generic_error(502, "外部認証の確認に失敗しました。やり直してください。")
+      render_generic_error(
+        deps.config.base_path,
+        502,
+        "外部認証の確認に失敗しました。やり直してください。",
+      )
       |> response.prepend_header("set-cookie", clear_attempt_hdr)
     }
     Ok(id_token) -> {
@@ -654,59 +712,134 @@ fn exchange_verify_and_resolve(
       }
       case verified_res {
         Error(_) ->
-          render_generic_error(401, "ログインできませんでした。")
+          render_generic_error(deps.config.base_path, 401, "ログインできませんでした。")
           |> response.prepend_header("set-cookie", clear_attempt_hdr)
         Ok(verified_identity) ->
-          case
-            deps.resolver.resolve(verified_identity, consumed.onboarding_ticket)
-          {
-            Error(_) ->
-              render_generic_error(503, "一時的なエラーが発生しました。")
+          // Verify kukuri flow cookie & remaining TTL BEFORE calling resolver.resolve
+          // so a forged/expired FlowBrowserCookie never consumes a one-time invitation ticket.
+          case deps.flow.extend_login(flow_cookie) {
+            Error(FlowExpiredOrClosed) ->
+              render_generic_error(
+                deps.config.base_path,
+                400,
+                "ログインの有効期限が切れました。アプリからやり直してください。",
+              )
               |> response.prepend_header("set-cookie", clear_attempt_hdr)
-            // Uniform rejection screen; do NOT call cancel_login prematurely
-            // because kukuri's cancel verifier expires in 60s (Spec v3 §4.2).
-            Ok(LoginRejected(_audit_reason)) -> {
-              record_login_rejected(deps.metrics)
-              render_login_rejected_page(flow_id)
+            Error(FlowCsrfRejected) ->
+              render_generic_error(
+                deps.config.base_path,
+                403,
+                "ログインを続行できませんでした。",
+              )
               |> response.prepend_header("set-cookie", clear_attempt_hdr)
-            }
-            Ok(LoginAllowed(subject:, claim_material:)) -> {
-              record_login_allowed(deps.metrics)
-              let completed =
-                CompletedExternalAuth(
-                  subject: subject,
-                  authenticated_at: mikoshi_contracts.verified_identity_authenticated_at(
-                    verified_identity,
-                  ),
-                  amr: mikoshi_contracts.verified_identity_amr(
-                    verified_identity,
-                  ),
-                  acr: mikoshi_contracts.verified_identity_acr(
-                    verified_identity,
-                  ),
-                  claim_material: claim_material,
+            Error(port.FlowOpFailed(_)) ->
+              render_generic_error(
+                deps.config.base_path,
+                503,
+                "一時的なエラーが発生しました。",
+              )
+              |> response.prepend_header("set-cookie", clear_attempt_hdr)
+            Ok(ext) if ext.remaining_seconds <= 0 ->
+              render_generic_error(
+                deps.config.base_path,
+                400,
+                "ログインの有効期限が切れました。アプリからやり直してください。",
+              )
+              |> response.prepend_header("set-cookie", clear_attempt_hdr)
+            Ok(_) ->
+              case
+                deps.resolver.resolve(
+                  verified_identity,
+                  consumed.onboarding_ticket,
                 )
-              case deps.flow.complete_login(flow_cookie, completed) {
-                Ok(verifier) -> {
-                  let callback =
-                    "/oauth/login/callback?verifier="
-                    <> uri.percent_encode(credential.login_verifier_to_string(
-                      verifier,
-                    ))
-                  redirect_303(callback)
+              {
+                Error(_) ->
+                  render_generic_error(
+                    deps.config.base_path,
+                    503,
+                    "一時的なエラーが発生しました。",
+                  )
+                  |> response.prepend_header("set-cookie", clear_attempt_hdr)
+                // Uniform rejection screen; do NOT call cancel_login prematurely
+                // and do NOT clear __Host-yata_invite so user can switch accounts and retry.
+                Ok(LoginRejected(_audit_reason)) -> {
+                  record_login_rejected(deps.metrics)
+                  render_login_rejected_page(deps.config.base_path, flow_id)
                   |> response.prepend_header("set-cookie", clear_attempt_hdr)
                 }
-                Error(FlowExpiredOrClosed) ->
-                  render_generic_error(400, "ログインの有効期限が切れました。アプリからやり直してください。")
-                  |> response.prepend_header("set-cookie", clear_attempt_hdr)
-                Error(FlowCsrfRejected) ->
-                  render_generic_error(403, "ログインを続行できませんでした。")
-                  |> response.prepend_header("set-cookie", clear_attempt_hdr)
-                Error(port.FlowOpFailed(_)) ->
-                  render_generic_error(500, "一時的なエラーが発生しました。")
-                  |> response.prepend_header("set-cookie", clear_attempt_hdr)
+                Ok(LoginAllowed(subject:, claim_material:)) -> {
+                  record_login_allowed(deps.metrics)
+                  let completed =
+                    CompletedExternalAuth(
+                      subject: subject,
+                      authenticated_at: mikoshi_contracts.verified_identity_authenticated_at(
+                        verified_identity,
+                      ),
+                      amr: mikoshi_contracts.verified_identity_amr(
+                        verified_identity,
+                      ),
+                      acr: mikoshi_contracts.verified_identity_acr(
+                        verified_identity,
+                      ),
+                      claim_material: claim_material,
+                    )
+                  case deps.flow.complete_login(flow_cookie, completed) {
+                    Ok(verifier) -> {
+                      let callback =
+                        deps.config.base_path
+                        <> "/oauth/login/callback?verifier="
+                        <> uri.percent_encode(
+                          credential.login_verifier_to_string(verifier),
+                        )
+                      let resp =
+                        redirect_303(callback)
+                        |> response.prepend_header(
+                          "set-cookie",
+                          clear_attempt_hdr,
+                        )
+                      case consumed.onboarding_ticket {
+                        Some(_) ->
+                          response.prepend_header(
+                            resp,
+                            "set-cookie",
+                            clear_staged_invite_cookie_header(),
+                          )
+                        None -> resp
+                      }
+                    }
+                    Error(FlowExpiredOrClosed) ->
+                      render_generic_error(
+                        deps.config.base_path,
+                        400,
+                        "ログインの有効期限が切れました。アプリからやり直してください。",
+                      )
+                      |> response.prepend_header(
+                        "set-cookie",
+                        clear_attempt_hdr,
+                      )
+                    Error(FlowCsrfRejected) ->
+                      render_generic_error(
+                        deps.config.base_path,
+                        403,
+                        "ログインを続行できませんでした。",
+                      )
+                      |> response.prepend_header(
+                        "set-cookie",
+                        clear_attempt_hdr,
+                      )
+                    Error(port.FlowOpFailed(_)) ->
+                      render_generic_error(
+                        deps.config.base_path,
+                        500,
+                        "一時的なエラーが発生しました。",
+                      )
+                      |> response.prepend_header(
+                        "set-cookie",
+                        clear_attempt_hdr,
+                      )
+                  }
+                }
               }
-            }
           }
       }
     }
@@ -769,6 +902,8 @@ fn read_attempt_cookie(
   }
 }
 
+const max_cookie_header_bytes = 8192
+
 fn read_cookie(req: Request(String), target: String) -> Option(String) {
   let headers =
     list.filter_map(req.headers, fn(h) {
@@ -777,17 +912,34 @@ fn read_cookie(req: Request(String), target: String) -> Option(String) {
         False -> Error(Nil)
       }
     })
-  let pairs =
-    list.flat_map(headers, fn(hdr) {
-      string.split(hdr, ";")
-      |> list.filter_map(fn(part) {
-        case string.split_once(string.trim(part), "=") {
-          Ok(#(k, v)) -> Ok(#(string.trim(k), string.trim(v)))
-          Error(Nil) -> Error(Nil)
-        }
-      })
-    })
-  list.key_find(pairs, target) |> option.from_result
+  let total_bytes =
+    list.fold(headers, 0, fn(acc, hdr) { acc + string.code_unit_size(hdr) })
+  case total_bytes > max_cookie_header_bytes {
+    True -> None
+    False -> {
+      let matches =
+        list.flat_map(headers, fn(hdr) {
+          string.split(hdr, ";")
+          |> list.filter_map(fn(part) {
+            case string.split_once(string.trim(part), "=") {
+              Ok(#(k, v)) -> {
+                let name = string.trim(k)
+                case name == target {
+                  True -> Ok(string.trim(v))
+                  False -> Error(Nil)
+                }
+              }
+              Error(Nil) -> Error(Nil)
+            }
+          })
+        })
+      // Reject duplicate occurrences of the target __Host- cookie.
+      case matches {
+        [single] -> Some(single)
+        _ -> None
+      }
+    }
+  }
 }
 
 fn set_host_cookie_header(name: String, value: String, max_age: Int) -> String {
@@ -802,14 +954,33 @@ fn clear_host_cookie_header(name: String) -> String {
   name <> "=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
 }
 
+fn get_single_header(
+  headers: List(#(String, String)),
+  target_lower: String,
+) -> Result(Option(String), Nil) {
+  let values =
+    list.filter_map(headers, fn(h) {
+      case string.lowercase(h.0) == target_lower {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+  case values {
+    [] -> Ok(None)
+    [v] -> Ok(Some(v))
+    _ -> Error(Nil)
+  }
+}
+
 fn verify_same_origin_post(
   issuer_origin: String,
   req: Request(String),
 ) -> Result(Nil, Response(String)) {
   use _ <- result.try(verify_same_origin_fetch(req))
-  let origin_opt = list.key_find(req.headers, "origin") |> option.from_result
-  case origin_opt {
-    Some(origin) ->
+  case get_single_header(req.headers, "origin") {
+    Error(Nil) ->
+      Error(json_error(403, "access_denied", "duplicate origin header"))
+    Ok(Some(origin)) ->
       case
         crypto.secure_compare(<<string.lowercase(origin):utf8>>, <<
           string.lowercase(issuer_origin):utf8,
@@ -819,21 +990,70 @@ fn verify_same_origin_post(
         False ->
           Error(json_error(403, "access_denied", "invalid request origin"))
       }
-    None -> Error(json_error(403, "access_denied", "origin header required"))
+    Ok(None) ->
+      Error(json_error(403, "access_denied", "origin header required"))
   }
 }
 
 fn verify_same_origin_fetch(
   req: Request(String),
 ) -> Result(Nil, Response(String)) {
-  case list.key_find(req.headers, "sec-fetch-site") {
-    Ok(val) ->
+  case get_single_header(req.headers, "sec-fetch-site") {
+    Error(Nil) ->
+      Error(json_error(403, "access_denied", "duplicate sec-fetch-site header"))
+    Ok(Some(val)) ->
       case string.lowercase(val) {
         "same-origin" | "none" -> Ok(Nil)
         _ ->
           Error(json_error(403, "access_denied", "cross-site request blocked"))
       }
-    Error(Nil) -> Ok(Nil)
+    Ok(None) -> Ok(Nil)
+  }
+}
+
+fn require_json_content_type(
+  req: Request(String),
+) -> Result(Nil, Response(String)) {
+  case get_single_header(req.headers, "content-type") {
+    Ok(Some(raw)) -> {
+      let media_type =
+        case string.split_once(raw, ";") {
+          Ok(#(mt, _)) -> mt
+          Error(Nil) -> raw
+        }
+        |> string.trim
+        |> string.lowercase
+      case media_type == "application/json" {
+        True -> Ok(Nil)
+        False ->
+          Error(json_error(
+            415,
+            "unsupported_media_type",
+            "content-type must be application/json",
+          ))
+      }
+    }
+    _ ->
+      Error(json_error(
+        415,
+        "unsupported_media_type",
+        "content-type must be application/json",
+      ))
+  }
+}
+
+fn strip_base_path(path: String, base_path: String) -> Result(String, Nil) {
+  case base_path {
+    "" -> Ok(path)
+    prefix ->
+      case string.starts_with(path, prefix <> "/") {
+        True -> Ok(string.drop_start(path, string.length(prefix)))
+        False ->
+          case path == prefix {
+            True -> Ok("/")
+            False -> Error(Nil)
+          }
+      }
   }
 }
 
@@ -887,20 +1107,44 @@ fn json_error(
   )
 }
 
-fn render_generic_error(status: Int, message: String) -> Response(String) {
+fn render_generic_error(
+  base_path: String,
+  status: Int,
+  message: String,
+) -> Response(String) {
+  let bp = escape_html(base_path)
   let html =
-    "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>ログインエラー</title><link rel=\"stylesheet\" href=\"/assets/mikoshi.css\"></head><body data-page=\"error\"><main class=\"card\"><h1>ログインできませんでした</h1><p>"
+    "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>ログインエラー</title><link rel=\"stylesheet\" href=\""
+    <> bp
+    <> "/assets/mikoshi.css\"></head><body data-page=\"error\" data-base-path=\""
+    <> bp
+    <> "\"><main class=\"card\"><h1>ログインできませんでした</h1><p>"
     <> escape_html(message)
     <> "</p></main></body></html>"
   html_response(status, html)
 }
 
-fn render_login_rejected_page(flow_id: AuthFlowId) -> Response(String) {
-  let fid = escape_html(mikoshi_kernel.auth_flow_id_to_string(flow_id))
+fn render_login_rejected_page(
+  base_path: String,
+  flow_id: AuthFlowId,
+) -> Response(String) {
+  let bp = escape_html(base_path)
+  let fid_raw = mikoshi_kernel.auth_flow_id_to_string(flow_id)
+  let fid = escape_html(fid_raw)
+  let retry_href =
+    escape_html(base_path <> "/login?flow_id=" <> uri.percent_encode(fid_raw))
   let html =
-    "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>ログインできませんでした</title><link rel=\"stylesheet\" href=\"/assets/mikoshi.css\"><script src=\"/assets/mikoshi.js\" defer></script></head><body data-page=\"login-rejected\" data-flow-id=\""
+    "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>ログインできませんでした</title><link rel=\"stylesheet\" href=\""
+    <> bp
+    <> "/assets/mikoshi.css\"><script src=\""
+    <> bp
+    <> "/assets/mikoshi.js\" defer></script></head><body data-page=\"login-rejected\" data-flow-id=\""
     <> fid
-    <> "\"><main class=\"card\"><h1>ログインできませんでした</h1><p>このアカウントではログインを続行できません。招待メールとアカウントを確認するか、管理者にお問い合わせください。</p><button id=\"cancel-flow-btn\" type=\"button\">アプリに戻る</button></main></body></html>"
+    <> "\" data-base-path=\""
+    <> bp
+    <> "\"><main class=\"card\"><h1>ログインできませんでした</h1><p>このアカウントではログインを続行できません。招待メールとアカウントを確認するか、管理者にお問い合わせください。</p><p id=\"error-msg\" class=\"error\" hidden></p><p><a id=\"retry-login-link\" class=\"btn\" href=\""
+    <> retry_href
+    <> "\">別のアカウントでログインし直す</a></p><button id=\"cancel-flow-btn\" type=\"button\">アプリに戻る</button></main></body></html>"
   html_response(403, html)
 }
 
