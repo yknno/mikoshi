@@ -7,23 +7,32 @@ import gleam/erlang/process
 import gleam/http
 import gleam/http/request
 import gleam/http/response
+import gleam/httpc
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/actor
+import gleam/otp/static_supervisor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import gleam/uri
 import kagura
 import kagura/backend.{type KaguraBackend}
+import kagura/notifier
 import kagura/postgres as kagura_pg
+import kukuri/app
+import kukuri/config
 import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
 import kukuri/http/public as http_public
+import kukuri/http/server as http_server
 import kukuri/internal/postgres/codec
 import kukuri/memory/fake_clock
 import kukuri/memory/store as memory_store
+import kukuri/observability
 import kukuri/port/authn
 import kukuri/port/bcl_client
 import kukuri/port/bcl_topic
@@ -34,6 +43,7 @@ import kukuri/port/store
 import kukuri/port/userinfo_claims
 import kukuri/postgres/schema as pg_schema
 import kukuri/postgres/store as pg_store
+import kukuri/runtime
 import kukuri/usecase/admin_service
 import kukuri/usecase/authorize_service
 import kukuri/usecase/token_service
@@ -5328,4 +5338,376 @@ pub fn pg_withdraw_subject_and_login_callback_are_serialized_test() {
   let _ = fake_clock.advance_seconds(clock, 10_000)
   let assert Ok(_) = admin_service.purge_expired(deps, deps.clock.now())
   assert read_withdrawn_at() == None
+}
+
+pub fn composed_write_tx_rollback_and_commit_pg_test() {
+  let conn = start_pg_pool("composed_tx", 2)
+  let assert Ok(_) =
+    pog.query(
+      "CREATE TABLE IF NOT EXISTS phase2_tx_scratch (id TEXT PRIMARY KEY)",
+    )
+    |> pog.execute(conn)
+  use <- exception.defer(fn() {
+    let _ =
+      pog.query("DROP TABLE IF EXISTS phase2_tx_scratch") |> pog.execute(conn)
+    Nil
+  })
+  let assert Ok(_) =
+    pog.query("TRUNCATE TABLE phase2_tx_scratch") |> pog.execute(conn)
+
+  let notifier_box = process.new_subject()
+  let noop = notifier.noop_notifier()
+  let notifier_port =
+    notifier.NotifierPort(
+      notify: fn(sig) { process.send(notifier_box, sig) },
+      subscribe: noop.subscribe,
+      unsubscribe: noop.unsubscribe,
+    )
+  let composed = pg_store.new_composed_store_with_notifier(conn, notifier_port)
+  let app_store = pg_store.store_from_composed(composed)
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  let c = adapter.default_crypto()
+  let assert Ok(kp) = adapter.jwe_aes256_gcm_key_protector(c.random_bytes(32))
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let assert Ok(deps) =
+    types.new_deps_with_ports(
+      config: types.default_config(issuer),
+      store: app_store,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+      authn: authn.trusted_in_process_authn(),
+      key_protector: kp,
+    )
+  let assert Ok(Nil) = admin_service.init_signing_key(deps, kid("k-p2-pg"))
+  let assert Ok(redirect) =
+    mikoshi_kernel.new_redirect_uri("https://rp.example.com/cb")
+  let assert Ok(bcl_uri) =
+    mikoshi_kernel.new_backchannel_logout_uri("https://rp.example.com/bcl")
+  let assert Ok(#(_client, issued_rp_secret)) =
+    admin_service.register_confidential_client(
+      deps,
+      cid("rp-p2"),
+      [redirect],
+      [scope("openid"), scope("offline_access")],
+      [],
+      Some(bcl_uri),
+      "sec-pg",
+    )
+
+  let verifier = "verifier-pg-0123456789abcdefghijklmnopqrstuvwxyz"
+  let req =
+    make_auth_request(
+      cid("rp-p2"),
+      redirect,
+      [scope("openid"), scope("offline_access")],
+      [],
+      verifier,
+    )
+  let assert Ok(par) =
+    authorize_service.submit_par(deps, req, Some(issued_rp_secret.raw_secret))
+  let assert Ok(start) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("rp-p2"),
+      credential.par_request_uri_to_string(par.request_uri),
+      None,
+    )
+  let assert Ok(material) = mikoshi_contracts.new_claim_material(1, dict.new())
+  let assert Ok(login) =
+    authorize_service.complete_external_login_with_cookie(
+      deps,
+      start.browser_cookie,
+      authn.TrustedDirectLogin(
+        subject: sub("u-pg"),
+        authenticated_at: deps.clock.now(),
+        amr: ["ext_oidc"],
+        acr: None,
+        claim_material: material,
+      ),
+    )
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
+      deps,
+      start.browser_cookie,
+      login.verifier,
+      None,
+    )
+  let assert Some(csrf) = ret.consent_csrf_token
+  let assert Ok(code_res) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      start.browser_cookie,
+      ret.session_cookie,
+      csrf,
+    )
+  let assert Ok(_) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code_res.code),
+      client_id: cid("rp-p2"),
+      raw_client_secret: Some(issued_rp_secret.raw_secret),
+      redirect_uri: redirect,
+      pkce_verifier: verifier,
+      requested_resource: None,
+    )
+
+  let now = ts(1_700_000_100)
+  // 1) Outer abort MUST roll back both the scratch row and withdraw_subject_with_repos.
+  let aborted =
+    pg_store.run_composed_write_tx(composed, fn(tx_conn, repos, classify) {
+      use _ <- result.try(
+        pog.query("INSERT INTO phase2_tx_scratch (id) VALUES ($1)")
+        |> pog.parameter(pog.text("rb-1"))
+        |> pog.execute(tx_conn)
+        |> result.map_error(fn(qerr) { pg_store.AbortStore(classify(qerr)) }),
+      )
+      use _ <- result.try(
+        admin_service.withdraw_subject_with_repos(
+          repos,
+          sub("u-pg"),
+          now,
+          kukuri_session.AdminRevoked,
+          grant.AdminRevoked,
+        )
+        |> result.map_error(fn(e) { pg_store.AbortBusiness(e) }),
+      )
+      Error(pg_store.AbortBusiness(types.NotFound("simulated_outer_failure")))
+    })
+  assert aborted
+    == Error(
+      pg_store.ComposedTxAborted(types.NotFound("simulated_outer_failure")),
+    )
+  assert p2_count_rows(conn, "SELECT count(*)::int FROM phase2_tx_scratch") == 0
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM subject_withdrawals WHERE subject = 'u-pg'",
+    )
+    == 0
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM sessions WHERE subject = 'u-pg' AND terminated_at IS NULL",
+    )
+    == 1
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM refresh_tokens WHERE revoked_at IS NULL",
+    )
+    == 1
+  assert p2_count_rows(conn, "SELECT count(*)::int FROM kagura_jobs") == 0
+  assert process.receive(notifier_box, within: 50) == Error(Nil)
+
+  // 2) Commit succeeds atomically for scratch row + withdrawal + BCL job.
+  let assert Ok(stats) =
+    pg_store.run_composed_write_tx(composed, fn(tx_conn, repos, classify) {
+      use _ <- result.try(
+        pog.query("INSERT INTO phase2_tx_scratch (id) VALUES ($1)")
+        |> pog.parameter(pog.text("ok-1"))
+        |> pog.execute(tx_conn)
+        |> result.map_error(fn(qerr) { pg_store.AbortStore(classify(qerr)) }),
+      )
+      admin_service.withdraw_subject_with_repos(
+        repos,
+        sub("u-pg"),
+        now,
+        kukuri_session.AdminRevoked,
+        grant.AdminRevoked,
+      )
+      |> result.map_error(fn(e) { pg_store.AbortBusiness(e) })
+    })
+  assert stats.sessions_terminated == 1
+  assert stats.grants_revoked == 1
+  assert stats.consents_deleted == 1
+  assert stats.bcl_jobs_enqueued == 1
+  assert p2_count_rows(conn, "SELECT count(*)::int FROM phase2_tx_scratch") == 1
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM subject_withdrawals WHERE subject = 'u-pg'",
+    )
+    == 1
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM sessions WHERE subject = 'u-pg' AND terminated_at IS NULL",
+    )
+    == 0
+  assert p2_count_rows(
+      conn,
+      "SELECT count(*)::int FROM refresh_tokens WHERE revoked_at IS NULL",
+    )
+    == 0
+  assert p2_count_rows(conn, "SELECT count(*)::int FROM kagura_jobs") == 1
+  assert result.is_ok(process.receive(notifier_box, within: 500))
+
+  // 3) Mixed reentrancy guard rejects calling store_from_composed inside run_composed_write_tx.
+  let reentrant =
+    pg_store.run_composed_write_tx(composed, fn(_tx_conn, _repos, _classify) {
+      let store.Store(run_read_transaction: run_read, ..) = app_store
+      case run_read(fn(_r) { Ok(Nil) }) {
+        Error(store.TransactionStoreError(store.StorageFailure(msg))) ->
+          Error(pg_store.AbortBusiness(msg))
+        _ -> Error(pg_store.AbortBusiness("unexpected"))
+      }
+    })
+  assert reentrant
+    == Error(pg_store.ComposedTxAborted("reentrant_transaction_not_supported"))
+
+  // 4) Transient SQLSTATE 40001 surfaced through classify triggers automatic retry.
+  let counter_name = process.new_name("p2_retry_counter")
+  let assert Ok(counter) =
+    actor.new(0)
+    |> actor.on_message(fn(count, reply: process.Subject(Int)) {
+      let next = count + 1
+      process.send(reply, next)
+      actor.continue(next)
+    })
+    |> actor.named(counter_name)
+    |> actor.start
+  let retry_res =
+    pg_store.run_composed_write_tx(composed, fn(tx_conn, _repos, classify) {
+      let attempt_no = process.call(counter.data, 1000, fn(r) { r })
+      case attempt_no == 1 {
+        True ->
+          pog.query(
+            "DO $$ BEGIN RAISE EXCEPTION 'sim' USING ERRCODE = '40001'; END $$;",
+          )
+          |> pog.execute(tx_conn)
+          |> result.map(fn(_) { "unreachable" })
+          |> result.map_error(fn(qerr) { pg_store.AbortStore(classify(qerr)) })
+        False -> Ok("retried-ok")
+      }
+    })
+  assert retry_res == Ok("retried-ok")
+}
+
+fn p2_count_rows(conn: pog.Connection, sql: String) -> Int {
+  let assert Ok(pog.Returned(rows: [n], ..)) =
+    pog.query(sql)
+    |> pog.returning({
+      use c <- decode.field(0, decode.int)
+      decode.success(c)
+    })
+    |> pog.execute(conn)
+  n
+}
+
+pub fn start_composed_mounts_route_child_and_metrics_test() {
+  let assert Ok(issuer) =
+    mikoshi_kernel.new_issuer_uri("https://id.example.com")
+  let assert Ok(pub_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 16_384, None)
+  let assert Ok(ops_bind) =
+    http_server.new_bind_config("127.0.0.1", 0, 16_384, None)
+  let assert Ok(pub_cfg) =
+    http_public.new_config(
+      issuer: issuer,
+      login_ui_url: "https://id.example.com/login",
+      consent_ui_url: "https://id.example.com/consent",
+    )
+  let assert Ok(node_id) = kagura.new_node_id("node-p2-test")
+  let cfg =
+    config.AppConfig(
+      usecase_config: types.default_config(issuer),
+      database: config.DatabaseConfig(
+        database_url: test_database_url(),
+        pool_size: 2,
+        connect_timeout_ms: 5000,
+        auto_migrate: True,
+      ),
+      secrets: runtime.PepperedSecrets(
+        current_client_secret_pepper: <<1:256>>,
+        previous_client_secret_peppers: [],
+        key_encryption_key: <<2:256>>,
+        previous_key_encryption_keys: [],
+      ),
+      notifier_mode: config.LocalNotifierMode,
+      node_id: node_id,
+      public_role: Some(config.PublicRoleConfig(bind: pub_bind, config: pub_cfg)),
+      internal_role: None,
+      ops_role: Some(config.OpsRoleConfig(bind: ops_bind)),
+      bcl_worker: None,
+      maintenance_worker: None,
+      observability: config.ObservabilityConfig(
+        log_format: observability.NoLogFormat,
+        log_level: observability.InfoLevel,
+      ),
+      shutdown: config.ShutdownConfig(
+        drain_grace_ms: 0,
+        shutdown_timeout_ms: 2000,
+      ),
+    )
+
+  assert app.start_composed(cfg, fn(_ctx) { Error("boom_init") })
+    == Error(app.ExtensionInitFailed("boom_init"))
+
+  let child_started = process.new_subject()
+  let assert Ok(running) =
+    app.start_composed(cfg, fn(_ctx) {
+      let ports =
+        app.AppPorts(
+          authn: authn.trusted_in_process_authn(),
+          id_token_claims: id_token_claims.default_oidc_id_token_claims(),
+          userinfo_claims: userinfo_claims.default_oidc_userinfo_claims(),
+          dns: bcl_client.DnsResolverPort(resolve_host: fn(_, _) {
+            Error("unused")
+          }),
+          bcl_transport: bcl_client.BclTransportPort(send_pinned_https: fn(_) {
+            Error(bcl_client.ConnectionFailed("unused"))
+          }),
+        )
+      let child_spec =
+        supervision.worker(fn() {
+          actor.new(Nil)
+          |> actor.on_message(fn(state, _msg: Nil) { actor.continue(state) })
+          |> actor.start
+          |> result.map(fn(started) {
+            process.send(child_started, True)
+            started
+          })
+        })
+      let ext =
+        runtime.RuntimeExtensions(
+          wrap_public_handler: Some(fn(_deps, next) {
+            fn(req: request.Request(String)) {
+              case req.path {
+                "/phase2-ping" ->
+                  response.new(200)
+                  |> response.set_header("content-type", "text/plain")
+                  |> response.set_body("pong")
+                _ -> next(req)
+              }
+            }
+          }),
+          wrap_internal_handler: None,
+          has_extra_children: True,
+          configure_supervisor: fn(sup) {
+            static_supervisor.add(sup, child_spec)
+          },
+        )
+      Ok(app.AppComposition(
+        ports: ports,
+        runtime_extensions: ext,
+        extra_metrics_renderer: Some(fn() { "phase2_custom_gauge 7\n" }),
+      ))
+    })
+
+  assert process.receive(child_started, within: 2000) == Ok(True)
+  let ports = app.listener_ports(running)
+  let assert Some(pub_port) = ports.public_port
+  let assert Some(ops_port) = ports.ops_port
+
+  let assert Ok(ping_req) =
+    request.to("http://127.0.0.1:" <> int.to_string(pub_port) <> "/phase2-ping")
+  let assert Ok(ping_resp) = httpc.send(ping_req)
+  assert ping_resp.status == 200
+  assert ping_resp.body == "pong"
+
+  let assert Ok(metrics_req) =
+    request.to("http://127.0.0.1:" <> int.to_string(ops_port) <> "/metrics")
+  let assert Ok(metrics_resp) = httpc.send(metrics_req)
+  assert metrics_resp.status == 200
+  assert string.contains(metrics_resp.body, "phase2_custom_gauge 7")
+  assert string.contains(metrics_resp.body, "kukuri_process_draining 0")
+
+  app.shutdown_with_options(running, 0, 2000)
 }

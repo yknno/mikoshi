@@ -286,8 +286,11 @@ pub fn leave_organization(
 
 /// Dissolves an organization once no other non-terminated `OwnedByOrg(org_id)`
 /// accounts remain besides the acting owner (if managed).
+/// Enforces that `acting_owner_membership` is an active, usable `OrgOwner`
+/// belonging to `org`, and rejects any membership or engagement from another org.
 pub fn dissolve_organization(
   org org: Organization,
+  acting_owner_membership acting_owner_membership: Membership,
   acting_owner_account acting_owner_account: Account,
   acting_owner_identities acting_owner_identities: List(ExternalIdentity),
   other_managed_accounts_non_terminated other_managed_accounts_non_terminated: Int,
@@ -295,6 +298,31 @@ pub fn dissolve_organization(
   active_engagements active_engagements: List(Engagement),
   now now: Timestamp,
 ) -> Result(DissolveOutcome, MembershipError) {
+  use _ <- result.try(
+    case
+      acting_owner_membership.org_id == org.id
+      && acting_owner_membership.subject == acting_owner_account.subject
+      && is_membership_active(acting_owner_membership)
+      && acting_owner_membership.role == OrgOwner
+      && can_hold_owner_role(acting_owner_membership, acting_owner_account)
+      && account.is_usable_account(
+        acting_owner_account,
+        acting_owner_identities,
+      )
+    {
+      True -> Ok(Nil)
+      False -> Error(IneligibleOrgOwner)
+    },
+  )
+  use _ <- result.try(
+    case
+      list.all(active_memberships, fn(m) { m.org_id == org.id })
+      && list.all(active_engagements, fn(e) { e.host_org_id == org.id })
+    {
+      True -> Ok(Nil)
+      False -> Error(EngagementOrgMismatch)
+    },
+  )
   use dissolved_org <- result.try(
     organization.mark_organization_dissolved(org, now)
     |> result.replace_error(OrganizationAlreadyDissolved),

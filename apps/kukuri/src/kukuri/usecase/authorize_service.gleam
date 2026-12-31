@@ -471,9 +471,10 @@ pub fn complete_external_login(
 }
 
 /// Completes an external login bound strictly to the browser's per-flow
-/// `__Host-kukuri_flow_<id>` cookie. On cookie mismatch while the flow is
-/// `AwaitingExternalLogin`, aborts with `Flow(LoginCsrfMismatch)` without
-/// mutating or terminating the target flow (preserving R-65 anti-DoS).
+/// `__Host-kukuri_flow_<id>` cookie. Verifies the cookie binding in a read
+/// snapshot BEFORE invoking `deps.authn.verify_login` (avoiding side effects or
+/// crypto work for forged callers), and re-verifies inside the write transaction
+/// without mutating or terminating the target flow on mismatch (R-65 anti-DoS).
 pub fn complete_external_login_with_cookie(
   deps: Deps,
   browser_cookie: FlowBrowserCookie,
@@ -483,6 +484,16 @@ pub fn complete_external_login_with_cookie(
   let auth_flow_id = credential.flow_browser_cookie_flow_id(browser_cookie)
   let cookie_secret = credential.flow_browser_cookie_secret(browser_cookie)
   let cookie_hash = deps.crypto.sha256_hash(<<cookie_secret:utf8>>)
+  // Phase 1: verify flow cookie before calling external/custom authn verification.
+  use _ <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      use flow <- result.try(types.require_present(
+        repos.get_flow(auth_flow_id),
+        "auth_flow",
+      ))
+      verify_flow_cookie_if_present(deps, flow, cookie_hash)
+    }),
+  )
   let precheck_now = deps.clock.now()
   use login_result <- result.try(
     deps.authn.verify_login(auth_flow_id, submission, precheck_now)
@@ -502,14 +513,7 @@ pub fn complete_external_login_with_cookie(
       repos.get_flow(auth_flow_id),
       "auth_flow",
     ))
-    use _ <- result.try(case kukuri_flow.flow_state(flow) {
-      kukuri_flow.AwaitingExternalLogin(browser_cookie_hash:, ..) ->
-        case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
-          True -> Ok(Nil)
-          False -> Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
-        }
-      _ -> Ok(Nil)
-    })
+    use _ <- result.try(verify_flow_cookie_if_present(deps, flow, cookie_hash))
     use next <- result.try(
       kukuri_flow.complete_external_login(
         flow: flow,
@@ -531,6 +535,29 @@ pub fn complete_external_login_with_cookie(
     )
     Ok(LoginCompleteResult(verifier: verifier))
   })
+}
+
+fn verify_flow_cookie_if_present(
+  deps: Deps,
+  flow: kukuri_flow.AuthFlow,
+  cookie_hash: mikoshi_kernel.TokenHash,
+) -> Result(Nil, UsecaseError) {
+  let check = fn(expected) {
+    case deps.crypto.hash_equal(cookie_hash, expected) {
+      True -> Ok(Nil)
+      False -> Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+    }
+  }
+  case kukuri_flow.flow_state(flow) {
+    kukuri_flow.AwaitingExternalLogin(browser_cookie_hash:, ..)
+    | kukuri_flow.LoginCompletedPendingReturn(browser_cookie_hash:, ..)
+    | kukuri_flow.LoginCancelledPendingReturn(browser_cookie_hash:, ..)
+    | kukuri_flow.AwaitingExternalConsent(browser_cookie_hash:, ..)
+    | kukuri_flow.ConsentSatisfied(browser_cookie_hash:, ..)
+    | kukuri_flow.AuthorizationCodeIssued(browser_cookie_hash:, ..) ->
+      check(browser_cookie_hash)
+    kukuri_flow.ParStaged(..) | kukuri_flow.FlowTerminated(..) -> Ok(Nil)
+  }
 }
 
 /// Evaluates a browser callback return from external login, supporting both

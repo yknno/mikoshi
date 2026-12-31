@@ -13,19 +13,23 @@ pub const unknown_kid_refresh_cooldown_seconds = 60
 
 pub const max_stale_grace_seconds = 86_400
 
+pub const fetch_failure_backoff_seconds = 60
+
 /// Parsed RSA public key entry from Google's JWKS endpoint.
 pub type CachedJwk {
   CachedJwk(kid: String, n: String, e: String)
 }
 
 /// Deterministic state machine for JWKS caching, rotation, single-flight
-/// unknown-`kid` cooldown, and stale-grace fallback on upstream outage.
+/// unknown-`kid` cooldown, refresh failure backoff, and stale-grace fallback
+/// on upstream outage.
 pub opaque type JwksCacheState {
   JwksCacheState(
     keys: Dict(String, CachedJwk),
     fetched_at: Option(Timestamp),
     fresh_until: Option(Timestamp),
     last_unknown_kid_refresh_at: Option(Timestamp),
+    last_refresh_failure_at: Option(Timestamp),
   )
 }
 
@@ -53,6 +57,7 @@ pub fn empty() -> JwksCacheState {
     fetched_at: None,
     fresh_until: None,
     last_unknown_kid_refresh_at: None,
+    last_refresh_failure_at: None,
   )
 }
 
@@ -103,7 +108,7 @@ pub fn resolve_kid(
 ) -> LookupDecision {
   case state.fetched_at, state.fresh_until {
     None, _ | _, None -> RefreshAndLookup(CacheEmpty)
-    Some(_), Some(fresh_until) ->
+    Some(fetched_at), Some(fresh_until) ->
       case mikoshi_kernel.timestamp_is_before(now, fresh_until) {
         True ->
           case dict.get(state.keys, kid) {
@@ -114,7 +119,22 @@ pub fn resolve_kid(
                 False -> RefreshAndLookup(UnknownKid)
               }
           }
-        False -> RefreshAndLookup(CacheExpired)
+        False ->
+          case is_refresh_failure_backoff_active(state, now) {
+            True ->
+              case dict.get(state.keys, kid) {
+                Ok(jwk) ->
+                  case
+                    mikoshi_kernel.timestamp_diff_seconds(now, fetched_at)
+                    <= max_stale_grace_seconds
+                  {
+                    True -> CacheHit(jwk)
+                    False -> RefreshAndLookup(CacheExpired)
+                  }
+                Error(Nil) -> CooldownActiveRejectUnknownKid
+              }
+            False -> RefreshAndLookup(CacheExpired)
+          }
       }
   }
 }
@@ -131,7 +151,21 @@ fn is_unknown_kid_cooldown_active(
   }
 }
 
+fn is_refresh_failure_backoff_active(
+  state: JwksCacheState,
+  now: Timestamp,
+) -> Bool {
+  case state.last_refresh_failure_at {
+    None -> False
+    Some(last) ->
+      mikoshi_kernel.timestamp_diff_seconds(now, last)
+      < fetch_failure_backoff_seconds
+  }
+}
+
 /// Updates cache state after a successful JWKS fetch.
+/// Ignores an empty key list so a malformed upstream response cannot wipe
+/// previously cached keys.
 pub fn apply_fetch_success(
   state: JwksCacheState,
   keys: List(CachedJwk),
@@ -139,25 +173,40 @@ pub fn apply_fetch_success(
   now: Timestamp,
   reason: RefreshReason,
 ) -> JwksCacheState {
-  let clamped_ttl = int.max(0, int.min(max_age_seconds, max_cache_ttl_seconds))
-  let fresh_until =
-    mikoshi_kernel.timestamp_add_seconds(now, clamped_ttl)
-    |> option.from_result
-    |> option.unwrap(now)
-  let next_keys =
-    list.fold(keys, dict.new(), fn(acc, entry) {
-      dict.insert(acc, entry.kid, entry)
-    })
-  let next_unknown_at = case reason {
-    UnknownKid -> Some(now)
-    CacheEmpty | CacheExpired -> state.last_unknown_kid_refresh_at
+  case keys {
+    [] ->
+      JwksCacheState(
+        ..state,
+        last_refresh_failure_at: Some(now),
+        last_unknown_kid_refresh_at: case reason {
+          UnknownKid -> Some(now)
+          CacheEmpty | CacheExpired -> state.last_unknown_kid_refresh_at
+        },
+      )
+    _ -> {
+      let clamped_ttl =
+        int.max(0, int.min(max_age_seconds, max_cache_ttl_seconds))
+      let fresh_until =
+        mikoshi_kernel.timestamp_add_seconds(now, clamped_ttl)
+        |> option.from_result
+        |> option.unwrap(now)
+      let next_keys =
+        list.fold(keys, dict.new(), fn(acc, entry) {
+          dict.insert(acc, entry.kid, entry)
+        })
+      let next_unknown_at = case reason {
+        UnknownKid -> Some(now)
+        CacheEmpty | CacheExpired -> state.last_unknown_kid_refresh_at
+      }
+      JwksCacheState(
+        keys: next_keys,
+        fetched_at: Some(now),
+        fresh_until: Some(fresh_until),
+        last_unknown_kid_refresh_at: next_unknown_at,
+        last_refresh_failure_at: None,
+      )
+    }
   }
-  JwksCacheState(
-    keys: next_keys,
-    fetched_at: Some(now),
-    fresh_until: Some(fresh_until),
-    last_unknown_kid_refresh_at: next_unknown_at,
-  )
 }
 
 /// Looks up `kid` inside the freshly fetched cache after `apply_fetch_success`.
@@ -181,8 +230,16 @@ pub fn apply_fetch_failure(
     UnknownKid -> Some(now)
     CacheEmpty | CacheExpired -> state.last_unknown_kid_refresh_at
   }
+  let next_failure_at = case reason {
+    CacheEmpty | CacheExpired -> Some(now)
+    UnknownKid -> state.last_refresh_failure_at
+  }
   let next_state =
-    JwksCacheState(..state, last_unknown_kid_refresh_at: next_unknown_at)
+    JwksCacheState(
+      ..state,
+      last_unknown_kid_refresh_at: next_unknown_at,
+      last_refresh_failure_at: next_failure_at,
+    )
   let lookup = case next_state.fetched_at {
     None -> Error(NoCachedKeyAvailable)
     Some(fetched_at) ->

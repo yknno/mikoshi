@@ -48,15 +48,29 @@ fn select_verified_email_identity(
     Some(email) -> Some(email)
     None ->
       identities
-      |> list.filter(account.is_identity_active)
-      |> list.find_map(fn(id) {
-        case mikoshi_contracts.inspect_asserted_email(id.email) {
-          mikoshi_contracts.VerifiedEmailView(raw:, ..) -> Ok(raw)
-          mikoshi_contracts.NoEmailView
-          | mikoshi_contracts.UnverifiedEmailView(_) -> Error(Nil)
+      |> list.filter_map(fn(id) {
+        case account.is_identity_active(id) {
+          False -> Error(Nil)
+          True ->
+            case mikoshi_contracts.inspect_asserted_email(id.email) {
+              mikoshi_contracts.VerifiedEmailView(raw:, ..) ->
+                Ok(#(id.last_login_at, raw))
+              mikoshi_contracts.NoEmailView
+              | mikoshi_contracts.UnverifiedEmailView(_) -> Error(Nil)
+            }
         }
       })
-      |> option.from_result
+      |> list.fold(None, fn(best, candidate) {
+        case best {
+          None -> Some(candidate)
+          Some(#(best_at, _)) ->
+            case mikoshi_kernel.timestamp_is_after(candidate.0, best_at) {
+              True -> Some(candidate)
+              False -> best
+            }
+        }
+      })
+      |> option.map(fn(pair) { pair.1 })
   }
 }
 

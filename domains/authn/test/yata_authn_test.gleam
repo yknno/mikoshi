@@ -507,14 +507,22 @@ pub fn jwks_cache_rotation_cooldown_and_stale_grace_test() {
   // Expired cache refresh failure: known kid allowed up to 24h stale grace, rejected after.
   assert jwks_cache.resolve_kid(s3, "k1", ts(1_700_001_000))
     == jwks_cache.RefreshAndLookup(jwks_cache.CacheExpired)
-  let #(_, stale_ok) =
+  let #(s4, stale_ok) =
     jwks_cache.apply_fetch_failure(
       s3,
       "k1",
-      ts(1_700_000_160 + 86_400),
+      ts(1_700_001_000),
       jwks_cache.CacheExpired,
     )
   assert stale_ok == Ok(k1)
+  // During 60s failure backoff, known kid hits stale grace and unknown kid is rejected without hammering upstream.
+  assert jwks_cache.resolve_kid(s4, "k1", ts(1_700_001_059))
+    == jwks_cache.CacheHit(k1)
+  assert jwks_cache.resolve_kid(s4, "k-missing", ts(1_700_001_059))
+    == jwks_cache.CooldownActiveRejectUnknownKid
+  // After 60s backoff expires, refresh is attempted again.
+  assert jwks_cache.resolve_kid(s4, "k1", ts(1_700_001_060))
+    == jwks_cache.RefreshAndLookup(jwks_cache.CacheExpired)
   let #(_, stale_expired) =
     jwks_cache.apply_fetch_failure(
       s3,
@@ -523,6 +531,19 @@ pub fn jwks_cache_rotation_cooldown_and_stale_grace_test() {
       jwks_cache.CacheExpired,
     )
   assert stale_expired == Error(jwks_cache.CacheExpiredBeyondGrace)
+
+  // Empty keys response must not wipe existing cached keys and enters backoff.
+  let s5 =
+    jwks_cache.apply_fetch_success(
+      s3,
+      [],
+      3600,
+      ts(1_700_001_000),
+      jwks_cache.CacheExpired,
+    )
+  assert jwks_cache.cached_key_count(s5) == 2
+  assert jwks_cache.resolve_kid(s5, "k1", ts(1_700_001_030))
+    == jwks_cache.CacheHit(k1)
 }
 
 fn bit_array_join_strings(items: List(String)) -> String {

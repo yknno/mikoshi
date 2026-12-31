@@ -103,7 +103,7 @@ pub fn usability_and_deactivation_receipt_test() {
   assert !finalized_suspend.should_end_all_memberships
   assert !account.is_usable_account(finalized_suspend.account, [ext])
 
-  // Wrong receipt is rejected.
+  // Wrong receipt (wrong subject) is rejected.
   let assert Ok(other_pending) =
     account.suspend_account(
       account.create_managed_account(sub("u-other"), org_id, None, t0),
@@ -113,6 +113,40 @@ pub fn usability_and_deactivation_receipt_test() {
   let other_receipt = account.acknowledge_subject_revocation(other_pending)
   assert account.finalize_deactivation(pending_suspend, other_receipt)
     == Error(account.InvalidDeactivationReceipt)
+
+  // Wrong receipt (same subject & timestamp, different action) is rejected.
+  let assert Ok(unlink_same_ts) =
+    account.unlink_managed_account_identities(
+      acc,
+      org_id,
+      [ext],
+      "test",
+      ts(1_700_000_100),
+    )
+  let unlink_receipt = account.acknowledge_subject_revocation(unlink_same_ts)
+  assert account.finalize_deactivation(pending_suspend, unlink_receipt)
+    == Error(account.InvalidDeactivationReceipt)
+
+  // Identity belonging to another subject does not make an unlinked account usable.
+  let other_ext =
+    account.link_external_identity(
+      sub("u-other"),
+      make_verified_identity("g-sub-other", email, t0),
+      t0,
+    )
+  assert !account.is_usable_account(acc, [other_ext])
+
+  // merge_profile_from_identity only advances updated_at when a field changes.
+  let same_profile =
+    account.merge_profile_from_identity(
+      account.profile_from_identity(
+        make_verified_identity("g-sub-1", email, t0),
+        t0,
+      ),
+      make_verified_identity("g-sub-1", email, ts(1_700_000_500)),
+      ts(1_700_000_500),
+    )
+  assert same_profile.updated_at == t0
 
   // Resume restores usability when active identity remains.
   let assert Ok(resumed) =
@@ -244,9 +278,37 @@ pub fn last_owner_and_org_owner_eligibility_test() {
     membership.change_role(org_a, m_o1, o1, membership.OrgMember, two)
   assert demoted.role == membership.OrgMember
 
+  // Dissolution rejects demoted (non-OrgOwner) caller and foreign memberships.
+  assert membership.dissolve_organization(
+      org: org_a,
+      acting_owner_membership: demoted,
+      acting_owner_account: o1,
+      acting_owner_identities: [o1_id],
+      other_managed_accounts_non_terminated: 0,
+      active_memberships: [m_o1],
+      active_engagements: [eng],
+      now: ts(1_700_000_500),
+    )
+    == Error(membership.IneligibleOrgOwner)
+
+  let assert Ok(foreign_mem) =
+    membership.create_home_membership(org_x, x1, membership.OrgOwner, t0)
+  assert membership.dissolve_organization(
+      org: org_a,
+      acting_owner_membership: m_o1,
+      acting_owner_account: o1,
+      acting_owner_identities: [o1_id],
+      other_managed_accounts_non_terminated: 0,
+      active_memberships: [foreign_mem],
+      active_engagements: [eng],
+      now: ts(1_700_000_500),
+    )
+    == Error(membership.EngagementOrgMismatch)
+
   // Dissolution blocked while another managed account remains non-terminated.
   assert membership.dissolve_organization(
       org: org_a,
+      acting_owner_membership: m_o1,
       acting_owner_account: o1,
       acting_owner_identities: [o1_id],
       other_managed_accounts_non_terminated: 1,
@@ -260,6 +322,7 @@ pub fn last_owner_and_org_owner_eligibility_test() {
   let assert Ok(outcome) =
     membership.dissolve_organization(
       org: org_a,
+      acting_owner_membership: m_o1,
       acting_owner_account: o1,
       acting_owner_identities: [o1_id],
       other_managed_accounts_non_terminated: 0,
@@ -447,6 +510,7 @@ pub fn login_resolution_and_asserted_email_enforcement_test() {
         engagement_opt: Some(eng_org),
         bound: None,
         existing_membership_opt: None,
+        current_owners: [],
         new_subject: sub("unused"),
       ),
       ts(1_700_000_010),
@@ -470,7 +534,7 @@ pub fn login_resolution_and_asserted_email_enforcement_test() {
   let assert Ok(v_aud) = mikoshi_contracts.verified_email("auditor@gmail.com")
   let assert login_resolution.AllowJoinWithNewSelfAccount(
     new_account: aud_acc,
-    linked_identity: _,
+    linked_identity: aud_ext,
     new_membership: aud_mem,
     accepted_invitation: _,
   ) =
@@ -482,12 +546,46 @@ pub fn login_resolution_and_asserted_email_enforcement_test() {
         engagement_opt: Some(eng_ind),
         bound: None,
         existing_membership_opt: None,
+        current_owners: [],
         new_subject: sub("aud-1"),
       ),
       ts(1_700_000_010),
     )
   assert aud_acc.ownership == account.SelfOwned
   assert aud_mem.basis == membership.UnderEngagement(eng_ind.id)
+
+  // LastOwner protection prevents JoinOrgLogin from replacing the sole OrgOwner with OrgMember.
+  let assert Ok(direct_owner_mem) =
+    membership.create_direct_membership(org_a, aud_acc, membership.OrgOwner, t0)
+  let assert Ok(demote_inv) =
+    invitation.create_join_organization_invitation(
+      id: iid("inv-demote"),
+      org: org_a,
+      basis: invitation.InviteDirect,
+      engagement_opt: None,
+      role: membership.OrgMember,
+      email: "auditor@gmail.com",
+      token_hash: hash(4),
+      expires_at: ts(1_700_003_600),
+      invited_by: None,
+      created_at: t0,
+    )
+  assert login_resolution.resolve_login(
+      make_verified_identity("sub-aud", v_aud, t0),
+      login_resolution.JoinOrgLogin(
+        invitation: demote_inv,
+        org: org_a,
+        engagement_opt: None,
+        bound: Some(#(aud_acc, aud_ext)),
+        existing_membership_opt: Some(direct_owner_mem),
+        current_owners: [
+          membership.OwnerSnapshot(direct_owner_mem, aud_acc, [aud_ext]),
+        ],
+        new_subject: sub("unused-2"),
+      ),
+      ts(1_700_000_010),
+    )
+    == login_resolution.RejectLogin("last_owner_protection")
 
   // AuthCeremonySpec projection uses OnboardingTicket and exposes zero org internals.
   let assert Ok(tid) = mikoshi_kernel.new_onboarding_ticket_id("inv-auditor")
@@ -552,6 +650,26 @@ pub fn claims_projection_emits_only_standard_non_null_oidc_claims_test() {
   assert list.all(dict.values(claims_ve), fn(v) {
     v != mikoshi_contracts.NullClaim
   })
+
+  // When no explicit preferred identity is supplied, prefer the highest last_login_at.
+  let assert Ok(ve_new) =
+    mikoshi_contracts.verified_email("alice.new@example.com")
+  let id_old =
+    account.link_external_identity(
+      acc_ve.subject,
+      make_verified_identity("sub-old", ve, t0),
+      t0,
+    )
+  let id_new =
+    account.link_external_identity(
+      acc_ve.subject,
+      make_verified_identity("sub-new", ve_new, ts(1_700_000_200)),
+      ts(1_700_000_200),
+    )
+  let assert Ok(mat_latest) =
+    claims_projection.project_oidc_claims(acc_ve, [id_old, id_new], None)
+  assert dict.get(mikoshi_contracts.claim_material_claims(mat_latest), "email")
+    == Ok(mikoshi_contracts.StringClaim("alice.new@example.com"))
 }
 
 fn is_standard_oidc_claim(key: String) -> Bool {

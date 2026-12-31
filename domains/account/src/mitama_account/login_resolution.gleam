@@ -55,6 +55,7 @@ pub type ResolutionInput {
     engagement_opt: Option(Engagement),
     bound: Option(#(Account, ExternalIdentity)),
     existing_membership_opt: Option(Membership),
+    current_owners: List(membership.OwnerSnapshot),
     new_subject: Subject,
   )
 }
@@ -81,6 +82,7 @@ pub fn resolve_login(
       engagement_opt:,
       bound:,
       existing_membership_opt:,
+      current_owners:,
       new_subject:,
     ) ->
       resolve_join_org(
@@ -90,6 +92,7 @@ pub fn resolve_login(
         engagement_opt,
         bound,
         existing_membership_opt,
+        current_owners,
         new_subject,
         now,
       )
@@ -205,6 +208,7 @@ fn resolve_join_org(
   engagement_opt: Option(Engagement),
   bound: Option(#(Account, ExternalIdentity)),
   existing_membership_opt: Option(Membership),
+  current_owners: List(membership.OwnerSnapshot),
   new_subject: Subject,
   now: Timestamp,
 ) -> ResolutionAction {
@@ -247,20 +251,34 @@ fn resolve_join_org(
         engagement_opt,
         existing_account.ownership,
       ))
-      use accepted_inv <- require_or_reject(
-        invitation.accept_invitation(inv, existing_account.subject, now)
-        |> result.replace_error("invitation_unavailable"),
-      )
-      let ended_prev = case existing_membership_opt {
+      let active_prev = case existing_membership_opt {
         Some(prev) ->
           case
             prev.org_id == org.id
             && prev.subject == existing_account.subject
             && membership.is_membership_active(prev)
           {
-            True -> Some(Membership(..prev, ended_at: Some(now)))
+            True -> Some(prev)
             False -> None
           }
+        None -> None
+      }
+      use _ <- require_or_reject(case active_prev, role {
+        Some(prev), membership.OrgMember if prev.role == membership.OrgOwner ->
+          membership.ensure_org_retains_usable_owner(
+            org,
+            current_owners,
+            existing_account.subject,
+          )
+          |> result.replace_error("last_owner_protection")
+        _, _ -> Ok(Nil)
+      })
+      use accepted_inv <- require_or_reject(
+        invitation.accept_invitation(inv, existing_account.subject, now)
+        |> result.replace_error("invitation_unavailable"),
+      )
+      let ended_prev = case active_prev {
+        Some(prev) -> Some(Membership(..prev, ended_at: Some(now)))
         None -> None
       }
       let new_mem =

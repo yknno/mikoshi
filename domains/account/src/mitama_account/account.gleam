@@ -79,8 +79,14 @@ pub opaque type PendingAccountDeactivation {
 }
 
 /// Unforgeable receipt produced only after `withdraw_subject` completes.
+/// Call `acknowledge_subject_revocation` strictly from the `SubjectRevocationPort`
+/// adapter after the revocation transaction succeeds.
 pub opaque type SubjectRevocationReceipt {
-  SubjectRevocationReceipt(subject: Subject, occurred_at: Timestamp)
+  SubjectRevocationReceipt(
+    action: DeactivationAction,
+    subject: Subject,
+    occurred_at: Timestamp,
+  )
 }
 
 pub type FinalizedDeactivation {
@@ -131,33 +137,54 @@ pub fn profile_from_identity(
 
 /// Updates stored profile fields from a fresh verified login without wiping
 /// previously stored values when the provider omits optional fields.
+/// Only advances `updated_at` when at least one profile field changes.
 pub fn merge_profile_from_identity(
   existing: AccountProfile,
   identity: VerifiedExternalIdentity,
   now: Timestamp,
 ) -> AccountProfile {
-  AccountProfile(
-    display_name: option.or(
+  let display_name =
+    option.or(
       mikoshi_contracts.verified_identity_display_name(identity),
       existing.display_name,
-    ),
-    given_name: option.or(
+    )
+  let given_name =
+    option.or(
       mikoshi_contracts.verified_identity_given_name(identity),
       existing.given_name,
-    ),
-    family_name: option.or(
+    )
+  let family_name =
+    option.or(
       mikoshi_contracts.verified_identity_family_name(identity),
       existing.family_name,
-    ),
-    picture_url: option.or(
+    )
+  let picture_url =
+    option.or(
       mikoshi_contracts.verified_identity_picture_url(identity),
       existing.picture_url,
-    ),
-    locale: option.or(
+    )
+  let locale =
+    option.or(
       mikoshi_contracts.verified_identity_locale(identity),
       existing.locale,
-    ),
-    updated_at: now,
+    )
+  let changed =
+    display_name != existing.display_name
+    || given_name != existing.given_name
+    || family_name != existing.family_name
+    || picture_url != existing.picture_url
+    || locale != existing.locale
+  let next_updated_at = case changed {
+    True -> now
+    False -> existing.updated_at
+  }
+  AccountProfile(
+    display_name: display_name,
+    given_name: given_name,
+    family_name: family_name,
+    picture_url: picture_url,
+    locale: locale,
+    updated_at: next_updated_at,
   )
 }
 
@@ -250,7 +277,10 @@ pub fn is_usable_account(
   identities: List(ExternalIdentity),
 ) -> Bool {
   case account.lifecycle {
-    AccountActive -> list.any(identities, is_identity_active)
+    AccountActive ->
+      list.any(identities, fn(id) {
+        id.subject == account.subject && is_identity_active(id)
+      })
     AccountSuspended(..) | AccountTerminated(..) -> False
   }
 }
@@ -460,6 +490,7 @@ pub fn acknowledge_subject_revocation(
   pending: PendingAccountDeactivation,
 ) -> SubjectRevocationReceipt {
   SubjectRevocationReceipt(
+    action: pending.action,
     subject: pending.account.subject,
     occurred_at: pending.occurred_at,
   )
@@ -470,7 +501,8 @@ pub fn finalize_deactivation(
   receipt: SubjectRevocationReceipt,
 ) -> Result(FinalizedDeactivation, AccountError) {
   case
-    receipt.subject == pending.account.subject
+    receipt.action == pending.action
+    && receipt.subject == pending.account.subject
     && receipt.occurred_at == pending.occurred_at
   {
     False -> Error(InvalidDeactivationReceipt)
