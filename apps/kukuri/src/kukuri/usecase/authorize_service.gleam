@@ -10,12 +10,13 @@ import kukuri/usecase/error_mapping.{
 import kukuri/usecase/types.{
   type AuthStartResult, type AuthorizationCodeResult, type ConsentDenialResult,
   type ConsentPromptStatus, type Deps, type FlowExtensionResult,
-  type LoginCompleteResult, type ParResult, type UsecaseError, AuthStartResult,
-  AuthorizationCodeResult, ClearFlowBrowserCookie, ClearSessionCookie,
-  ConsentAlreadySatisfied, ConsentCodeAlreadyIssued, ConsentDenialResult,
-  ConsentPromptContext, ConsentPromptExpired, ConsentPromptRequired,
-  CookieDirectives, FlowExtensionResult, KeepFlowBrowserCookie,
-  KeepSessionCookie, LoginCompleteResult, LoginReturnResult, ParResult,
+  type LoginCancelResult, type LoginCompleteResult, type ParResult,
+  type UsecaseError, AuthStartResult, AuthorizationCodeResult,
+  ClearFlowBrowserCookie, ClearSessionCookie, ConsentAlreadySatisfied,
+  ConsentCodeAlreadyIssued, ConsentDenialResult, ConsentPromptContext,
+  ConsentPromptExpired, ConsentPromptRequired, CookieDirectives,
+  FlowExtensionResult, KeepFlowBrowserCookie, KeepSessionCookie,
+  LoginCancelResult, LoginCompleteResult, LoginReturnResult, ParResult,
   ProceedToExternalLogin, ProceedWithActiveSession, RedirectAccessDenied,
   SetFlowBrowserCookie, SetSessionCookie,
 }
@@ -482,6 +483,7 @@ pub fn verify_login_callback(
   let dummy_hash = types.precompute_dummy_hash(deps)
   let auth_flow_id = credential.login_verifier_flow_id(verifier)
   let cookie_secret = credential.flow_browser_cookie_secret(browser_cookie)
+  // R-65: reject mismatched flow browser cookies without terminating the target flow.
   use _ <- result.try(
     case
       credential.flow_browser_cookie_flow_id(browser_cookie) == auth_flow_id
@@ -1447,7 +1449,7 @@ pub fn extend_login_ttl(
 pub fn cancel_external_login(
   deps: Deps,
   auth_flow_id: AuthFlowId,
-) -> Result(LoginCompleteResult, UsecaseError) {
+) -> Result(LoginCancelResult, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   let verifier_secret = deps.crypto.random_token()
   use verifier <- result.try(
@@ -1473,7 +1475,7 @@ pub fn cancel_external_login(
     use _ <- result.try(
       repos.update_flow(next) |> result.map_error(types.Storage),
     )
-    Ok(LoginCompleteResult(verifier: verifier))
+    Ok(LoginCancelResult(verifier: verifier))
   })
 }
 
