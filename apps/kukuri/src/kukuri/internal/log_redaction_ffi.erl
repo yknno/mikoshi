@@ -33,15 +33,23 @@ redact_msg({Format, Args}) -> {Format, redact(Args)}.
 redact(Map) when is_map(Map) ->
     maps:map(
         fun(Key, Value) ->
-            case is_password_key(Key) of
+            case is_secret_key(Key) of
                 true -> ?REDACTED;
                 false -> redact(Value)
             end
         end,
         Map
     );
+redact({peppered_secrets, _, _, _, _}) ->
+    {peppered_secrets, ?REDACTED, ?REDACTED, ?REDACTED, ?REDACTED};
+redact({rewrap_keys_config, DbConfig, _, _}) ->
+    {rewrap_keys_config, redact(DbConfig), ?REDACTED, ?REDACTED};
+redact({database_config, _, PoolSize, ConnectTimeoutMs, AutoMigrate}) ->
+    {database_config, ?REDACTED, PoolSize, ConnectTimeoutMs, AutoMigrate};
+redact({bearer_credential, _, Scopes}) ->
+    {bearer_credential, ?REDACTED, redact(Scopes)};
 redact({Key, Value}) ->
-    case is_password_key(Key) of
+    case is_secret_key(Key) of
         true -> {Key, ?REDACTED};
         false -> {redact(Key), redact(Value)}
     end;
@@ -53,7 +61,19 @@ redact([Head | Tail]) ->
 redact(Term) ->
     Term.
 
-is_password_key(password) -> true;
-is_password_key("password") -> true;
-is_password_key(<<"password">>) -> true;
-is_password_key(_) -> false.
+is_secret_key(password) -> true;
+is_secret_key("password") -> true;
+is_secret_key(<<"password">>) -> true;
+is_secret_key(key_encryption_key) -> true;
+is_secret_key("key_encryption_key") -> true;
+is_secret_key(<<"key_encryption_key">>) -> true;
+is_secret_key(previous_key_encryption_keys) -> true;
+is_secret_key("previous_key_encryption_keys") -> true;
+is_secret_key(<<"previous_key_encryption_keys">>) -> true;
+is_secret_key(current_client_secret_pepper) -> true;
+is_secret_key("current_client_secret_pepper") -> true;
+is_secret_key(<<"current_client_secret_pepper">>) -> true;
+is_secret_key(previous_client_secret_peppers) -> true;
+is_secret_key("previous_client_secret_peppers") -> true;
+is_secret_key(<<"previous_client_secret_peppers">>) -> true;
+is_secret_key(_) -> false.

@@ -4643,3 +4643,531 @@ pub fn postgres_login_cancelled_pending_return_roundtrip_and_purge_test() {
       repos.get_flow(started2.auth_flow_id) |> result.map_error(types.Storage)
     })
 }
+
+pub fn pg_schema_versioned_migrations_test() {
+  let conn = start_pg_pool("ver_mig", 6)
+  use <- exception.defer(fn() {
+    let _ =
+      pog.query(
+        "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+      )
+      |> pog.execute(conn)
+    let _ = pg_schema.migrate(conn)
+    Nil
+  })
+
+  // 1. Read-only migration_status before tracking tables exist does not create them.
+  let assert Ok(_) =
+    pog.query(
+      "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+    )
+    |> pog.execute(conn)
+  let assert Ok(status_before) = pg_schema.migration_status(conn)
+  assert status_before.kukuri_applied == []
+  assert list.map(status_before.kukuri_pending, fn(m) { m.version }) == [1]
+  assert status_before.kagura_applied == []
+  assert list.map(status_before.kagura_pending, fn(m) { m.version }) == [1]
+  let assert Ok(pog.Returned(rows: [kukuri_exists], ..)) =
+    pog.query("SELECT to_regclass('kukuri_schema_migrations') IS NOT NULL")
+    |> pog.returning(decode.at([0], decode.bool))
+    |> pog.execute(conn)
+  let assert Ok(pog.Returned(rows: [kagura_exists], ..)) =
+    pog.query("SELECT to_regclass('kagura_schema_migrations') IS NOT NULL")
+    |> pog.returning(decode.at([0], decode.bool))
+    |> pog.execute(conn)
+  assert !kukuri_exists
+  assert !kagura_exists
+
+  // 2. Concurrent migrate() calls from 4 unlinked workers all succeed under advisory lock.
+  let done_box = process.new_subject()
+  list.each([1, 2, 3, 4], fn(_) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        process.send(done_box, pg_schema.migrate(conn))
+      })
+    Nil
+  })
+  let results =
+    list.map([1, 2, 3, 4], fn(_) {
+      let assert Ok(res) = process.receive(done_box, within: 10_000)
+      res
+    })
+  assert results == [Ok(Nil), Ok(Nil), Ok(Nil), Ok(Nil)]
+
+  let assert Ok(status_after) = pg_schema.migration_status(conn)
+  assert status_after.kukuri_pending == []
+  assert status_after.kagura_pending == []
+  let assert [k_v1] = status_after.kukuri_applied
+  assert k_v1.version == 1
+  assert k_v1.name == "initial_kukuri_schema"
+  assert k_v1.applied_at_unix > 0
+  let assert [g_v1] = status_after.kagura_applied
+  assert g_v1.version == 1
+  assert g_v1.name == "initial_kagura_schema"
+
+  // 2b. Verify kukuri advisory lock (1801545586, 3) actually serializes callers.
+  let adv_held = process.new_subject()
+  let adv_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let adv_release = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "SELECT 1 FROM pg_advisory_xact_lock(1801545586::integer, 3::integer)",
+            )
+            |> pog.returning(decode.at([0], decode.int))
+            |> pog.execute(tx)
+          process.send(adv_held, adv_release)
+          let _ = process.receive(adv_release, within: 5000)
+          Ok(Nil)
+        })
+      process.send(adv_done, Nil)
+    })
+  let assert Ok(adv_release) = process.receive(adv_held, within: 5000)
+  let waiter_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(waiter_done, pg_schema.migrate(conn))
+    })
+  assert wait_for_ungranted_advisory_lock(conn, 50)
+  assert process.receive(waiter_done, within: 0) == Error(Nil)
+  process.send(adv_release, Nil)
+  assert process.receive(adv_done, within: 5000) == Ok(Nil)
+  assert process.receive(waiter_done, within: 5000) == Ok(Ok(Nil))
+
+  // 3. Up-to-date migrate() finishes while reader still holds AccessShareLock
+  // on clients and kagura_executions (proves no AccessExclusiveLock block).
+  let lock_held = process.new_subject()
+  let reader_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let release_lock = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query("SELECT count(*) FROM clients") |> pog.execute(tx)
+          let assert Ok(_) =
+            pog.query("SELECT count(*) FROM kagura_executions")
+            |> pog.execute(tx)
+          process.send(lock_held, release_lock)
+          let _ = process.receive(release_lock, within: 5000)
+          Ok(Nil)
+        })
+      process.send(reader_done, Nil)
+    })
+  let assert Ok(release_lock) = process.receive(lock_held, within: 5000)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  assert process.receive(reader_done, within: 0) == Error(Nil)
+  process.send(release_lock, Nil)
+  let assert Ok(Nil) = process.receive(reader_done, within: 5000)
+
+  // 4. truncate_all preserves both migration tracking tables.
+  let assert Ok(Nil) = pg_schema.truncate_all(conn)
+  let assert Ok(status_post_trunc) = pg_schema.migration_status(conn)
+  assert list.length(status_post_trunc.kukuri_applied) == 1
+  assert list.length(status_post_trunc.kagura_applied) == 1
+
+  // 4b. Pre-Track-3A upgrade: existing rows preserved when tracking tables are absent.
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO clients (id, redirect_uris, allowed_scopes, allowed_resources, client_kind)
+       VALUES ('pre-3a-pub', ARRAY['https://app.example.com/cb'], ARRAY['openid'], ARRAY[]::text[], 'public')",
+    )
+    |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query(
+      "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let assert Ok(pog.Returned(rows: [client_count], ..)) =
+    pog.query("SELECT count(*)::integer FROM clients WHERE id = 'pre-3a-pub'")
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(conn)
+  assert client_count == 1
+  let assert Ok(status_upgraded) = pg_schema.migration_status(conn)
+  assert status_upgraded.kukuri_pending == []
+  assert status_upgraded.kagura_pending == []
+
+  // 5. Unknown future version is tolerated; name mismatch fails closed (kukuri and kagura).
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO kukuri_schema_migrations (version, name, applied_at)
+       VALUES (999, 'future_kukuri_migration', 1700000000)",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let assert Ok(status_future) = pg_schema.migration_status(conn)
+  assert list.map(status_future.kukuri_applied, fn(a) { a.version }) == [1, 999]
+  let assert Ok(_) =
+    pog.query("DELETE FROM kukuri_schema_migrations WHERE version = 999")
+    |> pog.execute(conn)
+
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE kagura_schema_migrations SET name = 'tampered_kagura' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  assert pg_schema.migration_status(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE kagura_schema_migrations SET name = 'initial_kagura_schema' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE kukuri_schema_migrations SET name = 'tampered' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  assert pg_schema.migration_status(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+}
+
+fn wait_for_ungranted_advisory_lock(
+  conn: pog.Connection,
+  remaining: Int,
+) -> Bool {
+  case remaining <= 0 {
+    True -> False
+    False -> {
+      let assert Ok(pog.Returned(rows: [waiting], ..)) =
+        pog.query(
+          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        |> pog.returning(decode.at([0], decode.bool))
+        |> pog.execute(conn)
+      case waiting {
+        True -> True
+        False -> {
+          process.sleep(20)
+          wait_for_ungranted_advisory_lock(conn, remaining - 1)
+        }
+      }
+    }
+  }
+}
+
+pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
+  let conn = start_pg_pool("rewrap_keys", 4)
+  let c = adapter.default_crypto()
+  let kek1 = c.random_bytes(32)
+  let kek2 = c.random_bytes(32)
+  let kek3 = c.random_bytes(32)
+  let kek4 = c.random_bytes(32)
+  let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(kek1)
+  let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(kek2)
+  let assert Ok(p3) = adapter.jwe_aes256_gcm_key_protector(kek3)
+  let assert Ok(p4) = adapter.jwe_aes256_gcm_key_protector(kek4)
+  let assert Ok(#(cur_3, fb_2_1)) =
+    adapter.jwe_aes256_gcm_rewrap_protectors(kek3, [kek2, kek1])
+
+  // 1. Empty table succeeds with zeroes.
+  assert pg_store.rewrap_private_keys(
+      conn,
+      p2,
+      Some(key_protector.as_unwrapper(p1)),
+    )
+    == Ok(pg_store.RewrapKeysSummary(total: 0, rewrapped: 0, already_current: 0))
+
+  // 2. Multi-generation rotation: KEK_1 + KEK_2 + KEK_3 -> KEK_3 with fallback [KEK_2, KEK_1].
+  let der1 = <<"mock-pkcs8-der-key-1":utf8>>
+  let der2 = <<"mock-pkcs8-der-key-2":utf8>>
+  let der3 = <<"mock-pkcs8-der-key-3":utf8>>
+  let assert Ok(w1) = p1.wrap_private_key(kid("rw-k1"), der1)
+  let assert Ok(w2) = p2.wrap_private_key(kid("rw-k2"), der2)
+  let assert Ok(w3_cur) = p3.wrap_private_key(kid("rw-k3"), der3)
+  let s = pg_store.new_store(conn)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.insert_private_key(kid("rw-k1"), w1))
+      use _ <- result.try(repos.insert_private_key(kid("rw-k2"), w2))
+      repos.insert_private_key(kid("rw-k3"), w3_cur)
+    })
+
+  // Missing fallback fails cleanly with classified decrypt_failed code.
+  assert pg_store.rewrap_private_keys(conn, p3, None)
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-k1:decrypt_failed",
+    ))
+
+  // Rewrap moves rw-k1 and rw-k2 to KEK_3, leaving rw-k3 untouched.
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 3, rewrapped: 2, already_current: 1))
+  // Second run is idempotent.
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 3, rewrapped: 0, already_current: 3))
+
+  // After retiring KEK_1 and KEK_2, all 3 keys unwrap under KEK_3 alone.
+  let assert Ok(#(Some(rw_w1), Some(rw_w2), Some(rw_w3))) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      use a <- result.try(repos.get_private_key(kid("rw-k1")))
+      use b <- result.try(repos.get_private_key(kid("rw-k2")))
+      use d <- result.try(repos.get_private_key(kid("rw-k3")))
+      Ok(#(a, b, d))
+    })
+  assert p3.unwrap_private_key(kid("rw-k1"), rw_w1) == Ok(der1)
+  assert p3.unwrap_private_key(kid("rw-k2"), rw_w2) == Ok(der2)
+  assert p3.unwrap_private_key(kid("rw-k3"), rw_w3) == Ok(der3)
+  assert rw_w3 == w3_cur
+
+  // 3. MVCC phantom-row protection: concurrent INSERT tx holding ROW EXCLUSIVE
+  // forces rewrap_private_keys (SHARE ROW EXCLUSIVE) to wait until commit, then
+  // rewraps the newly inserted row instead of missing it.
+  let ins_held = process.new_subject()
+  let ins_done = process.new_subject()
+  let assert Ok(w1_late) = p1.wrap_private_key(kid("rw-late"), der1)
+  let _ =
+    process.spawn_unlinked(fn() {
+      let ins_commit = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ('rw-late', $1::bytea)",
+            )
+            |> pog.parameter(pog.bytea(w1_late))
+            |> pog.execute(tx)
+          process.send(ins_held, ins_commit)
+          let _ = process.receive(ins_commit, within: 5000)
+          Ok(Nil)
+        })
+      process.send(ins_done, Nil)
+    })
+  let assert Ok(ins_commit) = process.receive(ins_held, within: 5000)
+  let rw_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        rw_done,
+        pg_store.rewrap_private_keys(
+          conn,
+          p2,
+          Some(key_protector.as_unwrapper(p1)),
+        ),
+      )
+    })
+  process.sleep(80)
+  assert process.receive(rw_done, within: 0) == Error(Nil)
+  process.send(ins_commit, Nil)
+  assert process.receive(ins_done, within: 5000) == Ok(Nil)
+  // After ins_commit, rw-late (KEK_1) is visible, while rw-k1..3 are KEK_3 so
+  // rewrap with (p2, Some(p1)) fails on rw-k1 — confirming rw-late was blocked
+  // cleanly until commit. Re-run with (cur_3, fb_2_1) to prove rw-late is rewrapped!
+  assert result.is_error(
+    process.receive(rw_done, within: 5000)
+    |> result.unwrap(Ok(pg_store.RewrapKeysSummary(0, 0, 0))),
+  )
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 4, rewrapped: 1, already_current: 3))
+  let assert Ok(Some(rw_late_after)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-late"))
+    })
+  assert p3.unwrap_private_key(kid("rw-late"), rw_late_after) == Ok(der1)
+
+  // 4. Atomicity rollback using fallback p1 alone (not ring including p2).
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-k1")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-k2")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-k3")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-late")))
+      use w1_again <- result.try(
+        p1.wrap_private_key(kid("rw-a"), der1)
+        |> result.map_error(store.StorageFailure),
+      )
+      use w4 <- result.try(
+        p4.wrap_private_key(kid("rw-b"), der2)
+        |> result.map_error(store.StorageFailure),
+      )
+      use _ <- result.try(repos.insert_private_key(kid("rw-a"), w1_again))
+      repos.insert_private_key(kid("rw-b"), w4)
+    })
+
+  assert pg_store.rewrap_private_keys(
+      conn,
+      p2,
+      Some(key_protector.as_unwrapper(p1)),
+    )
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-b:decrypt_failed",
+    ))
+
+  // Verify rw-a was NOT partially updated to KEK_2 (still encrypted only under KEK_1).
+  let assert Ok(Some(still_w1)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-a"))
+    })
+  assert result.is_error(p2.unwrap_private_key(kid("rw-a"), still_w1))
+  assert p1.unwrap_private_key(kid("rw-a"), still_w1) == Ok(der1)
+
+  // 5. Corrupt rows report classified codes (invalid_utf8, kid_mismatch)
+  // without invoking fallback_unwrapper.
+  let panic_fallback =
+    key_protector.KeyUnwrapperPort(unwrap_private_key: fn(_, _) {
+      panic as "fallback must not be called on structural error"
+    })
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-a")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-b")))
+      repos.insert_private_key(kid("rw-utf8"), <<0xff, 0xfe>>)
+    })
+  assert pg_store.rewrap_private_keys(conn, p2, Some(panic_fallback))
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-utf8:invalid_utf8",
+    ))
+
+  let assert Ok(wrong_kid_wrapped) = p1.wrap_private_key(kid("other-kid"), der1)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-utf8")))
+      repos.insert_private_key(kid("rw-kid"), wrong_kid_wrapped)
+    })
+  assert pg_store.rewrap_private_keys(conn, p2, Some(panic_fallback))
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-kid:kid_mismatch",
+    ))
+}
+
+pub fn pg_migrate_and_rewrap_survive_lock_wait_beyond_5s_test() {
+  let conn = start_pg_pool("wait_5s", 6)
+  let c = adapter.default_crypto()
+  let kek1 = c.random_bytes(32)
+  let kek2 = c.random_bytes(32)
+  let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(kek1)
+  let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(kek2)
+  let der = <<"mock-pkcs8-der-5s":utf8>>
+  let assert Ok(w1) = p1.wrap_private_key(kid("rw-5s"), der)
+
+  // Ensure schema is up to date and private_keys is empty before concurrent holds.
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let s = pg_store.new_store(conn)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      repos.delete_private_key(kid("rw-5s"))
+    })
+
+  // Hold both locks concurrently for 5500ms (> pgo_pool's hardcoded 5000ms default)
+  // so total wall time added is ~5.5s.
+  let mig_held = process.new_subject()
+  let mig_holder_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      let assert Ok(Nil) =
+        kagura_pg.transaction_with_timeout(conn, 15_000, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "SELECT 1 FROM pg_advisory_xact_lock(1801545586::integer, 3::integer)",
+            )
+            |> pog.returning(decode.at([0], decode.int))
+            |> pog.execute(tx)
+          process.send(mig_held, release)
+          let _ = process.receive(release, within: 10_000)
+          Ok(Nil)
+        })
+      process.send(mig_holder_done, Nil)
+    })
+
+  let rw_held = process.new_subject()
+  let rw_holder_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let release = process.new_subject()
+      let assert Ok(Nil) =
+        kagura_pg.transaction_with_timeout(conn, 15_000, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ('rw-5s', $1::bytea)",
+            )
+            |> pog.parameter(pog.bytea(w1))
+            |> pog.execute(tx)
+          process.send(rw_held, release)
+          let _ = process.receive(release, within: 10_000)
+          Ok(Nil)
+        })
+      process.send(rw_holder_done, Nil)
+    })
+
+  let assert Ok(mig_release) = process.receive(mig_held, within: 5000)
+  let assert Ok(rw_release) = process.receive(rw_held, within: 5000)
+
+  let mig_waiter_done = process.new_subject()
+  let rw_waiter_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(mig_waiter_done, pg_schema.migrate(conn))
+    })
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(
+        rw_waiter_done,
+        pg_store.rewrap_private_keys(
+          conn,
+          p2,
+          Some(key_protector.as_unwrapper(p1)),
+        ),
+      )
+    })
+
+  assert wait_for_ungranted_advisory_lock(conn, 50)
+  process.sleep(5500)
+  assert process.receive(mig_waiter_done, within: 0) == Error(Nil)
+  assert process.receive(rw_waiter_done, within: 0) == Error(Nil)
+
+  process.send(mig_release, Nil)
+  process.send(rw_release, Nil)
+  assert process.receive(mig_holder_done, within: 5000) == Ok(Nil)
+  assert process.receive(rw_holder_done, within: 5000) == Ok(Nil)
+  assert process.receive(mig_waiter_done, within: 5000) == Ok(Ok(Nil))
+  assert process.receive(rw_waiter_done, within: 5000)
+    == Ok(
+      Ok(pg_store.RewrapKeysSummary(total: 1, rewrapped: 1, already_current: 0)),
+    )
+
+  let assert Ok(Some(rw_after)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-5s"))
+    })
+  assert p2.unwrap_private_key(kid("rw-5s"), rw_after) == Ok(der)
+}
+
+pub fn codec_map_query_error_classifies_57014_non_retryable_test() {
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "55P03",
+      name: "lock_not_available",
+      message: "canceling statement due to lock timeout",
+    ))
+    == store.Retryable("pg_transient:55P03")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "57014",
+      name: "query_canceled",
+      message: "canceling statement due to statement timeout",
+    ))
+    == store.StorageFailure("pg_error:57014:query_canceled")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "40001",
+      name: "serialization_failure",
+      message: "",
+    ))
+    == store.Retryable("serialization_failure")
+  assert codec.map_query_error(pog.PostgresqlError(
+      code: "40P01",
+      name: "deadlock_detected",
+      message: "",
+    ))
+    == store.Retryable("deadlock_detected")
+  assert codec.map_query_error(pog.QueryTimeout)
+    == store.Retryable("query_timeout")
+  assert codec.map_query_error(pog.ConnectionUnavailable)
+    == store.Retryable("connection_unavailable")
+}

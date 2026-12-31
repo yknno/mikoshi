@@ -1,9 +1,53 @@
+import gleam/bit_array
+import gleam/dynamic/decode
+import gleam/int
 import gleam/list
+import gleam/option.{None, Some}
+import gleam/result
+import gleam/set
 import kagura
+import kagura/postgres as kagura_pg
 import kagura/postgres/schema as kagura_schema
 import kukuri/internal/postgres/codec
-import kukuri/port/store.{type StoreError, StorageFailure}
+import kukuri/port/store.{type StoreError, Retryable, StorageFailure}
 import pog
+
+/// Disjoint from `kukuri` purge advisory lock `(1_801_545_586, 2)`.
+const migrate_advisory_lock_class = 1_801_545_586
+
+const migrate_advisory_lock_obj = 3
+
+const migrate_advisory_lock_timeout_ms = 30_000
+
+const migrate_tx_timeout_ms = 120_000
+
+const status_tx_timeout_ms = 20_000
+
+const statement_timeout_ms = 15_000
+
+const ddl_lock_timeout_ms = 15_000
+
+const ddl_statement_timeout_ms = 30_000
+
+/// A single versioned, ordered `kukuri` schema migration step.
+pub type Migration {
+  Migration(version: Int, name: String, statements: List(String))
+}
+
+/// Metadata recorded in `kukuri_schema_migrations` for an applied migration.
+pub type AppliedMigration {
+  AppliedMigration(version: Int, name: String, applied_at_unix: Int)
+}
+
+/// Combined read-only migration status for both `kukuri` and `kagura`.
+pub type SchemaMigrationStatus {
+  SchemaMigrationStatus(
+    kukuri_applied: List(AppliedMigration),
+    kukuri_pending: List(Migration),
+    kagura_applied: List(kagura_schema.AppliedMigration),
+    kagura_pending: List(kagura_schema.Migration),
+  )
+}
 
 /// Returns the ordered PostgreSQL 18 DDL statements (one SQL statement per
 /// element, no trailing semicolons) so `pog`'s extended query protocol can
@@ -92,7 +136,7 @@ pub fn ddl_statements() -> List(String) {
         OR (status = 'terminated' AND terminated_at IS NOT NULL AND termination_reason IS NOT NULL)
       )
     )",
-    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'sessions_timestamps_chk' AND conrelid = 'sessions'::regclass) THEN ALTER TABLE sessions ADD CONSTRAINT sessions_timestamps_chk CHECK (last_seen_at >= created_at AND authenticated_at <= last_seen_at); END IF; END $$",
+    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'sessions_timestamps_chk' AND conrelid = to_regclass(format('%I.sessions', current_schema()))) THEN ALTER TABLE sessions ADD CONSTRAINT sessions_timestamps_chk CHECK (last_seen_at >= created_at AND authenticated_at <= last_seen_at); END IF; END $$",
     "CREATE INDEX IF NOT EXISTS sessions_subject_idx ON sessions (subject, id)",
     "CREATE INDEX IF NOT EXISTS sessions_active_expiry_idx ON sessions (effective_expires_at, id) WHERE status = 'active'",
     "CREATE INDEX IF NOT EXISTS sessions_terminated_at_idx ON sessions (terminated_at) WHERE status = 'terminated'",
@@ -324,7 +368,7 @@ pub fn ddl_statements() -> List(String) {
     BEGIN
       IF EXISTS (
         SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'flows'::regclass
+        WHERE conrelid = to_regclass(format('%I.flows', current_schema()))
           AND conname = 'flows_flow_state_check'
           AND pg_get_constraintdef(oid) NOT LIKE '%login_cancelled_pending_return%'
       ) THEN
@@ -344,7 +388,7 @@ pub fn ddl_statements() -> List(String) {
       END IF;
       IF EXISTS (
         SELECT 1 FROM pg_constraint
-        WHERE conrelid = 'flows'::regclass
+        WHERE conrelid = to_regclass(format('%I.flows', current_schema()))
           AND conname = 'flows_state_chk'
           AND pg_get_constraintdef(oid) NOT LIKE '%login_cancelled_pending_return%'
       ) THEN
@@ -452,7 +496,7 @@ pub fn ddl_statements() -> List(String) {
           )
         );
       END IF;
-    END $$;",
+    END $$",
     "CREATE INDEX IF NOT EXISTS flows_client_id_idx ON flows (client_id)",
     "CREATE INDEX IF NOT EXISTS flows_session_id_idx ON flows (session_id) WHERE session_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS flows_consumed_grant_id_idx ON flows (consumed_grant_id) WHERE consumed_grant_id IS NOT NULL",
@@ -603,38 +647,290 @@ pub fn ddl_statements() -> List(String) {
   ]
 }
 
-/// Applies all schema DDL statements idempotently against `conn` (including `kagura`).
+/// Ordered, versioned `kukuri` schema migrations.
+pub fn migrations() -> List(Migration) {
+  [
+    Migration(
+      version: 1,
+      name: "initial_kukuri_schema",
+      statements: ddl_statements(),
+    ),
+  ]
+}
+
+/// Applies all pending `kukuri` migrations transactionally under the dedicated
+/// 2-argument advisory lock `(1_801_545_586, 3)`, then applies `kagura`
+/// migrations sequentially in a second transaction so advisory locks are never
+/// held simultaneously. `kukuri` migrations must therefore stay compatible with
+/// the previous `kagura` schema version if the second phase fails transiently.
+/// Uses server-side `SET LOCAL lock_timeout` / `SET LOCAL statement_timeout`
+/// because `pog.timeout` is ignored inside `pog.transaction`.
 pub fn migrate(conn: pog.Connection) -> Result(Nil, StoreError) {
-  let run_kukuri =
-    list.try_each(ddl_statements(), fn(sql) {
-      case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
-        Ok(_) -> Ok(Nil)
-        Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
-      }
+  let known = migrations()
+  use _ <- result.try(validate_migrations(known))
+  let run_kukuri = case
+    kagura_pg.transaction_with_timeout(conn, migrate_tx_timeout_ms, fn(tx) {
+      use _ <- result.try(exec_sql(
+        tx,
+        "SET LOCAL lock_timeout = '"
+          <> int.to_string(migrate_advisory_lock_timeout_ms)
+          <> "ms'",
+      ))
+      use _ <- result.try(exec_sql(
+        tx,
+        "SET LOCAL statement_timeout = '"
+          <> int.to_string(migrate_advisory_lock_timeout_ms + 5000)
+          <> "ms'",
+      ))
+      use _ <- result.try(require_current_schema(tx))
+      use _ <- result.try(
+        case
+          pog.query(
+            "SELECT 1 FROM pg_advisory_xact_lock($1::integer, $2::integer)",
+          )
+          |> pog.parameter(pog.int(migrate_advisory_lock_class))
+          |> pog.parameter(pog.int(migrate_advisory_lock_obj))
+          |> pog.returning(decode.at([0], decode.int))
+          |> pog.execute(tx)
+        {
+          Ok(_) -> Ok(Nil)
+          Error(err) -> Error(codec.map_query_error(err))
+        },
+      )
+      use _ <- result.try(exec_sql(
+        tx,
+        "SET LOCAL lock_timeout = '"
+          <> int.to_string(ddl_lock_timeout_ms)
+          <> "ms'",
+      ))
+      use _ <- result.try(exec_sql(
+        tx,
+        "SET LOCAL statement_timeout = '"
+          <> int.to_string(ddl_statement_timeout_ms)
+          <> "ms'",
+      ))
+      use _ <- result.try(exec_sql(
+        tx,
+        "CREATE TABLE IF NOT EXISTS kukuri_schema_migrations (
+          version INTEGER PRIMARY KEY CHECK (version >= 1),
+          name TEXT NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 128),
+          applied_at BIGINT NOT NULL CHECK (applied_at >= 0)
+        )",
+      ))
+      use applied <- result.try(query_applied_migrations(tx))
+      use _ <- result.try(validate_applied_names(applied, known))
+      let pending = pending_migrations(applied, known)
+      list.try_each(pending, fn(migration) { apply_migration(tx, migration) })
     })
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(pog.TransactionRolledBack(err)) -> Error(err)
+    Error(pog.TransactionQueryError(err)) -> Error(codec.map_query_error(err))
+  }
   case run_kukuri {
     Error(err) -> Error(err)
     Ok(Nil) ->
       case kagura_schema.migrate(conn) {
         Ok(Nil) -> Ok(Nil)
-        Error(kagura.BackendFailure(msg))
-        | Error(kagura.BackendRetryable(msg)) -> Error(StorageFailure(msg))
+        Error(kagura.BackendRetryable(msg)) -> Error(Retryable(msg))
+        Error(kagura.BackendFailure(msg)) -> Error(StorageFailure(msg))
         Error(_) -> Error(StorageFailure("kagura_migration_failed"))
       }
   }
 }
 
+/// Read-only inspection of both `kukuri_schema_migrations` and
+/// `kagura_schema_migrations` in `current_schema()`. Runs inside a `READ ONLY`
+/// transaction with server-side `statement_timeout`. Does not create tables or
+/// acquire advisory locks.
+pub fn migration_status(
+  conn: pog.Connection,
+) -> Result(SchemaMigrationStatus, StoreError) {
+  let known = migrations()
+  use _ <- result.try(validate_migrations(known))
+  use #(kukuri_applied, kukuri_pending) <- result.try(
+    case
+      kagura_pg.transaction_with_timeout(conn, status_tx_timeout_ms, fn(tx) {
+        use _ <- result.try(exec_sql(tx, "SET TRANSACTION READ ONLY"))
+        use _ <- result.try(exec_sql(
+          tx,
+          "SET LOCAL statement_timeout = '"
+            <> int.to_string(statement_timeout_ms)
+            <> "ms'",
+        ))
+        use _ <- result.try(require_current_schema(tx))
+        use exists <- result.try(
+          case
+            pog.query(
+              "SELECT to_regclass(format('%I.kukuri_schema_migrations', current_schema())) IS NOT NULL",
+            )
+            |> pog.returning(decode.at([0], decode.bool))
+            |> pog.execute(tx)
+          {
+            Ok(pog.Returned(rows: [present, ..], ..)) -> Ok(present)
+            Ok(pog.Returned(rows: [], ..)) -> Ok(False)
+            Error(err) -> Error(codec.map_query_error(err))
+          },
+        )
+        case exists {
+          False -> Ok(#([], known))
+          True -> {
+            use applied <- result.try(query_applied_migrations(tx))
+            use _ <- result.try(validate_applied_names(applied, known))
+            Ok(#(applied, pending_migrations(applied, known)))
+          }
+        }
+      })
+    {
+      Ok(pair) -> Ok(pair)
+      Error(pog.TransactionRolledBack(err)) -> Error(err)
+      Error(pog.TransactionQueryError(err)) -> Error(codec.map_query_error(err))
+    },
+  )
+  use kagura_status <- result.try(case kagura_schema.migration_status(conn) {
+    Ok(status) -> Ok(status)
+    Error(kagura.BackendRetryable(msg)) -> Error(Retryable(msg))
+    Error(kagura.BackendFailure(msg)) -> Error(StorageFailure(msg))
+    Error(_) -> Error(StorageFailure("kagura_migration_status_failed"))
+  })
+  Ok(SchemaMigrationStatus(
+    kukuri_applied: kukuri_applied,
+    kukuri_pending: kukuri_pending,
+    kagura_applied: kagura_status.applied,
+    kagura_pending: kagura_status.pending,
+  ))
+}
+
+fn require_current_schema(tx: pog.Connection) -> Result(Nil, StoreError) {
+  case
+    pog.query("SELECT current_schema()")
+    |> pog.returning(decode.at([0], decode.optional(decode.string)))
+    |> pog.execute(tx)
+  {
+    Ok(pog.Returned(rows: [Some(_), ..], ..)) -> Ok(Nil)
+    Ok(pog.Returned(rows: [None, ..], ..)) | Ok(pog.Returned(rows: [], ..)) ->
+      Error(StorageFailure("empty_search_path"))
+    Error(err) -> Error(codec.map_query_error(err))
+  }
+}
+
+fn validate_migrations(known: List(Migration)) -> Result(Nil, StoreError) {
+  list.try_fold(known, set.new(), fn(seen, m) {
+    let name_bytes = bit_array.byte_size(<<m.name:utf8>>)
+    case
+      m.version >= 1,
+      name_bytes >= 1 && name_bytes <= 128,
+      set.contains(seen, m.version)
+    {
+      False, _, _ -> Error(StorageFailure("invalid_migration_version"))
+      _, False, _ -> Error(StorageFailure("invalid_migration_name"))
+      _, _, True ->
+        Error(StorageFailure(
+          "duplicate_migration_version:v" <> int.to_string(m.version),
+        ))
+      True, True, False -> Ok(set.insert(seen, m.version))
+    }
+  })
+  |> result.replace(Nil)
+}
+
+fn exec_sql(tx: pog.Connection, sql: String) -> Result(Nil, StoreError) {
+  case pog.query(sql) |> pog.execute(tx) {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(codec.map_query_error(err))
+  }
+}
+
+fn query_applied_migrations(
+  conn: pog.Connection,
+) -> Result(List(AppliedMigration), StoreError) {
+  let row_decoder = {
+    use version <- decode.field(0, decode.int)
+    use name <- decode.field(1, decode.string)
+    use applied_at_unix <- decode.field(2, decode.int)
+    decode.success(AppliedMigration(
+      version: version,
+      name: name,
+      applied_at_unix: applied_at_unix,
+    ))
+  }
+  case
+    pog.query(
+      "SELECT version, name, applied_at FROM kukuri_schema_migrations ORDER BY version ASC",
+    )
+    |> pog.returning(row_decoder)
+    |> pog.execute(conn)
+  {
+    Ok(pog.Returned(rows:, ..)) -> Ok(rows)
+    Error(err) -> Error(codec.map_query_error(err))
+  }
+}
+
+fn validate_applied_names(
+  applied: List(AppliedMigration),
+  known: List(Migration),
+) -> Result(Nil, StoreError) {
+  list.try_each(applied, fn(row) {
+    case list.find(known, fn(m) { m.version == row.version }) {
+      Error(Nil) -> Ok(Nil)
+      Ok(expected) ->
+        case expected.name == row.name {
+          True -> Ok(Nil)
+          False ->
+            Error(StorageFailure(
+              "migration_name_mismatch:v" <> int.to_string(row.version),
+            ))
+        }
+    }
+  })
+}
+
+fn pending_migrations(
+  applied: List(AppliedMigration),
+  known: List(Migration),
+) -> List(Migration) {
+  known
+  |> list.filter(fn(m) {
+    !list.any(applied, fn(row) { row.version == m.version })
+  })
+  |> list.sort(fn(a, b) { int.compare(a.version, b.version) })
+}
+
+fn apply_migration(
+  tx: pog.Connection,
+  migration: Migration,
+) -> Result(Nil, StoreError) {
+  use _ <- result.try(
+    list.try_each(migration.statements, fn(sql) { exec_sql(tx, sql) }),
+  )
+  case
+    pog.query(
+      "INSERT INTO kukuri_schema_migrations (version, name, applied_at)
+       VALUES ($1::integer, $2::text, EXTRACT(EPOCH FROM clock_timestamp())::BIGINT)",
+    )
+    |> pog.parameter(pog.int(migration.version))
+    |> pog.parameter(pog.text(migration.name))
+    |> pog.execute(tx)
+  {
+    Ok(_) -> Ok(Nil)
+    Error(err) -> Error(codec.map_query_error(err))
+  }
+}
+
 /// Truncates all kukuri and kagura tables (intended for test isolation).
+/// Intentionally preserves `kukuri_schema_migrations` and `kagura_schema_migrations`.
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   let sql =
     "TRUNCATE TABLE refresh_tokens, flows, grants, consents, sessions, private_keys, keyring_keys, keyring_meta, clients RESTART IDENTITY CASCADE"
-  case pog.query(sql) |> pog.timeout(15_000) |> pog.execute(conn) {
-    Error(err) -> Error(StorageFailure(codec.format_query_error(err)))
+  case
+    pog.query(sql) |> pog.timeout(statement_timeout_ms) |> pog.execute(conn)
+  {
+    Error(err) -> Error(codec.map_query_error(err))
     Ok(_) ->
       case kagura_schema.truncate_all(conn) {
         Ok(Nil) -> Ok(Nil)
-        Error(kagura.BackendFailure(msg))
-        | Error(kagura.BackendRetryable(msg)) -> Error(StorageFailure(msg))
+        Error(kagura.BackendRetryable(msg)) -> Error(Retryable(msg))
+        Error(kagura.BackendFailure(msg)) -> Error(StorageFailure(msg))
         Error(_) -> Error(StorageFailure("kagura_truncate_failed"))
       }
   }

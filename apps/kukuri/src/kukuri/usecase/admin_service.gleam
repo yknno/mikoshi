@@ -611,21 +611,34 @@ pub fn mint_backchannel_logout_token(
 }
 
 /// Verifies operational readiness in a single read-only transaction: config is
-/// valid, storage is reachable, keyring has an active signing key, and its
-/// wrapped private key is present.
+/// valid, storage is reachable, keyring has an active signing key, its wrapped
+/// private key is present, and `deps.key_protector` can unwrap it.
 pub fn check_readiness(deps: Deps) -> Result(KeyId, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
-  types.with_read_tx(deps, fn(repos) {
-    use ring <- result.try(types.require_present(repos.get_keyring(), "keyring"))
-    use active <- result.try(
-      kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
-    )
-    use _wrapped <- result.try(types.require_present(
-      repos.get_private_key(active.id),
-      "private_key",
-    ))
-    Ok(active.id)
-  })
+  use #(active_id, wrapped) <- result.try(
+    types.with_read_tx(deps, fn(repos) {
+      use ring <- result.try(types.require_present(
+        repos.get_keyring(),
+        "keyring",
+      ))
+      use active <- result.try(
+        kukuri_keyring.signing_key(ring) |> result.map_error(types.Keyring),
+      )
+      use wrapped <- result.try(types.require_present(
+        repos.get_private_key(active.id),
+        "private_key",
+      ))
+      Ok(#(active.id, wrapped))
+    }),
+  )
+  use der <- result.try(
+    deps.key_protector.unwrap_private_key(active_id, wrapped)
+    |> result.map_error(types.CryptoFailure),
+  )
+  case bit_array.byte_size(der) > 0 {
+    True -> Ok(active_id)
+    False -> Error(types.CryptoFailure("empty_unwrapped_private_key"))
+  }
 }
 
 pub fn purge_expired(

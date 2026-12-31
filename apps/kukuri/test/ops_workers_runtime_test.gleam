@@ -477,6 +477,17 @@ pub fn http_ops_healthz_and_readyz_contract_test() {
   assert !string.contains(r_missing.body, "ops-k1")
   assert !string.contains(r_missing.body, "private_key")
 
+  // Wrong KEK (cannot unwrap active signing key) -> 503 without leaking details
+  let assert Ok(wrong_kp) =
+    adapter.jwe_aes256_gcm_key_protector(deps.crypto.random_bytes(32))
+  let deps_wrong_kek = types.Deps(..deps, key_protector: wrong_kp)
+  let r_wrong_kek =
+    http_ops.handle(deps_wrong_kek, ops_cfg, req_get("/readyz", None))
+  assert r_wrong_kek.status == 503
+  assert decode_json_string_field(r_wrong_kek.body, "status") == "not_ready"
+  assert !string.contains(r_wrong_kek.body, "ops-k1")
+  assert !string.contains(r_wrong_kek.body, "decrypt")
+
   // Store outage -> 503 generic not_ready
   let broken_store =
     store.Store(
@@ -1042,6 +1053,7 @@ pub fn runtime_production_deps_and_topology_validation_test() {
         current_client_secret_pepper: <<1, 2, 3>>,
         previous_client_secret_peppers: [],
         key_encryption_key: kek,
+        previous_key_encryption_keys: [],
       ),
       id_token_claims: claims_port,
       authn: authn_port,
@@ -1056,6 +1068,7 @@ pub fn runtime_production_deps_and_topology_validation_test() {
         current_client_secret_pepper: p1,
         previous_client_secret_peppers: [p1],
         key_encryption_key: kek,
+        previous_key_encryption_keys: [],
       ),
       id_token_claims: claims_port,
       authn: authn_port,
@@ -1070,6 +1083,7 @@ pub fn runtime_production_deps_and_topology_validation_test() {
         current_client_secret_pepper: p1,
         previous_client_secret_peppers: [p2, p3, p4, p5, p6],
         key_encryption_key: kek,
+        previous_key_encryption_keys: [],
       ),
       id_token_claims: claims_port,
       authn: authn_port,
@@ -1084,12 +1098,43 @@ pub fn runtime_production_deps_and_topology_validation_test() {
         current_client_secret_pepper: p1,
         previous_client_secret_peppers: [p2],
         key_encryption_key: <<0:128>>,
+        previous_key_encryption_keys: [],
       ),
       id_token_claims: claims_port,
       authn: authn_port,
     )
 
-  // Valid 256-bit pepper ring + KEK succeeds with real wall clock
+  // Reject duplicate KEKs in ring
+  let assert Error(runtime.InvalidKeyEncryptionKey(_)) =
+    runtime.new_production_deps(
+      config: cfg,
+      store: s,
+      secrets: runtime.PepperedSecrets(
+        current_client_secret_pepper: p1,
+        previous_client_secret_peppers: [p2],
+        key_encryption_key: kek,
+        previous_key_encryption_keys: [kek],
+      ),
+      id_token_claims: claims_port,
+      authn: authn_port,
+    )
+
+  // Reject > 4 previous KEKs
+  let assert Error(runtime.InvalidKeyEncryptionKey(_)) =
+    runtime.new_production_deps(
+      config: cfg,
+      store: s,
+      secrets: runtime.PepperedSecrets(
+        current_client_secret_pepper: p1,
+        previous_client_secret_peppers: [p2],
+        key_encryption_key: kek,
+        previous_key_encryption_keys: [p2, p3, p4, p5, p6],
+      ),
+      id_token_claims: claims_port,
+      authn: authn_port,
+    )
+
+  // Valid 256-bit pepper ring + KEK ring succeeds with real wall clock
   let assert Ok(prod_deps) =
     runtime.new_production_deps(
       config: cfg,
@@ -1098,6 +1143,7 @@ pub fn runtime_production_deps_and_topology_validation_test() {
         current_client_secret_pepper: p1,
         previous_client_secret_peppers: [p2],
         key_encryption_key: kek,
+        previous_key_encryption_keys: [p3],
       ),
       id_token_claims: claims_port,
       authn: authn_port,
@@ -1973,6 +2019,7 @@ pub fn runtime_userinfo_claims_di_and_combined_handler_test() {
       current_client_secret_pepper: c.random_bytes(32),
       previous_client_secret_peppers: [],
       key_encryption_key: c.random_bytes(32),
+      previous_key_encryption_keys: [],
     )
   let assert Ok(user_mat) =
     mikoshi_contracts.new_claim_material(
@@ -3028,4 +3075,71 @@ pub fn runtime_supervised_ops_bcl_and_maintenance_e2e_test() {
     |> process.select_trapped_exits(fn(_) { Nil })
   let _ = process.selector_receive(exit_sel, within: 100)
   process.trap_exits(False)
+}
+
+pub fn jwe_key_protector_ring_test() {
+  let c = adapter.default_crypto()
+  let k1 = c.random_bytes(32)
+  let k2 = c.random_bytes(32)
+  let k3 = c.random_bytes(32)
+  let k4 = c.random_bytes(32)
+  let k5 = c.random_bytes(32)
+  let k6 = c.random_bytes(32)
+  let kid1 = kid("ring-k1")
+  let kid2 = kid("ring-k2")
+  let der = <<"sample-pkcs8-der-material":utf8>>
+
+  // Validation failures.
+  assert result.is_error(
+    adapter.jwe_aes256_gcm_key_protector_ring(<<0:128>>, []),
+  )
+  assert result.is_error(
+    adapter.jwe_aes256_gcm_key_protector_ring(k1, [<<0:128>>]),
+  )
+  assert result.is_error(adapter.jwe_aes256_gcm_key_protector_ring(k1, [k1]))
+  assert result.is_error(
+    adapter.jwe_aes256_gcm_key_protector_ring(k1, [k2, k2]),
+  )
+  assert result.is_error(
+    adapter.jwe_aes256_gcm_key_protector_ring(k1, [k2, k3, k4, k5, k6]),
+  )
+
+  let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(k1)
+  let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(k2)
+  let assert Ok(p3) = adapter.jwe_aes256_gcm_key_protector(k3)
+  let assert Ok(p4) = adapter.jwe_aes256_gcm_key_protector(k4)
+  let assert Ok(ring_5_to_1) =
+    adapter.jwe_aes256_gcm_key_protector_ring(k5, [k4, k3, k2, k1])
+
+  // All previous slots (k4, k3, k2, k1) unwrap via max-size ring (current + 4 previous).
+  let assert Ok(w_k4) = p4.wrap_private_key(kid1, der)
+  let assert Ok(w_k3) = p3.wrap_private_key(kid1, der)
+  let assert Ok(w_k2) = p2.wrap_private_key(kid1, der)
+  let assert Ok(w_old) = p1.wrap_private_key(kid1, der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k4) == Ok(der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k3) == Ok(der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k2) == Ok(der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_old) == Ok(der)
+  // Still rejects kid mismatch and unknown key.
+  assert result.is_error(ring_5_to_1.unwrap_private_key(kid2, w_old))
+  let assert Ok(p6) = adapter.jwe_aes256_gcm_key_protector(k6)
+  let assert Ok(w_unknown) = p6.wrap_private_key(kid1, der)
+  assert result.is_error(ring_5_to_1.unwrap_private_key(kid1, w_unknown))
+
+  // Wrapping via ring always uses current KEK (k5), never previous KEKs.
+  let assert Ok(ring_5_2) = adapter.jwe_aes256_gcm_key_protector_ring(k5, [k2])
+  let assert Ok(w_new) = ring_5_2.wrap_private_key(kid1, der)
+  let assert Ok(p5) = adapter.jwe_aes256_gcm_key_protector(k5)
+  assert p5.unwrap_private_key(kid1, w_new) == Ok(der)
+  assert result.is_error(p2.unwrap_private_key(kid1, w_new))
+
+  // Single-pass rewrap protectors: fallback is unwrap-only (KeyUnwrapperPort) for previous KEKs only.
+  let assert Ok(#(cur_rw, Some(fb_rw))) =
+    adapter.jwe_aes256_gcm_rewrap_protectors(k5, [k2, k1])
+  assert fb_rw.unwrap_private_key(kid1, w_old) == Ok(der)
+  assert fb_rw.unwrap_private_key(kid1, w_k2) == Ok(der)
+  assert result.is_error(fb_rw.unwrap_private_key(kid1, w_new))
+  assert cur_rw.unwrap_private_key(kid1, w_new) == Ok(der)
+  assert result.is_error(cur_rw.unwrap_private_key(kid1, w_old))
+  let assert Ok(#(_, None)) = adapter.jwe_aes256_gcm_rewrap_protectors(k5, [])
 }
