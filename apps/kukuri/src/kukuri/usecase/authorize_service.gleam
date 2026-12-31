@@ -470,6 +470,69 @@ pub fn complete_external_login(
   })
 }
 
+/// Completes an external login bound strictly to the browser's per-flow
+/// `__Host-kukuri_flow_<id>` cookie. On cookie mismatch while the flow is
+/// `AwaitingExternalLogin`, aborts with `Flow(LoginCsrfMismatch)` without
+/// mutating or terminating the target flow (preserving R-65 anti-DoS).
+pub fn complete_external_login_with_cookie(
+  deps: Deps,
+  browser_cookie: FlowBrowserCookie,
+  submission: ExternalLoginSubmission,
+) -> Result(LoginCompleteResult, UsecaseError) {
+  use _ <- result.try(types.ensure_valid_config(deps))
+  let auth_flow_id = credential.flow_browser_cookie_flow_id(browser_cookie)
+  let cookie_secret = credential.flow_browser_cookie_secret(browser_cookie)
+  let cookie_hash = deps.crypto.sha256_hash(<<cookie_secret:utf8>>)
+  let precheck_now = deps.clock.now()
+  use login_result <- result.try(
+    deps.authn.verify_login(auth_flow_id, submission, precheck_now)
+    |> result.map_error(types.Authn),
+  )
+  let claim_material =
+    mikoshi_contracts.external_login_claim_material(login_result)
+  let verifier_secret = deps.crypto.random_token()
+  use verifier <- result.try(
+    credential.new_login_verifier(auth_flow_id, verifier_secret)
+    |> result.map_error(types.Credential),
+  )
+  let verifier_hash = deps.crypto.sha256_hash(<<verifier_secret:utf8>>)
+  types.with_tx(deps, fn(repos) {
+    let now = deps.clock.now()
+    use flow <- result.try(types.require_present(
+      repos.get_flow(auth_flow_id),
+      "auth_flow",
+    ))
+    use _ <- result.try(case kukuri_flow.flow_state(flow) {
+      kukuri_flow.AwaitingExternalLogin(browser_cookie_hash:, ..) ->
+        case deps.crypto.hash_equal(cookie_hash, browser_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(types.Flow(kukuri_flow.LoginCsrfMismatch))
+        }
+      _ -> Ok(Nil)
+    })
+    use next <- result.try(
+      kukuri_flow.complete_external_login(
+        flow: flow,
+        login_result: login_result,
+        verifier_hash: verifier_hash,
+        now: now,
+        verifier_ttl_seconds: deps.config.verifier_ttl_seconds,
+      )
+      |> result.map_error(types.Flow),
+    )
+    use _ <- result.try(
+      deps.id_token_claims.validate_login_claims(claim_material)
+      |> result.map_error(fn(err) {
+        types.Flow(kukuri_flow.InvalidLoginClaims(err))
+      }),
+    )
+    use _ <- result.try(
+      repos.update_flow(next) |> result.map_error(types.Storage),
+    )
+    Ok(LoginCompleteResult(verifier: verifier))
+  })
+}
+
 /// Evaluates a browser callback return from external login, supporting both
 /// `LoginCompletedPendingReturn` and `LoginCancelledPendingReturn` (so a
 /// cross-origin cancel clears `__Host-kukuri_flow_<id>` on the issuer origin).

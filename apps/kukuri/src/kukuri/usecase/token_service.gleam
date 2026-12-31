@@ -4,6 +4,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import kukuri/port/id_token_claims
 import kukuri/port/store.{type Repositories}
 import kukuri/usecase/types.{
   type ClientCredentialsTokenResponse, type Deps, type TokenResponse,
@@ -1901,7 +1902,7 @@ fn sign_id_token(
     )
   use custom_claims <- result.try(
     deps.id_token_claims.resolve_claims(g, material_opt)
-    |> result.map_error(types.Claim),
+    |> result.map_error(map_id_token_claims_error),
   )
   use claim_map <- result.try(
     claims.build_id_token_claims(
@@ -1913,6 +1914,17 @@ fn sign_id_token(
   )
   deps.crypto.sign_rs256_jws(kid, pub_key, claims.IdTokenJwt, priv, claim_map)
   |> result.map_error(types.CryptoFailure)
+}
+
+fn map_id_token_claims_error(
+  err: id_token_claims.IdTokenClaimsError,
+) -> UsecaseError {
+  case err {
+    id_token_claims.SubjectInactive -> types.InactiveTokenSubject
+    id_token_claims.TemporarilyUnavailable(reason) ->
+      types.TokenClaimsUnavailable(reason)
+    id_token_claims.InvalidClaims(claim_err) -> types.Claim(claim_err)
+  }
 }
 
 /// RFC 7009 token revocation endpoint usecase.

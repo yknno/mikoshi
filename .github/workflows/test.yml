@@ -52,6 +52,8 @@ jobs:
             domains/session \
             domains/grant \
             domains/flow \
+            domains/authn \
+            domains/account \
             apps/kukuri
           do
             echo "::group::$pkg"

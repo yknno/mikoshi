@@ -413,6 +413,8 @@ pub type UsecaseError {
   Credential(CredentialError)
   ClientCredentials(ClientCredentialsError)
   UserInfo(UserInfoError)
+  InactiveTokenSubject
+  TokenClaimsUnavailable(String)
   LogoutCsrfRejected
 }
 

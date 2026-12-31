@@ -1,0 +1,530 @@
+import gleam/bit_array
+import gleam/int
+import gleam/list
+import gleam/option.{None, Some}
+import gleeunit
+import mikoshi_contracts
+import mikoshi_kernel
+import mikoshi_kernel/credential
+import yata_authn
+import yata_authn/attempt
+import yata_authn/google_id_token
+import yata_authn/jwks_cache
+
+pub fn main() -> Nil {
+  gleeunit.main()
+}
+
+/// Deterministic 32-byte pure-Gleam digest used to test `yata_authn` without
+/// introducing any Erlang FFI into the pure domain package.
+fn test_sha256(input: BitArray) -> BitArray {
+  let seed = fold_bytes(input, 0x9e3779b9, 1)
+  build_digest(seed, input, 0, <<>>)
+}
+
+fn test_hmac_sha256(key: BitArray, msg: BitArray) -> BitArray {
+  let k_hash = test_sha256(key)
+  test_sha256(<<k_hash:bits, 0x5c, msg:bits>>)
+}
+
+fn fold_bytes(bytes: BitArray, acc: Int, idx: Int) -> Int {
+  case bytes {
+    <<>> -> acc
+    <<b, rest:bits>> -> {
+      let next =
+        int.bitwise_and(
+          acc * 1_103_515_245 + b * 26_544_357 + idx * 12_345,
+          0x7FFFFFFF,
+        )
+      fold_bytes(rest, next, idx + 1)
+    }
+    _ -> acc
+  }
+}
+
+fn build_digest(seed: Int, input: BitArray, i: Int, acc: BitArray) -> BitArray {
+  case i >= 32 {
+    True -> acc
+    False -> {
+      let h = fold_bytes(input, int.bitwise_and(seed + i * 7919, 0x7FFFFFFF), i)
+      let byte = int.bitwise_and(h + i * 31, 0xFF)
+      build_digest(seed, input, i + 1, <<acc:bits, byte>>)
+    }
+  }
+}
+
+fn test_hash_equal(
+  a: mikoshi_kernel.TokenHash,
+  b: mikoshi_kernel.TokenHash,
+) -> Bool {
+  mikoshi_kernel.token_hash_to_bytes(a) == mikoshi_kernel.token_hash_to_bytes(b)
+}
+
+fn test_crypto() -> attempt.AttemptCrypto {
+  attempt.AttemptCrypto(
+    sha256: test_sha256,
+    hmac_sha256: test_hmac_sha256,
+    base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+    hash_equal: test_hash_equal,
+  )
+}
+
+fn ts(sec: Int) -> mikoshi_kernel.Timestamp {
+  let assert Ok(t) = mikoshi_kernel.timestamp_from_unix_seconds(sec)
+  t
+}
+
+fn valid_claims(now_sec: Int) -> google_id_token.GoogleIdTokenClaimsInput {
+  google_id_token.GoogleIdTokenClaimsInput(
+    iss: "https://accounts.google.com",
+    aud: ["google-client-1.apps.googleusercontent.com"],
+    azp: None,
+    sub: "109876543210987654321",
+    nonce: Some("expected-nonce-abc"),
+    iat: now_sec - 30,
+    exp: now_sec + 3570,
+    auth_time: Some(now_sec - 120),
+    email: Some("Alice.Smith@Example.COM"),
+    email_verified: Some(True),
+    name: Some("Alice Smith"),
+    given_name: Some("Alice"),
+    family_name: Some("Smith"),
+    picture: Some("https://lh3.googleusercontent.com/a/photo"),
+    locale: Some("ja"),
+  )
+}
+
+pub fn attempt_lifecycle_and_non_destructive_csrf_test() {
+  let crypto = test_crypto()
+  let assert Ok(aid) = mikoshi_kernel.new_login_attempt_id("att-1")
+  let assert Ok(fid) = mikoshi_kernel.new_auth_flow_id("flow-1")
+  let assert Ok(cookie) =
+    credential.new_login_attempt_cookie(aid, "cookie-secret-0123456789abcdef")
+  let assert Ok(wrong_cookie) =
+    credential.new_login_attempt_cookie(aid, "wrong-secret-0123456789abcdef")
+  let assert Ok(state) =
+    credential.new_login_state_token(aid, "state-secret-0123456789abcdef")
+  let assert Ok(wrong_state) =
+    credential.new_login_state_token(aid, "bad-state-secret-0123456789abcd")
+  let assert Ok(tid) = mikoshi_kernel.new_onboarding_ticket_id("inv-1")
+  // 80-byte secret forces multi-block XOR keystream (> 2 SHA-256 blocks).
+  let long_secret =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let assert Ok(ticket) = credential.new_onboarding_ticket(tid, long_secret)
+
+  let assert Ok(att) =
+    attempt.new_attempt(
+      id: aid,
+      auth_flow_id: fid,
+      cookie: cookie,
+      state_token: state,
+      onboarding_ticket: Some(ticket),
+      created_at: ts(1_700_000_000),
+      expires_at: ts(1_700_000_600),
+      crypto: crypto,
+    )
+
+  // Stored ticket ciphertext must never contain the raw ticket secret.
+  let assert Some(masked) = attempt.attempt_bound_ticket(att)
+  assert attempt.masked_ticket_ciphertext(masked) != <<long_secret:utf8>>
+  assert attempt.unmask_onboarding_ticket(crypto, wrong_cookie, masked)
+    == Error(attempt.TicketUnmaskFailed)
+
+  // Wrong cookie or wrong state returns AttemptCsrfMismatch and leaves `att` intact.
+  assert attempt.consume_attempt(
+      att,
+      wrong_cookie,
+      state,
+      ts(1_700_000_010),
+      crypto,
+    )
+    == Error(attempt.AttemptCsrfMismatch)
+  assert attempt.consume_attempt(
+      att,
+      cookie,
+      wrong_state,
+      ts(1_700_000_010),
+      crypto,
+    )
+    == Error(attempt.AttemptCsrfMismatch)
+  assert attempt.attempt_state(att) == attempt.AttemptPending
+
+  // Mismatched attempt_id on cookie is rejected.
+  let assert Ok(other_aid) = mikoshi_kernel.new_login_attempt_id("att-2")
+  let assert Ok(other_cookie) =
+    credential.new_login_attempt_cookie(
+      other_aid,
+      "cookie-secret-0123456789abcdef",
+    )
+  assert attempt.consume_attempt(
+      att,
+      other_cookie,
+      state,
+      ts(1_700_000_010),
+      crypto,
+    )
+    == Error(attempt.AttemptCsrfMismatch)
+
+  // Expired attempt is rejected cleanly.
+  assert attempt.consume_attempt(att, cookie, state, ts(1_700_000_600), crypto)
+    == Error(attempt.AttemptExpired)
+
+  // Legitimate browser succeeds and recovers exact PKCE verifier, nonce, and ticket.
+  let assert Ok(consumed) =
+    attempt.consume_attempt(att, cookie, state, ts(1_700_000_010), crypto)
+  assert consumed.onboarding_ticket == Some(ticket)
+  assert consumed.pkce_verifier == attempt.derive_pkce_verifier(crypto, cookie)
+  assert consumed.expected_nonce == attempt.derive_oidc_nonce(crypto, cookie)
+  assert consumed.pkce_verifier != consumed.expected_nonce
+  assert attempt.attempt_state(consumed.attempt)
+    == attempt.AttemptConsumed(ts(1_700_000_010))
+
+  // Replaying consumed attempt is rejected.
+  assert attempt.consume_attempt(
+      consumed.attempt,
+      cookie,
+      state,
+      ts(1_700_000_011),
+      crypto,
+    )
+    == Error(attempt.AttemptAlreadyConsumed)
+
+  // Tampered ciphertext fails integrity check.
+  let assert Ok(tampered) =
+    attempt.new_masked_onboarding_ticket(
+      tid,
+      <<0xFF, 0x00, 0xAA>>,
+      attempt.masked_ticket_hash(masked),
+    )
+  assert attempt.unmask_onboarding_ticket(crypto, cookie, tampered)
+    == Error(attempt.TicketUnmaskFailed)
+}
+
+pub fn google_id_token_header_validation_test() {
+  let ok_hdr =
+    google_id_token.JwsHeaderInput(
+      alg: "RS256",
+      typ: Some("JWT"),
+      kid: Some("google-kid-1"),
+      has_crit: False,
+    )
+  assert google_id_token.validate_jws_header(ok_hdr) == Ok("google-kid-1")
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, typ: None),
+    )
+    == Ok("google-kid-1")
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, alg: "HS256"),
+    )
+    == Error(google_id_token.UnsupportedAlgorithm("HS256"))
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, typ: Some("at+jwt")),
+    )
+    == Error(google_id_token.UnsupportedHeaderTyp("at+jwt"))
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, has_crit: True),
+    )
+    == Error(google_id_token.CriticalHeaderNotSupported)
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, kid: None),
+    )
+    == Error(google_id_token.MissingKid)
+  assert google_id_token.validate_jws_header(
+      google_id_token.JwsHeaderInput(..ok_hdr, kid: Some(" bad")),
+    )
+    == Error(google_id_token.InvalidKid)
+}
+
+pub fn google_id_token_claims_validation_matrix_test() {
+  let now_sec = 1_700_000_000
+  let now = ts(now_sec)
+  let cid = "google-client-1.apps.googleusercontent.com"
+  let nonce = "expected-nonce-abc"
+  let base = valid_claims(now_sec)
+  let validate = fn(c) {
+    google_id_token.validate_id_token_claims(
+      claims: c,
+      expected_client_id: cid,
+      expected_nonce: nonce,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+    )
+  }
+
+  // Both Google issuer forms accepted.
+  let assert Ok(id_https) = validate(base)
+  assert mikoshi_contracts.verified_identity_provider(id_https)
+    == yata_authn.google_provider
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(id_https),
+    )
+    == mikoshi_contracts.VerifiedEmailView(
+      raw: "Alice.Smith@Example.COM",
+      normalized: "alice.smith@example.com",
+    )
+  assert mikoshi_contracts.verified_identity_authenticated_at(id_https)
+    == ts(now_sec - 120)
+
+  let assert Ok(_) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        iss: "accounts.google.com",
+      ),
+    )
+
+  // Invalid issuer rejected.
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        iss: "https://evil.example.com",
+      ),
+    )
+    == Error(google_id_token.InvalidIssuer)
+
+  // Audience & azp matrix.
+  assert validate(google_id_token.GoogleIdTokenClaimsInput(..base, aud: []))
+    == Error(google_id_token.MissingAudience)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(..base, aud: ["other"]),
+    )
+    == Error(google_id_token.AudienceMismatch)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        aud: [cid, "other"],
+        azp: None,
+      ),
+    )
+    == Error(google_id_token.MissingAuthorizedParty)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        aud: [cid, "other"],
+        azp: Some("other"),
+      ),
+    )
+    == Error(google_id_token.AuthorizedPartyMismatch)
+  let assert Ok(_) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        aud: [cid, "other"],
+        azp: Some(cid),
+      ),
+    )
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        aud: [cid],
+        azp: Some("other"),
+      ),
+    )
+    == Error(google_id_token.AuthorizedPartyMismatch)
+
+  // Nonce validation.
+  assert validate(google_id_token.GoogleIdTokenClaimsInput(..base, nonce: None))
+    == Error(google_id_token.MissingNonce)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        nonce: Some("wrong-nonce"),
+      ),
+    )
+    == Error(google_id_token.NonceMismatch)
+
+  // Timestamp skew (60s) and max age (600s).
+  let assert Ok(_) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        exp: now_sec - 60,
+        iat: now_sec - 600,
+        auth_time: None,
+      ),
+    )
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        exp: now_sec - 61,
+        iat: now_sec - 100,
+      ),
+    )
+    == Error(google_id_token.TokenExpired)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        iat: now_sec - 601,
+        exp: now_sec + 100,
+      ),
+    )
+    == Error(google_id_token.TokenTooOld)
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        iat: now_sec + 61,
+        exp: now_sec + 3600,
+      ),
+    )
+    == Error(google_id_token.TokenIssuedInFuture)
+
+  // auth_time fallback to iat and clamping future-within-skew to `now`.
+  let assert Ok(id_fallback) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        iat: now_sec - 45,
+        auth_time: None,
+      ),
+    )
+  assert mikoshi_contracts.verified_identity_authenticated_at(id_fallback)
+    == ts(now_sec - 45)
+  let assert Ok(id_clamped) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        auth_time: Some(now_sec + 30),
+      ),
+    )
+  assert mikoshi_contracts.verified_identity_authenticated_at(id_clamped) == now
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        auth_time: Some(now_sec + 61),
+      ),
+    )
+    == Error(google_id_token.InvalidAuthTime)
+
+  // Subject length & control checks.
+  assert validate(google_id_token.GoogleIdTokenClaimsInput(..base, sub: ""))
+    == Error(google_id_token.InvalidSubject)
+  let too_long_sub = list.repeat("a", 256) |> bit_array_join_strings
+  assert validate(
+      google_id_token.GoogleIdTokenClaimsInput(..base, sub: too_long_sub),
+    )
+    == Error(google_id_token.InvalidSubject)
+
+  // email_verified -> AssertedEmail mapping.
+  let assert Ok(id_unverified) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        email: Some("victim@example.com"),
+        email_verified: Some(False),
+      ),
+    )
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(id_unverified),
+    )
+    == mikoshi_contracts.UnverifiedEmailView("victim@example.com")
+
+  let assert Ok(id_missing_flag) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        email: Some("victim@example.com"),
+        email_verified: None,
+      ),
+    )
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(id_missing_flag),
+    )
+    == mikoshi_contracts.UnverifiedEmailView("victim@example.com")
+
+  let assert Ok(id_no_email) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        email: None,
+        email_verified: None,
+      ),
+    )
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(id_no_email),
+    )
+    == mikoshi_contracts.NoEmailView
+
+  let assert Error(google_id_token.InvalidEmailClaim(_)) =
+    validate(
+      google_id_token.GoogleIdTokenClaimsInput(
+        ..base,
+        email: Some("not-an-email"),
+        email_verified: Some(True),
+      ),
+    )
+}
+
+pub fn jwks_cache_rotation_cooldown_and_stale_grace_test() {
+  let k1 = jwks_cache.CachedJwk(kid: "k1", n: "n1", e: "AQAB")
+  let k2 = jwks_cache.CachedJwk(kid: "k2", n: "n2", e: "AQAB")
+  let t0 = ts(1_700_000_000)
+
+  assert jwks_cache.parse_cache_control_max_age(None) == 3600
+  assert jwks_cache.parse_cache_control_max_age(Some("public, max-age=1800"))
+    == 1800
+  assert jwks_cache.parse_cache_control_max_age(Some("no-store, max-age=900"))
+    == 0
+  assert jwks_cache.parse_cache_control_max_age(Some("max-age=999999"))
+    == 86_400
+
+  let s0 = jwks_cache.empty()
+  assert jwks_cache.resolve_kid(s0, "k1", t0)
+    == jwks_cache.RefreshAndLookup(jwks_cache.CacheEmpty)
+
+  let s1 =
+    jwks_cache.apply_fetch_success(s0, [k1], 3600, t0, jwks_cache.CacheEmpty)
+  assert jwks_cache.resolve_kid(s1, "k1", ts(1_700_000_100))
+    == jwks_cache.CacheHit(k1)
+
+  // Unknown kid triggers refresh, then enforces 60s cooldown.
+  assert jwks_cache.resolve_kid(s1, "k2", ts(1_700_000_100))
+    == jwks_cache.RefreshAndLookup(jwks_cache.UnknownKid)
+  let #(s2, fail_unknown) =
+    jwks_cache.apply_fetch_failure(
+      s1,
+      "k2",
+      ts(1_700_000_100),
+      jwks_cache.UnknownKid,
+    )
+  assert fail_unknown == Error(jwks_cache.UnknownKidAfterRefresh)
+  assert jwks_cache.resolve_kid(s2, "k2", ts(1_700_000_159))
+    == jwks_cache.CooldownActiveRejectUnknownKid
+  assert jwks_cache.resolve_kid(s2, "k2", ts(1_700_000_160))
+    == jwks_cache.RefreshAndLookup(jwks_cache.UnknownKid)
+
+  // Successful rotation exposes k2.
+  let s3 =
+    jwks_cache.apply_fetch_success(
+      s2,
+      [k1, k2],
+      600,
+      ts(1_700_000_160),
+      jwks_cache.UnknownKid,
+    )
+  assert jwks_cache.lookup_after_success(s3, "k2") == Ok(k2)
+
+  // Expired cache refresh failure: known kid allowed up to 24h stale grace, rejected after.
+  assert jwks_cache.resolve_kid(s3, "k1", ts(1_700_001_000))
+    == jwks_cache.RefreshAndLookup(jwks_cache.CacheExpired)
+  let #(_, stale_ok) =
+    jwks_cache.apply_fetch_failure(
+      s3,
+      "k1",
+      ts(1_700_000_160 + 86_400),
+      jwks_cache.CacheExpired,
+    )
+  assert stale_ok == Ok(k1)
+  let #(_, stale_expired) =
+    jwks_cache.apply_fetch_failure(
+      s3,
+      "k1",
+      ts(1_700_000_160 + 86_401),
+      jwks_cache.CacheExpired,
+    )
+  assert stale_expired == Error(jwks_cache.CacheExpiredBeyondGrace)
+}
+
+fn bit_array_join_strings(items: List(String)) -> String {
+  list.fold(items, "", fn(acc, s) { acc <> s })
+}

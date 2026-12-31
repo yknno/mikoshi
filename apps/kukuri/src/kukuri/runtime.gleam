@@ -249,8 +249,43 @@ pub type RuntimeTopologyError {
   DuplicateListenerBinding(interface: String, port: Int)
 }
 
+/// Optional extension points allowing a single-BEAM composition root
+/// (`apps/mikoshi`) to mount additional routes and supervised child actors
+/// inside `kukuri`'s supervision tree without adding tenant knowledge to `kukuri`.
+pub type RuntimeExtensions {
+  RuntimeExtensions(
+    wrap_public_handler: Option(
+      fn(Deps, fn(Request(String)) -> Response(String)) ->
+        fn(Request(String)) -> Response(String),
+    ),
+    wrap_internal_handler: Option(
+      fn(Deps, fn(Request(String)) -> Response(String)) ->
+        fn(Request(String)) -> Response(String),
+    ),
+    has_extra_children: Bool,
+    configure_supervisor: fn(static_supervisor.Builder) ->
+      static_supervisor.Builder,
+  )
+}
+
+pub fn empty_extensions() -> RuntimeExtensions {
+  RuntimeExtensions(
+    wrap_public_handler: None,
+    wrap_internal_handler: None,
+    has_extra_children: False,
+    configure_supervisor: fn(sup) { sup },
+  )
+}
+
 pub fn validate_roles(
   roles: RuntimeRoles,
+) -> Result(RuntimeRoles, RuntimeTopologyError) {
+  validate_roles_with_extensions(roles, False)
+}
+
+fn validate_roles_with_extensions(
+  roles: RuntimeRoles,
+  has_extra_children: Bool,
 ) -> Result(RuntimeRoles, RuntimeTopologyError) {
   let listener_bindings =
     []
@@ -258,7 +293,9 @@ pub fn validate_roles(
     |> add_binding(roles.internal_listener)
     |> add_binding(roles.ops_listener)
   let has_worker =
-    option.is_some(roles.bcl_worker) || option.is_some(roles.maintenance_worker)
+    option.is_some(roles.bcl_worker)
+    || option.is_some(roles.maintenance_worker)
+    || has_extra_children
   case listener_bindings, has_worker {
     [], False -> Error(EmptyRuntimeTopology)
     _, _ -> {
@@ -437,7 +474,12 @@ pub fn supervised(
   supervision.ChildSpecification(static_supervisor.Supervisor),
   RuntimeTopologyError,
 ) {
-  use builder <- result.try(build_supervisor(deps, roles, observability.noop()))
+  use builder <- result.try(build_supervisor_with_extensions(
+    deps,
+    roles,
+    observability.noop(),
+    empty_extensions(),
+  ))
   Ok(static_supervisor.supervised(builder))
 }
 
@@ -459,25 +501,55 @@ pub fn start_supervised_with_observability(
   Result(actor.Started(static_supervisor.Supervisor), actor.StartError),
   RuntimeTopologyError,
 ) {
-  use builder <- result.try(build_supervisor(deps, roles, obs))
-  Ok(static_supervisor.start(builder))
+  start_supervised_with_extensions(deps, roles, obs, empty_extensions())
 }
 
-fn build_supervisor(
+pub fn start_supervised_with_extensions(
   deps: Deps,
   roles: RuntimeRoles,
   obs: observability.Observability,
+  extensions: RuntimeExtensions,
+) -> Result(
+  Result(actor.Started(static_supervisor.Supervisor), actor.StartError),
+  RuntimeTopologyError,
+) {
+  use builder <- result.try(build_supervisor_with_extensions(
+    deps,
+    roles,
+    obs,
+    extensions,
+  ))
+  Ok(static_supervisor.start(builder))
+}
+
+fn build_supervisor_with_extensions(
+  deps: Deps,
+  roles: RuntimeRoles,
+  obs: observability.Observability,
+  extensions: RuntimeExtensions,
 ) -> Result(static_supervisor.Builder, RuntimeTopologyError) {
-  use valid <- result.try(validate_roles(roles))
-  let sup = static_supervisor.new(static_supervisor.OneForOne)
+  use valid <- result.try(validate_roles_with_extensions(
+    roles,
+    extensions.has_extra_children,
+  ))
+  // Add extension child actors before HTTP listeners so actors (e.g. JWKS cache)
+  // start before requests arrive and shut down after listeners stop.
+  let sup =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> extensions.configure_supervisor
   let sup = case valid.public_listener {
     None -> sup
-    Some(#(bind, cfg)) ->
+    Some(#(bind, cfg)) -> {
+      let base_handler = fn(req) { http_public.handle(deps, cfg, req) }
+      let handler = case extensions.wrap_public_handler {
+        None -> base_handler
+        Some(wrap) -> wrap(deps, base_handler)
+      }
       static_supervisor.add(
         sup,
         http_server.supervised_with_observer(
           bind,
-          fn(req) { http_public.handle(deps, cfg, req) },
+          handler,
           fn(method, path, status, duration_ms, panic_info) {
             observability.observe_http_exchange(
               obs,
@@ -492,15 +564,21 @@ fn build_supervisor(
           },
         ),
       )
+    }
   }
   let sup = case valid.internal_listener {
     None -> sup
-    Some(#(bind, cfg)) ->
+    Some(#(bind, cfg)) -> {
+      let base_handler = fn(req) { http_internal.handle(deps, cfg, req) }
+      let handler = case extensions.wrap_internal_handler {
+        None -> base_handler
+        Some(wrap) -> wrap(deps, base_handler)
+      }
       static_supervisor.add(
         sup,
         http_server.supervised_with_observer(
           bind,
-          fn(req) { http_internal.handle(deps, cfg, req) },
+          handler,
           fn(method, path, status, duration_ms, panic_info) {
             observability.observe_http_exchange(
               obs,
@@ -515,6 +593,7 @@ fn build_supervisor(
           },
         ),
       )
+    }
   }
   let sup = case valid.ops_listener {
     None -> sup

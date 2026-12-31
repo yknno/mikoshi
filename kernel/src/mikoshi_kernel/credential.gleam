@@ -3,7 +3,8 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import mikoshi_kernel.{
-  type AuthFlowId, type GrantId, type RefreshTokenId, type SessionId,
+  type AuthFlowId, type GrantId, type LoginAttemptId, type OnboardingTicketId,
+  type RefreshTokenId, type SessionId,
 }
 
 const max_segment_bytes = 128
@@ -13,6 +14,8 @@ const max_raw_bytes = 512
 const par_uri_prefix = "urn:ietf:params:oauth:request_uri:kpr1"
 
 pub const session_cookie_name = "__Host-kukuri_session"
+
+pub const invite_staging_cookie_name = "__Host-yata_invite"
 
 /// Validation errors for Selector+Validator composite credentials.
 pub type CredentialError {
@@ -61,6 +64,31 @@ pub opaque type RefreshToken {
     refresh_token_id: RefreshTokenId,
     secret: String,
   )
+}
+
+/// Short-lived per-attempt browser binding cookie (`yac1.<attempt_id>.<secret>`).
+pub opaque type LoginAttemptCookie {
+  LoginAttemptCookie(attempt_id: LoginAttemptId, secret: String)
+}
+
+/// OAuth `state` token bound to a specific login attempt (`yas1.<attempt_id>.<secret>`).
+pub opaque type LoginStateToken {
+  LoginStateToken(attempt_id: LoginAttemptId, secret: String)
+}
+
+/// Opaque invitation/onboarding ticket (`mit1.<ticket_id>.<secret>`).
+pub opaque type OnboardingTicket {
+  OnboardingTicket(ticket_id: OnboardingTicketId, secret: String)
+}
+
+/// Per-attempt `__Host-` cookie name (`__Host-yata_login_<attempt_id>`)
+/// preventing concurrent login tabs from clobbering each other's binding cookie.
+pub fn login_attempt_cookie_name(
+  attempt_id: LoginAttemptId,
+) -> Result(String, CredentialError) {
+  let raw_id = mikoshi_kernel.login_attempt_id_to_string(attempt_id)
+  use _ <- result.try(validate_segment("attempt_id", raw_id))
+  Ok("__Host-yata_login_" <> raw_id)
 }
 
 /// Per-flow `__Host-` cookie name (`__Host-kukuri_flow_<flow_id>`) preventing
@@ -383,6 +411,149 @@ pub fn refresh_token_to_string(token: RefreshToken) -> String {
   <> mikoshi_kernel.refresh_token_id_to_string(token.refresh_token_id)
   <> "."
   <> token.secret
+}
+
+pub fn new_login_attempt_cookie(
+  attempt_id: LoginAttemptId,
+  secret: String,
+) -> Result(LoginAttemptCookie, CredentialError) {
+  use _ <- result.try(validate_segment(
+    "attempt_id",
+    mikoshi_kernel.login_attempt_id_to_string(attempt_id),
+  ))
+  use _ <- result.try(validate_segment("secret", secret))
+  Ok(LoginAttemptCookie(attempt_id: attempt_id, secret: secret))
+}
+
+pub fn parse_login_attempt_cookie(
+  raw: String,
+) -> Result(LoginAttemptCookie, CredentialError) {
+  use #(attempt_id, secret) <- result.try(parse_attempt_credential(
+    raw,
+    "yac1",
+    "login_attempt_cookie",
+  ))
+  Ok(LoginAttemptCookie(attempt_id: attempt_id, secret: secret))
+}
+
+pub fn login_attempt_cookie_attempt_id(
+  cookie: LoginAttemptCookie,
+) -> LoginAttemptId {
+  cookie.attempt_id
+}
+
+pub fn login_attempt_cookie_secret(cookie: LoginAttemptCookie) -> String {
+  cookie.secret
+}
+
+pub fn login_attempt_cookie_to_string(cookie: LoginAttemptCookie) -> String {
+  "yac1."
+  <> mikoshi_kernel.login_attempt_id_to_string(cookie.attempt_id)
+  <> "."
+  <> cookie.secret
+}
+
+pub fn new_login_state_token(
+  attempt_id: LoginAttemptId,
+  secret: String,
+) -> Result(LoginStateToken, CredentialError) {
+  use _ <- result.try(validate_segment(
+    "attempt_id",
+    mikoshi_kernel.login_attempt_id_to_string(attempt_id),
+  ))
+  use _ <- result.try(validate_segment("secret", secret))
+  Ok(LoginStateToken(attempt_id: attempt_id, secret: secret))
+}
+
+pub fn parse_login_state_token(
+  raw: String,
+) -> Result(LoginStateToken, CredentialError) {
+  use #(attempt_id, secret) <- result.try(parse_attempt_credential(
+    raw,
+    "yas1",
+    "login_state_token",
+  ))
+  Ok(LoginStateToken(attempt_id: attempt_id, secret: secret))
+}
+
+pub fn login_state_token_attempt_id(token: LoginStateToken) -> LoginAttemptId {
+  token.attempt_id
+}
+
+pub fn login_state_token_secret(token: LoginStateToken) -> String {
+  token.secret
+}
+
+pub fn login_state_token_to_string(token: LoginStateToken) -> String {
+  "yas1."
+  <> mikoshi_kernel.login_attempt_id_to_string(token.attempt_id)
+  <> "."
+  <> token.secret
+}
+
+pub fn new_onboarding_ticket(
+  ticket_id: OnboardingTicketId,
+  secret: String,
+) -> Result(OnboardingTicket, CredentialError) {
+  use _ <- result.try(validate_segment(
+    "ticket_id",
+    mikoshi_kernel.onboarding_ticket_id_to_string(ticket_id),
+  ))
+  use _ <- result.try(validate_segment("secret", secret))
+  Ok(OnboardingTicket(ticket_id: ticket_id, secret: secret))
+}
+
+pub fn parse_onboarding_ticket(
+  raw: String,
+) -> Result(OnboardingTicket, CredentialError) {
+  use _ <- result.try(ensure_raw_length(raw, "onboarding_ticket"))
+  case string.split(raw, ".") {
+    ["mit1", raw_tid, secret] -> {
+      use _ <- result.try(validate_segment("ticket_id", raw_tid))
+      use _ <- result.try(validate_segment("secret", secret))
+      use tid <- result.try(
+        mikoshi_kernel.new_onboarding_ticket_id(raw_tid)
+        |> result.replace_error(InvalidCredentialFormat("onboarding_ticket")),
+      )
+      Ok(OnboardingTicket(ticket_id: tid, secret: secret))
+    }
+    _ -> Error(InvalidCredentialFormat("onboarding_ticket"))
+  }
+}
+
+pub fn onboarding_ticket_id(ticket: OnboardingTicket) -> OnboardingTicketId {
+  ticket.ticket_id
+}
+
+pub fn onboarding_ticket_secret(ticket: OnboardingTicket) -> String {
+  ticket.secret
+}
+
+pub fn onboarding_ticket_to_string(ticket: OnboardingTicket) -> String {
+  "mit1."
+  <> mikoshi_kernel.onboarding_ticket_id_to_string(ticket.ticket_id)
+  <> "."
+  <> ticket.secret
+}
+
+fn parse_attempt_credential(
+  raw: String,
+  expected_prefix: String,
+  expected_kind: String,
+) -> Result(#(LoginAttemptId, String), CredentialError) {
+  use _ <- result.try(ensure_raw_length(raw, expected_kind))
+  case string.split(raw, ".") {
+    [prefix, raw_attempt_id, secret] if prefix == expected_prefix -> {
+      use _ <- result.try(validate_segment("attempt_id", raw_attempt_id))
+      use _ <- result.try(validate_segment("secret", secret))
+      use attempt_id <- result.try(
+        mikoshi_kernel.new_login_attempt_id(raw_attempt_id)
+        |> result.replace_error(InvalidCredentialFormat(expected_kind)),
+      )
+      Ok(#(attempt_id, secret))
+    }
+    _ -> Error(InvalidCredentialFormat(expected_kind))
+  }
 }
 
 fn parse_flow_credential(

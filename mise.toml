@@ -49,6 +49,14 @@ dir = "domains/grant"
 extends = "pkg:check"
 dir = "domains/flow"
 
+[tasks."check:authn"]
+extends = "pkg:check"
+dir = "domains/authn"
+
+[tasks."check:account"]
+extends = "pkg:check"
+dir = "domains/account"
+
 [tasks."check:kukuri"]
 extends = "pkg:check"
 dir = "apps/kukuri"
@@ -84,6 +92,14 @@ dir = "domains/grant"
 [tasks."test:flow"]
 extends = "pkg:test"
 dir = "domains/flow"
+
+[tasks."test:authn"]
+extends = "pkg:test"
+dir = "domains/authn"
+
+[tasks."test:account"]
+extends = "pkg:test"
+dir = "domains/account"
 
 [tasks."test:kukuri"]
 extends = "pkg:test"
@@ -121,6 +137,14 @@ dir = "domains/grant"
 extends = "pkg:fmt"
 dir = "domains/flow"
 
+[tasks."fmt:authn"]
+extends = "pkg:fmt"
+dir = "domains/authn"
+
+[tasks."fmt:account"]
+extends = "pkg:fmt"
+dir = "domains/account"
+
 [tasks."fmt:kukuri"]
 extends = "pkg:fmt"
 dir = "apps/kukuri"
@@ -136,6 +160,8 @@ run = [
   { task = "check:session" },
   { task = "check:grant" },
   { task = "check:flow" },
+  { task = "check:authn" },
+  { task = "check:account" },
   { task = "check:kukuri" },
 ]
 
@@ -150,6 +176,8 @@ run = [
   { task = "test:session" },
   { task = "test:grant" },
   { task = "test:flow" },
+  { task = "test:authn" },
+  { task = "test:account" },
   { task = "test:kukuri" },
 ]
 
@@ -164,5 +192,7 @@ run = [
   { task = "fmt:session" },
   { task = "fmt:grant" },
   { task = "fmt:flow" },
+  { task = "fmt:authn" },
+  { task = "fmt:account" },
   { task = "fmt:kukuri" },
 ]

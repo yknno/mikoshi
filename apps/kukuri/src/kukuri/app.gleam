@@ -9,6 +9,7 @@ import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
 import kagura
+import kagura/backend.{type KaguraBackend}
 import kagura/notifier.{
   type LocalNotifier, type NotifierPort, type PostgresNotifier,
 }
@@ -91,6 +92,30 @@ pub type AppPorts {
   )
 }
 
+/// Shared infrastructure passed to a single-BEAM composition root (`apps/mikoshi`)
+/// after PostgreSQL readiness, migrations, and the `kagura` notifier are started.
+pub type AppCompositionContext {
+  AppCompositionContext(
+    config: AppConfig,
+    conn: pog.Connection,
+    composed_store: pg_store.ComposedStore,
+    store: store.Store,
+    kagura_backend: KaguraBackend,
+    notifier: NotifierPort,
+    observability: observability.Observability,
+    drain_controller: DrainController,
+  )
+}
+
+/// Ports and runtime extensions returned by a composition callback passed to `start_composed`.
+pub type AppComposition {
+  AppComposition(
+    ports: AppPorts,
+    runtime_extensions: runtime.RuntimeExtensions,
+    extra_metrics_renderer: Option(fn() -> String),
+  )
+}
+
 pub type ListenerPorts {
   ListenerPorts(
     public_port: Option(Int),
@@ -127,6 +152,7 @@ pub type AppStartError {
   RewrapKeysFailed(store.StoreError)
   InvalidKeyEncryptionKey(String)
   NotifierStartFailed(String)
+  ExtensionInitFailed(String)
   DepsBuildFailed(RuntimeDepsError)
   InvalidTopology(runtime.RuntimeTopologyError)
   RuntimeStartFailed(String)
@@ -215,13 +241,33 @@ pub fn start_and_await_shutdown(
   ports: AppPorts,
   on_ready: fn(RunningApp) -> Nil,
 ) -> Result(String, AppRunError) {
+  start_composed_and_await_shutdown(
+    cfg,
+    fn(_ctx) {
+      Ok(AppComposition(
+        ports: ports,
+        runtime_extensions: runtime.empty_extensions(),
+        extra_metrics_renderer: None,
+      ))
+    },
+    on_ready,
+  )
+}
+
+/// Starts the composed application and waits for `SIGTERM` (or unexpected
+/// supervisor / notifier death) while keeping `trap_exit` continuously enabled.
+pub fn start_composed_and_await_shutdown(
+  cfg: AppConfig,
+  build: fn(AppCompositionContext) -> Result(AppComposition, String),
+  on_ready: fn(RunningApp) -> Nil,
+) -> Result(String, AppRunError) {
   let prev_trap = set_trap_exits(True)
   use <- exception.defer(fn() {
     let _ = set_trap_exits(prev_trap)
     Nil
   })
   use running <- result.try(
-    start(cfg, ports) |> result.map_error(StartupFailed),
+    start_composed(cfg, build) |> result.map_error(StartupFailed),
   )
   await_shutdown_with_ready_hook(running, fn() { on_ready(running) })
   |> result.map_error(ShutdownWaitFailed)
@@ -230,6 +276,23 @@ pub fn start_and_await_shutdown(
 pub fn start(
   cfg: AppConfig,
   ports: AppPorts,
+) -> Result(RunningApp, AppStartError) {
+  start_composed(cfg, fn(_ctx) {
+    Ok(AppComposition(
+      ports: ports,
+      runtime_extensions: runtime.empty_extensions(),
+      extra_metrics_renderer: None,
+    ))
+  })
+}
+
+/// Starts PostgreSQL pool, migrations, and `kagura` notifier, invokes `build`
+/// with the shared infrastructure context so a single-BEAM composition root can
+/// construct domain adapters sharing the same DB pool and transaction runner,
+/// and starts the unified supervision tree.
+pub fn start_composed(
+  cfg: AppConfig,
+  build: fn(AppCompositionContext) -> Result(AppComposition, String),
 ) -> Result(RunningApp, AppStartError) {
   let prev_trap = set_trap_exits(True)
   use <- exception.defer(fn() {
@@ -250,7 +313,7 @@ pub fn start(
     Ok(#(pg_sup_pid, conn)) ->
       case
         exception.rescue(fn() {
-          start_with_pg(cfg, ports, pg_sup_pid, conn, prev_otp_logger)
+          start_with_pg(cfg, build, pg_sup_pid, conn, prev_otp_logger)
         })
       {
         Ok(Ok(running)) -> Ok(running)
@@ -272,7 +335,7 @@ pub fn start(
 
 fn start_with_pg(
   cfg: AppConfig,
-  ports: AppPorts,
+  build: fn(AppCompositionContext) -> Result(AppComposition, String),
   pg_sup_pid: Pid,
   conn: pog.Connection,
   prev_otp_logger: observability.OtpLoggerRestore,
@@ -294,7 +357,7 @@ fn start_with_pg(
     exception.rescue(fn() {
       start_with_notifier(
         cfg,
-        ports,
+        build,
         pg_sup_pid,
         conn,
         managed_notifier,
@@ -317,15 +380,35 @@ fn start_with_pg(
 
 fn start_with_notifier(
   cfg: AppConfig,
-  ports: AppPorts,
+  build: fn(AppCompositionContext) -> Result(AppComposition, String),
   pg_sup_pid: Pid,
   conn: pog.Connection,
   managed_notifier: ManagedNotifier,
   notifier_port: NotifierPort,
   prev_otp_logger: observability.OtpLoggerRestore,
 ) -> Result(RunningApp, AppStartError) {
-  let app_store = pg_store.new_store_with_notifier(conn, notifier_port)
+  let composed_store =
+    pg_store.new_composed_store_with_notifier(conn, notifier_port)
+  let app_store = pg_store.store_from_composed(composed_store)
   let kagura_backend = kagura_pg.new_backend(conn)
+  let drain_ctrl = runtime.new_drain_controller()
+  let obs =
+    observability.new(cfg.observability.log_format, cfg.observability.log_level)
+  let ctx =
+    AppCompositionContext(
+      config: cfg,
+      conn: conn,
+      composed_store: composed_store,
+      store: app_store,
+      kagura_backend: kagura_backend,
+      notifier: notifier_port,
+      observability: obs,
+      drain_controller: drain_ctrl,
+    )
+  use composition <- result.try(
+    build(ctx) |> result.map_error(ExtensionInitFailed),
+  )
+  let ports = composition.ports
   use app_deps <- result.try(
     runtime.new_production_deps_with_userinfo_claims(
       config: cfg.usecase_config,
@@ -337,9 +420,6 @@ fn start_with_notifier(
     )
     |> result.map_error(DepsBuildFailed),
   )
-  let drain_ctrl = runtime.new_drain_controller()
-  let obs =
-    observability.new(cfg.observability.log_format, cfg.observability.log_level)
 
   let public_port_box = process.new_subject()
   let internal_port_box = process.new_subject()
@@ -412,11 +492,35 @@ fn start_with_notifier(
                 Error(kagura.BackendFailure("inspect_health_panicked"))
               }
             }
-            observability.render_prometheus(
-              observability.metrics(obs),
-              runtime.is_draining(drain_ctrl),
-              [#(bcl_topic.topic_name_str, bcl_health)],
-            )
+            let base =
+              observability.render_prometheus(
+                observability.metrics(obs),
+                runtime.is_draining(drain_ctrl),
+                [#(bcl_topic.topic_name_str, bcl_health)],
+              )
+            case composition.extra_metrics_renderer {
+              None -> base
+              Some(render_extra) ->
+                case observability.rescue_safe(render_extra) {
+                  Ok(extra) ->
+                    case string.trim(extra) == "" {
+                      True -> base
+                      False ->
+                        case string.ends_with(extra, "\n") {
+                          True -> base <> extra
+                          False -> base <> extra <> "\n"
+                        }
+                    }
+                  Error(panic_info) -> {
+                    observability.log_panic(
+                      observability.logger(obs),
+                      "extra_metrics_render",
+                      panic_info,
+                    )
+                    base
+                  }
+                }
+            }
           }),
       ))
   }
@@ -458,7 +562,14 @@ fn start_with_notifier(
   }
 
   use started_res <- result.try(
-    case runtime.start_supervised_with_observability(app_deps, roles, obs) {
+    case
+      runtime.start_supervised_with_extensions(
+        app_deps,
+        roles,
+        obs,
+        composition.runtime_extensions,
+      )
+    {
       Ok(res) -> Ok(res)
       Error(err) -> {
         drain_port_boxes()
@@ -941,6 +1052,7 @@ pub fn format_start_error(err: AppStartError) -> String {
       }
     InvalidKeyEncryptionKey(reason) -> "invalid key encryption key: " <> reason
     NotifierStartFailed(reason) -> "notifier start failed: " <> reason
+    ExtensionInitFailed(reason) -> "extension init failed: " <> reason
     DepsBuildFailed(e) -> "deps build failed: " <> string.inspect(e)
     InvalidTopology(e) -> "invalid runtime topology: " <> string.inspect(e)
     RuntimeStartFailed(reason) -> "runtime start failed: " <> reason

@@ -1,0 +1,491 @@
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import mikoshi_contracts.{type AssertedEmail, type VerifiedExternalIdentity}
+import mikoshi_kernel.{type Subject, type Timestamp}
+import mitama_account.{type OrgId}
+
+/// Immutable ownership axis deciding who may suspend, reclaim, or withdraw an Account.
+pub type AccountOwnership {
+  OwnedByOrg(org_id: OrgId)
+  SelfOwned
+}
+
+pub type TerminationKind {
+  ReclaimedByOrg
+  WithdrawnBySelf
+}
+
+/// Lifecycle state orthogonal to whether an `ExternalIdentity` is currently linked.
+/// A managed employee awaiting initial bind or re-bind is `OwnedByOrg` + `AccountActive`
+/// + zero active `ExternalIdentity` rows.
+pub type AccountLifecycle {
+  AccountActive
+  AccountSuspended(suspended_at: Timestamp, reason: String)
+  AccountTerminated(terminated_at: Timestamp, kind: TerminationKind)
+}
+
+pub type ExternalIdentity {
+  ExternalIdentity(
+    subject: Subject,
+    provider: String,
+    provider_sub: String,
+    email: AssertedEmail,
+    linked_at: Timestamp,
+    last_login_at: Timestamp,
+    unlinked_at: Option(Timestamp),
+    unlink_reason: Option(String),
+  )
+}
+
+pub type AccountProfile {
+  AccountProfile(
+    display_name: Option(String),
+    given_name: Option(String),
+    family_name: Option(String),
+    picture_url: Option(String),
+    locale: Option(String),
+    updated_at: Timestamp,
+  )
+}
+
+pub type Account {
+  Account(
+    subject: Subject,
+    ownership: AccountOwnership,
+    lifecycle: AccountLifecycle,
+    profile: AccountProfile,
+    created_at: Timestamp,
+  )
+}
+
+pub type DeactivationAction {
+  SuspendAccount
+  ReclaimAccount
+  UnlinkIdentities
+  WithdrawSelf
+}
+
+/// Opaque pending deactivation enforcing that `kukuri.withdraw_subject` runs
+/// before updated account/identity rows can be finalized and persisted.
+pub opaque type PendingAccountDeactivation {
+  PendingAccountDeactivation(
+    action: DeactivationAction,
+    account: Account,
+    identities_to_unlink: List(ExternalIdentity),
+    occurred_at: Timestamp,
+  )
+}
+
+/// Unforgeable receipt produced only after `withdraw_subject` completes.
+pub opaque type SubjectRevocationReceipt {
+  SubjectRevocationReceipt(subject: Subject, occurred_at: Timestamp)
+}
+
+pub type FinalizedDeactivation {
+  FinalizedDeactivation(
+    action: DeactivationAction,
+    account: Account,
+    unlinked_identities: List(ExternalIdentity),
+    should_end_all_memberships: Bool,
+    occurred_at: Timestamp,
+  )
+}
+
+pub type AccountError {
+  InvalidSuspensionReason
+  AccountNotManagedByOrg
+  AccountNotSelfOwned
+  AccountAlreadySuspended
+  AccountNotSuspended
+  AccountAlreadyTerminated
+  IdentityAlreadyUnlinked
+  InvalidDeactivationReceipt
+}
+
+pub fn empty_profile(now: Timestamp) -> AccountProfile {
+  AccountProfile(
+    display_name: None,
+    given_name: None,
+    family_name: None,
+    picture_url: None,
+    locale: None,
+    updated_at: now,
+  )
+}
+
+pub fn profile_from_identity(
+  identity: VerifiedExternalIdentity,
+  now: Timestamp,
+) -> AccountProfile {
+  AccountProfile(
+    display_name: mikoshi_contracts.verified_identity_display_name(identity),
+    given_name: mikoshi_contracts.verified_identity_given_name(identity),
+    family_name: mikoshi_contracts.verified_identity_family_name(identity),
+    picture_url: mikoshi_contracts.verified_identity_picture_url(identity),
+    locale: mikoshi_contracts.verified_identity_locale(identity),
+    updated_at: now,
+  )
+}
+
+/// Updates stored profile fields from a fresh verified login without wiping
+/// previously stored values when the provider omits optional fields.
+pub fn merge_profile_from_identity(
+  existing: AccountProfile,
+  identity: VerifiedExternalIdentity,
+  now: Timestamp,
+) -> AccountProfile {
+  AccountProfile(
+    display_name: option.or(
+      mikoshi_contracts.verified_identity_display_name(identity),
+      existing.display_name,
+    ),
+    given_name: option.or(
+      mikoshi_contracts.verified_identity_given_name(identity),
+      existing.given_name,
+    ),
+    family_name: option.or(
+      mikoshi_contracts.verified_identity_family_name(identity),
+      existing.family_name,
+    ),
+    picture_url: option.or(
+      mikoshi_contracts.verified_identity_picture_url(identity),
+      existing.picture_url,
+    ),
+    locale: option.or(
+      mikoshi_contracts.verified_identity_locale(identity),
+      existing.locale,
+    ),
+    updated_at: now,
+  )
+}
+
+pub fn create_managed_account(
+  subject subject: Subject,
+  owner_org_id owner_org_id: OrgId,
+  display_name display_name: Option(String),
+  created_at created_at: Timestamp,
+) -> Account {
+  Account(
+    subject: subject,
+    ownership: OwnedByOrg(owner_org_id),
+    lifecycle: AccountActive,
+    profile: AccountProfile(
+      display_name: display_name,
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      updated_at: created_at,
+    ),
+    created_at: created_at,
+  )
+}
+
+pub fn create_self_owned_account(
+  subject subject: Subject,
+  identity identity: VerifiedExternalIdentity,
+  created_at created_at: Timestamp,
+) -> Account {
+  Account(
+    subject: subject,
+    ownership: SelfOwned,
+    lifecycle: AccountActive,
+    profile: profile_from_identity(identity, created_at),
+    created_at: created_at,
+  )
+}
+
+pub fn link_external_identity(
+  subject subject: Subject,
+  identity identity: VerifiedExternalIdentity,
+  now now: Timestamp,
+) -> ExternalIdentity {
+  ExternalIdentity(
+    subject: subject,
+    provider: mikoshi_contracts.verified_identity_provider(identity),
+    provider_sub: mikoshi_contracts.verified_identity_sub(identity),
+    email: mikoshi_contracts.verified_identity_email(identity),
+    linked_at: now,
+    last_login_at: now,
+    unlinked_at: None,
+    unlink_reason: None,
+  )
+}
+
+/// Refreshes login timestamp and email on an existing active identity.
+/// Never overwrites a stored verified email with an `UnverifiedEmail` or `NoEmail`.
+pub fn refresh_identity_on_login(
+  existing: ExternalIdentity,
+  identity: VerifiedExternalIdentity,
+  now: Timestamp,
+) -> ExternalIdentity {
+  let incoming_email = mikoshi_contracts.verified_identity_email(identity)
+  let next_email = case
+    mikoshi_contracts.inspect_asserted_email(incoming_email)
+  {
+    mikoshi_contracts.VerifiedEmailView(..) -> incoming_email
+    mikoshi_contracts.NoEmailView | mikoshi_contracts.UnverifiedEmailView(_) ->
+      case mikoshi_contracts.inspect_asserted_email(existing.email) {
+        mikoshi_contracts.VerifiedEmailView(..) -> existing.email
+        mikoshi_contracts.NoEmailView
+        | mikoshi_contracts.UnverifiedEmailView(_) -> incoming_email
+      }
+  }
+  ExternalIdentity(..existing, email: next_email, last_login_at: now)
+}
+
+pub fn is_identity_active(identity: ExternalIdentity) -> Bool {
+  case identity.unlinked_at {
+    None -> True
+    Some(_) -> False
+  }
+}
+
+/// Canonical account usability predicate (Spec v3 §2.3):
+/// `AccountActive` AND at least one active (non-unlinked) `ExternalIdentity`.
+pub fn is_usable_account(
+  account: Account,
+  identities: List(ExternalIdentity),
+) -> Bool {
+  case account.lifecycle {
+    AccountActive -> list.any(identities, is_identity_active)
+    AccountSuspended(..) | AccountTerminated(..) -> False
+  }
+}
+
+pub fn is_account_active(account: Account) -> Bool {
+  case account.lifecycle {
+    AccountActive -> True
+    AccountSuspended(..) | AccountTerminated(..) -> False
+  }
+}
+
+pub fn is_account_terminated(account: Account) -> Bool {
+  case account.lifecycle {
+    AccountTerminated(..) -> True
+    AccountActive | AccountSuspended(..) -> False
+  }
+}
+
+pub fn is_owned_by_org(account: Account, org_id: OrgId) -> Bool {
+  case account.ownership {
+    OwnedByOrg(owner) -> owner == org_id
+    SelfOwned -> False
+  }
+}
+
+pub fn suspend_account(
+  account: Account,
+  reason: String,
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  let clean_reason = string.trim(reason)
+  use _ <- result.try(case clean_reason != "" {
+    True -> Ok(Nil)
+    False -> Error(InvalidSuspensionReason)
+  })
+  case account.lifecycle {
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+    AccountSuspended(..) -> Error(AccountAlreadySuspended)
+    AccountActive -> {
+      let next =
+        Account(
+          ..account,
+          lifecycle: AccountSuspended(suspended_at: now, reason: clean_reason),
+        )
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: next,
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
+    }
+  }
+}
+
+pub fn resume_managed_account(
+  account: Account,
+  actor_org_id: OrgId,
+) -> Result(Account, AccountError) {
+  use _ <- result.try(case is_owned_by_org(account, actor_org_id) {
+    True -> Ok(Nil)
+    False -> Error(AccountNotManagedByOrg)
+  })
+  case account.lifecycle {
+    AccountSuspended(..) -> Ok(Account(..account, lifecycle: AccountActive))
+    AccountActive -> Error(AccountNotSuspended)
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+  }
+}
+
+pub fn reclaim_managed_account(
+  account: Account,
+  actor_org_id: OrgId,
+  active_identities: List(ExternalIdentity),
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  use _ <- result.try(case is_owned_by_org(account, actor_org_id) {
+    True -> Ok(Nil)
+    False -> Error(AccountNotManagedByOrg)
+  })
+  case account.lifecycle {
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+    AccountActive | AccountSuspended(..) -> {
+      let next =
+        Account(
+          ..account,
+          lifecycle: AccountTerminated(terminated_at: now, kind: ReclaimedByOrg),
+        )
+      let unlinked =
+        active_identities
+        |> list.filter(is_identity_active)
+        |> list.map(fn(id) {
+          ExternalIdentity(
+            ..id,
+            unlinked_at: Some(now),
+            unlink_reason: Some("reclaimed_by_org"),
+          )
+        })
+      Ok(PendingAccountDeactivation(
+        action: ReclaimAccount,
+        account: next,
+        identities_to_unlink: unlinked,
+        occurred_at: now,
+      ))
+    }
+  }
+}
+
+pub fn unlink_managed_account_identities(
+  account: Account,
+  actor_org_id: OrgId,
+  active_identities: List(ExternalIdentity),
+  reason: String,
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  use _ <- result.try(case is_owned_by_org(account, actor_org_id) {
+    True -> Ok(Nil)
+    False -> Error(AccountNotManagedByOrg)
+  })
+  let clean_reason = case string.trim(reason) {
+    "" -> "unlinked_by_org"
+    r -> r
+  }
+  case account.lifecycle {
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+    AccountActive | AccountSuspended(..) -> {
+      let unlinked =
+        active_identities
+        |> list.filter(is_identity_active)
+        |> list.map(fn(id) {
+          ExternalIdentity(
+            ..id,
+            unlinked_at: Some(now),
+            unlink_reason: Some(clean_reason),
+          )
+        })
+      Ok(PendingAccountDeactivation(
+        action: UnlinkIdentities,
+        account: account,
+        identities_to_unlink: unlinked,
+        occurred_at: now,
+      ))
+    }
+  }
+}
+
+pub fn withdraw_self_account(
+  account: Account,
+  active_identities: List(ExternalIdentity),
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  use _ <- result.try(case account.ownership {
+    SelfOwned -> Ok(Nil)
+    OwnedByOrg(_) -> Error(AccountNotSelfOwned)
+  })
+  case account.lifecycle {
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+    AccountActive | AccountSuspended(..) -> {
+      let next =
+        Account(
+          ..account,
+          lifecycle: AccountTerminated(
+            terminated_at: now,
+            kind: WithdrawnBySelf,
+          ),
+        )
+      let unlinked =
+        active_identities
+        |> list.filter(is_identity_active)
+        |> list.map(fn(id) {
+          ExternalIdentity(
+            ..id,
+            unlinked_at: Some(now),
+            unlink_reason: Some("withdrawn_by_self"),
+          )
+        })
+      Ok(PendingAccountDeactivation(
+        action: WithdrawSelf,
+        account: next,
+        identities_to_unlink: unlinked,
+        occurred_at: now,
+      ))
+    }
+  }
+}
+
+pub fn pending_deactivation_subject(
+  pending: PendingAccountDeactivation,
+) -> Subject {
+  pending.account.subject
+}
+
+pub fn pending_deactivation_timestamp(
+  pending: PendingAccountDeactivation,
+) -> Timestamp {
+  pending.occurred_at
+}
+
+pub fn pending_deactivation_action(
+  pending: PendingAccountDeactivation,
+) -> DeactivationAction {
+  pending.action
+}
+
+/// Called strictly by the `SubjectRevocationPort` adapter after
+/// `kukuri.withdraw_subject_with_repos` succeeds on the same transaction and timestamp.
+pub fn acknowledge_subject_revocation(
+  pending: PendingAccountDeactivation,
+) -> SubjectRevocationReceipt {
+  SubjectRevocationReceipt(
+    subject: pending.account.subject,
+    occurred_at: pending.occurred_at,
+  )
+}
+
+pub fn finalize_deactivation(
+  pending: PendingAccountDeactivation,
+  receipt: SubjectRevocationReceipt,
+) -> Result(FinalizedDeactivation, AccountError) {
+  case
+    receipt.subject == pending.account.subject
+    && receipt.occurred_at == pending.occurred_at
+  {
+    False -> Error(InvalidDeactivationReceipt)
+    True -> {
+      let end_memberships = case pending.action {
+        ReclaimAccount | WithdrawSelf -> True
+        SuspendAccount | UnlinkIdentities -> False
+      }
+      Ok(FinalizedDeactivation(
+        action: pending.action,
+        account: pending.account,
+        unlinked_identities: pending.identities_to_unlink,
+        should_end_all_memberships: end_memberships,
+        occurred_at: pending.occurred_at,
+      ))
+    }
+  }
+}

@@ -14,7 +14,9 @@ import kukuri_grant/claims
 import kukuri_grant/grant
 import kukuri_keyring
 import mikoshi_contracts.{type ClaimValue}
-import mikoshi_kernel.{type ClientId, type KeyId, type Scope, type Subject}
+import mikoshi_kernel.{
+  type ClientId, type KeyId, type ResourceUri, type Scope, type Subject,
+}
 
 const max_access_token_bytes = 8192
 
@@ -27,14 +29,24 @@ const max_rsa_signature_bytes = 2048
 /// Bounded NTP clock-skew leeway matching `kukuri_flow` and `kukuri_grant/refresh`.
 pub const max_clock_skew_seconds = 5
 
-/// Verifies an RFC 9068 `at+jwt` Bearer Access Token targeting the issuer
-/// (`aud == issuer`), checks `"openid"` scope presence, and projects OIDC
-/// UserInfo claims through `deps.userinfo_claims` with zero DB writes and
-/// zero cryptographic verification inside transactions.
-pub fn get_userinfo(
+/// Verified RFC 9068 `at+jwt` claims returned by `verify_access_token`.
+pub type VerifiedAccessToken {
+  VerifiedAccessToken(
+    subject: Subject,
+    client_id: ClientId,
+    aud: ResourceUri,
+    scopes: List(Scope),
+  )
+}
+
+/// Verifies an RFC 9068 `at+jwt` Bearer Access Token targeting
+/// `expected_audience` with zero DB writes and zero cryptographic verification
+/// inside transactions.
+pub fn verify_access_token(
   deps: Deps,
+  expected_audience: ResourceUri,
   raw_access_token: String,
-) -> Result(UserInfoResponse, UsecaseError) {
+) -> Result(VerifiedAccessToken, UsecaseError) {
   use _ <- result.try(types.ensure_valid_config(deps))
   // Phase 0: Pre-transaction structural, signature-length, and JWS header validation.
   use #(header_kid, payload_bytes) <- result.try(parse_and_validate_jws_header(
@@ -81,13 +93,37 @@ pub fn get_userinfo(
   )
   use #(subject, client_id, scopes) <- result.try(validate_access_token_claims(
     deps.config.issuer,
+    expected_audience,
     now,
     payload_bytes,
+  ))
+  Ok(VerifiedAccessToken(
+    subject: subject,
+    client_id: client_id,
+    aud: expected_audience,
+    scopes: scopes,
+  ))
+}
+
+/// Verifies an RFC 9068 `at+jwt` Bearer Access Token targeting the issuer
+/// (`aud == issuer`), checks `"openid"` scope presence, and projects OIDC
+/// UserInfo claims through `deps.userinfo_claims` with zero DB writes and
+/// zero cryptographic verification inside transactions.
+pub fn get_userinfo(
+  deps: Deps,
+  raw_access_token: String,
+) -> Result(UserInfoResponse, UsecaseError) {
+  use verified <- result.try(verify_access_token(
+    deps,
+    mikoshi_kernel.issuer_uri_to_resource_uri(deps.config.issuer),
+    raw_access_token,
   ))
   // Phase 3: Require `openid` scope (RFC 6750 403 insufficient_scope).
   use _ <- result.try(
     case
-      list.any(scopes, fn(s) { mikoshi_kernel.scope_to_string(s) == "openid" })
+      list.any(verified.scopes, fn(s) {
+        mikoshi_kernel.scope_to_string(s) == "openid"
+      })
     {
       True -> Ok(Nil)
       False -> Error(types.UserInfo(types.InsufficientUserInfoScope))
@@ -96,9 +132,9 @@ pub fn get_userinfo(
   // Phase 4: Resolve non-reserved UserInfo claims and bind authoritative `sub`.
   use resolved <- result.try(
     deps.userinfo_claims.resolve_claims(UserInfoContext(
-      subject: subject,
-      client_id: client_id,
-      scopes: scopes,
+      subject: verified.subject,
+      client_id: verified.client_id,
+      scopes: verified.scopes,
     ))
     |> result.map_error(map_claims_port_error),
   )
@@ -111,9 +147,11 @@ pub fn get_userinfo(
     dict.insert(
       resolved,
       "sub",
-      mikoshi_contracts.StringClaim(mikoshi_kernel.subject_to_string(subject)),
+      mikoshi_contracts.StringClaim(mikoshi_kernel.subject_to_string(
+        verified.subject,
+      )),
     )
-  Ok(UserInfoResponse(subject: subject, claims: final_claims))
+  Ok(UserInfoResponse(subject: verified.subject, claims: final_claims))
 }
 
 fn map_claims_port_error(
@@ -253,6 +291,7 @@ fn parse_and_validate_jws_header(
 
 fn validate_access_token_claims(
   issuer: mikoshi_kernel.IssuerUri,
+  expected_audience: ResourceUri,
   now: mikoshi_kernel.Timestamp,
   payload_bytes: BitArray,
 ) -> Result(#(Subject, ClientId, List(Scope)), UsecaseError) {
@@ -292,10 +331,12 @@ fn validate_access_token_claims(
     |> result.replace_error(types.UserInfo(types.InvalidAccessToken)),
   )
   let issuer_str = mikoshi_kernel.issuer_uri_to_string(issuer)
+  let expected_aud_str =
+    mikoshi_kernel.resource_uri_to_string(expected_audience)
   use _ <- result.try(
     case
       iss == issuer_str
-      && aud == issuer_str
+      && aud == expected_aud_str
       && iat > 0
       && exp > iat
       && iat <= max_future_sec

@@ -2,7 +2,7 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import kukuri/port/store.{type PurgeStats}
+import kukuri/port/store.{type PurgeStats, type Repositories}
 import kukuri/usecase/types.{
   type Deps, type ExpiredSessionSweepStats, type SubjectWithdrawalStats,
   type UsecaseError, ExpiredSessionSweepStats, SubjectWithdrawalStats,
@@ -711,54 +711,94 @@ pub fn withdraw_subject(
   grant_reason: grant.GrantRevocationReason,
 ) -> Result(SubjectWithdrawalStats, UsecaseError) {
   types.with_session_termination_tx(deps, fn(repos) {
-    let now = deps.clock.now()
-    use _ <- result.try(
-      repos.record_subject_withdrawal(subject, now)
-      |> result.map_error(types.Storage),
+    withdraw_subject_with_receipt(
+      repos,
+      subject,
+      deps.clock.now(),
+      session_reason,
+      grant_reason,
     )
-    use sessions <- result.try(
-      repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
-    )
-    use pendings_rev <- result.try(
-      list.try_fold(sessions, [], fn(acc, sess) {
-        case kukuri_session.session_status(sess) {
-          kukuri_session.Terminated(..) -> Ok(acc)
-          kukuri_session.Active -> {
-            use pending <- result.try(
-              kukuri_session.terminate(sess, now, session_reason)
-              |> result.map_error(types.Session),
-            )
-            Ok([pending, ..acc])
-          }
-        }
-      }),
-    )
-    let pendings = list.reverse(pendings_rev)
-    use #(term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
-      {
-        use <- types.with_terminated_sessions(repos, pendings)
-        use consents_deleted <- result.try(
-          repos.delete_consents_by_subject(subject)
-          |> result.map_error(types.Storage),
-        )
-        use grants <- result.try(
-          repos.list_grants_by_subject(subject)
-          |> result.map_error(types.Storage),
-        )
-        use #(grant_receipt, grants_revoked) <- result.try(
-          types.revoke_grants_and_tokens(repos, grants, now, grant_reason),
-        )
-        Ok(#(grant_receipt, #(consents_deleted, grants_revoked)))
-      },
-    )
-    Ok(#(
-      term_receipt,
-      SubjectWithdrawalStats(
-        consents_deleted: consents_deleted,
-        grants_revoked: grants_revoked,
-        sessions_terminated: list.length(pendings),
-        bcl_jobs_enqueued: list.length(all_jobs),
-      ),
-    ))
   })
+}
+
+/// Executes the `withdraw_subject` workflow inside a caller-managed
+/// transaction sharing `repos` and an explicit timestamp `now` (so callers
+/// locking an external account row can sample `now` strictly after acquiring
+/// their lock).
+/// DAG order: `SubjectWithdrawal -> Session -> Consent -> Grant -> RefreshToken -> BclOutbox`.
+pub fn withdraw_subject_with_repos(
+  repos: Repositories,
+  subject: Subject,
+  now: Timestamp,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError) {
+  use #(_receipt, stats) <- result.try(withdraw_subject_with_receipt(
+    repos,
+    subject,
+    now,
+    session_reason,
+    grant_reason,
+  ))
+  Ok(stats)
+}
+
+fn withdraw_subject_with_receipt(
+  repos: Repositories,
+  subject: Subject,
+  now: Timestamp,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(
+  #(store.SessionTerminationReceipt, SubjectWithdrawalStats),
+  UsecaseError,
+) {
+  use _ <- result.try(
+    repos.record_subject_withdrawal(subject, now)
+    |> result.map_error(types.Storage),
+  )
+  use sessions <- result.try(
+    repos.list_sessions_by_subject(subject) |> result.map_error(types.Storage),
+  )
+  use pendings_rev <- result.try(
+    list.try_fold(sessions, [], fn(acc, sess) {
+      case kukuri_session.session_status(sess) {
+        kukuri_session.Terminated(..) -> Ok(acc)
+        kukuri_session.Active -> {
+          use pending <- result.try(
+            kukuri_session.terminate(sess, now, session_reason)
+            |> result.map_error(types.Session),
+          )
+          Ok([pending, ..acc])
+        }
+      }
+    }),
+  )
+  let pendings = list.reverse(pendings_rev)
+  use #(term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
+    {
+      use <- types.with_terminated_sessions(repos, pendings)
+      use consents_deleted <- result.try(
+        repos.delete_consents_by_subject(subject)
+        |> result.map_error(types.Storage),
+      )
+      use grants <- result.try(
+        repos.list_grants_by_subject(subject)
+        |> result.map_error(types.Storage),
+      )
+      use #(grant_receipt, grants_revoked) <- result.try(
+        types.revoke_grants_and_tokens(repos, grants, now, grant_reason),
+      )
+      Ok(#(grant_receipt, #(consents_deleted, grants_revoked)))
+    },
+  )
+  Ok(#(
+    term_receipt,
+    SubjectWithdrawalStats(
+      consents_deleted: consents_deleted,
+      grants_revoked: grants_revoked,
+      sessions_terminated: list.length(pendings),
+      bcl_jobs_enqueued: list.length(all_jobs),
+    ),
+  ))
 }
