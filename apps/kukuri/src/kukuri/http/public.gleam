@@ -846,7 +846,7 @@ fn finish_auth_start(
                   verified_target,
                   sess.had_raw,
                 ),
-                base_cookies,
+                sess.initial_directive,
                 Some(#(start.auth_flow_id, False)),
                 sess.had_raw,
                 False,
@@ -897,14 +897,29 @@ fn handle_login_callback(
                 Error(resp) -> resp
                 Ok(browser_cookie) ->
                   case
-                    authorize_service.verify_login_return(
+                    authorize_service.verify_login_callback(
                       deps,
                       browser_cookie,
                       verifier,
                       sess.parsed,
                     )
                   {
-                    Ok(ret) -> {
+                    Ok(types.LoginCallbackCancelled(denial)) -> {
+                      let merged =
+                        wire.merge_sequential_cookie_directives(
+                          sess.initial_directive,
+                          denial.cookies,
+                        )
+                      let url = wire.build_denial_redirect_url(denial)
+                      wire.redirect_303(url)
+                      |> wire.apply_cookie_directives(
+                        merged,
+                        deps.config,
+                        Some(#(flow_id, True)),
+                        sess.had_raw,
+                      )
+                    }
+                    Ok(types.LoginCallbackCompleted(ret)) -> {
                       let after_login_cookies =
                         wire.merge_sequential_cookie_directives(
                           sess.initial_directive,
@@ -968,13 +983,19 @@ fn handle_login_callback(
                                   deps,
                                   browser_cookie,
                                 )
+                              let had_session_for_error =
+                                sess.had_raw
+                                || case after_login_cookies.session_cookie {
+                                  types.SetSessionCookie(_) -> True
+                                  _ -> False
+                                }
                               browser_error_to_http(
                                 deps,
                                 error_mapping.map_browser_error_for_endpoint(
                                   err,
                                   AuthorizeEndpoint,
                                   verified_target,
-                                  sess.had_raw,
+                                  had_session_for_error,
                                 ),
                                 after_login_cookies,
                                 Some(#(flow_id, True)),
@@ -1070,8 +1091,34 @@ fn handle_login_extend(
                         ]),
                       )
                       |> wire.with_no_store
-                    Error(err) ->
-                      mapped_error_response(err, AuthorizeEndpoint, False)
+                    Error(err) -> {
+                      let verified_target = case
+                        error_mapping.is_terminal_browser_flow_error(err)
+                      {
+                        True ->
+                          authorize_service.resolve_verified_flow_redirect_target(
+                            deps,
+                            browser_cookie,
+                          )
+                        False -> None
+                      }
+                      browser_error_to_http(
+                        deps,
+                        error_mapping.map_browser_error_for_endpoint(
+                          err,
+                          AuthorizeEndpoint,
+                          verified_target,
+                          False,
+                        ),
+                        CookieDirectives(
+                          KeepFlowBrowserCookie,
+                          KeepSessionCookie,
+                        ),
+                        Some(#(flow_id, True)),
+                        False,
+                        True,
+                      )
+                    }
                   }
               }
           }
@@ -1098,7 +1145,7 @@ fn handle_login_cancel(
                 Ok(browser_cookie) ->
                   case authorize_service.cancel_login(deps, browser_cookie) {
                     Ok(denial) -> {
-                      let url = build_denial_redirect_url(denial)
+                      let url = wire.build_denial_redirect_url(denial)
                       let resp = case body.is_json {
                         True ->
                           wire.json_response(
@@ -1319,7 +1366,7 @@ fn encode_consent_prompt_response(
       |> wire.with_no_store
     types.ConsentCodeAlreadyIssued(redirect_uri:, state:, issuer:) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           "invalid_request",
           Some("authorization code already issued"),
@@ -1338,7 +1385,7 @@ fn encode_consent_prompt_response(
     }
     types.ConsentPromptExpired(redirect_uri:, state:, issuer:, cookies:) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           "invalid_request",
           Some("authorization flow is expired or closed"),
@@ -1500,7 +1547,7 @@ fn handle_consent_decision(
                             )
                           {
                             Ok(denial) -> {
-                              let url = build_denial_redirect_url(denial)
+                              let url = wire.build_denial_redirect_url(denial)
                               let merged =
                                 wire.merge_sequential_cookie_directives(
                                   sess.initial_directive,
@@ -1620,8 +1667,31 @@ fn handle_consent_extend(
                             ]),
                           )
                           |> wire.with_no_store
-                        Error(err) ->
-                          mapped_error_response(err, ConsentEndpoint, False)
+                        Error(err) -> {
+                          let verified_target = case
+                            error_mapping.is_terminal_browser_flow_error(err)
+                          {
+                            True ->
+                              authorize_service.resolve_verified_flow_redirect_target(
+                                deps,
+                                browser_cookie,
+                              )
+                            False -> None
+                          }
+                          browser_error_to_http(
+                            deps,
+                            error_mapping.map_browser_error_for_endpoint(
+                              err,
+                              ConsentEndpoint,
+                              verified_target,
+                              sess.had_raw,
+                            ),
+                            sess.initial_directive,
+                            Some(#(flow_id, True)),
+                            sess.had_raw,
+                            True,
+                          )
+                        }
                       }
                   }
               }
@@ -1750,6 +1820,15 @@ fn handle_token(
             Ok(Some("client_credentials")) -> fn(fallback) {
               authenticate_confidential_then_respond(deps, auth, fallback)
             }
+            Ok(Some("refresh_token")) ->
+              case wire.get_unique_param(params, "refresh_token") {
+                Ok(Some(raw_rt)) -> fn(fallback) {
+                  guard_refresh_then_respond(deps, raw_rt, auth, fallback)
+                }
+                _ -> fn(fallback) {
+                  authenticate_then_respond(deps, auth, TokenEndpoint, fallback)
+                }
+              }
             _ -> fn(fallback) {
               authenticate_then_respond(deps, auth, TokenEndpoint, fallback)
             }
@@ -1931,13 +2010,11 @@ fn handle_token_refresh_token(
         )
       })
     Some(raw_rt) -> {
-      let scopes_res = case wire.get_unique_param(params, "scope") {
-        Error(Nil) -> Error(True)
-        Ok(None) -> Ok(None)
-        Ok(Some(raw_scope)) ->
+      let scopes_res = case unwrap_unique(params, "scope") {
+        None -> Ok(None)
+        Some(raw_scope) ->
           parse_scopes(raw_scope)
           |> result.map(Some)
-          |> result.replace_error(False)
       }
       let resources_res = case wire.get_multi_param(params, "resource") {
         [] -> Ok(None)
@@ -1946,16 +2023,7 @@ fn handle_token_refresh_token(
           |> result.map(Some)
       }
       case scopes_res, resources_res {
-        Error(True), _ ->
-          guard_refresh_then_respond(deps, raw_rt, auth, fn() {
-            wire.oauth_error_json(
-              400,
-              "invalid_request",
-              "duplicate form parameter",
-              False,
-            )
-          })
-        Error(False), _ ->
+        Error(Nil), _ ->
           guard_refresh_then_respond(deps, raw_rt, auth, fn() {
             wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
           })
@@ -2079,13 +2147,11 @@ fn handle_token_client_credentials(
         )
       })
     False -> {
-      let scopes_res = case wire.get_unique_param(params, "scope") {
-        Error(Nil) -> Error(True)
-        Ok(None) -> Ok(None)
-        Ok(Some(raw_scope)) ->
+      let scopes_res = case unwrap_unique(params, "scope") {
+        None -> Ok(None)
+        Some(raw_scope) ->
           parse_scopes(raw_scope)
           |> result.map(Some)
-          |> result.replace_error(False)
       }
       let resource_res = case wire.get_multi_param(params, "resource") {
         [] -> Ok(Ok(None))
@@ -2096,16 +2162,7 @@ fn handle_token_client_credentials(
         [_, _, ..] -> Error(Nil)
       }
       case scopes_res, resource_res {
-        Error(True), _ ->
-          authenticate_confidential_then_respond(deps, auth, fn() {
-            wire.oauth_error_json(
-              400,
-              "invalid_request",
-              "duplicate form parameter",
-              False,
-            )
-          })
-        Error(False), _ ->
+        Error(Nil), _ ->
           authenticate_confidential_then_respond(deps, auth, fn() {
             wire.oauth_error_json(400, "invalid_scope", "invalid scope", False)
           })
@@ -3068,7 +3125,7 @@ fn auth_param_error_for_browser(
       Some(target) -> {
         let code_str = types.redirect_error_code_to_string(code)
         let url =
-          build_error_redirect_url(
+          wire.build_error_redirect_url(
             target.redirect_uri,
             code_str,
             Some(desc),
@@ -3203,7 +3260,7 @@ fn browser_error_to_http(
       cookies:,
     ) -> {
       let url =
-        build_error_redirect_url(
+        wire.build_error_redirect_url(
           redirect_uri,
           error_string,
           Some(safe_description),
@@ -3255,42 +3312,6 @@ fn build_code_redirect_url(
     ]
     None -> base_params
   }
-  wire.append_query_params(base, params)
-}
-
-fn build_denial_redirect_url(denial: types.ConsentDenialResult) -> String {
-  build_error_redirect_url(
-    denial.redirect_uri,
-    types.redirect_error_code_to_string(denial.error),
-    Some("access denied"),
-    denial.state,
-    denial.issuer,
-  )
-}
-
-fn build_error_redirect_url(
-  redirect_uri: mikoshi_kernel.RedirectUri,
-  error_code: String,
-  description: Option(String),
-  state: Option(String),
-  issuer: IssuerUri,
-) -> String {
-  let base = mikoshi_kernel.redirect_uri_to_string(redirect_uri)
-  let with_desc = case description {
-    Some(d) if d != "" -> [
-      #("error", error_code),
-      #("error_description", d),
-    ]
-    _ -> [#("error", error_code)]
-  }
-  let with_state = case state {
-    Some(s) -> list.append(with_desc, [#("state", s)])
-    None -> with_desc
-  }
-  let params =
-    list.append(with_state, [
-      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
-    ])
   wire.append_query_params(base, params)
 }
 

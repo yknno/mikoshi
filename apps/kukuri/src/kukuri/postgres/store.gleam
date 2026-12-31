@@ -1791,6 +1791,24 @@ fn flow_params(query: pog.Query(a), flow: AuthFlow) -> pog.Query(a) {
       None,
       None,
     )
+    kukuri_flow.LoginCancelledPendingReturn(
+      browser_cookie_hash:,
+      verifier_hash:,
+      verifier_expires_at:,
+    ) -> #(
+      "login_cancelled_pending_return",
+      None,
+      Some(codec.hash_to_bytes(browser_cookie_hash)),
+      Some(codec.hash_to_bytes(verifier_hash)),
+      None,
+      None,
+      Some(codec.ts_to_int(verifier_expires_at)),
+      None,
+      #(None, None, None, None, None, None, None),
+      None,
+      None,
+      None,
+    )
     kukuri_flow.AwaitingExternalConsent(
       browser_cookie_hash:,
       consent_csrf_hash:,

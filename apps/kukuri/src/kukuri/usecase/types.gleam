@@ -551,6 +551,11 @@ pub type LoginReturnResult {
   )
 }
 
+pub type LoginCallbackResult {
+  LoginCallbackCompleted(LoginReturnResult)
+  LoginCallbackCancelled(ConsentDenialResult)
+}
+
 pub type LogoutResult {
   LogoutResult(session_cookie: SessionCookieDirective)
 }
@@ -1188,8 +1193,9 @@ pub fn persist_revoked_grant_with_loaded_tokens(
   |> result.map_error(Storage)
 }
 
-/// Persists a `FlowTerminated` state produced by `verify_login_return` and
-/// returns a `CommitPenalty` verdict carrying the rejection error.
+/// Persists a `FlowTerminated` state produced by `kukuri_flow.verify_login_return` or
+/// `kukuri_flow.verify_login_cancel_return` and returns a `CommitPenalty` verdict
+/// carrying the rejection error.
 pub fn commit_flow_termination_penalty(
   repos: Repositories,
   pending: kukuri_flow.PendingFlowTermination,

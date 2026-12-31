@@ -267,6 +267,17 @@ pub fn happy_path_confidential_flow_with_consent_skip_test() {
       hash_equal: eq_hash,
     )
     == Error(kukuri_flow.InvalidRequestUri)
+  // Expired ParStaged returns InvalidRequestUri per RFC 9126 §4.
+  assert kukuri_flow.start_authorization_from_par(
+      flow: flow,
+      client: client,
+      presented_request_uri_hash: hash(1),
+      browser_cookie_hash: hash(2),
+      now: ts(1060),
+      ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.InvalidRequestUri)
 
   let assert Ok(flow) =
     kukuri_flow.start_authorization_from_par(
@@ -1904,6 +1915,20 @@ pub fn start_authorization_with_session_sso_test() {
       hash_equal: eq_hash,
     )
     == Error(kukuri_flow.InvalidRequestUri)
+  // Expired ParStaged returns InvalidRequestUri per RFC 9126 §4.
+  assert kukuri_flow.start_authorization_from_par_with_session(
+      flow: staged,
+      client: conf,
+      presented_request_uri_hash: hash(11),
+      browser_cookie_hash: hash(12),
+      consent_csrf_hash: hash(15),
+      session: active_sess,
+      consent_already_covered: False,
+      now: ts(1080),
+      consent_ttl_seconds: 300,
+      hash_equal: eq_hash,
+    )
+    == Error(kukuri_flow.InvalidRequestUri)
 
   // Public client SSO with consent not covered -> RequireConsent
   let assert Ok(#(pub_flow, pub_step)) =
@@ -2987,4 +3012,182 @@ pub fn fulfill_flow_termination_propagates_persist_error_and_exposes_id_test() {
       Error("persist_flow_failed")
     })
     == Error("persist_flow_failed")
+}
+
+pub fn external_login_extend_and_cancel_test() {
+  let client = conf_client()
+  let cb = cb_uri("https://app.example.com/cb")
+  let flow_id = fid("flow-ext-s2s")
+  let req = make_request(cid("conf-1"), cb, [scope("openid")], [])
+  let assert Ok(staged) =
+    kukuri_flow.stage_par(flow_id, client, req, hash(1), ts(1000), 60)
+  let assert Ok(awaiting) =
+    kukuri_flow.start_authorization_from_par(
+      staged,
+      client,
+      hash(1),
+      hash(2),
+      ts(1010),
+      300,
+      eq_hash,
+    )
+
+  // extend_external_login_deadline rejects non-positive extension_seconds and max_flow_lifetime_seconds.
+  assert kukuri_flow.extend_external_login_deadline(awaiting, ts(1020), 0, 600)
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+  assert kukuri_flow.extend_external_login_deadline(
+      awaiting,
+      ts(1020),
+      -10,
+      600,
+    )
+    == Error(kukuri_flow.InvalidTtlSeconds(-10))
+  assert kukuri_flow.extend_external_login_deadline(awaiting, ts(1020), 300, 0)
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+
+  // Non-backward monotonicity when now + extension_seconds < current expires_at (1310).
+  let assert Ok(#(mono, mono_exp)) =
+    kukuri_flow.extend_external_login_deadline(awaiting, ts(1000), 100, 600)
+  assert mono_exp == ts(1310)
+
+  // Extends deadline in AwaitingExternalLogin and caps at created_at + max_flow_lifetime_seconds.
+  let assert Ok(#(ext1, exp1)) =
+    kukuri_flow.extend_external_login_deadline(mono, ts(1200), 300, 600)
+  assert exp1 == ts(1500)
+  let assert Ok(#(ext2, exp2)) =
+    kukuri_flow.extend_external_login_deadline(ext1, ts(1400), 300, 600)
+  assert exp2 == ts(1600)
+
+  // Rejects expired flow and non-positive verifier TTL.
+  assert kukuri_flow.extend_external_login_deadline(ext2, ts(1600), 300, 900)
+    == Error(kukuri_flow.FlowIsExpired)
+  assert kukuri_flow.cancel_external_login(ext2, hash(7), ts(1600), 60)
+    == Error(kukuri_flow.FlowIsExpired)
+  assert kukuri_flow.cancel_external_login(awaiting, hash(7), ts(1050), 0)
+    == Error(kukuri_flow.InvalidTtlSeconds(0))
+
+  // cancel_external_login transitions AwaitingExternalLogin -> LoginCancelledPendingReturn.
+  let assert Ok(cancel_pending) =
+    kukuri_flow.cancel_external_login(awaiting, hash(7), ts(1050), 60)
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(cancel_pending))
+    == kukuri_flow.LoginCancelledPendingReturnState
+
+  // verify_login_cancel_return: cookie mismatch -> LoginCsrfMismatch (no termination).
+  assert kukuri_flow.verify_login_cancel_return(
+      cancel_pending,
+      hash(99),
+      hash(7),
+      ts(1060),
+      eq_hash,
+    )
+    == Error(kukuri_flow.LoginCsrfMismatch)
+
+  // Wrong verifier -> RejectedAndTerminated(InvalidVerifier).
+  let assert Ok(kukuri_flow.LoginCancelReturnRejectedAndTerminated(p_bad)) =
+    kukuri_flow.verify_login_cancel_return(
+      cancel_pending,
+      hash(2),
+      hash(88),
+      ts(1060),
+      eq_hash,
+    )
+  let #(term_bad, err_bad) = unseal_flow_termination(p_bad)
+  assert err_bad == kukuri_flow.InvalidVerifier
+  assert kukuri_flow.flow_state(term_bad)
+    == kukuri_flow.FlowTerminated(ts(1060), kukuri_flow.InvalidVerifierReason)
+
+  // Expired verifier -> RejectedAndTerminated(VerifierExpired).
+  let assert Ok(kukuri_flow.LoginCancelReturnRejectedAndTerminated(p_exp)) =
+    kukuri_flow.verify_login_cancel_return(
+      cancel_pending,
+      hash(2),
+      hash(7),
+      ts(1110),
+      eq_hash,
+    )
+  let #(term_exp, err_exp) = unseal_flow_termination(p_exp)
+  assert err_exp == kukuri_flow.VerifierExpired
+  assert kukuri_flow.flow_state(term_exp)
+    == kukuri_flow.FlowTerminated(ts(1110), kukuri_flow.VerifierExpiredReason)
+
+  // Valid & fresh -> LoginCancelReturnAccepted(FlowTerminated(_, Cancelled)).
+  let assert Ok(kukuri_flow.LoginCancelReturnAccepted(cancelled)) =
+    kukuri_flow.verify_login_cancel_return(
+      cancel_pending,
+      hash(2),
+      hash(7),
+      ts(1060),
+      eq_hash,
+    )
+  assert kukuri_flow.flow_state(cancelled)
+    == kukuri_flow.FlowTerminated(ts(1060), kukuri_flow.Cancelled)
+
+  // Rejects non-AwaitingExternalLogin states (including LoginCancelledPendingReturn).
+  let assert Ok(completed) =
+    kukuri_flow.complete_external_login(
+      awaiting,
+      make_login(flow_id, sub("user-s2s"), ts(1020)),
+      hash(3),
+      ts(1020),
+      60,
+    )
+  let assert Ok(kukuri_flow.LoginReturnAccepted(decision)) =
+    kukuri_flow.verify_login_return(
+      completed,
+      hash(2),
+      hash(3),
+      hash(5),
+      None,
+      sid("sess-s2s"),
+      False,
+      ts(1030),
+      300,
+      eq_hash,
+    )
+  let consenting = decision.flow
+
+  // verify_login_cancel_return rejects non-LoginCancelledPendingReturn states.
+  list.each([awaiting, completed, cancelled], fn(non_cancel_flow) {
+    let expected_actual =
+      kukuri_flow.flow_state_kind(kukuri_flow.flow_state(non_cancel_flow))
+    assert kukuri_flow.verify_login_cancel_return(
+        non_cancel_flow,
+        hash(2),
+        hash(7),
+        ts(1060),
+        eq_hash,
+      )
+      == Error(kukuri_flow.InvalidFlowState(
+        expected: kukuri_flow.LoginCancelledPendingReturnState,
+        actual: expected_actual,
+      ))
+  })
+
+  list.each(
+    [staged, completed, cancel_pending, consenting, cancelled],
+    fn(non_login_flow) {
+      let expected_actual =
+        kukuri_flow.flow_state_kind(kukuri_flow.flow_state(non_login_flow))
+      assert kukuri_flow.extend_external_login_deadline(
+          non_login_flow,
+          ts(1035),
+          300,
+          600,
+        )
+        == Error(kukuri_flow.InvalidFlowState(
+          expected: kukuri_flow.AwaitingExternalLoginState,
+          actual: expected_actual,
+        ))
+      assert kukuri_flow.cancel_external_login(
+          non_login_flow,
+          hash(7),
+          ts(1035),
+          60,
+        )
+        == Error(kukuri_flow.InvalidFlowState(
+          expected: kukuri_flow.AwaitingExternalLoginState,
+          actual: expected_actual,
+        ))
+    },
+  )
 }

@@ -89,6 +89,10 @@ pub type InternalScope {
 
 /// Controls which `ExternalLoginSubmission` variant `POST /internal/login/complete`
 /// accepts, preventing cross-mode downgrade between signed assertions and direct calls.
+/// Note: `POST /internal/login/extend` and `POST /internal/login/cancel` are
+/// authorized by `LoginCompletionScope` in both modes for S2S lifecycle control
+/// of cross-origin `login_ui_url` backends; neither accepts login assertions nor
+/// discloses client `redirect_uri` or `state` (`cancel` returns only an opaque verifier).
 pub type LoginSubmissionMode {
   SignedAssertionOnly
   TrustedDirectOnly
@@ -347,6 +351,14 @@ fn dispatch(
       route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
         handle_complete_login(deps, http_config, obj)
       })
+    ["internal", "login", "extend"] ->
+      route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
+        handle_extend_login(deps, obj)
+      })
+    ["internal", "login", "cancel"] ->
+      route_post(http_config, req, scopes, LoginCompletionScope, fn(obj) {
+        handle_cancel_login(deps, obj)
+      })
     ["internal", "keyring"] ->
       route_get(req, scopes, AdminControlScope, fn() {
         handle_get_keyring(deps, req)
@@ -589,6 +601,64 @@ fn handle_complete_login(
   case
     authorize_service.complete_external_login(deps, auth_flow_id, submission)
   {
+    Error(err) -> admin_error_response(err)
+    Ok(done) ->
+      ok_json(
+        200,
+        json.object([
+          #("flow_id", json.string(raw_flow_id)),
+          #(
+            "verifier",
+            json.string(credential.login_verifier_to_string(done.verifier)),
+          ),
+        ]),
+      )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST /internal/login/extend & POST /internal/login/cancel
+// ---------------------------------------------------------------------------
+
+/// Extends an active external login flow for cross-origin `login_ui_url` backends.
+/// Authorized by `LoginCompletionScope` in both `LoginSubmissionMode` variants.
+fn handle_extend_login(
+  deps: Deps,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["flow_id"]))
+  use raw_flow_id <- try_resp(require_string_field(obj, "flow_id"))
+  use auth_flow_id <- try_resp(parse_auth_flow_id(raw_flow_id))
+  case authorize_service.extend_external_login_ttl(deps, auth_flow_id) {
+    Error(err) -> admin_error_response(err)
+    Ok(ext) ->
+      ok_json(
+        200,
+        json.object([
+          #("flow_id", json.string(raw_flow_id)),
+          #(
+            "expires_at",
+            json.int(mikoshi_kernel.timestamp_to_unix_seconds(ext.expires_at)),
+          ),
+          #("remaining_seconds", json.int(ext.remaining_seconds)),
+        ]),
+      )
+  }
+}
+
+/// Arms a one-time cancel verifier for cross-origin `login_ui_url` backends so
+/// the browser returns through `GET /oauth/login/callback?verifier=...` on the
+/// issuer origin to clear `__Host-kukuri_flow_<id>` before redirecting to the RP.
+/// Authorized by `LoginCompletionScope` in both `LoginSubmissionMode` variants;
+/// never returns `redirect_uri` or `state` over S2S.
+fn handle_cancel_login(
+  deps: Deps,
+  obj: Dict(String, Dynamic),
+) -> Response(String) {
+  use _ <- try_resp(reject_unknown_fields(obj, ["flow_id"]))
+  use raw_flow_id <- try_resp(require_string_field(obj, "flow_id"))
+  use auth_flow_id <- try_resp(parse_auth_flow_id(raw_flow_id))
+  case authorize_service.cancel_external_login(deps, auth_flow_id) {
     Error(err) -> admin_error_response(err)
     Ok(done) ->
       ok_json(

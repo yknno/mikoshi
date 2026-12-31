@@ -1042,7 +1042,7 @@ fn map_flow_error(
     | kukuri_flow.FlowAlreadyTerminated ->
       case endpoint {
         TokenEndpoint -> uniform_invalid_grant()
-        AuthorizeEndpoint | ConsentEndpoint ->
+        AuthorizeEndpoint | ConsentEndpoint | AdminEndpoint ->
           mapped(
             InvalidRequest,
             400,
@@ -1050,11 +1050,7 @@ fn map_flow_error(
             False,
             "authorization flow is expired or closed",
           )
-        ParEndpoint
-        | RevokeEndpoint
-        | UserInfoEndpoint
-        | LogoutEndpoint
-        | AdminEndpoint ->
+        ParEndpoint | RevokeEndpoint | UserInfoEndpoint | LogoutEndpoint ->
           mapped(InvalidRequest, 400, ClientError, False, "invalid request")
       }
 
@@ -1295,9 +1291,13 @@ fn is_invalid_session_error(error: UsecaseError) -> Bool {
   }
 }
 
-fn is_terminal_browser_flow_error(error: UsecaseError) -> Bool {
+pub fn is_terminal_browser_flow_error(error: UsecaseError) -> Bool {
   case error {
     ConsentNotCovered
+    | NotFound("session")
+    | Session(kukuri_session.SessionAlreadyTerminated(_))
+    | Session(kukuri_session.SessionExpiredIdle)
+    | Session(kukuri_session.SessionExpiredAbsolute)
     | Flow(kukuri_flow.FlowIsExpired)
     | Flow(kukuri_flow.FlowAlreadyTerminated)
     | Flow(kukuri_flow.InvalidVerifier)

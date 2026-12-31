@@ -153,6 +153,7 @@ pub fn ddl_statements() -> List(String) {
           'par_staged',
           'awaiting_external_login',
           'login_completed_pending_return',
+          'login_cancelled_pending_return',
           'awaiting_external_consent',
           'consent_satisfied',
           'authorization_code_issued',
@@ -260,6 +261,20 @@ pub fn ddl_statements() -> List(String) {
           AND consumed_grant_id IS NULL
         )
         OR (
+          flow_state = 'login_cancelled_pending_return'
+          AND browser_cookie_hash IS NOT NULL
+          AND verifier_hash IS NOT NULL
+          AND expires_at IS NOT NULL
+          AND request_uri_hash IS NULL
+          AND consent_csrf_hash IS NULL
+          AND code_hash IS NULL
+          AND session_id IS NULL
+          AND auth_context_kind IS NULL
+          AND terminated_at IS NULL
+          AND termination_reason IS NULL
+          AND consumed_grant_id IS NULL
+        )
+        OR (
           flow_state IN ('awaiting_external_consent', 'consent_satisfied')
           AND browser_cookie_hash IS NOT NULL
           AND consent_csrf_hash IS NOT NULL
@@ -305,6 +320,139 @@ pub fn ddl_statements() -> List(String) {
         )
       )
     )",
+    "DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'flows'::regclass
+          AND conname = 'flows_flow_state_check'
+          AND pg_get_constraintdef(oid) NOT LIKE '%login_cancelled_pending_return%'
+      ) THEN
+        ALTER TABLE flows DROP CONSTRAINT flows_flow_state_check;
+        ALTER TABLE flows ADD CONSTRAINT flows_flow_state_check CHECK (
+          flow_state IN (
+            'par_staged',
+            'awaiting_external_login',
+            'login_completed_pending_return',
+            'login_cancelled_pending_return',
+            'awaiting_external_consent',
+            'consent_satisfied',
+            'authorization_code_issued',
+            'flow_terminated'
+          )
+        );
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'flows'::regclass
+          AND conname = 'flows_state_chk'
+          AND pg_get_constraintdef(oid) NOT LIKE '%login_cancelled_pending_return%'
+      ) THEN
+        ALTER TABLE flows DROP CONSTRAINT flows_state_chk;
+        ALTER TABLE flows ADD CONSTRAINT flows_state_chk CHECK (
+          (
+            flow_state = 'par_staged'
+            AND request_uri_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND browser_cookie_hash IS NULL
+            AND verifier_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND code_hash IS NULL
+            AND session_id IS NULL
+            AND auth_context_kind IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state = 'awaiting_external_login'
+            AND browser_cookie_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND request_uri_hash IS NULL
+            AND verifier_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND code_hash IS NULL
+            AND session_id IS NULL
+            AND auth_context_kind IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state = 'login_completed_pending_return'
+            AND browser_cookie_hash IS NOT NULL
+            AND verifier_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND auth_context_kind = 'fresh_external_login'
+            AND request_uri_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND code_hash IS NULL
+            AND session_id IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state = 'login_cancelled_pending_return'
+            AND browser_cookie_hash IS NOT NULL
+            AND verifier_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND request_uri_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND code_hash IS NULL
+            AND session_id IS NULL
+            AND auth_context_kind IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state IN ('awaiting_external_consent', 'consent_satisfied')
+            AND browser_cookie_hash IS NOT NULL
+            AND consent_csrf_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND session_id IS NOT NULL
+            AND auth_context_kind IS NOT NULL
+            AND request_uri_hash IS NULL
+            AND verifier_hash IS NULL
+            AND code_hash IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state = 'authorization_code_issued'
+            AND browser_cookie_hash IS NOT NULL
+            AND code_hash IS NOT NULL
+            AND expires_at IS NOT NULL
+            AND session_id IS NOT NULL
+            AND auth_context_kind IS NOT NULL
+            AND request_uri_hash IS NULL
+            AND verifier_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND terminated_at IS NULL
+            AND termination_reason IS NULL
+            AND consumed_grant_id IS NULL
+          )
+          OR (
+            flow_state = 'flow_terminated'
+            AND terminated_at IS NOT NULL
+            AND termination_reason IS NOT NULL
+            AND request_uri_hash IS NULL
+            AND browser_cookie_hash IS NULL
+            AND verifier_hash IS NULL
+            AND consent_csrf_hash IS NULL
+            AND expires_at IS NULL
+            AND session_id IS NULL
+            AND auth_context_kind IS NULL
+            AND (
+              (termination_reason = 'code_consumed' AND code_hash IS NOT NULL AND consumed_grant_id IS NOT NULL)
+              OR (termination_reason <> 'code_consumed' AND code_hash IS NULL AND consumed_grant_id IS NULL)
+            )
+          )
+        );
+      END IF;
+    END $$;",
     "CREATE INDEX IF NOT EXISTS flows_client_id_idx ON flows (client_id)",
     "CREATE INDEX IF NOT EXISTS flows_session_id_idx ON flows (session_id) WHERE session_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS flows_consumed_grant_id_idx ON flows (consumed_grant_id) WHERE consumed_grant_id IS NOT NULL",

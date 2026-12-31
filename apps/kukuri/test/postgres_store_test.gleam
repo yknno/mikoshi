@@ -690,8 +690,8 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
       ),
     )
 
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -859,8 +859,8 @@ pub fn pg_full_e2e_oauth_oidc_sso_refresh_keyring_and_bcl_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret_amr) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret_amr)) =
+    authorize_service.verify_login_callback(
       deps,
       start_amr.browser_cookie,
       login_amr.verifier,
@@ -1409,8 +1409,8 @@ pub fn pg_concurrent_refresh_and_skip_locked_workers_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret)) =
+    authorize_service.verify_login_callback(
       deps,
       start.browser_cookie,
       login.verifier,
@@ -2248,8 +2248,8 @@ pub fn stage6d_pre_http_completion_postgres_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret1) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(
       deps,
       start1.browser_cookie,
       login1.verifier,
@@ -2302,8 +2302,8 @@ pub fn stage6d_pre_http_completion_postgres_test() {
         claim_material: empty_mat,
       ),
     )
-  let assert Ok(ret2) =
-    authorize_service.verify_login_return(
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(
       deps,
       start2.browser_cookie,
       login2.verifier,
@@ -3509,8 +3509,8 @@ pub fn contract_brackets_postgres_atomicity_and_third_code_reuse_test() {
           claim_material: material,
         ),
       )
-    let assert Ok(ret) =
-      authorize_service.verify_login_return(
+    let assert Ok(types.LoginCallbackCompleted(ret)) =
+      authorize_service.verify_login_callback(
         deps,
         start.browser_cookie,
         login.verifier,
@@ -4289,8 +4289,8 @@ pub fn pg_userinfo_e2e_key_lifecycle_and_zero_writes_test() {
           claim_material: empty_mat,
         ),
       )
-    let assert Ok(ret) =
-      authorize_service.verify_login_return(
+    let assert Ok(types.LoginCallbackCompleted(ret)) =
+      authorize_service.verify_login_callback(
         deps,
         started.browser_cookie,
         login_done.verifier,
@@ -4563,4 +4563,83 @@ fn wait_for_kagura_jobs_lock(conn: pog.Connection, attempts_left: Int) -> Int {
       wait_for_kagura_jobs_lock(conn, attempts_left - 1)
     }
   }
+}
+
+pub fn postgres_login_cancelled_pending_return_roundtrip_and_purge_test() {
+  let conn = start_pg_pool("cancel_pending", 2)
+  // Running migrate() again must remain an idempotent no-op after constraint update.
+  assert pg_schema.migrate(conn) == Ok(Nil)
+
+  let c = adapter.default_crypto()
+  let clock = fake_clock.new(ts(1_700_000_000))
+  let s = pg_store.new_store(conn)
+  let issuer = iss_uri("https://id.example.com")
+  let assert Ok(deps) =
+    types.new_deps(
+      config: types.default_config(issuer),
+      store: s,
+      clock: fake_clock.as_clock(clock),
+      crypto: c,
+      key_protector: test_key_protector(c),
+    )
+
+  let assert Ok(_) =
+    admin_service.register_public_client(
+      deps: deps,
+      id: cid("pg-cancel-pub"),
+      redirect_uris: [cb_uri("https://spa.example.com/cb")],
+      allowed_scopes: [scope("openid")],
+      allowed_resources: [],
+      backchannel_logout_uri: None,
+    )
+  let req =
+    make_auth_request(
+      cid("pg-cancel-pub"),
+      cb_uri("https://spa.example.com/cb"),
+      [scope("openid")],
+      [],
+      "pg-cancel-pkce-verifier-0123456789abcdef012345",
+    )
+  let assert Ok(started) =
+    authorize_service.start_public_authorization(deps, req, None)
+  let assert Ok(cancelled) =
+    authorize_service.cancel_external_login(deps, started.auth_flow_id)
+
+  // Reloading from PG18 decodes LoginCancelledPendingReturn cleanly.
+  let assert Ok(Some(reloaded)) =
+    types.with_read_tx(deps, fn(repos) {
+      repos.get_flow(started.auth_flow_id) |> result.map_error(types.Storage)
+    })
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(reloaded))
+    == kukuri_flow.LoginCancelledPendingReturnState
+
+  // Valid callback transitions flow to FlowTerminated(_, Cancelled).
+  let assert Ok(types.LoginCallbackCancelled(denial)) =
+    authorize_service.verify_login_callback(
+      deps,
+      started.browser_cookie,
+      cancelled.verifier,
+      None,
+    )
+  assert denial.error == types.RedirectAccessDenied
+  let assert Ok(Some(terminated)) =
+    types.with_read_tx(deps, fn(repos) {
+      repos.get_flow(started.auth_flow_id) |> result.map_error(types.Storage)
+    })
+  assert kukuri_flow.flow_state_kind(kukuri_flow.flow_state(terminated))
+    == kukuri_flow.FlowTerminatedState
+
+  // Expired LoginCancelledPendingReturn flow is purged cleanly by purge_expired.
+  let assert Ok(started2) =
+    authorize_service.start_public_authorization(deps, req, None)
+  let assert Ok(_) =
+    authorize_service.cancel_external_login(deps, started2.auth_flow_id)
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.verifier_ttl_seconds + 1)
+  let assert Ok(purged) = admin_service.purge_expired(deps, deps.clock.now())
+  assert purged.flows_deleted >= 1
+  let assert Ok(None) =
+    types.with_read_tx(deps, fn(repos) {
+      repos.get_flow(started2.auth_flow_id) |> result.map_error(types.Storage)
+    })
 }

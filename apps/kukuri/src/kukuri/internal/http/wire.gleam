@@ -535,6 +535,42 @@ pub fn append_query_and_fragment(
   }
 }
 
+pub fn build_denial_redirect_url(denial: types.ConsentDenialResult) -> String {
+  build_error_redirect_url(
+    denial.redirect_uri,
+    types.redirect_error_code_to_string(denial.error),
+    Some("access denied"),
+    denial.state,
+    denial.issuer,
+  )
+}
+
+pub fn build_error_redirect_url(
+  redirect_uri: mikoshi_kernel.RedirectUri,
+  error_code: String,
+  description: Option(String),
+  state: Option(String),
+  issuer: IssuerUri,
+) -> String {
+  let base = mikoshi_kernel.redirect_uri_to_string(redirect_uri)
+  let with_desc = case description {
+    Some(d) if d != "" -> [
+      #("error", error_code),
+      #("error_description", d),
+    ]
+    _ -> [#("error", error_code)]
+  }
+  let with_state = case state {
+    Some(s) -> list.append(with_desc, [#("state", s)])
+    None -> with_desc
+  }
+  let params =
+    list.append(with_state, [
+      #("iss", mikoshi_kernel.issuer_uri_to_string(issuer)),
+    ])
+  append_query_params(base, params)
+}
+
 pub fn with_security_headers(resp: Response(String)) -> Response(String) {
   resp
   |> response.set_header("x-content-type-options", "nosniff")
