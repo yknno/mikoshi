@@ -74,6 +74,17 @@ fn emit_stdout_async(line: String) -> Bool
 @external(erlang, "observability_ffi", "flush_stdout")
 pub fn flush_stdout() -> Nil
 
+pub type OtpLoggerRestore
+
+@external(erlang, "observability_ffi", "configure_otp_logger")
+pub fn configure_otp_logger(
+  format: LogFormat,
+  level: LogLevel,
+) -> OtpLoggerRestore
+
+@external(erlang, "observability_ffi", "restore_otp_logger")
+pub fn restore_otp_logger(prev: OtpLoggerRestore) -> Nil
+
 /// Secret-safe exception metadata re-exported from `kagura`.
 pub type PanicInfo =
   kagura.CrashInfo
@@ -658,14 +669,16 @@ fn dispatcher_observer(
           #("failed_deleted", json.int(failed_deleted)),
         ])
       }
-      dispatcher.DispatcherBackendError(topic:, operation:, reason:) -> {
+      dispatcher.DispatcherBackendError(topic:, operation:, reason:, crash:) -> {
         add_counter(obs.metrics.ref, bcl_base + 14, 1)
-        log_lifecycle(obs.logger, ErrorLevel, "kagura_dispatcher", [
+        let base_fields = [
           #("topic", json.string(kagura.topic_name_to_string(topic))),
           #("kind", json.string("backend_error")),
           #("operation", json.string(sanitize_reason(operation))),
           #("reason", json.string(sanitize_reason(reason))),
-        ])
+        ]
+        let fields = append_optional_panic(base_fields, crash)
+        log_lifecycle(obs.logger, ErrorLevel, "kagura_dispatcher", fields)
       }
     }
   }
@@ -826,11 +839,12 @@ fn log_http_request(
   let is_ops_probe =
     role == OpsRole
     && { route == "/healthz" || route == "/readyz" || route == "/metrics" }
-  let level = case panic_info, status >= 500, is_ops_probe {
-    Some(_), _, _ -> ErrorLevel
-    None, True, True -> WarnLevel
-    None, True, False -> ErrorLevel
-    None, False, _ -> DebugLevel
+  let level = case panic_info, status >= 500, status >= 400, is_ops_probe {
+    Some(_), _, _, _ -> ErrorLevel
+    None, True, _, True -> WarnLevel
+    None, True, _, False -> ErrorLevel
+    None, False, True, _ -> InfoLevel
+    None, False, False, _ -> DebugLevel
   }
   let base_fields = [
     #("role", json.string(role_label(role))),

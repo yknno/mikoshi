@@ -113,6 +113,7 @@ pub opaque type RunningApp {
     deps: Deps,
     observability: observability.Observability,
     shutdown_config: ShutdownConfig,
+    prev_otp_logger: observability.OtpLoggerRestore,
   )
 }
 
@@ -231,19 +232,37 @@ pub fn start(
     let _ = set_trap_exits(prev_trap)
     Nil
   })
-  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(cfg.database))
-  case exception.rescue(fn() { start_with_pg(cfg, ports, pg_sup_pid, conn) }) {
-    Ok(Ok(running)) -> Ok(running)
-    Ok(Error(err)) -> {
-      stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
-      drain_exit_ffi(pg_sup_pid)
+  install_log_redaction()
+  let prev_otp_logger =
+    observability.configure_otp_logger(
+      cfg.observability.log_format,
+      cfg.observability.log_level,
+    )
+  case start_pg_pool(cfg.database) {
+    Error(err) -> {
+      observability.restore_otp_logger(prev_otp_logger)
       Error(err)
     }
-    Error(_) -> {
-      stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
-      drain_exit_ffi(pg_sup_pid)
-      Error(UnexpectedStartupPanic("startup_panicked"))
-    }
+    Ok(#(pg_sup_pid, conn)) ->
+      case
+        exception.rescue(fn() {
+          start_with_pg(cfg, ports, pg_sup_pid, conn, prev_otp_logger)
+        })
+      {
+        Ok(Ok(running)) -> Ok(running)
+        Ok(Error(err)) -> {
+          stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+          drain_exit_ffi(pg_sup_pid)
+          observability.restore_otp_logger(prev_otp_logger)
+          Error(err)
+        }
+        Error(_) -> {
+          stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+          drain_exit_ffi(pg_sup_pid)
+          observability.restore_otp_logger(prev_otp_logger)
+          Error(UnexpectedStartupPanic("startup_panicked"))
+        }
+      }
   }
 }
 
@@ -252,6 +271,7 @@ fn start_with_pg(
   ports: AppPorts,
   pg_sup_pid: Pid,
   conn: pog.Connection,
+  prev_otp_logger: observability.OtpLoggerRestore,
 ) -> Result(RunningApp, AppStartError) {
   use _ <- result.try(
     pg_store.wait_until_ready(conn, cfg.database.connect_timeout_ms)
@@ -275,6 +295,7 @@ fn start_with_pg(
         conn,
         managed_notifier,
         notifier_port,
+        prev_otp_logger,
       )
     })
   {
@@ -297,6 +318,7 @@ fn start_with_notifier(
   conn: pog.Connection,
   managed_notifier: ManagedNotifier,
   notifier_port: NotifierPort,
+  prev_otp_logger: observability.OtpLoggerRestore,
 ) -> Result(RunningApp, AppStartError) {
   let app_store = pg_store.new_store_with_notifier(conn, notifier_port)
   let kagura_backend = kagura_pg.new_backend(conn)
@@ -367,7 +389,7 @@ fn start_with_notifier(
           issuer: cfg.usecase_config.issuer,
           is_draining: fn() { runtime.is_draining(drain_ctrl) },
         )
-          |> http_ops.with_metrics_renderer(fn() {
+          |> http_ops.with_metrics_renderer(observability.logger(obs), fn() {
             let bcl_health = case
               observability.rescue_safe(fn() {
                 kagura_backend.inspect_health(
@@ -469,6 +491,7 @@ fn start_with_notifier(
         deps: app_deps,
         observability: obs,
         shutdown_config: cfg.shutdown,
+        prev_otp_logger: prev_otp_logger,
       ))
     Error(err) -> {
       stop_supervisor_cleanly(runtime_sup_pid, cleanup_timeout_ms)
@@ -653,6 +676,7 @@ pub fn shutdown_with_options(
   stop_managed_notifier(running.notifier)
   stop_supervisor_cleanly(running.pg_sup_pid, safe_timeout)
   drain_exit_ffi(running.pg_sup_pid)
+  observability.restore_otp_logger(running.prev_otp_logger)
 }
 
 fn stop_supervisor_cleanly(pid: Pid, timeout_ms: Int) -> Nil {

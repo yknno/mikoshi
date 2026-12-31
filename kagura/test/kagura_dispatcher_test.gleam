@@ -1039,6 +1039,7 @@ pub fn dispatcher_observer_events_and_panic_resilience_test() {
                 topic: t,
                 operation: "claim_due",
                 reason: "db_down",
+                crash: None,
               ) -> t == topic_name
               _ -> False
             }
@@ -1198,4 +1199,68 @@ pub fn rescue_safe_hides_secret_message_and_args_test() {
   assert list.all(assert_frames, fn(f) {
     !string.contains(f, "super-secret-arg-999")
   })
+}
+
+pub fn purge_panic_emits_crash_info_without_secret_leak_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let topic = make_topic("obs.purge_panic", 1)
+  let topic_name = kagura.topic_name(topic)
+  let events = process.new_subject()
+  let panic_backend =
+    backend.KaguraBackend(..b, purge_chunk: fn(_, _, _, _) {
+      panic as "purge_secret_boom"
+    })
+  let assert Ok(cfg) =
+    dispatcher.new_config(
+      max_concurrency: 1,
+      batch_size: 1,
+      per_node_partition_cap: None,
+      poll_interval_ms: 5000,
+      reap_interval_ms: 50,
+      lease_seconds: 10,
+      job_deadline_ms: 150,
+      kill_grace_ms: 50,
+      finalize_budget_ms: 200,
+      max_clock_skew_ms: 1000,
+      drain_timeout_ms: 1000,
+      backoff: backend.default_backoff_policy(),
+    )
+  let cfg_obs =
+    dispatcher.with_observer(cfg, fn(ev) { process.send(events, ev) })
+  let assert Ok(d) =
+    dispatcher.start(
+      topic: topic,
+      backend: panic_backend,
+      notifier: notifier.noop_notifier(),
+      clock: kagura.Clock(now: fn() { ts(3000) }),
+      config: cfg_obs,
+      handler: fn(_, _) { kagura.Delivered },
+    )
+  assert case
+    wait_for_matching(events, 2000, 10, fn(ev) {
+      case ev {
+        dispatcher.DispatcherBackendError(
+          topic: t,
+          operation: "purge_chunk",
+          reason: "purge_crashed_abnormally",
+          crash: Some(kagura.CrashInfo(
+            exception_class: "error",
+            exception_kind: "gleam_panic",
+            stacktrace: frames,
+          )),
+        ) ->
+          t == topic_name
+          && frames != []
+          && list.all(frames, fn(f) { !string.contains(f, "purge_secret_boom") })
+        _ -> False
+      }
+    })
+  {
+    Ok(_) -> True
+    Error(Nil) -> False
+  }
+  dispatcher.stop_gracefully(d.data, 2000)
+  memory.stop(store)
 }

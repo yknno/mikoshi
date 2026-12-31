@@ -46,6 +46,20 @@ import pog
 @external(erlang, "os_signal_ffi", "stop_supervisor")
 fn stop_supervisor_ffi(pid: process.Pid, timeout_ms: Int) -> Nil
 
+type LoggerLevel
+
+@external(erlang, "app_test_ffi", "capture_logs_with_default_formatter")
+fn capture_logs_with_default_formatter() -> LoggerLevel
+
+@external(erlang, "app_test_ffi", "stop_capture_logs_with_default_formatter")
+fn stop_capture_logs_with_default_formatter() -> List(String)
+
+@external(erlang, "app_test_ffi", "default_handler_formatter_module")
+fn default_handler_formatter_module() -> String
+
+@external(erlang, "app_test_ffi", "log_listener_like_report")
+fn log_listener_like_report(password: String) -> Nil
+
 fn iss(raw: String) -> mikoshi_kernel.IssuerUri {
   let assert Ok(u) = mikoshi_kernel.new_issuer_uri(raw)
   u
@@ -500,7 +514,7 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
       },
     )
 
-  // Quiet-by-default: normal 2xx/3xx/4xx HTTP and routine worker events emit 0 lines at InfoLevel.
+  // Quiet-by-default: normal 2xx/3xx HTTP and routine worker events emit 0 lines at InfoLevel.
   observability.observe_http_exchange(
     obs_info,
     observability.PublicRole,
@@ -519,36 +533,6 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
     "/oauth/authorize",
     303,
     4,
-    None,
-  )
-  observability.observe_http_exchange(
-    obs_info,
-    observability.PublicRole,
-    issuer,
-    Post,
-    "/oauth/token",
-    400,
-    3,
-    None,
-  )
-  observability.observe_http_exchange(
-    obs_info,
-    observability.PublicRole,
-    issuer,
-    Get,
-    "/oauth/unknown/secret-token-123",
-    404,
-    2,
-    None,
-  )
-  observability.observe_http_exchange(
-    obs_info,
-    observability.PublicRole,
-    issuer,
-    Post,
-    "/oauth/token",
-    413,
-    2,
     None,
   )
   observability.observe_http_exchange(
@@ -617,6 +601,71 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
   )
   assert collect_lines(lines_box, []) == []
 
+  // HTTP 4xx responses DO log at default InfoLevel, and are suppressed at WarnLevel.
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    400,
+    3,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Get,
+    "/oauth/unknown/secret-token-123",
+    404,
+    2,
+    None,
+  )
+  observability.observe_http_exchange(
+    obs_info,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    413,
+    2,
+    None,
+  )
+  let http_4xx_lines = collect_lines(lines_box, [])
+  assert list.length(http_4xx_lines) == 3
+  let assert [l_400, l_404, l_413] = http_4xx_lines
+  assert decode_str_field(l_400, "level") == "info"
+  assert decode_str_field(l_400, "route") == "/oauth/token"
+  assert decode_int_field(l_400, "status") == 400
+  assert decode_str_field(l_404, "level") == "info"
+  assert decode_str_field(l_404, "route") == "other"
+  assert !string.contains(l_404, "secret-token-123")
+  assert decode_str_field(l_413, "level") == "info"
+  assert decode_int_field(l_413, "status") == 413
+
+  let obs_warn =
+    observability.new_with_sink(
+      observability.JsonLogFormat,
+      observability.WarnLevel,
+      fn() { 1_700_000_000_124 },
+      fn(line) {
+        process.send(lines_box, line)
+        True
+      },
+    )
+  observability.observe_http_exchange(
+    obs_warn,
+    observability.PublicRole,
+    issuer,
+    Post,
+    "/oauth/token",
+    400,
+    3,
+    None,
+  )
+  assert collect_lines(lines_box, []) == []
+
   // Actionable Warn/Error events DO emit at InfoLevel.
   observability.observe_http_exchange(
     obs_info,
@@ -667,6 +716,12 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
     duration_ms: 12,
     crash: Some(panic_info),
   ))
+  bcl_obs(dispatcher.DispatcherBackendError(
+    topic: topic,
+    operation: "purge_chunk",
+    reason: "purge_crashed_abnormally",
+    crash: Some(panic_info),
+  ))
   maint_obs(recurring.SlotFailed(
     task_key: tk,
     reason: "db\r\ndown",
@@ -674,7 +729,7 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
     crash: Some(panic_info),
   ))
   let warn_err_lines = collect_lines(lines_box, [])
-  assert list.length(warn_err_lines) == 7
+  assert list.length(warn_err_lines) == 8
   let assert [
     ready_line,
     int_502_line,
@@ -682,6 +737,7 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
     retry_line,
     fin_fail_line,
     worker_crash_line,
+    purge_crash_line,
     rec_fail_line,
   ] = warn_err_lines
   assert decode_str_field(ready_line, "level") == "warn"
@@ -704,6 +760,12 @@ pub fn observability_quiet_info_level_and_panic_logging_test() {
   assert decode_str_field(worker_crash_line, "level") == "error"
   assert decode_str_field(worker_crash_line, "exception_kind") == "gleam_panic"
   assert decode_str_list_field(worker_crash_line, "stacktrace") != []
+  assert decode_str_field(purge_crash_line, "level") == "error"
+  assert decode_str_field(purge_crash_line, "operation") == "purge_chunk"
+  assert decode_str_field(purge_crash_line, "exception_class") == "error"
+  assert decode_str_field(purge_crash_line, "exception_kind") == "gleam_panic"
+  assert decode_str_list_field(purge_crash_line, "stacktrace") != []
+  assert !string.contains(purge_crash_line, "secret-msg-999")
   assert decode_str_field(rec_fail_line, "level") == "error"
   assert decode_str_field(rec_fail_line, "reason") == "db__down"
   assert decode_str_field(rec_fail_line, "exception_kind") == "gleam_panic"
@@ -1026,6 +1088,7 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
     topic: topic,
     operation: "claim_due",
     reason: "db_down",
+    crash: None,
   ))
 
   // Guarded maintenance observer ignores foreign task key and records all 4 run outcomes + slots_purged.
@@ -1342,7 +1405,9 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
 
   let ops_with_metrics =
     http_ops.new_config(issuer)
-    |> http_ops.with_metrics_renderer(fn() { rendered })
+    |> http_ops.with_metrics_renderer(observability.logger(obs), fn() {
+      rendered
+    })
   let ok_resp =
     http_ops.handle(
       deps,
@@ -1358,9 +1423,23 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
   assert response.get_header(ok_resp, "x-frame-options") == Ok("DENY")
   assert ok_resp.body == rendered
 
+  let metrics_panic_box = process.new_subject()
+  let obs_metrics_log =
+    observability.new_with_sink(
+      observability.JsonLogFormat,
+      observability.InfoLevel,
+      fn() { 1_700_000_000_500 },
+      fn(line) {
+        process.send(metrics_panic_box, line)
+        True
+      },
+    )
   let ops_panic =
     http_ops.new_config(issuer)
-    |> http_ops.with_metrics_renderer(fn() { panic as "metrics-secret-boom" })
+    |> http_ops.with_metrics_renderer(
+      observability.logger(obs_metrics_log),
+      fn() { panic as "metrics-secret-boom" },
+    )
   let panic_metrics_resp =
     http_ops.handle(
       deps,
@@ -1372,6 +1451,20 @@ pub fn observability_prometheus_metrics_and_ops_endpoint_test() {
     == Ok("no-store")
   assert decode_str_field(panic_metrics_resp.body, "status") == "error"
   assert !string.contains(panic_metrics_resp.body, "metrics-secret-boom")
+  let metrics_panic_lines = collect_lines(metrics_panic_box, [])
+  assert list.length(metrics_panic_lines) == 1
+  let assert [metrics_panic_log] = metrics_panic_lines
+  assert decode_str_field(metrics_panic_log, "level") == "error"
+  assert decode_str_field(metrics_panic_log, "event") == "panic"
+  assert decode_str_field(metrics_panic_log, "component") == "metrics_render"
+  assert decode_str_field(metrics_panic_log, "exception_class") == "error"
+  assert decode_str_field(metrics_panic_log, "exception_kind") == "gleam_panic"
+  let metrics_frames = decode_str_list_field(metrics_panic_log, "stacktrace")
+  assert metrics_frames != []
+  assert list.all(metrics_frames, fn(f) {
+    string.contains(f, ":") && string.contains(f, "/")
+  })
+  assert !string.contains(metrics_panic_log, "metrics-secret-boom")
 
   let post_resp =
     http_ops.handle(
@@ -1538,11 +1631,22 @@ pub fn observability_http_server_framing_and_panic_test() {
     )
     == Ok("1")
 
-  // At InfoLevel, only the 500 panic request is logged — with class, kind, and
-  // argument-free stacktrace, and zero leaked secrets.
+  // At InfoLevel, 200 stays silent while 400/413 log at info and 500 panic logs
+  // at error with class, kind, and argument-free stacktrace (and zero leaked secrets).
   let lines = collect_lines(lines_box, [])
-  assert list.length(lines) == 1
-  let assert [panic_log] = lines
+  assert list.length(lines) == 3
+  let assert [bad_framing_log, too_large_log, panic_log] = lines
+
+  assert decode_str_field(bad_framing_log, "level") == "info"
+  assert decode_str_field(bad_framing_log, "event") == "http_request"
+  assert decode_str_field(bad_framing_log, "route") == "/oauth/token"
+  assert decode_int_field(bad_framing_log, "status") == 400
+
+  assert decode_str_field(too_large_log, "level") == "info"
+  assert decode_str_field(too_large_log, "event") == "http_request"
+  assert decode_str_field(too_large_log, "route") == "/oauth/token"
+  assert decode_int_field(too_large_log, "status") == 413
+
   assert decode_str_field(panic_log, "level") == "error"
   assert decode_str_field(panic_log, "event") == "http_request"
   assert decode_str_field(panic_log, "route") == "/oauth/par"
@@ -1792,4 +1896,93 @@ pub fn observability_live_app_metrics_and_drain_e2e_test() {
       "kukuri_http_requests_total{role=\"ops\",route=\"/metrics\",status_class=\"2xx\"}",
     )
     == Ok("1")
+}
+
+pub fn observability_otp_logger_ndjson_on_db_restart_test() {
+  let prev_formatter = default_handler_formatter_module()
+  let admin_pool = process.new_name("kukuri_obs_otp_admin")
+  let assert Ok(pg_cfg) =
+    pg_store.config_from_url(admin_pool, test_database_url(), 1)
+  let assert Ok(admin_started) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(pog.supervised(pg_cfg))
+    |> static_supervisor.start
+  use <- exception.defer(fn() { stop_supervisor_ffi(admin_started.pid, 5000) })
+  let admin_conn = pog.named_connection(admin_pool)
+  let assert Ok(Nil) = pg_store.wait_until_ready(admin_conn, 5000)
+  let assert Ok(pog.Returned(rows: [app_started_at], ..)) =
+    pog.query("SELECT clock_timestamp()::text")
+    |> pog.returning(decode.at([0], decode.string))
+    |> pog.execute(admin_conn)
+
+  let env =
+    dict.from_list([
+      #("KUKURI_ISSUER", "https://id.example.com"),
+      #("KUKURI_DATABASE_URL", test_database_url()),
+      #("KUKURI_DB_AUTO_MIGRATE", "false"),
+      #("KUKURI_ROLES", "ops"),
+      #("KUKURI_NOTIFIER_MODE", "noop"),
+      #("KUKURI_CLIENT_SECRET_PEPPER", b64_32(0x31)),
+      #("KUKURI_KEY_ENCRYPTION_KEY", b64_32(0x42)),
+      #("KUKURI_LOGIN_UI_URL", "https://login.example.com/sign-in"),
+      #("KUKURI_CONSENT_UI_URL", "https://id.example.com/consent"),
+      #("KUKURI_LOG_FORMAT", "json"),
+      #("KUKURI_LOG_LEVEL", "debug"),
+      #("KUKURI_OPS_PORT", "0"),
+    ])
+  let assert Ok(cfg) = config.from_lookup(fn(k) { dict.get(env, k) })
+  let assert Ok(ports) = app.default_production_ports_for_config(cfg)
+
+  let logs = {
+    let assert Ok(running) = app.start(cfg, ports)
+    use <- exception.on_crash(fn() {
+      app.shutdown_with_options(running, 0, 5000)
+    })
+    assert default_handler_formatter_module() == "observability_ffi"
+
+    let _ = capture_logs_with_default_formatter()
+    let captured = {
+      use <- exception.on_crash(fn() {
+        let _ = stop_capture_logs_with_default_formatter()
+        Nil
+      })
+      // Drop only the app's connections, as a PostgreSQL restart would.
+      let assert Ok(_) =
+        pog.query(
+          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> pg_backend_pid()
+             AND backend_start >= $1::text::timestamptz",
+        )
+        |> pog.parameter(pog.text(app_started_at))
+        |> pog.execute(admin_conn)
+      process.sleep(500)
+      log_listener_like_report("listener-secret")
+      stop_capture_logs_with_default_formatter()
+    }
+
+    app.shutdown_with_options(running, 0, 5000)
+    assert default_handler_formatter_module() == prev_formatter
+    captured
+  }
+
+  assert logs != []
+  list.each(logs, fn(raw) {
+    let line = case string.ends_with(raw, "\n") {
+      True -> string.drop_end(raw, 1)
+      False -> raw
+    }
+    assert !string.contains(line, "\n")
+    assert !string.contains(line, "\r")
+    let assert Ok(_) = json.parse(line, decode.dynamic)
+    assert decode_int_field(line, "ts_ms") > 0
+    let level = decode_str_field(line, "level")
+    assert list.contains(["error", "warn", "info", "debug"], level)
+    assert decode_str_field(line, "event") == "otp_log"
+    assert decode_str_field(line, "message") != ""
+    assert !string.contains(line, "listener-secret")
+  })
+  let all = string.concat(logs)
+  assert string.contains(all, "pgo_connection")
+  assert string.contains(all, "[REDACTED]")
 }

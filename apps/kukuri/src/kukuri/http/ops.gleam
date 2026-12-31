@@ -1,10 +1,10 @@
-import exception
 import gleam/http.{Get}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/json
 import gleam/option.{type Option, None, Some}
 import kukuri/internal/http/wire
+import kukuri/observability
 import kukuri/usecase/admin_service
 import kukuri/usecase/types.{type Deps}
 import mikoshi_kernel.{type IssuerUri}
@@ -14,7 +14,7 @@ pub opaque type OpsConfig {
   OpsConfig(
     issuer: IssuerUri,
     is_draining: fn() -> Bool,
-    metrics_renderer: Option(fn() -> String),
+    metrics_renderer: Option(#(observability.Logger, fn() -> String)),
   )
 }
 
@@ -32,9 +32,10 @@ pub fn new_config_with_drain_check(
 /// Enables `GET /metrics` serving Prometheus text exposition format 0.0.4.
 pub fn with_metrics_renderer(
   config: OpsConfig,
+  logger: observability.Logger,
   render_metrics: fn() -> String,
 ) -> OpsConfig {
-  OpsConfig(..config, metrics_renderer: Some(render_metrics))
+  OpsConfig(..config, metrics_renderer: Some(#(logger, render_metrics)))
 }
 
 /// Pure `gleam_http` handler serving `GET /healthz` (liveness),
@@ -100,9 +101,9 @@ pub fn handle(
         Ok(["metrics"]) ->
           case ops_config.metrics_renderer {
             None -> wire.not_found_json()
-            Some(render) ->
+            Some(#(obs_logger, render)) ->
               handle_probe_request(req, fn() {
-                case exception.rescue(render) {
+                case observability.rescue_safe(render) {
                   Ok(body) ->
                     response.new(200)
                     |> response.set_header(
@@ -112,12 +113,18 @@ pub fn handle(
                     |> wire.with_no_store
                     |> wire.with_security_headers
                     |> response.set_body(body)
-                  Error(_) ->
+                  Error(panic_info) -> {
+                    observability.log_panic(
+                      obs_logger,
+                      "metrics_render",
+                      panic_info,
+                    )
                     wire.json_response(
                       500,
                       json.object([#("status", json.string("error"))]),
                     )
                     |> wire.with_no_store
+                  }
                 }
               })
           }

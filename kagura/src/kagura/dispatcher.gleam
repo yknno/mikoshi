@@ -104,7 +104,12 @@ pub type DispatcherEvent {
   )
   JobsReaped(topic: TopicName, requeued: Int, failed: Int)
   JobsPurged(topic: TopicName, finished_deleted: Int, failed_deleted: Int)
-  DispatcherBackendError(topic: TopicName, operation: String, reason: String)
+  DispatcherBackendError(
+    topic: TopicName,
+    operation: String,
+    reason: String,
+    crash: Option(kagura.CrashInfo),
+  )
 }
 
 pub opaque type DispatcherConfig {
@@ -268,7 +273,7 @@ type Message {
     pid: Pid,
     outcome: Result(backend.LeaderPurgeOutcome, KaguraError),
   )
-  PurgeCrashed(pid: Pid)
+  PurgeCrashed(pid: Pid, crash: kagura.CrashInfo)
   JobHardTimedOut(pid: Pid, slot_id: Int)
   TrappedExit(ExitMessage)
   DrainRequested(reply: Option(Subject(Nil)))
@@ -593,6 +598,7 @@ fn handle_message(
                   topic: topic_name,
                   operation: "purge_chunk",
                   reason: classify_kagura_error(err),
+                  crash: None,
                 ),
               )
           }
@@ -616,7 +622,7 @@ fn handle_message(
           }
         }
       }
-    PurgeCrashed(pid) ->
+    PurgeCrashed(pid, crash) ->
       case state.purge_in_flight == Some(pid) {
         False -> actor.continue(state)
         True -> {
@@ -626,6 +632,7 @@ fn handle_message(
               topic: kagura.topic_name(state.topic),
               operation: "purge_chunk",
               reason: "purge_crashed_abnormally",
+              crash: Some(crash),
             ),
           )
           let cleared =
@@ -680,6 +687,7 @@ fn handle_message(
                       topic: kagura.topic_name(state.topic),
                       operation: "purge_chunk",
                       reason: classify_exit_reason(reason, "purge_"),
+                      crash: None,
                     ),
                   )
                   let cleared =
@@ -752,6 +760,7 @@ fn handle_message(
               topic: topic_name,
               operation: "purge_chunk",
               reason: "drain_timed_out",
+              crash: None,
             ),
           )
           Nil
@@ -886,6 +895,7 @@ fn run_lifeline(state: State(payload)) -> State(payload) {
           topic: topic_name,
           operation: "reap_expired_leases",
           reason: classify_kagura_error(err),
+          crash: None,
         ),
       )
       increase_error_backoff(state)
@@ -932,7 +942,8 @@ fn maybe_spawn_purge(state: State(payload)) -> State(payload) {
             })
           {
             Ok(Nil) -> Nil
-            Error(_) -> process.send(self_subject, PurgeCrashed(worker_self))
+            Error(crash) ->
+              process.send(self_subject, PurgeCrashed(worker_self, crash))
           }
         })
       State(..state, purge_in_flight: Some(pid))
@@ -970,6 +981,7 @@ fn poll_and_dispatch(state: State(payload)) -> State(payload) {
               topic: topic_name,
               operation: "claim_due",
               reason: classify_kagura_error(err),
+              crash: None,
             ),
           )
           let backed_off = increase_error_backoff(state)
