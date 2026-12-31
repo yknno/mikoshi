@@ -922,3 +922,32 @@ pub type HandlerOutcome {
   RetryableFailure(reason: ErrorReason, retry_after: Option(Delay))
   PermanentFailure(reason: ErrorReason)
 }
+
+/// Secret-safe exception metadata containing only whitelisted class/kind tags
+/// and argument-free stack frames (`module:function/arity (basename:line)`).
+pub type CrashInfo {
+  CrashInfo(
+    exception_class: String,
+    exception_kind: String,
+    stacktrace: List(String),
+  )
+}
+
+@external(erlang, "clock_ffi", "rescue_safe")
+fn rescue_safe_ffi(
+  thunk: fn() -> a,
+) -> Result(a, #(String, String, List(String)))
+
+/// Runs `thunk` catching any Erlang exception without ever capturing exception
+/// messages, thrown values, tuple payloads, or stack-frame call arguments.
+pub fn rescue_safe(thunk: fn() -> a) -> Result(a, CrashInfo) {
+  case rescue_safe_ffi(thunk) {
+    Ok(value) -> Ok(value)
+    Error(#(exception_class, exception_kind, stacktrace)) ->
+      Error(CrashInfo(
+        exception_class: exception_class,
+        exception_kind: exception_kind,
+        stacktrace: stacktrace,
+      ))
+  }
+}

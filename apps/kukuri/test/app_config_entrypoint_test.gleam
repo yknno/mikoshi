@@ -19,6 +19,7 @@ import kukuri/crypto/adapter
 import kukuri/http/internal as http_internal
 import kukuri/http/server as http_server
 import kukuri/internal/http/wire
+import kukuri/observability
 import kukuri/postgres/schema as pg_schema
 import kukuri/postgres/store as pg_store
 import kukuri/runtime
@@ -98,6 +99,7 @@ fn base_valid_env() -> List(#(String, String)) {
       "KUKURI_INTERNAL_LOGIN_TOKENS",
       "login-tok-0123456789abcdef0123456789abcdef",
     ),
+    #("KUKURI_LOG_FORMAT", "none"),
   ]
 }
 
@@ -770,4 +772,60 @@ pub fn database_connect_timeout_bounds_wall_time_test() {
     })
   let assert Ok(Error(app.DatabaseNotReady(_))) =
     process.receive(done_box, within: 5000)
+}
+
+pub fn observability_env_config_test() {
+  // Defaults when unset: json + info.
+  let env_default = without_key(base_valid_env(), "KUKURI_LOG_FORMAT")
+  let assert Ok(cfg_default) = config.from_lookup(map_lookup(env_default))
+  assert cfg_default.observability.log_format == observability.JsonLogFormat
+  assert cfg_default.observability.log_level == observability.InfoLevel
+  let summary_default = config.format_summary(cfg_default)
+  assert string.contains(summary_default, "log_format=json")
+  assert string.contains(summary_default, "log_level=info")
+
+  // Explicit case-insensitive overrides.
+  let env_none_dbg =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_FORMAT", "NONE")
+    |> with_override("KUKURI_LOG_LEVEL", "Debug")
+  let assert Ok(cfg_none_dbg) = config.from_lookup(map_lookup(env_none_dbg))
+  assert cfg_none_dbg.observability.log_format == observability.NoLogFormat
+  assert cfg_none_dbg.observability.log_level == observability.DebugLevel
+  let summary_none_dbg = config.format_summary(cfg_none_dbg)
+  assert string.contains(summary_none_dbg, "log_format=none")
+  assert string.contains(summary_none_dbg, "log_level=debug")
+
+  let assert Ok(cfg_warn) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_LEVEL", "warn")
+    |> map_lookup
+    |> config.from_lookup
+  assert cfg_warn.observability.log_level == observability.WarnLevel
+
+  let assert Ok(cfg_warning) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_LEVEL", "warning")
+    |> map_lookup
+    |> config.from_lookup
+  assert cfg_warning.observability.log_level == observability.WarnLevel
+
+  let assert Ok(cfg_err) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_LEVEL", "ERROR")
+    |> map_lookup
+    |> config.from_lookup
+  assert cfg_err.observability.log_level == observability.ErrorLevel
+
+  // Invalid values fail closed.
+  let assert Error(config.InvalidEnvVar("KUKURI_LOG_FORMAT", _)) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_FORMAT", "yaml")
+    |> map_lookup
+    |> config.from_lookup
+  let assert Error(config.InvalidEnvVar("KUKURI_LOG_LEVEL", _)) =
+    base_valid_env()
+    |> with_override("KUKURI_LOG_LEVEL", "trace")
+    |> map_lookup
+    |> config.from_lookup
 }

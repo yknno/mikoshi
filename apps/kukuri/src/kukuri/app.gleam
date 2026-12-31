@@ -8,6 +8,7 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
+import kagura
 import kagura/notifier.{
   type LocalNotifier, type NotifierPort, type PostgresNotifier,
 }
@@ -20,8 +21,10 @@ import kukuri/config.{
 import kukuri/http/internal as http_internal
 import kukuri/http/ops as http_ops
 import kukuri/http/server as http_server
+import kukuri/observability
 import kukuri/port/authn.{type AuthnPort}
 import kukuri/port/bcl_client.{type BclTransportPort, type DnsResolverPort}
+import kukuri/port/bcl_topic
 import kukuri/port/id_token_claims.{type IdTokenClaimsPort}
 import kukuri/port/store
 import kukuri/port/userinfo_claims.{type UserInfoClaimsPort}
@@ -108,7 +111,9 @@ pub opaque type RunningApp {
     drain_controller: DrainController,
     listener_ports: ListenerPorts,
     deps: Deps,
+    observability: observability.Observability,
     shutdown_config: ShutdownConfig,
+    prev_otp_logger: observability.OtpLoggerRestore,
   )
 }
 
@@ -138,6 +143,10 @@ pub fn drain_controller(app: RunningApp) -> DrainController {
 
 pub fn deps(app: RunningApp) -> Deps {
   app.deps
+}
+
+pub fn observability(app: RunningApp) -> observability.Observability {
+  app.observability
 }
 
 pub fn runtime_supervisor_pid(app: RunningApp) -> Pid {
@@ -223,19 +232,37 @@ pub fn start(
     let _ = set_trap_exits(prev_trap)
     Nil
   })
-  use #(pg_sup_pid, conn) <- result.try(start_pg_pool(cfg.database))
-  case exception.rescue(fn() { start_with_pg(cfg, ports, pg_sup_pid, conn) }) {
-    Ok(Ok(running)) -> Ok(running)
-    Ok(Error(err)) -> {
-      stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
-      drain_exit_ffi(pg_sup_pid)
+  install_log_redaction()
+  let prev_otp_logger =
+    observability.configure_otp_logger(
+      cfg.observability.log_format,
+      cfg.observability.log_level,
+    )
+  case start_pg_pool(cfg.database) {
+    Error(err) -> {
+      observability.restore_otp_logger(prev_otp_logger)
       Error(err)
     }
-    Error(_) -> {
-      stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
-      drain_exit_ffi(pg_sup_pid)
-      Error(UnexpectedStartupPanic("startup_panicked"))
-    }
+    Ok(#(pg_sup_pid, conn)) ->
+      case
+        exception.rescue(fn() {
+          start_with_pg(cfg, ports, pg_sup_pid, conn, prev_otp_logger)
+        })
+      {
+        Ok(Ok(running)) -> Ok(running)
+        Ok(Error(err)) -> {
+          stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+          drain_exit_ffi(pg_sup_pid)
+          observability.restore_otp_logger(prev_otp_logger)
+          Error(err)
+        }
+        Error(_) -> {
+          stop_supervisor_cleanly(pg_sup_pid, cleanup_timeout_ms)
+          drain_exit_ffi(pg_sup_pid)
+          observability.restore_otp_logger(prev_otp_logger)
+          Error(UnexpectedStartupPanic("startup_panicked"))
+        }
+      }
   }
 }
 
@@ -244,6 +271,7 @@ fn start_with_pg(
   ports: AppPorts,
   pg_sup_pid: Pid,
   conn: pog.Connection,
+  prev_otp_logger: observability.OtpLoggerRestore,
 ) -> Result(RunningApp, AppStartError) {
   use _ <- result.try(
     pg_store.wait_until_ready(conn, cfg.database.connect_timeout_ms)
@@ -267,6 +295,7 @@ fn start_with_pg(
         conn,
         managed_notifier,
         notifier_port,
+        prev_otp_logger,
       )
     })
   {
@@ -289,6 +318,7 @@ fn start_with_notifier(
   conn: pog.Connection,
   managed_notifier: ManagedNotifier,
   notifier_port: NotifierPort,
+  prev_otp_logger: observability.OtpLoggerRestore,
 ) -> Result(RunningApp, AppStartError) {
   let app_store = pg_store.new_store_with_notifier(conn, notifier_port)
   let kagura_backend = kagura_pg.new_backend(conn)
@@ -304,6 +334,8 @@ fn start_with_notifier(
     |> result.map_error(DepsBuildFailed),
   )
   let drain_ctrl = runtime.new_drain_controller()
+  let obs =
+    observability.new(cfg.observability.log_format, cfg.observability.log_level)
 
   let public_port_box = process.new_subject()
   let internal_port_box = process.new_subject()
@@ -356,7 +388,32 @@ fn start_with_notifier(
         http_ops.new_config_with_drain_check(
           issuer: cfg.usecase_config.issuer,
           is_draining: fn() { runtime.is_draining(drain_ctrl) },
-        ),
+        )
+          |> http_ops.with_metrics_renderer(observability.logger(obs), fn() {
+            let bcl_health = case
+              observability.rescue_safe(fn() {
+                kagura_backend.inspect_health(
+                  Some(bcl_topic.topic_name()),
+                  app_deps.clock.now(),
+                )
+              })
+            {
+              Ok(res) -> res
+              Error(panic_info) -> {
+                observability.log_panic(
+                  observability.logger(obs),
+                  "metrics_queue_health",
+                  panic_info,
+                )
+                Error(kagura.BackendFailure("inspect_health_panicked"))
+              }
+            }
+            observability.render_prometheus(
+              observability.metrics(obs),
+              runtime.is_draining(drain_ctrl),
+              [#(bcl_topic.topic_name_str, bcl_health)],
+            )
+          }),
       ))
   }
   let bcl_role = case cfg.bcl_worker {
@@ -396,13 +453,15 @@ fn start_with_notifier(
     drain_subject(ops_port_box)
   }
 
-  use started_res <- result.try(case runtime.start_supervised(app_deps, roles) {
-    Ok(res) -> Ok(res)
-    Error(err) -> {
-      drain_port_boxes()
-      Error(InvalidTopology(err))
-    }
-  })
+  use started_res <- result.try(
+    case runtime.start_supervised_with_observability(app_deps, roles, obs) {
+      Ok(res) -> Ok(res)
+      Error(err) -> {
+        drain_port_boxes()
+        Error(InvalidTopology(err))
+      }
+    },
+  )
   use started <- result.try(case started_res {
     Ok(s) -> Ok(s)
     Error(err) -> {
@@ -430,7 +489,9 @@ fn start_with_notifier(
         drain_controller: drain_ctrl,
         listener_ports: ports_info,
         deps: app_deps,
+        observability: obs,
         shutdown_config: cfg.shutdown,
+        prev_otp_logger: prev_otp_logger,
       ))
     Error(err) -> {
       stop_supervisor_cleanly(runtime_sup_pid, cleanup_timeout_ms)
@@ -615,6 +676,7 @@ pub fn shutdown_with_options(
   stop_managed_notifier(running.notifier)
   stop_supervisor_cleanly(running.pg_sup_pid, safe_timeout)
   drain_exit_ffi(running.pg_sup_pid)
+  observability.restore_otp_logger(running.prev_otp_logger)
 }
 
 fn stop_supervisor_cleanly(pid: Pid, timeout_ms: Int) -> Nil {

@@ -133,13 +133,16 @@ fn map_usecase_error_to_kagura(err: UsecaseError) -> kagura.KaguraError {
 fn run_recurring_step(
   deps: Deps,
   config: MaintenanceConfig,
+  on_stats: fn(MaintenanceTickStats) -> Nil,
 ) -> Result(recurring.RecurringStepOutcome, kagura.KaguraError) {
   case run_once(deps, config) {
-    Ok(stats) ->
+    Ok(stats) -> {
+      let _ = exception.rescue(fn() { on_stats(stats) })
       case stats.sweep.sessions_expired >= config.session_sweep_limit {
         True -> Ok(StepHasMore)
         False -> Ok(StepDone)
       }
+    }
     Error(err) -> Error(map_usecase_error_to_kagura(err))
   }
 }
@@ -158,7 +161,7 @@ pub fn start_recurring(
     clock: kagura.Clock(now: deps.clock.now),
     config: to_recurring_config(config, node_id),
     external_is_draining: external_is_draining,
-    task: fn(_slot_now) { run_recurring_step(deps, config) },
+    task: fn(_slot_now) { run_recurring_step(deps, config, fn(_) { Nil }) },
   )
 }
 
@@ -188,12 +191,37 @@ pub fn supervised_recurring_with_drain_check(
   node_id node_id: kagura.NodeId,
   external_is_draining external_is_draining: fn() -> Bool,
 ) -> supervision.ChildSpecification(RecurringTask) {
+  supervised_recurring_with_observability(
+    deps: deps,
+    backend: backend,
+    config: config,
+    node_id: node_id,
+    external_is_draining: external_is_draining,
+    on_event: fn(_) { Nil },
+    on_stats: fn(_) { Nil },
+  )
+}
+
+/// Returns a supervised child specification for the leaderless
+/// `kagura/recurring` maintenance task wired to drain and telemetry hooks.
+pub fn supervised_recurring_with_observability(
+  deps deps: Deps,
+  backend backend: KaguraBackend,
+  config config: MaintenanceConfig,
+  node_id node_id: kagura.NodeId,
+  external_is_draining external_is_draining: fn() -> Bool,
+  on_event on_event: fn(recurring.RecurringEvent) -> Nil,
+  on_stats on_stats: fn(MaintenanceTickStats) -> Nil,
+) -> supervision.ChildSpecification(RecurringTask) {
   recurring.supervised_direct_task_with_drain_check(
     backend: backend,
     clock: kagura.Clock(now: deps.clock.now),
-    config: to_recurring_config(config, node_id),
+    config: recurring.with_observer(
+      to_recurring_config(config, node_id),
+      on_event,
+    ),
     external_is_draining: external_is_draining,
-    task: fn(_slot_now) { run_recurring_step(deps, config) },
+    task: fn(_slot_now) { run_recurring_step(deps, config, on_stats) },
   )
 }
 

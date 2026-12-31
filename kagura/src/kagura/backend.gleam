@@ -1,6 +1,6 @@
 import gleam/dict.{type Dict}
 import gleam/list
-import gleam/option.{type Option, None}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import kagura.{
   type DedupKey, type ErrorReason, type HandlerOutcome, type JobId,
@@ -132,6 +132,31 @@ pub fn resolution_plan_lease(plan: ResolutionPlan) -> ExecutionLease {
     | PlanRelease(lease:, ..)
     | PlanRetry(lease:, ..)
     | PlanFail(lease:, ..) -> lease
+  }
+}
+
+/// High-level transition kind derived from a `ResolutionPlan` for telemetry.
+pub type ResolutionKind {
+  PlannedComplete
+  PlannedRelease
+  PlannedRetry
+  PlannedFail
+}
+
+pub fn resolution_plan_kind(plan: ResolutionPlan) -> ResolutionKind {
+  case plan {
+    PlanComplete(..) -> PlannedComplete
+    PlanRelease(..) -> PlannedRelease
+    PlanRetry(..) -> PlannedRetry
+    PlanFail(..) -> PlannedFail
+  }
+}
+
+pub fn resolution_plan_reason(plan: ResolutionPlan) -> Option(ErrorReason) {
+  case plan {
+    PlanComplete(..) -> None
+    PlanRelease(reason:, ..) | PlanRetry(reason:, ..) | PlanFail(reason:, ..) ->
+      Some(reason)
   }
 }
 

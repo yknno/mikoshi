@@ -32,11 +32,27 @@ fn get_atomic_flag(flag: AtomicFlag) -> Bool
 @external(erlang, "clock_ffi", "parent_pid")
 fn get_parent_pid() -> Result(Pid, Nil)
 
+@external(erlang, "clock_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
+
 type AtomicFlag
 
 pub type RecurringStepOutcome {
   StepDone
   StepHasMore
+}
+
+/// Structured, payload-free telemetry event emitted by a `RecurringTask`.
+pub type RecurringEvent {
+  SlotCompleted(task_key: TaskKey, claimed: Bool, duration_ms: Int)
+  SlotFailed(
+    task_key: TaskKey,
+    reason: String,
+    duration_ms: Int,
+    crash: Option(kagura.CrashInfo),
+  )
+  SlotsPurged(task_key: TaskKey, count: Int)
+  SlotPurgeFailed(task_key: TaskKey, reason: String)
 }
 
 pub opaque type RecurringConfig {
@@ -48,6 +64,7 @@ pub opaque type RecurringConfig {
     max_drain_iterations: Int,
     drain_timeout_ms: Int,
     slot_retention_seconds: Int,
+    on_event: fn(RecurringEvent) -> Nil,
   )
 }
 
@@ -87,15 +104,18 @@ pub fn new_config(
   })
   let default_retention =
     int.min(int.max(interval_seconds * 2, 86_400), kagura.max_delay_seconds)
-  Ok(RecurringConfig(
-    task_key: task_key,
-    node_id: node_id,
-    interval_seconds: interval_seconds,
-    poll_interval_ms: poll_interval_ms,
-    max_drain_iterations: max_drain_iterations,
-    drain_timeout_ms: drain_timeout_ms,
-    slot_retention_seconds: default_retention,
-  ))
+  Ok(
+    RecurringConfig(
+      task_key: task_key,
+      node_id: node_id,
+      interval_seconds: interval_seconds,
+      poll_interval_ms: poll_interval_ms,
+      max_drain_iterations: max_drain_iterations,
+      drain_timeout_ms: drain_timeout_ms,
+      slot_retention_seconds: default_retention,
+      on_event: fn(_) { Nil },
+    ),
+  )
 }
 
 /// Sets how long claimed slots for this task are retained before being purged.
@@ -110,6 +130,16 @@ pub fn with_slot_retention_seconds(
     True -> Ok(RecurringConfig(..config, slot_retention_seconds: seconds))
     False -> Error(InvalidSlotRetentionSeconds(seconds))
   }
+}
+
+/// Attaches a panic-safe telemetry observer invoked on recurring slot events.
+/// Callbacks execute inline and must be non-blocking so timers and graceful
+/// drain are never stalled.
+pub fn with_observer(
+  config: RecurringConfig,
+  on_event: fn(RecurringEvent) -> Nil,
+) -> RecurringConfig {
+  RecurringConfig(..config, on_event: on_event)
 }
 
 pub opaque type RecurringTask {
@@ -133,6 +163,7 @@ type Message {
   Tick
   TriggerSync(reply: Subject(Result(Bool, KaguraError)))
   RunFinished(pid: Pid, outcome: Result(Bool, KaguraError))
+  RunCrashed(pid: Pid, crash: kagura.CrashInfo)
   TrappedExit(ExitMessage)
   DrainRequested(reply: Option(Subject(Nil)))
   DrainTimedOut
@@ -149,6 +180,7 @@ type State {
     external_is_draining: fn() -> Bool,
     draining: Bool,
     in_flight: Option(Pid),
+    run_started_mono_ms: Int,
     waiters: List(Subject(Result(Bool, KaguraError))),
     drain_waiters: List(Subject(Nil)),
     tick_timer: Option(Timer),
@@ -323,6 +355,7 @@ fn start_internal(
         external_is_draining: external_is_draining,
         draining: False,
         in_flight: None,
+        run_started_mono_ms: 0,
         waiters: [],
         drain_waiters: [],
         tick_timer: Some(tick_timer),
@@ -396,10 +429,67 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
       case state.in_flight == Some(pid) {
         False -> actor.continue(state)
         True -> {
+          let duration_ms =
+            int.max(monotonic_ms() - state.run_started_mono_ms, 0)
+          case outcome {
+            Ok(claimed) ->
+              emit_event(
+                state.config.on_event,
+                SlotCompleted(
+                  task_key: state.config.task_key,
+                  claimed: claimed,
+                  duration_ms: duration_ms,
+                ),
+              )
+            Error(err) ->
+              emit_event(
+                state.config.on_event,
+                SlotFailed(
+                  task_key: state.config.task_key,
+                  reason: classify_kagura_error(err),
+                  duration_ms: duration_ms,
+                  crash: None,
+                ),
+              )
+          }
           list.each(list.reverse(state.waiters), fn(w) {
             process.send(w, outcome)
           })
-          let cleared = State(..state, in_flight: None, waiters: [])
+          let cleared =
+            State(..state, in_flight: None, run_started_mono_ms: 0, waiters: [])
+          case cleared.draining {
+            True -> finish_stop(cleared)
+            False -> {
+              let t =
+                process.send_after(
+                  cleared.self_subject,
+                  cleared.config.poll_interval_ms,
+                  Tick,
+                )
+              actor.continue(State(..cleared, tick_timer: Some(t)))
+            }
+          }
+        }
+      }
+    RunCrashed(pid, crash) ->
+      case state.in_flight == Some(pid) {
+        False -> actor.continue(state)
+        True -> {
+          let duration_ms =
+            int.max(monotonic_ms() - state.run_started_mono_ms, 0)
+          emit_event(
+            state.config.on_event,
+            SlotFailed(
+              task_key: state.config.task_key,
+              reason: "recurring_task_crashed",
+              duration_ms: duration_ms,
+              crash: Some(crash),
+            ),
+          )
+          let err = Error(kagura.BackendRetryable("recurring_task_crashed"))
+          list.each(list.reverse(state.waiters), fn(w) { process.send(w, err) })
+          let cleared =
+            State(..state, in_flight: None, run_started_mono_ms: 0, waiters: [])
           case cleared.draining {
             True -> finish_stop(cleared)
             False -> {
@@ -421,11 +511,33 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
           case state.in_flight == Some(exit_msg.pid) {
             False -> actor.continue(state)
             True -> {
-              let err = Error(kagura.BackendFailure("recurring_task_crashed"))
+              let duration_ms =
+                int.max(monotonic_ms() - state.run_started_mono_ms, 0)
+              let reason = case exit_msg.reason {
+                process.Normal -> "recurring_task_exited_before_reply"
+                process.Killed -> "recurring_task_killed"
+                process.Abnormal(_) -> "recurring_task_crashed"
+              }
+              emit_event(
+                state.config.on_event,
+                SlotFailed(
+                  task_key: state.config.task_key,
+                  reason: reason,
+                  duration_ms: duration_ms,
+                  crash: None,
+                ),
+              )
+              let err = Error(kagura.BackendFailure(reason))
               list.each(list.reverse(state.waiters), fn(w) {
                 process.send(w, err)
               })
-              let cleared = State(..state, in_flight: None, waiters: [])
+              let cleared =
+                State(
+                  ..state,
+                  in_flight: None,
+                  run_started_mono_ms: 0,
+                  waiters: [],
+                )
               case cleared.draining {
                 True -> finish_stop(cleared)
                 False -> {
@@ -446,6 +558,18 @@ fn handle_message(state: State, msg: Message) -> actor.Next(State, Message) {
       case state.in_flight {
         Some(pid) -> {
           let _ = exception.rescue(fn() { process.kill(pid) })
+          emit_event(
+            state.config.on_event,
+            SlotFailed(
+              task_key: state.config.task_key,
+              reason: "drain_timed_out",
+              duration_ms: int.max(
+                monotonic_ms() - state.run_started_mono_ms,
+                0,
+              ),
+              crash: None,
+            ),
+          )
           Nil
         }
         None -> Nil
@@ -463,16 +587,30 @@ fn spawn_run(state: State) -> State {
   let runner = state.runner
   let draining_flag = state.draining_flag
   let external_is_draining = state.external_is_draining
+  let started_mono_ms = monotonic_ms()
   let pid =
     process.spawn(fn() {
       let worker_self = process.self()
-      let is_draining = fn() {
-        get_atomic_flag(draining_flag) || external_is_draining()
+      case
+        kagura.rescue_safe(fn() {
+          let is_draining = fn() {
+            get_atomic_flag(draining_flag) || external_is_draining()
+          }
+          let outcome = execute_slot(clock, cfg, runner, is_draining)
+          process.send(self_subject, RunFinished(worker_self, outcome))
+        })
+      {
+        Ok(Nil) -> Nil
+        Error(crash) ->
+          process.send(self_subject, RunCrashed(worker_self, crash))
       }
-      let outcome = execute_slot(clock, cfg, runner, is_draining)
-      process.send(self_subject, RunFinished(worker_self, outcome))
     })
-  State(..state, tick_timer: None, in_flight: Some(pid))
+  State(
+    ..state,
+    tick_timer: None,
+    in_flight: Some(pid),
+    run_started_mono_ms: started_mono_ms,
+  )
 }
 
 fn execute_slot(
@@ -569,8 +707,16 @@ fn purge_expired_slots(
       let assert Ok(cutoff) =
         mikoshi_kernel.timestamp_from_unix_seconds(cutoff_secs)
       let assert Ok(limit) = kagura.new_positive_limit(slot_purge_chunk_limit)
-      let _ = backend.purge_recurring_slots(cfg.task_key, cutoff, limit)
-      Nil
+      case backend.purge_recurring_slots(cfg.task_key, cutoff, limit) {
+        Ok(count) if count > 0 ->
+          emit_event(cfg.on_event, SlotsPurged(cfg.task_key, count))
+        Ok(_) -> Nil
+        Error(err) ->
+          emit_event(
+            cfg.on_event,
+            SlotPurgeFailed(cfg.task_key, classify_kagura_error(err)),
+          )
+      }
     }
   }
 }
@@ -689,5 +835,24 @@ fn cancel_timer_if_any(timer: Option(Timer)) -> Nil {
       Nil
     }
     None -> Nil
+  }
+}
+
+fn emit_event(
+  on_event: fn(RecurringEvent) -> Nil,
+  event: RecurringEvent,
+) -> Nil {
+  let _ = exception.rescue(fn() { on_event(event) })
+  Nil
+}
+
+fn classify_kagura_error(err: KaguraError) -> String {
+  case err {
+    kagura.InvalidKey(_) -> "invalid_key"
+    kagura.CorruptPayload(_) -> "corrupt_payload"
+    kagura.UnsupportedFutureSchemaVersion(_, _) ->
+      "unsupported_future_schema_version"
+    kagura.BackendRetryable(reason) -> reason
+    kagura.BackendFailure(reason) -> reason
   }
 }

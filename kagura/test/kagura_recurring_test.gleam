@@ -1,9 +1,12 @@
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/json
-import gleam/option.{Some}
+import gleam/list
+import gleam/option.{None, Some}
 import gleam/otp/actor
+import gleam/string
 import kagura
+import kagura/backend
 import kagura/memory
 import kagura/notifier
 import kagura/recurring
@@ -293,6 +296,240 @@ pub fn recurring_external_drain_stops_claims_and_trigger_sync_test() {
   assert process.receive(tx_calls, within: 100) == Error(Nil)
 
   recurring.stop_gracefully(tx_r.data, 2000)
+  notifier.stop_local_notifier(not_started.data)
+  memory.stop(store)
+}
+
+pub fn recurring_observer_events_and_panic_resilience_test() {
+  let assert Ok(started) = memory.start()
+  let store = started.data
+  let b = memory.backend(store)
+  let assert Ok(tk) = kagura.new_task_key("obs.maint")
+  let assert Ok(n1) = kagura.new_node_id("node-1")
+  let assert Ok(n2) = kagura.new_node_id("node-2")
+  let assert Ok(cfg) =
+    recurring.new_config(
+      task_key: tk,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let events = process.new_subject()
+  let cfg1 = recurring.with_observer(cfg, fn(ev) { process.send(events, ev) })
+
+  // Node 1 claims slot -> SlotCompleted(claimed: True)
+  let assert Ok(r1) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: cfg1,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r1.data, 2000) == Ok(True)
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: True, duration_ms: d)) ->
+      k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r1.data, 2000)
+
+  // Node 2 same slot -> SlotCompleted(claimed: False)
+  let assert Ok(cfg2_base) =
+    recurring.new_config(
+      task_key: tk,
+      node_id: n2,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let cfg2 =
+    recurring.with_observer(cfg2_base, fn(ev) { process.send(events, ev) })
+  let assert Ok(r2) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(600) }),
+      config: cfg2,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r2.data, 2000) == Ok(False)
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: False, duration_ms: d)) ->
+      k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r2.data, 2000)
+
+  // Failing task on next slot -> SlotFailed
+  let assert Ok(r3) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(660) }),
+      config: cfg1,
+      task: fn(_now) { Error(kagura.BackendRetryable("maint_boom")) },
+    )
+  assert recurring.trigger_sync(r3.data, 2000)
+    == Error(kagura.BackendRetryable("maint_boom"))
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotFailed(
+      task_key: k,
+      reason: "maint_boom",
+      duration_ms: d,
+      crash: None,
+    )) -> k == tk && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r3.data, 2000)
+
+  // Panicking observer must NOT prevent recurring execution across multiple ticks!
+  let cfg_panic = recurring.with_observer(cfg, fn(_ev) { panic as "obs crash" })
+  let assert Ok(r4) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(720) }),
+      config: cfg_panic,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r4.data, 2000) == Ok(True)
+  assert recurring.trigger_sync(r4.data, 2000) == Ok(False)
+  recurring.stop_gracefully(r4.data, 2000)
+
+  // Rescued task panic emits SlotFailed("recurring_task_crashed") with secret-safe CrashInfo
+  let assert Ok(r5) =
+    recurring.start_direct_task(
+      backend: b,
+      clock: kagura.Clock(now: fn() { ts(780) }),
+      config: cfg1,
+      task: fn(_now) { panic as "task_boom" },
+    )
+  let _ = recurring.trigger_sync(r5.data, 2000)
+  assert case process.receive(events, within: 500) {
+    Ok(recurring.SlotFailed(
+      task_key: k,
+      reason: "recurring_task_crashed",
+      duration_ms: d,
+      crash: Some(kagura.CrashInfo(
+        exception_class: "error",
+        exception_kind: "gleam_panic",
+        stacktrace: frames,
+      )),
+    )) ->
+      k == tk
+      && d >= 0
+      && frames != []
+      && list.all(frames, fn(f) { !string.contains(f, "task_boom") })
+    _ -> False
+  }
+  recurring.stop_gracefully(r5.data, 2000)
+
+  // SlotsPurged event emitted when purge_recurring_slots deletes > 0 rows
+  let events_purge_ok = process.new_subject()
+  let purge_ok_backend =
+    backend.KaguraBackend(..b, purge_recurring_slots: fn(_, _, _) { Ok(5) })
+  let assert Ok(tk_purge_ok) = kagura.new_task_key("obs.purge_ok")
+  let assert Ok(cfg_purge_ok_base) =
+    recurring.new_config(
+      task_key: tk_purge_ok,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let cfg_purge_ok =
+    recurring.with_observer(cfg_purge_ok_base, fn(ev) {
+      process.send(events_purge_ok, ev)
+    })
+  let assert Ok(r6) =
+    recurring.start_direct_task(
+      backend: purge_ok_backend,
+      clock: kagura.Clock(now: fn() { ts(100_000) }),
+      config: cfg_purge_ok,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r6.data, 2000) == Ok(True)
+  assert process.receive(events_purge_ok, within: 500)
+    == Ok(recurring.SlotsPurged(task_key: tk_purge_ok, count: 5))
+  assert case process.receive(events_purge_ok, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: True, duration_ms: d)) ->
+      k == tk_purge_ok && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r6.data, 2000)
+
+  // SlotPurgeFailed event emitted when purge_recurring_slots fails
+  let events_purge_err = process.new_subject()
+  let purge_err_backend =
+    backend.KaguraBackend(..b, purge_recurring_slots: fn(_, _, _) {
+      Error(kagura.BackendRetryable("purge_db_down"))
+    })
+  let assert Ok(tk_purge_err) = kagura.new_task_key("obs.purge_err")
+  let assert Ok(cfg_purge_err_base) =
+    recurring.new_config(
+      task_key: tk_purge_err,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let cfg_purge_err =
+    recurring.with_observer(cfg_purge_err_base, fn(ev) {
+      process.send(events_purge_err, ev)
+    })
+  let assert Ok(r7) =
+    recurring.start_direct_task(
+      backend: purge_err_backend,
+      clock: kagura.Clock(now: fn() { ts(100_000) }),
+      config: cfg_purge_err,
+      task: fn(_now) { Ok(recurring.StepDone) },
+    )
+  assert recurring.trigger_sync(r7.data, 2000) == Ok(True)
+  assert process.receive(events_purge_err, within: 500)
+    == Ok(recurring.SlotPurgeFailed(
+      task_key: tk_purge_err,
+      reason: "purge_db_down",
+    ))
+  assert case process.receive(events_purge_err, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: True, duration_ms: d)) ->
+      k == tk_purge_err && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r7.data, 2000)
+
+  // TxRunner with observer emits SlotCompleted(claimed: True)
+  let events_tx = process.new_subject()
+  let assert Ok(not_started) = notifier.start_local_notifier()
+  let nport = notifier.local_port(not_started.data)
+  let assert Ok(tk_tx) = kagura.new_task_key("obs.tx")
+  let assert Ok(cfg_tx_base) =
+    recurring.new_config(
+      task_key: tk_tx,
+      node_id: n1,
+      interval_seconds: 60,
+      poll_interval_ms: 5000,
+      max_drain_iterations: 2,
+      drain_timeout_ms: 2000,
+    )
+  let cfg_tx =
+    recurring.with_observer(cfg_tx_base, fn(ev) { process.send(events_tx, ev) })
+  let assert Ok(r_tx) =
+    recurring.start_tx_task(
+      backend: b,
+      notifier: nport,
+      clock: kagura.Clock(now: fn() { ts(900) }),
+      config: cfg_tx,
+      task: fn(_tx, _now) { Ok(#(recurring.StepDone, kagura.no_signal())) },
+    )
+  assert recurring.trigger_sync(r_tx.data, 2000) == Ok(True)
+  assert case process.receive(events_tx, within: 500) {
+    Ok(recurring.SlotCompleted(task_key: k, claimed: True, duration_ms: d)) ->
+      k == tk_tx && d >= 0
+    _ -> False
+  }
+  recurring.stop_gracefully(r_tx.data, 2000)
   notifier.stop_local_notifier(not_started.data)
   memory.stop(store)
 }

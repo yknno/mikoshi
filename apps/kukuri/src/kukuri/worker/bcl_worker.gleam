@@ -454,7 +454,7 @@ fn process_envelope(
           resolved_at,
           jitter_seed,
         )
-      let outcome_kind = classify_plan(outcome, lease)
+      let outcome_kind = classify_plan(plan)
       #(plan, outcome_kind)
     }
   }
@@ -478,29 +478,11 @@ type OutcomeKind {
   OutcomeFailed
 }
 
-fn classify_plan(
-  outcome: kagura.HandlerOutcome,
-  lease: backend.ExecutionLease,
-) -> OutcomeKind {
-  case outcome {
-    kagura.Delivered -> OutcomeDelivered
-    kagura.PermanentFailure(_) -> OutcomeFailed
-    kagura.Released(..) ->
-      case backend.lease_releases(lease) < backend.lease_max_releases(lease) {
-        True -> OutcomeRetried
-        False ->
-          case
-            backend.lease_attempt(lease) >= backend.lease_max_attempts(lease)
-          {
-            True -> OutcomeFailed
-            False -> OutcomeRetried
-          }
-      }
-    kagura.RetryableFailure(..) ->
-      case backend.lease_attempt(lease) >= backend.lease_max_attempts(lease) {
-        True -> OutcomeFailed
-        False -> OutcomeRetried
-      }
+fn classify_plan(plan: backend.ResolutionPlan) -> OutcomeKind {
+  case backend.resolution_plan_kind(plan) {
+    backend.PlannedComplete -> OutcomeDelivered
+    backend.PlannedRelease | backend.PlannedRetry -> OutcomeRetried
+    backend.PlannedFail -> OutcomeFailed
   }
 }
 
@@ -561,12 +543,34 @@ pub fn start_with_drain_check(
   transport: BclTransportPort,
   is_draining: fn() -> Bool,
 ) -> actor.StartResult(BclWorker) {
+  start_with_drain_check_and_observer(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    is_draining,
+    fn(_) { Nil },
+  )
+}
+
+fn start_with_drain_check_and_observer(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+  on_event: fn(dispatcher.DispatcherEvent) -> Nil,
+) -> actor.StartResult(BclWorker) {
   dispatcher.start_with_drain_check(
     topic: bcl_topic.topic(),
     backend: kagura_backend,
     notifier: notifier,
     clock: kagura.Clock(now: deps.clock.now),
-    config: to_dispatcher_config(config),
+    config: dispatcher.with_observer(to_dispatcher_config(config), on_event),
     external_is_draining: is_draining,
     handler: fn(claimed, ctx) {
       handle_bcl_job(deps, config, dns, transport, claimed, ctx)
@@ -605,9 +609,31 @@ pub fn supervised_with_drain_check(
   transport: BclTransportPort,
   is_draining: fn() -> Bool,
 ) -> supervision.ChildSpecification(BclWorker) {
+  supervised_with_drain_check_and_observer(
+    deps,
+    kagura_backend,
+    notifier,
+    config,
+    dns,
+    transport,
+    is_draining,
+    fn(_) { Nil },
+  )
+}
+
+pub fn supervised_with_drain_check_and_observer(
+  deps: Deps,
+  kagura_backend: KaguraBackend,
+  notifier: NotifierPort,
+  config: BclWorkerConfig,
+  dns: DnsResolverPort,
+  transport: BclTransportPort,
+  is_draining: fn() -> Bool,
+  on_event: fn(dispatcher.DispatcherEvent) -> Nil,
+) -> supervision.ChildSpecification(BclWorker) {
   let disp_cfg = to_dispatcher_config(config)
   supervision.worker(fn() {
-    start_with_drain_check(
+    start_with_drain_check_and_observer(
       deps,
       kagura_backend,
       notifier,
@@ -615,6 +641,7 @@ pub fn supervised_with_drain_check(
       dns,
       transport,
       is_draining,
+      on_event,
     )
   })
   |> supervision.restart(supervision.Transient)
