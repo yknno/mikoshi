@@ -4,6 +4,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
+import kagura/postgres/schema as kagura_schema
 import kukuri/app
 import kukuri/config
 import kukuri/observability
@@ -71,19 +72,44 @@ pub fn usage_text() -> String {
   "Usage: kukuri <command>\n\n"
   <> "Commands:\n"
   <> "  serve                   Start HTTP listeners and background workers (default)\n"
-  <> "  migrate [--status]      Run PostgreSQL schema migrations (or print status)\n"
+  <> "  migrate [--status]      Run PostgreSQL schema migrations (or print status; exits 0 if readable)\n"
   <> "  check-config            Validate environment configuration and print summary\n"
   <> "  bootstrap-key <key_id>  Initialize the first active RS256 signing key\n"
   <> "  rewrap-keys             Re-encrypt signing private keys with the current KEK\n"
+  <> "                          (run after rolling all serving pods onto the new KEK)\n"
   <> "  help, -h, --help        Show this help text"
 }
 
 pub fn format_migration_status(
   status: pg_schema.SchemaMigrationStatus,
 ) -> String {
-  let state = case status.kukuri_pending, status.kagura_pending {
-    [], [] -> "up_to_date"
-    _, _ -> "pending"
+  let kukuri_known = list.map(pg_schema.migrations(), fn(m) { m.version })
+  let kukuri_applied_versions =
+    list.map(status.kukuri_applied, fn(a) { a.version })
+  let kukuri_pending_versions =
+    list.map(status.kukuri_pending, fn(m) { m.version })
+  let kukuri_unknown_versions =
+    list.filter(kukuri_applied_versions, fn(v) {
+      !list.contains(kukuri_known, v)
+    })
+  let kagura_known = list.map(kagura_schema.migrations(), fn(m) { m.version })
+  let kagura_applied_versions =
+    list.map(status.kagura_applied, fn(a) { a.version })
+  let kagura_pending_versions =
+    list.map(status.kagura_pending, fn(m) { m.version })
+  let kagura_unknown_versions =
+    list.filter(kagura_applied_versions, fn(v) {
+      !list.contains(kagura_known, v)
+    })
+  let state = case
+    kukuri_pending_versions,
+    kagura_pending_versions,
+    kukuri_unknown_versions,
+    kagura_unknown_versions
+  {
+    [], [], [], [] -> "up_to_date"
+    [], [], _, _ -> "ahead"
+    _, _, _, _ -> "pending"
   }
   let fmt_versions = fn(versions: List(Int)) {
     case versions {
@@ -94,14 +120,12 @@ pub fn format_migration_status(
   string.join(
     [
       "status=" <> state,
-      "kukuri_applied="
-        <> fmt_versions(list.map(status.kukuri_applied, fn(a) { a.version })),
-      "kukuri_pending="
-        <> fmt_versions(list.map(status.kukuri_pending, fn(m) { m.version })),
-      "kagura_applied="
-        <> fmt_versions(list.map(status.kagura_applied, fn(a) { a.version })),
-      "kagura_pending="
-        <> fmt_versions(list.map(status.kagura_pending, fn(m) { m.version })),
+      "kukuri_applied=" <> fmt_versions(kukuri_applied_versions),
+      "kukuri_pending=" <> fmt_versions(kukuri_pending_versions),
+      "kukuri_unknown=" <> fmt_versions(kukuri_unknown_versions),
+      "kagura_applied=" <> fmt_versions(kagura_applied_versions),
+      "kagura_pending=" <> fmt_versions(kagura_pending_versions),
+      "kagura_unknown=" <> fmt_versions(kagura_unknown_versions),
     ],
     " ",
   )

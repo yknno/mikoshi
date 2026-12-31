@@ -3095,11 +3095,19 @@ pub fn jwe_key_protector_ring_test() {
 
   let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(k1)
   let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(k2)
+  let assert Ok(p3) = adapter.jwe_aes256_gcm_key_protector(k3)
+  let assert Ok(p4) = adapter.jwe_aes256_gcm_key_protector(k4)
   let assert Ok(ring_5_to_1) =
     adapter.jwe_aes256_gcm_key_protector_ring(k5, [k4, k3, k2, k1])
 
-  // Old KEK_1 ciphertext unwraps via max-size ring (current + 4 previous).
+  // All previous slots (k4, k3, k2, k1) unwrap via max-size ring (current + 4 previous).
+  let assert Ok(w_k4) = p4.wrap_private_key(kid1, der)
+  let assert Ok(w_k3) = p3.wrap_private_key(kid1, der)
+  let assert Ok(w_k2) = p2.wrap_private_key(kid1, der)
   let assert Ok(w_old) = p1.wrap_private_key(kid1, der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k4) == Ok(der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k3) == Ok(der)
+  assert ring_5_to_1.unwrap_private_key(kid1, w_k2) == Ok(der)
   assert ring_5_to_1.unwrap_private_key(kid1, w_old) == Ok(der)
   // Still rejects kid mismatch and unknown key.
   assert result.is_error(ring_5_to_1.unwrap_private_key(kid2, w_old))
@@ -3113,4 +3121,16 @@ pub fn jwe_key_protector_ring_test() {
   let assert Ok(p5) = adapter.jwe_aes256_gcm_key_protector(k5)
   assert p5.unwrap_private_key(kid1, w_new) == Ok(der)
   assert result.is_error(p2.unwrap_private_key(kid1, w_new))
+
+  // Single-pass rewrap protectors: fallback unwraps previous KEKs only and refuses to wrap.
+  let assert Ok(#(cur_rw, Some(fb_rw))) =
+    adapter.jwe_aes256_gcm_rewrap_protectors(k5, [k2, k1])
+  assert fb_rw.unwrap_private_key(kid1, w_old) == Ok(der)
+  assert fb_rw.unwrap_private_key(kid1, w_k2) == Ok(der)
+  assert result.is_error(fb_rw.unwrap_private_key(kid1, w_new))
+  assert fb_rw.wrap_private_key(kid1, der)
+    == Error("fallback_key_protector_is_unwrap_only")
+  assert cur_rw.unwrap_private_key(kid1, w_new) == Ok(der)
+  assert result.is_error(cur_rw.unwrap_private_key(kid1, w_old))
+  let assert Ok(#(_, None)) = adapter.jwe_aes256_gcm_rewrap_protectors(k5, [])
 }

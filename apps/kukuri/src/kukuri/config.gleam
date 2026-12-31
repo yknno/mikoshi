@@ -708,31 +708,10 @@ fn parse_secrets(
     "KUKURI_CLIENT_SECRET_PEPPER",
     current_raw,
   ))
-  use previous <- result.try(
-    case lookup("KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS") {
-      Error(Nil) -> Ok([])
-      Ok(raw) ->
-        case string.trim(raw) == "" {
-          True -> Ok([])
-          False ->
-            string.split(raw, ",")
-            |> list.try_map(fn(part) {
-              case string.trim(part) {
-                "" ->
-                  Error(InvalidEnvVar(
-                    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
-                    "must not contain empty items",
-                  ))
-                item ->
-                  parse_base64url_32_bytes(
-                    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
-                    item,
-                  )
-              }
-            })
-        }
-    },
-  )
+  use previous <- result.try(parse_previous_base64url_32_list(
+    lookup,
+    "KUKURI_PREVIOUS_CLIENT_SECRET_PEPPERS",
+  ))
   use _ <- result.try(
     adapter.crypto_with_pepper_ring(current, previous)
     |> result.map_error(fn(reason) {
@@ -752,6 +731,28 @@ fn parse_secrets(
   ))
 }
 
+fn parse_previous_base64url_32_list(
+  lookup: fn(String) -> Result(String, Nil),
+  env_name: String,
+) -> Result(List(BitArray), ConfigLoadError) {
+  case lookup(env_name) {
+    Error(Nil) -> Ok([])
+    Ok(raw) ->
+      case string.trim(raw) == "" {
+        True -> Ok([])
+        False ->
+          string.split(raw, ",")
+          |> list.try_map(fn(part) {
+            case string.trim(part) {
+              "" ->
+                Error(InvalidEnvVar(env_name, "must not contain empty items"))
+              item -> parse_base64url_32_bytes(env_name, item)
+            }
+          })
+      }
+  }
+}
+
 fn parse_kek_ring(
   lookup: fn(String) -> Result(String, Nil),
 ) -> Result(#(BitArray, List(BitArray)), ConfigLoadError) {
@@ -760,31 +761,10 @@ fn parse_kek_ring(
     "KUKURI_KEY_ENCRYPTION_KEY",
     kek_raw,
   ))
-  use previous_keks <- result.try(
-    case lookup("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS") {
-      Error(Nil) -> Ok([])
-      Ok(raw) ->
-        case string.trim(raw) == "" {
-          True -> Ok([])
-          False ->
-            string.split(raw, ",")
-            |> list.try_map(fn(part) {
-              case string.trim(part) {
-                "" ->
-                  Error(InvalidEnvVar(
-                    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
-                    "must not contain empty items",
-                  ))
-                item ->
-                  parse_base64url_32_bytes(
-                    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
-                    item,
-                  )
-              }
-            })
-        }
-    },
-  )
+  use previous_keks <- result.try(parse_previous_base64url_32_list(
+    lookup,
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+  ))
   use _ <- result.try(
     adapter.jwe_aes256_gcm_key_protector_ring(kek, previous_keks)
     |> result.map_error(fn(reason) {

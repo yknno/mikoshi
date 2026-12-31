@@ -806,14 +806,15 @@ pub fn schema_versioned_migrations_locking_and_status_test() {
         |> pog.execute(conn)
       assert !table_exists
 
-      // 2. Concurrent migrate() calls from 4 workers all succeed under advisory lock.
+      // 2. Concurrent migrate() calls from 4 unlinked workers all succeed under advisory lock.
       let done_box = process.new_subject()
-      let _ =
-        list.each([1, 2, 3, 4], fn(_) {
-          let _ =
-            process.spawn(fn() { process.send(done_box, schema.migrate(conn)) })
-          Nil
-        })
+      list.each([1, 2, 3, 4], fn(_) {
+        let _ =
+          process.spawn_unlinked(fn() {
+            process.send(done_box, schema.migrate(conn))
+          })
+        Nil
+      })
       let results =
         list.map([1, 2, 3, 4], fn(_) {
           let assert Ok(res) = process.receive(done_box, within: 10_000)
@@ -828,11 +829,44 @@ pub fn schema_versioned_migrations_locking_and_status_test() {
       assert applied_v1.name == "initial_kagura_schema"
       assert applied_v1.applied_at_unix > 0
 
-      // 3. Already-applied migrate() does not take AccessExclusiveLock on kagura_executions.
+      // 2b. Verify advisory lock actually serializes a second caller via pg_locks.
+      let adv_held = process.new_subject()
+      let adv_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let adv_release = process.new_subject()
+          let assert Ok(Nil) =
+            pog.transaction(conn, fn(tx) {
+              let assert Ok(_) =
+                pog.query(
+                  "SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('kagura:schema:migrate', 0))",
+                )
+                |> pog.returning(decode.at([0], decode.int))
+                |> pog.execute(tx)
+              process.send(adv_held, adv_release)
+              let _ = process.receive(adv_release, within: 5000)
+              Ok(Nil)
+            })
+          process.send(adv_done, Nil)
+        })
+      let assert Ok(adv_release) = process.receive(adv_held, within: 5000)
+      let waiter_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          process.send(waiter_done, schema.migrate(conn))
+        })
+      assert wait_for_ungranted_advisory_lock(conn, 50)
+      assert process.receive(waiter_done, within: 0) == Error(Nil)
+      process.send(adv_release, Nil)
+      assert process.receive(adv_done, within: 5000) == Ok(Nil)
+      assert process.receive(waiter_done, within: 5000) == Ok(Ok(Nil))
+
+      // 3. Already-applied migrate() completes while reader still holds AccessShareLock
+      // on kagura_executions (proves it does not block on AccessExclusiveLock).
       let lock_held = process.new_subject()
       let reader_done = process.new_subject()
       let _ =
-        process.spawn(fn() {
+        process.spawn_unlinked(fn() {
           let release_lock = process.new_subject()
           let assert Ok(Nil) =
             pog.transaction(conn, fn(tx) {
@@ -847,6 +881,7 @@ pub fn schema_versioned_migrations_locking_and_status_test() {
         })
       let assert Ok(release_lock) = process.receive(lock_held, within: 5000)
       assert schema.migrate(conn) == Ok(Nil)
+      assert process.receive(reader_done, within: 0) == Error(Nil)
       process.send(release_lock, Nil)
       let assert Ok(Nil) = process.receive(reader_done, within: 5000)
 
@@ -881,6 +916,30 @@ pub fn schema_versioned_migrations_locking_and_status_test() {
         == Error(kagura.BackendFailure("migration_name_mismatch:v1"))
       assert schema.migration_status(conn)
         == Error(kagura.BackendFailure("migration_name_mismatch:v1"))
+    }
+  }
+}
+
+fn wait_for_ungranted_advisory_lock(
+  conn: pog.Connection,
+  remaining: Int,
+) -> Bool {
+  case remaining <= 0 {
+    True -> False
+    False -> {
+      let assert Ok(pog.Returned(rows: [waiting], ..)) =
+        pog.query(
+          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        |> pog.returning(decode.at([0], decode.bool))
+        |> pog.execute(conn)
+      case waiting {
+        True -> True
+        False -> {
+          process.sleep(20)
+          wait_for_ungranted_advisory_lock(conn, remaining - 1)
+        }
+      }
     }
   }
 }

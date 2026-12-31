@@ -863,7 +863,34 @@ pub fn kek_ring_config_and_cli_parsing_test() {
   let assert Ok(cfg_blank) = config.from_lookup(map_lookup(env_blank))
   assert cfg_blank.secrets.previous_key_encryption_keys == []
 
-  // Reject empty item, bad encoding, duplicate, and > 4 previous KEKs without leaking secrets.
+  // Valid KEK ring with surrounding whitespace loads cleanly.
+  let env_ws =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+    |> with_override(
+      "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+      " " <> k2 <> " , " <> k3 <> " ",
+    )
+  let assert Ok(cfg_ws) = config.from_lookup(map_lookup(env_ws))
+  assert list.length(cfg_ws.secrets.previous_key_encryption_keys) == 2
+
+  // Reject trailing/leading comma, duplicate among previous KEKs, bad current KEK without leaking secrets.
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k3 <> ",")
+    |> map_lookup
+    |> config.from_lookup
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", "," <> k3)
+    |> map_lookup
+    |> config.from_lookup
   let assert Error(config.InvalidEnvVar(
     "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
     _,
@@ -879,6 +906,12 @@ pub fn kek_ring_config_and_cli_parsing_test() {
     |> map_lookup
     |> config.from_lookup
   assert !string.contains(config.format_error(bad_err), bad_b64)
+  let assert Error(bad_cur_err) =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", bad_b64)
+    |> map_lookup
+    |> config.from_lookup
+  assert !string.contains(config.format_error(bad_cur_err), bad_b64)
   let assert Error(config.InvalidEnvVar(
     "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
     _,
@@ -894,6 +927,15 @@ pub fn kek_ring_config_and_cli_parsing_test() {
   )) =
     base_valid_env()
     |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
+    |> with_override("KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS", k2 <> "," <> k2)
+    |> map_lookup
+    |> config.from_lookup
+  let assert Error(config.InvalidEnvVar(
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+    _,
+  )) =
+    base_valid_env()
+    |> with_override("KUKURI_KEY_ENCRYPTION_KEY", k1)
     |> with_override(
       "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
       string.join([k2, k3, k4, k5, k6], ","),
@@ -901,7 +943,7 @@ pub fn kek_ring_config_and_cli_parsing_test() {
     |> map_lookup
     |> config.from_lookup
 
-  // rewrap_keys_config_from_lookup only requires DB URL + KEK (no issuer/pepper).
+  // rewrap_keys_config_from_lookup only requires DB URL + KEK (no issuer/pepper), and fails closed on missing KEK.
   let minimal_rewrap_env = [
     #("KUKURI_DATABASE_URL", test_database_url()),
     #("KUKURI_KEY_ENCRYPTION_KEY", k2),
@@ -910,6 +952,35 @@ pub fn kek_ring_config_and_cli_parsing_test() {
   let assert Ok(rw_cfg) =
     config.rewrap_keys_config_from_lookup(map_lookup(minimal_rewrap_env))
   assert list.length(rw_cfg.previous_key_encryption_keys) == 1
+  assert result.is_error(
+    config.rewrap_keys_config_from_lookup(
+      map_lookup([#("KUKURI_DATABASE_URL", test_database_url())]),
+    ),
+  )
+
+  // RewrapKeysFailed error message includes remediation hint for legacy KEKs.
+  assert string.contains(
+    app.format_start_error(
+      app.RewrapKeysFailed(store.StorageFailure(
+        "failed_to_unwrap_private_key:k1:decrypt_failed",
+      )),
+    ),
+    "KUKURI_PREVIOUS_KEY_ENCRYPTION_KEYS",
+  )
+
+  // format_migration_status distinguishes status=ahead when DB has unknown future versions.
+  let ahead_status =
+    pg_schema.SchemaMigrationStatus(
+      kukuri_applied: [
+        pg_schema.AppliedMigration(1, "initial_kukuri_schema", 1_700_000_000),
+        pg_schema.AppliedMigration(999, "future_migration", 1_700_000_100),
+      ],
+      kukuri_pending: [],
+      kagura_applied: [],
+      kagura_pending: [],
+    )
+  assert kukuri.format_migration_status(ahead_status)
+    == "status=ahead kukuri_applied=1,999 kukuri_pending=none kukuri_unknown=999 kagura_applied=none kagura_pending=none kagura_unknown=none"
 
   // CLI parsing for migrate --status and rewrap-keys.
   assert kukuri.parse_command(["migrate", "--status"])
@@ -937,7 +1008,7 @@ pub fn app_migration_status_and_rewrap_keys_e2e_test() {
   let assert Ok(status) = app.migration_status(db_cfg)
   let formatted = kukuri.format_migration_status(status)
   assert formatted
-    == "status=up_to_date kukuri_applied=1 kukuri_pending=none kagura_applied=1 kagura_pending=none"
+    == "status=up_to_date kukuri_applied=1 kukuri_pending=none kukuri_unknown=none kagura_applied=1 kagura_pending=none kagura_unknown=none"
 
   // 2. Bootstrap a real RS256 signing key encrypted under KEK_1.
   let boot_env =

@@ -33,7 +33,7 @@ redact_msg({Format, Args}) -> {Format, redact(Args)}.
 redact(Map) when is_map(Map) ->
     maps:map(
         fun(Key, Value) ->
-            case is_password_key(Key) of
+            case is_secret_key(Key) of
                 true -> ?REDACTED;
                 false -> redact(Value)
             end
@@ -41,7 +41,7 @@ redact(Map) when is_map(Map) ->
         Map
     );
 redact({Key, Value}) ->
-    case is_password_key(Key) of
+    case is_secret_key(Key) of
         true -> {Key, ?REDACTED};
         false -> {redact(Key), redact(Value)}
     end;
@@ -53,7 +53,19 @@ redact([Head | Tail]) ->
 redact(Term) ->
     Term.
 
-is_password_key(password) -> true;
-is_password_key("password") -> true;
-is_password_key(<<"password">>) -> true;
-is_password_key(_) -> false.
+is_secret_key(password) -> true;
+is_secret_key("password") -> true;
+is_secret_key(<<"password">>) -> true;
+is_secret_key(key_encryption_key) -> true;
+is_secret_key("key_encryption_key") -> true;
+is_secret_key(<<"key_encryption_key">>) -> true;
+is_secret_key(previous_key_encryption_keys) -> true;
+is_secret_key("previous_key_encryption_keys") -> true;
+is_secret_key(<<"previous_key_encryption_keys">>) -> true;
+is_secret_key(current_client_secret_pepper) -> true;
+is_secret_key("current_client_secret_pepper") -> true;
+is_secret_key(<<"current_client_secret_pepper">>) -> true;
+is_secret_key(previous_client_secret_peppers) -> true;
+is_secret_key("previous_client_secret_peppers") -> true;
+is_secret_key(<<"previous_client_secret_peppers">>) -> true;
+is_secret_key(_) -> false.

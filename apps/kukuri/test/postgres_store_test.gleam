@@ -4678,11 +4678,13 @@ pub fn pg_schema_versioned_migrations_test() {
   assert !kukuri_exists
   assert !kagura_exists
 
-  // 2. Concurrent migrate() calls from 4 workers all succeed under advisory lock.
+  // 2. Concurrent migrate() calls from 4 unlinked workers all succeed under advisory lock.
   let done_box = process.new_subject()
   list.each([1, 2, 3, 4], fn(_) {
     let _ =
-      process.spawn(fn() { process.send(done_box, pg_schema.migrate(conn)) })
+      process.spawn_unlinked(fn() {
+        process.send(done_box, pg_schema.migrate(conn))
+      })
     Nil
   })
   let results =
@@ -4703,11 +4705,44 @@ pub fn pg_schema_versioned_migrations_test() {
   assert g_v1.version == 1
   assert g_v1.name == "initial_kagura_schema"
 
-  // 3. Up-to-date migrate() does not take AccessExclusiveLock on clients or kagura_executions.
+  // 2b. Verify kukuri advisory lock (1801545586, 3) actually serializes callers.
+  let adv_held = process.new_subject()
+  let adv_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let adv_release = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "SELECT 1 FROM pg_advisory_xact_lock(1801545586::integer, 3::integer)",
+            )
+            |> pog.returning(decode.at([0], decode.int))
+            |> pog.execute(tx)
+          process.send(adv_held, adv_release)
+          let _ = process.receive(adv_release, within: 5000)
+          Ok(Nil)
+        })
+      process.send(adv_done, Nil)
+    })
+  let assert Ok(adv_release) = process.receive(adv_held, within: 5000)
+  let waiter_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(waiter_done, pg_schema.migrate(conn))
+    })
+  assert wait_for_ungranted_advisory_lock(conn, 50)
+  assert process.receive(waiter_done, within: 0) == Error(Nil)
+  process.send(adv_release, Nil)
+  assert process.receive(adv_done, within: 5000) == Ok(Nil)
+  assert process.receive(waiter_done, within: 5000) == Ok(Ok(Nil))
+
+  // 3. Up-to-date migrate() finishes while reader still holds AccessShareLock
+  // on clients and kagura_executions (proves no AccessExclusiveLock block).
   let lock_held = process.new_subject()
   let reader_done = process.new_subject()
   let _ =
-    process.spawn(fn() {
+    process.spawn_unlinked(fn() {
       let release_lock = process.new_subject()
       let assert Ok(Nil) =
         pog.transaction(conn, fn(tx) {
@@ -4724,6 +4759,7 @@ pub fn pg_schema_versioned_migrations_test() {
     })
   let assert Ok(release_lock) = process.receive(lock_held, within: 5000)
   assert pg_schema.migrate(conn) == Ok(Nil)
+  assert process.receive(reader_done, within: 0) == Error(Nil)
   process.send(release_lock, Nil)
   let assert Ok(Nil) = process.receive(reader_done, within: 5000)
 
@@ -4733,7 +4769,29 @@ pub fn pg_schema_versioned_migrations_test() {
   assert list.length(status_post_trunc.kukuri_applied) == 1
   assert list.length(status_post_trunc.kagura_applied) == 1
 
-  // 5. Unknown future version is tolerated; name mismatch fails closed.
+  // 4b. Pre-Track-3A upgrade: existing rows preserved when tracking tables are absent.
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO clients (id, redirect_uris, allowed_scopes, allowed_resources, client_kind)
+       VALUES ('pre-3a-pub', ARRAY['https://app.example.com/cb'], ARRAY['openid'], ARRAY[]::text[], 'public')",
+    )
+    |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query(
+      "DROP TABLE IF EXISTS kukuri_schema_migrations, kagura_schema_migrations",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn) == Ok(Nil)
+  let assert Ok(pog.Returned(rows: [client_count], ..)) =
+    pog.query("SELECT count(*)::integer FROM clients WHERE id = 'pre-3a-pub'")
+    |> pog.returning(decode.at([0], decode.int))
+    |> pog.execute(conn)
+  assert client_count == 1
+  let assert Ok(status_upgraded) = pg_schema.migration_status(conn)
+  assert status_upgraded.kukuri_pending == []
+  assert status_upgraded.kagura_pending == []
+
+  // 5. Unknown future version is tolerated; name mismatch fails closed (kukuri and kagura).
   let assert Ok(_) =
     pog.query(
       "INSERT INTO kukuri_schema_migrations (version, name, applied_at)
@@ -4749,6 +4807,21 @@ pub fn pg_schema_versioned_migrations_test() {
 
   let assert Ok(_) =
     pog.query(
+      "UPDATE kagura_schema_migrations SET name = 'tampered_kagura' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+  assert pg_schema.migrate(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  assert pg_schema.migration_status(conn)
+    == Error(store.StorageFailure("migration_name_mismatch:v1"))
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE kagura_schema_migrations SET name = 'initial_kagura_schema' WHERE version = 1",
+    )
+    |> pog.execute(conn)
+
+  let assert Ok(_) =
+    pog.query(
       "UPDATE kukuri_schema_migrations SET name = 'tampered' WHERE version = 1",
     )
     |> pog.execute(conn)
@@ -4758,71 +4831,160 @@ pub fn pg_schema_versioned_migrations_test() {
     == Error(store.StorageFailure("migration_name_mismatch:v1"))
 }
 
+fn wait_for_ungranted_advisory_lock(
+  conn: pog.Connection,
+  remaining: Int,
+) -> Bool {
+  case remaining <= 0 {
+    True -> False
+    False -> {
+      let assert Ok(pog.Returned(rows: [waiting], ..)) =
+        pog.query(
+          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        |> pog.returning(decode.at([0], decode.bool))
+        |> pog.execute(conn)
+      case waiting {
+        True -> True
+        False -> {
+          process.sleep(20)
+          wait_for_ungranted_advisory_lock(conn, remaining - 1)
+        }
+      }
+    }
+  }
+}
+
 pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
-  let conn = start_pg_pool("rewrap_keys", 2)
+  let conn = start_pg_pool("rewrap_keys", 4)
   let c = adapter.default_crypto()
   let kek1 = c.random_bytes(32)
   let kek2 = c.random_bytes(32)
   let kek3 = c.random_bytes(32)
+  let kek4 = c.random_bytes(32)
   let assert Ok(p1) = adapter.jwe_aes256_gcm_key_protector(kek1)
   let assert Ok(p2) = adapter.jwe_aes256_gcm_key_protector(kek2)
   let assert Ok(p3) = adapter.jwe_aes256_gcm_key_protector(kek3)
-  let assert Ok(ring_2_1) =
-    adapter.jwe_aes256_gcm_key_protector_ring(kek2, [kek1])
+  let assert Ok(p4) = adapter.jwe_aes256_gcm_key_protector(kek4)
+  let assert Ok(#(cur_3, fb_2_1)) =
+    adapter.jwe_aes256_gcm_rewrap_protectors(kek3, [kek2, kek1])
 
   // 1. Empty table succeeds with zeroes.
   assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
     == Ok(pg_store.RewrapKeysSummary(total: 0, rewrapped: 0, already_current: 0))
 
-  // 2. Insert k1 wrapped with KEK_1 and k2 wrapped with KEK_2.
+  // 2. Multi-generation rotation: KEK_1 + KEK_2 + KEK_3 -> KEK_3 with fallback [KEK_2, KEK_1].
   let der1 = <<"mock-pkcs8-der-key-1":utf8>>
   let der2 = <<"mock-pkcs8-der-key-2":utf8>>
+  let der3 = <<"mock-pkcs8-der-key-3":utf8>>
   let assert Ok(w1) = p1.wrap_private_key(kid("rw-k1"), der1)
   let assert Ok(w2) = p2.wrap_private_key(kid("rw-k2"), der2)
+  let assert Ok(w3_cur) = p3.wrap_private_key(kid("rw-k3"), der3)
   let s = pg_store.new_store(conn)
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       use _ <- result.try(repos.insert_private_key(kid("rw-k1"), w1))
-      repos.insert_private_key(kid("rw-k2"), w2)
+      use _ <- result.try(repos.insert_private_key(kid("rw-k2"), w2))
+      repos.insert_private_key(kid("rw-k3"), w3_cur)
     })
 
-  // Rewrap moves only rw-k1 to KEK_2, leaving rw-k2 untouched.
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
-    == Ok(pg_store.RewrapKeysSummary(total: 2, rewrapped: 1, already_current: 1))
-  // Second run is idempotent.
-  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
-    == Ok(pg_store.RewrapKeysSummary(total: 2, rewrapped: 0, already_current: 2))
+  // Missing fallback fails cleanly with classified decrypt_failed code.
+  assert pg_store.rewrap_private_keys(conn, p3, None)
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-k1:decrypt_failed",
+    ))
 
-  // After retiring KEK_1, both keys unwrap under KEK_2 alone.
-  let assert Ok(#(Some(rw_w1), Some(rw_w2))) =
+  // Rewrap moves rw-k1 and rw-k2 to KEK_3, leaving rw-k3 untouched.
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 3, rewrapped: 2, already_current: 1))
+  // Second run is idempotent.
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 3, rewrapped: 0, already_current: 3))
+
+  // After retiring KEK_1 and KEK_2, all 3 keys unwrap under KEK_3 alone.
+  let assert Ok(#(Some(rw_w1), Some(rw_w2), Some(rw_w3))) =
     store.with_read_transaction(s, fn(e) { e }, fn(repos) {
       use a <- result.try(repos.get_private_key(kid("rw-k1")))
       use b <- result.try(repos.get_private_key(kid("rw-k2")))
-      Ok(#(a, b))
+      use d <- result.try(repos.get_private_key(kid("rw-k3")))
+      Ok(#(a, b, d))
     })
-  assert p2.unwrap_private_key(kid("rw-k1"), rw_w1) == Ok(der1)
-  assert p2.unwrap_private_key(kid("rw-k2"), rw_w2) == Ok(der2)
-  assert rw_w2 == w2
+  assert p3.unwrap_private_key(kid("rw-k1"), rw_w1) == Ok(der1)
+  assert p3.unwrap_private_key(kid("rw-k2"), rw_w2) == Ok(der2)
+  assert p3.unwrap_private_key(kid("rw-k3"), rw_w3) == Ok(der3)
+  assert rw_w3 == w3_cur
 
-  // 3. Atomicity: if one row uses an unknown KEK_3, the entire transaction rolls back.
+  // 3. MVCC phantom-row protection: concurrent INSERT tx holding ROW EXCLUSIVE
+  // forces rewrap_private_keys (SHARE ROW EXCLUSIVE) to wait until commit, then
+  // rewraps the newly inserted row instead of missing it.
+  let ins_held = process.new_subject()
+  let ins_done = process.new_subject()
+  let assert Ok(w1_late) = p1.wrap_private_key(kid("rw-late"), der1)
+  let _ =
+    process.spawn_unlinked(fn() {
+      let ins_commit = process.new_subject()
+      let assert Ok(Nil) =
+        pog.transaction(conn, fn(tx) {
+          let assert Ok(_) =
+            pog.query(
+              "INSERT INTO private_keys (key_id, wrapped_private_key) VALUES ('rw-late', $1::bytea)",
+            )
+            |> pog.parameter(pog.bytea(w1_late))
+            |> pog.execute(tx)
+          process.send(ins_held, ins_commit)
+          let _ = process.receive(ins_commit, within: 5000)
+          Ok(Nil)
+        })
+      process.send(ins_done, Nil)
+    })
+  let assert Ok(ins_commit) = process.receive(ins_held, within: 5000)
+  let rw_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(rw_done, pg_store.rewrap_private_keys(conn, p2, Some(p1)))
+    })
+  process.sleep(80)
+  assert process.receive(rw_done, within: 0) == Error(Nil)
+  process.send(ins_commit, Nil)
+  assert process.receive(ins_done, within: 5000) == Ok(Nil)
+  // After ins_commit, rw-late (KEK_1) is visible, while rw-k1..3 are KEK_3 so
+  // rewrap with (p2, Some(p1)) fails on rw-k1 — confirming rw-late was blocked
+  // cleanly until commit. Re-run with (cur_3, fb_2_1) to prove rw-late is rewrapped!
+  assert result.is_error(
+    process.receive(rw_done, within: 5000)
+    |> result.unwrap(Ok(pg_store.RewrapKeysSummary(0, 0, 0))),
+  )
+  assert pg_store.rewrap_private_keys(conn, cur_3, fb_2_1)
+    == Ok(pg_store.RewrapKeysSummary(total: 4, rewrapped: 1, already_current: 3))
+  let assert Ok(Some(rw_late_after)) =
+    store.with_read_transaction(s, fn(e) { e }, fn(repos) {
+      repos.get_private_key(kid("rw-late"))
+    })
+  assert p3.unwrap_private_key(kid("rw-late"), rw_late_after) == Ok(der1)
+
+  // 4. Atomicity rollback using fallback p1 alone (not ring including p2).
   let assert Ok(Nil) =
     store.with_transaction(s, fn(e) { e }, fn(repos) {
       use _ <- result.try(repos.delete_private_key(kid("rw-k1")))
       use _ <- result.try(repos.delete_private_key(kid("rw-k2")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-k3")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-late")))
       use w1_again <- result.try(
         p1.wrap_private_key(kid("rw-a"), der1)
         |> result.map_error(store.StorageFailure),
       )
-      use w3 <- result.try(
-        p3.wrap_private_key(kid("rw-b"), der2)
+      use w4 <- result.try(
+        p4.wrap_private_key(kid("rw-b"), der2)
         |> result.map_error(store.StorageFailure),
       )
       use _ <- result.try(repos.insert_private_key(kid("rw-a"), w1_again))
-      repos.insert_private_key(kid("rw-b"), w3)
+      repos.insert_private_key(kid("rw-b"), w4)
     })
 
-  assert pg_store.rewrap_private_keys(conn, p2, Some(ring_2_1))
-    == Error(store.StorageFailure("failed_to_unwrap_private_key:rw-b"))
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-b:decrypt_failed",
+    ))
 
   // Verify rw-a was NOT partially updated to KEK_2 (still encrypted only under KEK_1).
   let assert Ok(Some(still_w1)) =
@@ -4831,4 +4993,27 @@ pub fn pg_rewrap_private_keys_atomicity_and_rotation_test() {
     })
   assert result.is_error(p2.unwrap_private_key(kid("rw-a"), still_w1))
   assert p1.unwrap_private_key(kid("rw-a"), still_w1) == Ok(der1)
+
+  // 5. Corrupt rows report classified codes (invalid_utf8, kid_mismatch).
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-a")))
+      use _ <- result.try(repos.delete_private_key(kid("rw-b")))
+      repos.insert_private_key(kid("rw-utf8"), <<0xff, 0xfe>>)
+    })
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-utf8:invalid_utf8",
+    ))
+
+  let assert Ok(wrong_kid_wrapped) = p1.wrap_private_key(kid("other-kid"), der1)
+  let assert Ok(Nil) =
+    store.with_transaction(s, fn(e) { e }, fn(repos) {
+      use _ <- result.try(repos.delete_private_key(kid("rw-utf8")))
+      repos.insert_private_key(kid("rw-kid"), wrong_kid_wrapped)
+    })
+  assert pg_store.rewrap_private_keys(conn, p2, Some(p1))
+    == Error(store.StorageFailure(
+      "failed_to_unwrap_private_key:rw-kid:kid_mismatch",
+    ))
 }
