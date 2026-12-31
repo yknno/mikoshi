@@ -459,7 +459,8 @@ fn do_purge_expired(
         | kukuri_flow.AwaitingExternalConsent(expires_at:, ..)
         | kukuri_flow.ConsentSatisfied(expires_at:, ..) ->
           mikoshi_kernel.timestamp_is_at_or_before(expires_at, cutoff)
-        kukuri_flow.LoginCompletedPendingReturn(verifier_expires_at:, ..) ->
+        kukuri_flow.LoginCompletedPendingReturn(verifier_expires_at:, ..)
+        | kukuri_flow.LoginCancelledPendingReturn(verifier_expires_at:, ..) ->
           mikoshi_kernel.timestamp_is_at_or_before(verifier_expires_at, cutoff)
         kukuri_flow.AuthorizationCodeIssued(code_expires_at:, ..) ->
           mikoshi_kernel.timestamp_is_at_or_before(code_expires_at, cutoff)

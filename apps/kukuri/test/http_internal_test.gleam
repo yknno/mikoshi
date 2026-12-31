@@ -588,6 +588,44 @@ pub fn internal_path_prefix_routing_test() {
   assert json_string_field(get_resp.body, "active_signing_key_id")
     == "tenant1-k1"
   assert_internal_headers(get_resp)
+
+  // Unprefixed login lifecycle route with login_token -> 403 insufficient_scope (not_found_or_forbidden).
+  let unprefixed_login =
+    http_internal.handle(
+      deps,
+      int_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string("flow-missing"))]),
+        Some(login_token),
+      ),
+    )
+  assert unprefixed_login.status == 403
+  assert json_string_field(unprefixed_login.body, "error")
+    == "insufficient_scope"
+  assert_internal_headers(unprefixed_login)
+
+  // Prefixed login lifecycle routes reach handler (404 missing flow).
+  list.each(
+    ["/tenant1/internal/login/extend", "/tenant1/internal/login/cancel"],
+    fn(path) {
+      let resp =
+        http_internal.handle(
+          deps,
+          int_cfg,
+          req_post_json(
+            path,
+            json.object([#("flow_id", json.string("flow-missing"))]),
+            Some(login_token),
+          ),
+        )
+      assert resp.status == 404
+      assert json_string_field(resp.body, "error") == "invalid_request"
+      assert json_string_field(resp.body, "error_description")
+        == "resource not found"
+      assert_internal_headers(resp)
+    },
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -737,9 +775,11 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
   assert json_string_field(cross_unknown.body, "error") == "insufficient_scope"
   assert_internal_headers(cross_unknown)
 
-  // Full 18-route 401 (unauthenticated) & 403 (wrong-scope) matrix
+  // Full 20-route 401 (unauthenticated) & 403 (wrong-scope) matrix
   let all_routes: List(#(String, Method, String)) = [
     #("/internal/login/complete", Post, admin_token),
+    #("/internal/login/extend", Post, admin_token),
+    #("/internal/login/cancel", Post, admin_token),
     #("/internal/keyring", Get, login_token),
     #("/internal/keyring/init", Post, login_token),
     #("/internal/keyring/keys", Post, login_token),
@@ -758,7 +798,7 @@ pub fn internal_auth_dummy_work_scopes_and_precedence_test() {
     #("/internal/consents/revoke", Post, login_token),
     #("/internal/subjects/withdraw", Post, login_token),
   ]
-  assert list.length(all_routes) == 18
+  assert list.length(all_routes) == 20
   list.each(all_routes, fn(route) {
     let #(path, method, wrong_scope_tok) = route
     let mk_req = fn(tok: Option(String)) {
@@ -2028,9 +2068,11 @@ pub fn internal_hostile_inputs_and_status_matrix_test() {
     ).status
     == 413
 
-  // 405 + exact Allow header across ALL 18 internal routes
+  // 405 + exact Allow header across ALL 20 internal routes
   let routes: List(#(String, Method, String)) = [
     #("/internal/login/complete", Get, "POST"),
+    #("/internal/login/extend", Get, "POST"),
+    #("/internal/login/cancel", Get, "POST"),
     #("/internal/keyring", Post, "GET"),
     #("/internal/keyring/init", Get, "POST"),
     #("/internal/keyring/keys", Get, "POST"),
@@ -2049,7 +2091,7 @@ pub fn internal_hostile_inputs_and_status_matrix_test() {
     #("/internal/consents/revoke", Get, "POST"),
     #("/internal/subjects/withdraw", Get, "POST"),
   ]
-  assert list.length(routes) == 18
+  assert list.length(routes) == 20
   list.each(routes, fn(route) {
     let #(path, wrong_method, expected_allow) = route
     let req =
@@ -3330,12 +3372,16 @@ pub fn internal_login_extend_and_cancel_routes_test() {
             )
           },
       )
-    query_param(parse_location_uri(r), "flow_id")
+    let fid_str = query_param(parse_location_uri(r), "flow_id")
+    let assert Ok(fid_val) = mikoshi_kernel.new_auth_flow_id(fid_str)
+    let assert Ok(fc_name) = credential.flow_browser_cookie_name(fid_val)
+    #(fid_str, fc_name, extract_cookie_pair(r, fc_name))
   }
 
-  // Auth, scope, method, and payload validation across both routes.
+  // Auth, scope, method, content-type, size, and payload validation across both routes.
   list.each(["/internal/login/extend", "/internal/login/cancel"], fn(path) {
-    assert http_internal.handle(
+    let r_no_auth =
+      http_internal.handle(
         deps,
         trusted_cfg,
         req_post_json(
@@ -3343,9 +3389,15 @@ pub fn internal_login_extend_and_cancel_routes_test() {
           json.object([#("flow_id", json.string("flow-x"))]),
           None,
         ),
-      ).status
-      == 401
-    assert http_internal.handle(
+      )
+    assert r_no_auth.status == 401
+    assert json_string_field(r_no_auth.body, "error") == "unauthorized"
+    assert response.get_header(r_no_auth, "www-authenticate")
+      == Ok("Bearer realm=\"kukuri-internal\"")
+    assert_internal_headers(r_no_auth)
+
+    let r_bad_auth =
+      http_internal.handle(
         deps,
         trusted_cfg,
         req_post_json(
@@ -3353,9 +3405,13 @@ pub fn internal_login_extend_and_cancel_routes_test() {
           json.object([#("flow_id", json.string("flow-x"))]),
           Some("invalid-token-0123456789abcdef0123456789"),
         ),
-      ).status
-      == 401
-    assert http_internal.handle(
+      )
+    assert r_bad_auth.status == 401
+    assert json_string_field(r_bad_auth.body, "error") == "unauthorized"
+    assert_internal_headers(r_bad_auth)
+
+    let r_scope =
+      http_internal.handle(
         deps,
         trusted_cfg,
         req_post_json(
@@ -3363,8 +3419,11 @@ pub fn internal_login_extend_and_cancel_routes_test() {
           json.object([#("flow_id", json.string("flow-x"))]),
           Some(admin_token),
         ),
-      ).status
-      == 403
+      )
+    assert r_scope.status == 403
+    assert json_string_field(r_scope.body, "error") == "insufficient_scope"
+    assert_internal_headers(r_scope)
+
     let m_resp =
       http_internal.handle(
         deps,
@@ -3373,36 +3432,62 @@ pub fn internal_login_extend_and_cancel_routes_test() {
       )
     assert m_resp.status == 405
     assert response.get_header(m_resp, "allow") == Ok("POST")
-    assert http_internal.handle(
+    assert_internal_headers(m_resp)
+
+    let r_ct =
+      http_internal.handle(
         deps,
         trusted_cfg,
-        req_post_json(
+        req_post_raw(
           path,
-          json.object([
-            #("flow_id", json.string("flow-x")),
-            #("extra", json.string("nope")),
-          ]),
+          "flow_id=flow-x",
+          Some("application/x-www-form-urlencoded"),
           Some(login_token),
         ),
-      ).status
-      == 400
-    assert http_internal.handle(
+      )
+    assert r_ct.status == 400
+    assert json_string_field(r_ct.body, "error") == "invalid_request"
+    assert_internal_headers(r_ct)
+
+    let r_big =
+      http_internal.handle(
         deps,
         trusted_cfg,
-        req_post_json(path, json.object([]), Some(login_token)),
-      ).status
-      == 400
-    assert http_internal.handle(
-        deps,
-        trusted_cfg,
-        req_post_json(
+        req_post_raw(
           path,
-          json.object([#("flow_id", json.string("bad\nflow"))]),
+          "{\"flow_id\":\"" <> string.repeat("a", 17_000) <> "\"}",
+          Some("application/json"),
           Some(login_token),
         ),
-      ).status
-      == 400
-    assert http_internal.handle(
+      )
+    assert r_big.status == 413
+    assert json_string_field(r_big.body, "error") == "invalid_request"
+    assert_internal_headers(r_big)
+
+    list.each(
+      [
+        json.object([
+          #("flow_id", json.string("flow-x")),
+          #("extra", json.string("nope")),
+        ]),
+        json.object([]),
+        json.object([#("flow_id", json.string("bad\nflow"))]),
+      ],
+      fn(payload) {
+        let r_bad =
+          http_internal.handle(
+            deps,
+            trusted_cfg,
+            req_post_json(path, payload, Some(login_token)),
+          )
+        assert r_bad.status == 400
+        assert json_string_field(r_bad.body, "error") == "invalid_request"
+        assert_internal_headers(r_bad)
+      },
+    )
+
+    let r_query =
+      http_internal.handle(
         deps,
         trusted_cfg,
         req_post_json(
@@ -3411,9 +3496,13 @@ pub fn internal_login_extend_and_cancel_routes_test() {
           Some(login_token),
         )
           |> fn(r) { request.Request(..r, query: Some("a=1")) },
-      ).status
-      == 400
-    assert http_internal.handle(
+      )
+    assert r_query.status == 400
+    assert json_string_field(r_query.body, "error") == "invalid_request"
+    assert_internal_headers(r_query)
+
+    let r_missing =
+      http_internal.handle(
         deps,
         trusted_cfg,
         req_post_json(
@@ -3421,12 +3510,17 @@ pub fn internal_login_extend_and_cancel_routes_test() {
           json.object([#("flow_id", json.string("flow-missing"))]),
           Some(login_token),
         ),
-      ).status
-      == 404
+      )
+    assert r_missing.status == 404
+    assert json_string_field(r_missing.body, "error") == "invalid_request"
+    assert json_string_field(r_missing.body, "error_description")
+      == "resource not found"
+    assert_internal_headers(r_missing)
   })
 
-  // SignedAssertionOnly mode: extend & cancel both succeed.
-  let fid1 = start_flow("st-signed")
+  // SignedAssertionOnly mode: extend & cancel both succeed; cancel returns opaque verifier
+  // (never disclosing redirect_uri or state over S2S) and clears flow cookie on callback hop.
+  let #(fid1, fc1_name, fc1_pair) = start_flow("st-signed")
   let _ = fake_clock.advance_seconds(clock, 100)
   let ext1 =
     http_internal.handle(
@@ -3439,8 +3533,13 @@ pub fn internal_login_extend_and_cancel_routes_test() {
       ),
     )
   assert ext1.status == 200
+  assert_internal_headers(ext1)
   assert json_string_field(ext1.body, "flow_id") == fid1
-  assert json_int_field(ext1.body, "remaining_seconds") > 0
+  assert json_int_field(ext1.body, "expires_at")
+    == 1_700_000_100 + deps.config.login_ttl_seconds
+  assert json_int_field(ext1.body, "remaining_seconds")
+    == deps.config.login_ttl_seconds
+
   let cancel1 =
     http_internal.handle(
       deps,
@@ -3452,15 +3551,16 @@ pub fn internal_login_extend_and_cancel_routes_test() {
       ),
     )
   assert cancel1.status == 200
+  assert_internal_headers(cancel1)
   assert json_string_field(cancel1.body, "flow_id") == fid1
-  let assert Ok(cancel1_uri) =
-    uri.parse(json_string_field(cancel1.body, "redirect_to"))
-  assert query_param(cancel1_uri, "error") == "access_denied"
-  assert query_param(cancel1_uri, "error_description") == "access denied"
-  assert query_param(cancel1_uri, "state") == "st-signed"
-  assert query_param(cancel1_uri, "iss") == "https://id.example.com"
-  // Cancelling again -> 409 conflict.
-  assert http_internal.handle(
+  assert !string.contains(cancel1.body, "redirect_to")
+  assert !string.contains(cancel1.body, "spa.example.com")
+  assert !string.contains(cancel1.body, "st-signed")
+  let cancel1_verifier = json_string_field(cancel1.body, "verifier")
+
+  // Cancelling again or completing while LoginCancelledPendingReturn -> 409 conflict.
+  let r_dup_cancel =
+    http_internal.handle(
       deps,
       signed_cfg,
       req_post_json(
@@ -3468,10 +3568,27 @@ pub fn internal_login_extend_and_cancel_routes_test() {
         json.object([#("flow_id", json.string(fid1))]),
         Some(login_token),
       ),
-    ).status
-    == 409
-  // Completing a cancelled flow -> 409 conflict.
-  assert http_internal.handle(
+    )
+  assert r_dup_cancel.status == 409
+  assert json_string_field(r_dup_cancel.body, "error") == "invalid_request"
+  assert_internal_headers(r_dup_cancel)
+
+  let r_ext_cancelled =
+    http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid1))]),
+        Some(login_token),
+      ),
+    )
+  assert r_ext_cancelled.status == 409
+  assert json_string_field(r_ext_cancelled.body, "error") == "invalid_request"
+  assert_internal_headers(r_ext_cancelled)
+
+  let r_complete_cancelled =
+    http_internal.handle(
       deps,
       trusted_cfg,
       req_post_json(
@@ -3484,13 +3601,193 @@ pub fn internal_login_extend_and_cancel_routes_test() {
         ]),
         Some(login_token),
       ),
-    ).status
-    == 409
+    )
+  assert r_complete_cancelled.status == 409
+  assert json_string_field(r_complete_cancelled.body, "error")
+    == "invalid_request"
+  assert_internal_headers(r_complete_cancelled)
 
-  // TrustedDirectOnly mode: extend respects max_flow_lifetime_seconds cap, rejects completed/expired.
-  let fid2 = start_flow("st-trusted")
-  let _ = fake_clock.advance_seconds(clock, 200)
-  let ext2 =
+  // Wrong flow cookie on cancel callback -> 403 without terminating the flow.
+  let assert Ok(fid1_val) = mikoshi_kernel.new_auth_flow_id(fid1)
+  let assert Ok(forged_fc1) =
+    credential.new_flow_browser_cookie(
+      fid1_val,
+      "forged-cookie-secret-0123456789abcdef012345",
+    )
+  let cb_bad_cookie =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      request.new()
+        |> request.set_method(Get)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/login/callback")
+        |> fn(r) {
+          request.Request(
+            ..r,
+            query: Some(uri.query_to_string([#("verifier", cancel1_verifier)])),
+          )
+        }
+        |> request.set_header("sec-fetch-site", "cross-site")
+        |> request.set_header(
+          "cookie",
+          fc1_name
+            <> "="
+            <> credential.flow_browser_cookie_to_string(forged_fc1),
+        ),
+    )
+  assert cb_bad_cookie.status == 403
+  assert json_string_field(cb_bad_cookie.body, "error") == "access_denied"
+  assert response.get_header(cb_bad_cookie, "vary") == Ok("Cookie")
+  assert_internal_headers(cb_bad_cookie)
+
+  // Valid cross-site top-level GET /oauth/login/callback?verifier=... clears __Host- flow cookie
+  // and 303-redirects to RP with error=access_denied, state, and RFC 9207 iss.
+  let cb_cancel_ok =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      request.new()
+        |> request.set_method(Get)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/login/callback")
+        |> fn(r) {
+          request.Request(
+            ..r,
+            query: Some(uri.query_to_string([#("verifier", cancel1_verifier)])),
+          )
+        }
+        |> request.set_header("sec-fetch-site", "cross-site")
+        |> request.set_header("cookie", fc1_pair),
+    )
+  assert cb_cancel_ok.status == 303
+  assert response.get_header(cb_cancel_ok, "vary") == Ok("Cookie")
+  let assert Ok(fc1_clear) =
+    cb_cancel_ok.headers
+    |> list.filter_map(fn(h) {
+      case string.lowercase(h.0) == "set-cookie" {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+    |> list.find(fn(line) { string.starts_with(line, fc1_name <> "=") })
+  assert string.contains(fc1_clear, "Max-Age=0")
+  assert string.contains(fc1_clear, "Secure")
+  assert string.contains(fc1_clear, "HttpOnly")
+  assert string.contains(fc1_clear, "SameSite=Lax")
+  let cancel1_uri = parse_location_uri(cb_cancel_ok)
+  assert cancel1_uri.host == Some("spa.example.com")
+  assert query_param(cancel1_uri, "error") == "access_denied"
+  assert query_param(cancel1_uri, "error_description") == "access denied"
+  assert query_param(cancel1_uri, "state") == "st-signed"
+  assert query_param(cancel1_uri, "iss") == "https://id.example.com"
+
+  // Wrong cancel verifier & expired cancel verifier -> direct 400 + Max-Age=0 (no Location).
+  let #(fid_cv1, fc_cv1_name, fc_cv1_pair) = start_flow("st-cv1")
+  let cancel_cv1 =
+    http_internal.handle(
+      deps,
+      signed_cfg,
+      req_post_json(
+        "/internal/login/cancel",
+        json.object([#("flow_id", json.string(fid_cv1))]),
+        Some(login_token),
+      ),
+    )
+  assert cancel_cv1.status == 200
+  let assert Ok(fid_cv1_val) = mikoshi_kernel.new_auth_flow_id(fid_cv1)
+  let assert Ok(bad_cv1) =
+    credential.new_login_verifier(
+      fid_cv1_val,
+      "wrong-cancel-verifier-0123456789abcdef012345",
+    )
+  let cb_bad_cv1 =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      request.new()
+        |> request.set_method(Get)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/login/callback")
+        |> fn(r) {
+          request.Request(
+            ..r,
+            query: Some(
+              uri.query_to_string([
+                #("verifier", credential.login_verifier_to_string(bad_cv1)),
+              ]),
+            ),
+          )
+        }
+        |> request.set_header("cookie", fc_cv1_pair),
+    )
+  assert cb_bad_cv1.status == 400
+  assert response.get_header(cb_bad_cv1, "location") == Error(Nil)
+  let assert Ok(cv1_clear) =
+    cb_bad_cv1.headers
+    |> list.filter_map(fn(h) {
+      case string.lowercase(h.0) == "set-cookie" {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+    |> list.find(fn(line) { string.starts_with(line, fc_cv1_name <> "=") })
+  assert string.contains(cv1_clear, "Max-Age=0")
+
+  let #(fid_cv2, fc_cv2_name, fc_cv2_pair) = start_flow("st-cv2")
+  let cancel_cv2 =
+    http_internal.handle(
+      deps,
+      signed_cfg,
+      req_post_json(
+        "/internal/login/cancel",
+        json.object([#("flow_id", json.string(fid_cv2))]),
+        Some(login_token),
+      ),
+    )
+  assert cancel_cv2.status == 200
+  let cv2_ver = json_string_field(cancel_cv2.body, "verifier")
+  let _ =
+    fake_clock.advance_seconds(clock, deps.config.verifier_ttl_seconds + 1)
+  let cb_exp_cv2 =
+    http_public.handle(
+      deps,
+      pub_cfg,
+      request.new()
+        |> request.set_method(Get)
+        |> request.set_scheme(http.Https)
+        |> request.set_host("id.example.com")
+        |> request.set_path("/oauth/login/callback")
+        |> fn(r) {
+          request.Request(
+            ..r,
+            query: Some(uri.query_to_string([#("verifier", cv2_ver)])),
+          )
+        }
+        |> request.set_header("cookie", fc_cv2_pair),
+    )
+  assert cb_exp_cv2.status == 400
+  assert response.get_header(cb_exp_cv2, "location") == Error(Nil)
+  let assert Ok(cv2_clear) =
+    cb_exp_cv2.headers
+    |> list.filter_map(fn(h) {
+      case string.lowercase(h.0) == "set-cookie" {
+        True -> Ok(h.1)
+        False -> Error(Nil)
+      }
+    })
+    |> list.find(fn(line) { string.starts_with(line, fc_cv2_name <> "=") })
+  assert string.contains(cv2_clear, "Max-Age=0")
+
+  // TrustedDirectOnly mode: extend ACTUALLY hits max_flow_lifetime_seconds cap (exact == assertion).
+  let created_at2 =
+    mikoshi_kernel.timestamp_to_unix_seconds(fake_clock.as_clock(clock).now())
+  let #(fid2, _fc2_name, _fc2_pair) = start_flow("st-trusted")
+  let _ = fake_clock.advance_seconds(clock, 700)
+  let ext2a =
     http_internal.handle(
       deps,
       trusted_cfg,
@@ -3500,9 +3797,28 @@ pub fn internal_login_extend_and_cancel_routes_test() {
         Some(login_token),
       ),
     )
-  assert ext2.status == 200
-  assert json_int_field(ext2.body, "expires_at")
-    <= 1_700_000_100 + deps.config.max_flow_lifetime_seconds
+  assert ext2a.status == 200
+  assert_internal_headers(ext2a)
+  assert json_int_field(ext2a.body, "expires_at") == created_at2 + 1600
+  assert json_int_field(ext2a.body, "remaining_seconds") == 900
+
+  let _ = fake_clock.advance_seconds(clock, 500)
+  let ext2b =
+    http_internal.handle(
+      deps,
+      trusted_cfg,
+      req_post_json(
+        "/internal/login/extend",
+        json.object([#("flow_id", json.string(fid2))]),
+        Some(login_token),
+      ),
+    )
+  assert ext2b.status == 200
+  assert_internal_headers(ext2b)
+  // now = created_at2 + 1200, now + 900 = created_at2 + 2100 -> MUST cap at created_at2 + 1800.
+  assert json_int_field(ext2b.body, "expires_at") == created_at2 + 1800
+  assert json_int_field(ext2b.body, "remaining_seconds") == 600
+
   assert http_internal.handle(
       deps,
       trusted_cfg,
@@ -3511,38 +3827,50 @@ pub fn internal_login_extend_and_cancel_routes_test() {
         json.object([
           #("flow_id", json.string(fid2)),
           #("subject", json.string("user-2")),
-          #("authenticated_at", json.int(1_700_000_300)),
+          #("authenticated_at", json.int(created_at2 + 1200)),
           #("amr", json.array(["pwd"], json.string)),
         ]),
         Some(login_token),
       ),
     ).status
     == 200
-  // After complete_external_login (LoginCompletedPendingReturn) -> 409.
-  assert http_internal.handle(
-      deps,
-      trusted_cfg,
-      req_post_json(
-        "/internal/login/extend",
-        json.object([#("flow_id", json.string(fid2))]),
-        Some(login_token),
-      ),
-    ).status
-    == 409
+  // After complete_external_login (LoginCompletedPendingReturn) -> both extend & cancel return 409.
+  list.each(["/internal/login/extend", "/internal/login/cancel"], fn(path) {
+    let r_409 =
+      http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string(fid2))]),
+          Some(login_token),
+        ),
+      )
+    assert r_409.status == 409
+    assert json_string_field(r_409.body, "error") == "invalid_request"
+    assert_internal_headers(r_409)
+  })
 
-  // Expired flow -> 400 on extend.
-  let fid3 = start_flow("st-exp")
+  // Expired flow -> 400 with distinct "authorization flow is expired or closed" on both extend & cancel.
+  let #(fid3, _fc3_name, _fc3_pair) = start_flow("st-exp")
   let _ = fake_clock.advance_seconds(clock, deps.config.login_ttl_seconds + 1)
-  assert http_internal.handle(
-      deps,
-      trusted_cfg,
-      req_post_json(
-        "/internal/login/extend",
-        json.object([#("flow_id", json.string(fid3))]),
-        Some(login_token),
-      ),
-    ).status
-    == 400
+  list.each(["/internal/login/extend", "/internal/login/cancel"], fn(path) {
+    let r_exp =
+      http_internal.handle(
+        deps,
+        trusted_cfg,
+        req_post_json(
+          path,
+          json.object([#("flow_id", json.string(fid3))]),
+          Some(login_token),
+        ),
+      )
+    assert r_exp.status == 400
+    assert json_string_field(r_exp.body, "error") == "invalid_request"
+    assert json_string_field(r_exp.body, "error_description")
+      == "authorization flow is expired or closed"
+    assert_internal_headers(r_exp)
+  })
 }
 
 fn mikoshi_kernel_osid(raw: String) {

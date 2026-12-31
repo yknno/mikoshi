@@ -1163,6 +1163,34 @@ pub fn hydrate_flow(row: FlowRow) -> Result(AuthFlow, StoreError) {
         login_result:,
       ))
     }
+    "login_cancelled_pending_return" -> {
+      use bc_raw <- result.try(require_some(
+        row.browser_cookie_hash,
+        "flow_browser_cookie_hash",
+      ))
+      use vh_raw <- result.try(require_some(
+        row.verifier_hash,
+        "flow_verifier_hash",
+      ))
+      use exp_raw <- result.try(require_some(row.expires_at, "flow_expires_at"))
+      use browser_cookie_hash <- result.try(hash_from_bytes(
+        "flow_browser_cookie_hash",
+        bc_raw,
+      ))
+      use verifier_hash <- result.try(hash_from_bytes(
+        "flow_verifier_hash",
+        vh_raw,
+      ))
+      use verifier_expires_at <- result.try(ts_from_int(
+        "flow_expires_at",
+        exp_raw,
+      ))
+      Ok(kukuri_flow.LoginCancelledPendingReturn(
+        browser_cookie_hash:,
+        verifier_hash:,
+        verifier_expires_at:,
+      ))
+    }
     "awaiting_external_consent" -> {
       use bc_raw <- result.try(require_some(
         row.browser_cookie_hash,

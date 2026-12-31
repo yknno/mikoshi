@@ -109,6 +109,11 @@ pub type FlowState {
     verifier_expires_at: Timestamp,
     login_result: ExternalLoginResult,
   )
+  LoginCancelledPendingReturn(
+    browser_cookie_hash: TokenHash,
+    verifier_hash: TokenHash,
+    verifier_expires_at: Timestamp,
+  )
   AwaitingExternalConsent(
     browser_cookie_hash: TokenHash,
     consent_csrf_hash: TokenHash,
@@ -137,6 +142,7 @@ pub type FlowStateKind {
   ParStagedState
   AwaitingExternalLoginState
   LoginCompletedPendingReturnState
+  LoginCancelledPendingReturnState
   AwaitingExternalConsentState
   ConsentSatisfiedState
   AuthorizationCodeIssuedState
@@ -400,7 +406,7 @@ pub fn start_authorization_from_par(
         },
       )
       use _ <- result.try(ensure_client_matches(flow.request, client))
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(ensure_not_expired(expires_at, now, InvalidRequestUri))
       use _ <- result.try(validate_request(client, flow.request))
       let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
       use login_expires_at <- result.try(add_positive_ttl(
@@ -449,7 +455,7 @@ pub fn start_authorization_from_par_with_session(
         },
       )
       use _ <- result.try(ensure_client_matches(flow.request, client))
-      use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
+      use _ <- result.try(ensure_not_expired(expires_at, now, InvalidRequestUri))
       use _ <- result.try(validate_request(client, flow.request))
       use auth_context <- result.try(auth_context_from_session(session, now))
       let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
@@ -947,19 +953,108 @@ pub fn cancel_flow(
 }
 
 /// Cancels an active `AwaitingExternalLogin` flow without a browser cookie for
-/// trusted server-to-server external login backends (mirroring `complete_external_login`).
+/// trusted server-to-server external login backends and arms a one-time cancel
+/// verifier so the browser returns through the issuer origin to clear its flow cookie.
 pub fn cancel_external_login(
   flow flow: AuthFlow,
+  verifier_hash verifier_hash: TokenHash,
   now now: Timestamp,
+  verifier_ttl_seconds verifier_ttl_seconds: Int,
 ) -> Result(AuthFlow, FlowError) {
   case flow.state {
-    AwaitingExternalLogin(expires_at:, ..) -> {
+    AwaitingExternalLogin(browser_cookie_hash:, expires_at:) -> {
       use _ <- result.try(ensure_not_expired(expires_at, now, FlowIsExpired))
-      Ok(terminate_unchecked(flow, now, Cancelled))
+      let effective_now = mikoshi_kernel.timestamp_max(now, flow.created_at)
+      use verifier_expires_at <- result.try(add_positive_ttl(
+        effective_now,
+        verifier_ttl_seconds,
+      ))
+      Ok(
+        AuthFlow(
+          ..flow,
+          state: LoginCancelledPendingReturn(
+            browser_cookie_hash: browser_cookie_hash,
+            verifier_hash: verifier_hash,
+            verifier_expires_at: verifier_expires_at,
+          ),
+        ),
+      )
     }
     state ->
       Error(InvalidFlowState(
         expected: AwaitingExternalLoginState,
+        actual: flow_state_kind(state),
+      ))
+  }
+}
+
+pub type LoginCancelReturnOutcome {
+  LoginCancelReturnAccepted(flow: AuthFlow)
+  LoginCancelReturnRejectedAndTerminated(pending: PendingFlowTermination)
+}
+
+/// Evaluates the browser return from a cancelled external login:
+/// - checks temporary browser cookie hash (R-65: mismatch returns `LoginCsrfMismatch` without terminating)
+/// - checks one-time verifier hash & expiration; invalid/expired returns `LoginCancelReturnRejectedAndTerminated`
+/// - on success transitions to `FlowTerminated(now, Cancelled)`
+pub fn verify_login_cancel_return(
+  flow flow: AuthFlow,
+  presented_cookie_hash presented_cookie_hash: TokenHash,
+  presented_verifier_hash presented_verifier_hash: TokenHash,
+  now now: Timestamp,
+  hash_equal hash_equal: HashEqual,
+) -> Result(LoginCancelReturnOutcome, FlowError) {
+  case flow.state {
+    LoginCancelledPendingReturn(
+      browser_cookie_hash:,
+      verifier_hash:,
+      verifier_expires_at:,
+    ) ->
+      case hash_equal(presented_cookie_hash, browser_cookie_hash) {
+        False -> Error(LoginCsrfMismatch)
+        True ->
+          case hash_equal(presented_verifier_hash, verifier_hash) {
+            False ->
+              Ok(
+                LoginCancelReturnRejectedAndTerminated(PendingFlowTermination(
+                  flow: terminate_unchecked(flow, now, InvalidVerifierReason),
+                  error: InvalidVerifier,
+                )),
+              )
+            True ->
+              case
+                mikoshi_kernel.timestamp_is_at_or_after(
+                  now,
+                  verifier_expires_at,
+                )
+              {
+                True ->
+                  Ok(
+                    LoginCancelReturnRejectedAndTerminated(
+                      PendingFlowTermination(
+                        flow: terminate_unchecked(
+                          flow,
+                          now,
+                          VerifierExpiredReason,
+                        ),
+                        error: VerifierExpired,
+                      ),
+                    ),
+                  )
+                False ->
+                  Ok(
+                    LoginCancelReturnAccepted(flow: terminate_unchecked(
+                      flow,
+                      now,
+                      Cancelled,
+                    )),
+                  )
+              }
+          }
+      }
+    state ->
+      Error(InvalidFlowState(
+        expected: LoginCancelledPendingReturnState,
         actual: flow_state_kind(state),
       ))
   }
@@ -1332,6 +1427,8 @@ pub fn from_stored(
       ))
       ensure_not_before(verifier_expires_at, created_at)
     }
+    LoginCancelledPendingReturn(verifier_expires_at:, ..) ->
+      ensure_not_before(verifier_expires_at, created_at)
     AwaitingExternalConsent(expires_at:, auth_context:, ..)
     | ConsentSatisfied(expires_at:, auth_context:, ..) -> {
       use _ <- result.try(validate_stored_auth_context(
@@ -1680,6 +1777,7 @@ pub fn flow_state_kind(state: FlowState) -> FlowStateKind {
     ParStaged(..) -> ParStagedState
     AwaitingExternalLogin(..) -> AwaitingExternalLoginState
     LoginCompletedPendingReturn(..) -> LoginCompletedPendingReturnState
+    LoginCancelledPendingReturn(..) -> LoginCancelledPendingReturnState
     AwaitingExternalConsent(..) -> AwaitingExternalConsentState
     ConsentSatisfied(..) -> ConsentSatisfiedState
     AuthorizationCodeIssued(..) -> AuthorizationCodeIssuedState

@@ -551,6 +551,11 @@ pub type LoginReturnResult {
   )
 }
 
+pub type LoginCallbackResult {
+  LoginCallbackCompleted(LoginReturnResult)
+  LoginCallbackCancelled(ConsentDenialResult)
+}
+
 pub type LogoutResult {
   LogoutResult(session_cookie: SessionCookieDirective)
 }
