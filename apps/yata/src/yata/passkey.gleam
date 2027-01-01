@@ -32,7 +32,7 @@ import yata_authn/webauthn
 
 pub const challenge_ttl_seconds = 300
 
-pub const orphan_grace_seconds = 300
+pub const orphan_grace_seconds = 900
 
 const max_label_bytes = 128
 
@@ -918,8 +918,16 @@ fn b64url_encode(bytes: BitArray) -> String {
 fn b64url_decode(raw: String) -> Result(BitArray, Nil) {
   let bytes = <<raw:utf8>>
   case bit_array.byte_size(bytes) > 0 && is_strict_base64url(bytes) {
-    True -> bit_array.base64_url_decode(raw)
     False -> Error(Nil)
+    True ->
+      case bit_array.base64_url_decode(raw) {
+        Error(Nil) -> Error(Nil)
+        Ok(decoded) ->
+          case bit_array.base64_url_encode(decoded, False) == raw {
+            True -> Ok(decoded)
+            False -> Error(Nil)
+          }
+      }
   }
 }
 

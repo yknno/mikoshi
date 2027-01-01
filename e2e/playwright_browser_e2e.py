@@ -183,6 +183,13 @@ def http_text(url: str) -> tuple[int, str]:
         return resp.status, resp.read().decode("utf-8")
 
 
+def metric_line(text: str, prefix: str) -> str:
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line
+    raise AssertionError(f"metric line not found for prefix: {prefix}")
+
+
 def attach_error_listeners(page, errors: list[str]) -> None:
     def on_pageerror(err) -> None:
         errors.append(f"pageerror: {err}")
@@ -504,6 +511,11 @@ def run_scenarios() -> None:
                     )
 
                     # Log out and sign back in using ONLY the Passkey (no mock_google enqueue).
+                    st, metrics_before_pk = http_text(f"http://127.0.0.1:{ops_port}/metrics")
+                    assert st == 200
+                    google_exchanges_before = metric_line(
+                        metrics_before_pk, "yata_google_token_exchange_duration_ms_count"
+                    )
                     page_a.click("#portal-logout-btn")
                     page_a.wait_for_selector("#portal-guest", state="visible")
                     page_a.click("#portal-login-btn")
@@ -511,6 +523,16 @@ def run_scenarios() -> None:
                     page_a.click("#passkey-login-btn")
 
                     page_a.wait_for_selector("#portal-app", state="visible")
+                    st, metrics_after_pk = http_text(f"http://127.0.0.1:{ops_port}/metrics")
+                    assert st == 200
+                    assert (
+                        metric_line(
+                            metrics_after_pk,
+                            "yata_google_token_exchange_duration_ms_count",
+                        )
+                        == google_exchanges_before
+                    ), "Passkey login unexpectedly triggered a Google token exchange"
+                    assert 'yata_passkey_assertions_total{outcome="ok"} 1' in metrics_after_pk
                     assert page_a.locator("#account-summary").inner_text() == owner_a_summary
                     assert "Playwright Touch ID" in page_a.locator("#identity-list").inner_text()
 

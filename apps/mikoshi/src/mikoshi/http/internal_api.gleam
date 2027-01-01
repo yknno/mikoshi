@@ -5,13 +5,13 @@ import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
-import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
+import mikoshi/http/mitama_api
 import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
@@ -23,7 +23,6 @@ import mitama_account/invitation
 import mitama_account/membership
 import mitama_account/organization
 import yata/passkey as yata_passkey
-import yata_authn/webauthn
 
 /// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
 /// with the configured Bearer token using constant-time comparison.
@@ -988,21 +987,10 @@ fn handle_dissolve_org(
     Ok(org_id), Ok(reason) ->
       case mitama_service.operator_dissolve_organization(deps, org_id, reason) {
         Ok(outcome) -> {
-          list.each(outcome.unlinked_identities, fn(id) {
-            case id.provider == webauthn.passkey_provider {
-              False -> Nil
-              True ->
-                case
-                  yata_passkey.delete_credential(passkey_deps, id.provider_sub)
-                {
-                  Ok(Nil) -> Nil
-                  Error(_) ->
-                    io.println_error(
-                      "{\"level\":\"warn\",\"msg\":\"passkey_credential_cleanup_failed\"}",
-                    )
-                }
-            }
-          })
+          mitama_api.cleanup_unlinked_passkeys(
+            passkey_deps,
+            outcome.unlinked_identities,
+          )
           json_response(
             200,
             json.object([

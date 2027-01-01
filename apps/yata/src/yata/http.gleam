@@ -380,7 +380,18 @@ fn handle_passkey_start(
                             check_passkey_login_not_managed_binding(deps, req)
                           {
                             Error(resp) -> resp
-                            Ok(Nil) ->
+                            Ok(clear_stale_invite) -> {
+                              let maybe_clear = fn(resp: Response(String)) {
+                                case clear_stale_invite {
+                                  True ->
+                                    response.prepend_header(
+                                      resp,
+                                      "set-cookie",
+                                      clear_staged_invite_cookie_header(),
+                                    )
+                                  False -> resp
+                                }
+                              }
                               case
                                 passkey.start_login(
                                   passkey_deps_from_http(deps),
@@ -389,17 +400,17 @@ fn handle_passkey_start(
                                 )
                               {
                                 Error(passkey.PasskeyNotSupported) ->
-                                  json_error(
+                                  maybe_clear(json_error(
                                     400,
                                     "passkey_not_supported",
                                     "passkey is not enabled for this origin",
-                                  )
+                                  ))
                                 Error(_) ->
-                                  json_error(
+                                  maybe_clear(json_error(
                                     503,
                                     "temporarily_unavailable",
                                     "failed to start passkey login",
-                                  )
+                                  ))
                                 Ok(#(_raw_attempt_id, cookie, ttl, payload)) -> {
                                   let attempt_id =
                                     credential.login_attempt_cookie_attempt_id(
@@ -411,11 +422,11 @@ fn handle_passkey_start(
                                     )
                                   {
                                     Error(_) ->
-                                      json_error(
+                                      maybe_clear(json_error(
                                         500,
                                         "server_error",
                                         "failed to construct attempt cookie",
-                                      )
+                                      ))
                                     Ok(cookie_name) -> {
                                       let set_cookie =
                                         set_host_cookie_header(
@@ -430,10 +441,12 @@ fn handle_passkey_start(
                                         "set-cookie",
                                         set_cookie,
                                       )
+                                      |> maybe_clear
                                     }
                                   }
                                 }
                               }
+                            }
                           }
                       }
                   }
@@ -447,9 +460,9 @@ fn handle_passkey_start(
 fn check_passkey_login_not_managed_binding(
   deps: YataHttpDeps,
   req: Request(String),
-) -> Result(Nil, Response(String)) {
+) -> Result(Bool, Response(String)) {
   case read_staged_invite_cookie(req) {
-    None -> Ok(Nil)
+    None -> Ok(False)
     Some(ticket) ->
       case deps.inspector.inspect(ticket) {
         Ok(spec) ->
@@ -460,11 +473,11 @@ fn check_passkey_login_not_managed_binding(
                 "invalid_request",
                 "initial managed account binding requires external identity provider",
               ))
-            OrganizationJoinNotice(_) -> Ok(Nil)
+            OrganizationJoinNotice(_) -> Ok(False)
           }
         Error(port.OnboardingTicketUnavailable(_)) ->
           Error(json_error(503, "temporarily_unavailable", "temporary error"))
-        Error(port.OnboardingTicketInvalid) -> Ok(Nil)
+        Error(port.OnboardingTicketInvalid) -> Ok(True)
       }
   }
 }

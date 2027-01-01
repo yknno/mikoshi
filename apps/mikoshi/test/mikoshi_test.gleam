@@ -4122,7 +4122,7 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
   assert list.contains(remaining.rows, "orphan-recent-cred")
   assert list.contains(remaining.rows, cred_b64)
 
-  // 7. Unlink Passkey succeeds (200).
+  // 7. Unlink Passkey succeeds (200) and deletes the yata_passkey_credentials row.
   let #(unlink_pk, _) =
     post_json(
       pub_port,
@@ -4132,6 +4132,14 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
       json.object([]),
     )
   assert unlink_pk.status == 200
+  let assert Ok(after_unlink) =
+    pog.query(
+      "SELECT credential_id FROM yata_passkey_credentials WHERE credential_id = $1",
+    )
+    |> pog.parameter(pog.text(cred_b64))
+    |> pog.returning(cid_dec)
+    |> pog.execute(sconn)
+  assert after_unlink.rows == []
 
   // 8. Subsequent Passkey login with unlinked credential is rejected (401/403).
   let #(auth_r2, jar2_1) =

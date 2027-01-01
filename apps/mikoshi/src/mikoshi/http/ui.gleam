@@ -143,7 +143,7 @@ fn script_js() -> String {
   <> "const qs=new URLSearchParams(window.location.search);"
   <> "const inviteLabel=(c)=>c.notice_kind===\"managed_binding\"?c.org_name+\" の組織管理アカウントに外部アカウントを紐づけます。\":c.org_name+\" へ参加します。\";"
   <> "const mkEl=(tag,cls,txt)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=String(txt);return e;};"
-  <> "const mkBtn=(label,cls,onClick)=>{const b=mkEl(\"button\",cls?\"small \"+cls:\"small\",label);b.type=\"button\";b.addEventListener(\"click\",onClick);return b;};"
+  <> "const mkBtn=(label,cls,onClick)=>{const b=mkEl(\"button\",cls?\"small \"+cls:\"small\",label);b.type=\"button\";b.addEventListener(\"click\",async()=>{if(b.disabled)return;b.disabled=true;try{await onClick();}finally{b.disabled=false;}});return b;};"
   <> "const b64u=(buf)=>{const b=new Uint8Array(buf);let s=\"\";for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\\+/g,\"-\").replace(/\\//g,\"_\").replace(/=+$/,\"\");};"
   <> "const b64uToBytes=(s)=>{const p=s.replace(/-/g,\"+\").replace(/_/g,\"/\");const pad=p.length%4===0?\"\":\"=\".repeat(4-(p.length%4));const bin=atob(p+pad);const out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;};"
   <> "if(page===\"invite\"){"

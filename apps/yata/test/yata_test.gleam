@@ -954,6 +954,46 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
     padded_body,
   ))
 
+  // Non-canonical trailing unused bits ("AB" vs "AA") are rejected with PasskeyBadRequest.
+  let non_canonical_body =
+    json.object([
+      #("flow_id", json.string(mikoshi_kernel.auth_flow_id_to_string(flow_id))),
+      #(
+        "attempt_id",
+        json.string(mikoshi_kernel.login_attempt_id_to_string(att_id)),
+      ),
+      #(
+        "credential",
+        json.object([
+          #("id", json.string(es_cred_b64)),
+          #("rawId", json.string("AB")),
+          #("type", json.string("public-key")),
+          #(
+            "response",
+            json.object([
+              #("authenticatorData", json.string("AA")),
+              #("clientDataJSON", json.string("AA")),
+              #("signature", json.string("AA")),
+            ]),
+          ),
+        ]),
+      ),
+    ])
+    |> json.to_string
+  case
+    passkey.verify_login_assertion(
+      deps,
+      flow_id,
+      att_id,
+      att_cookie,
+      non_canonical_body,
+    )
+  {
+    Error(passkey.PasskeyBadRequest(_)) -> Nil
+    other ->
+      panic as { "expected PasskeyBadRequest, got: " <> string.inspect(other) }
+  }
+
   // Forged cookie MUST NOT burn the legitimate pending login challenge.
   let assert Ok(forged_cookie) =
     credential.new_login_attempt_cookie(att_id, port.random_token_secret())

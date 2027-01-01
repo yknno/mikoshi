@@ -474,7 +474,7 @@ fn cleanup_passkey_credential(
   }
 }
 
-fn cleanup_unlinked_passkeys(
+pub fn cleanup_unlinked_passkeys(
   passkey_deps: yata_passkey.PasskeyDeps,
   identities: List(account.ExternalIdentity),
 ) -> Nil {
