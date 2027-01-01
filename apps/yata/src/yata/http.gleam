@@ -375,62 +375,96 @@ fn handle_passkey_start(
                             "flow_expired",
                             "authorization flow is expired or closed",
                           )
-                        Ok(_) ->
+                        Ok(ext) ->
                           case
-                            passkey.start_login(
-                              passkey_deps_from_http(deps),
-                              flow_id,
-                            )
+                            check_passkey_login_not_managed_binding(deps, req)
                           {
-                            Error(passkey.PasskeyNotSupported) ->
-                              json_error(
-                                400,
-                                "passkey_not_supported",
-                                "passkey is not enabled for this origin",
-                              )
-                            Error(_) ->
-                              json_error(
-                                503,
-                                "temporarily_unavailable",
-                                "failed to start passkey login",
-                              )
-                            Ok(#(_raw_attempt_id, cookie, payload)) -> {
-                              let attempt_id =
-                                credential.login_attempt_cookie_attempt_id(
-                                  cookie,
-                                )
+                            Error(resp) -> resp
+                            Ok(Nil) ->
                               case
-                                credential.login_attempt_cookie_name(attempt_id)
+                                passkey.start_login(
+                                  passkey_deps_from_http(deps),
+                                  flow_id,
+                                  ext.remaining_seconds,
+                                )
                               {
+                                Error(passkey.PasskeyNotSupported) ->
+                                  json_error(
+                                    400,
+                                    "passkey_not_supported",
+                                    "passkey is not enabled for this origin",
+                                  )
                                 Error(_) ->
                                   json_error(
-                                    500,
-                                    "server_error",
-                                    "failed to construct attempt cookie",
+                                    503,
+                                    "temporarily_unavailable",
+                                    "failed to start passkey login",
                                   )
-                                Ok(cookie_name) -> {
-                                  let set_cookie =
-                                    set_host_cookie_header(
-                                      cookie_name,
-                                      credential.login_attempt_cookie_to_string(
-                                        cookie,
-                                      ),
-                                      passkey.challenge_ttl_seconds,
+                                Ok(#(_raw_attempt_id, cookie, ttl, payload)) -> {
+                                  let attempt_id =
+                                    credential.login_attempt_cookie_attempt_id(
+                                      cookie,
                                     )
-                                  json_response(200, payload)
-                                  |> response.prepend_header(
-                                    "set-cookie",
-                                    set_cookie,
-                                  )
+                                  case
+                                    credential.login_attempt_cookie_name(
+                                      attempt_id,
+                                    )
+                                  {
+                                    Error(_) ->
+                                      json_error(
+                                        500,
+                                        "server_error",
+                                        "failed to construct attempt cookie",
+                                      )
+                                    Ok(cookie_name) -> {
+                                      let set_cookie =
+                                        set_host_cookie_header(
+                                          cookie_name,
+                                          credential.login_attempt_cookie_to_string(
+                                            cookie,
+                                          ),
+                                          ttl,
+                                        )
+                                      json_response(200, payload)
+                                      |> response.prepend_header(
+                                        "set-cookie",
+                                        set_cookie,
+                                      )
+                                    }
+                                  }
                                 }
                               }
-                            }
                           }
                       }
                   }
               }
           }
         }
+      }
+  }
+}
+
+fn check_passkey_login_not_managed_binding(
+  deps: YataHttpDeps,
+  req: Request(String),
+) -> Result(Nil, Response(String)) {
+  case read_staged_invite_cookie(req) {
+    None -> Ok(Nil)
+    Some(ticket) ->
+      case deps.inspector.inspect(ticket) {
+        Ok(spec) ->
+          case spec.notice {
+            ManagedAccountBindingNotice(_) ->
+              Error(json_error(
+                400,
+                "invalid_request",
+                "initial managed account binding requires external identity provider",
+              ))
+            OrganizationJoinNotice(_) -> Ok(Nil)
+          }
+        Error(port.OnboardingTicketUnavailable(_)) ->
+          Error(json_error(503, "temporarily_unavailable", "temporary error"))
+        Error(port.OnboardingTicketInvalid) -> Ok(Nil)
       }
   }
 }

@@ -3875,8 +3875,9 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
     use id <- decode.field("id", decode.int)
     use provider <- decode.field("provider", decode.string)
     use label <- decode.field("label", decode.optional(decode.string))
+    use alg <- decode.field("algorithm", decode.optional(decode.string))
     use can_unlink <- decode.field("can_unlink", decode.bool)
-    decode.success(#(id, provider, label, can_unlink))
+    decode.success(#(id, provider, label, alg, can_unlink))
   }
   let me_dec = {
     use pk_enabled <- decode.field("passkey_enabled", decode.bool)
@@ -3888,7 +3889,7 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
   let #(me0, _) =
     send_raw(pub_port, Get, "/mitama/me", empty_jar(), owner_hdr, "")
   assert me0.status == 200
-  let assert Ok(#(True, [#(google_id, "google", None, False)])) =
+  let assert Ok(#(True, [#(google_id, "google", None, None, False)])) =
     json.parse(me0.body, me_dec)
 
   // 3. Register real ES256 Passkey via /mitama/me/passkeys/register/start & /finish.
@@ -3940,7 +3941,7 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
   assert me1.status == 200
   let assert Ok(#(True, ids1)) = json.parse(me1.body, me_dec)
   assert list.length(ids1) == 2
-  let assert Ok(#(pk_id, "passkey", Some("E2E Touch ID"), True)) =
+  let assert Ok(#(pk_id, "passkey", Some("E2E Touch ID"), Some("ES256"), True)) =
     list.find(ids1, fn(x) { x.1 == "passkey" })
 
   // 5. Unlinking Google corporate email identity returns 409.
@@ -4052,14 +4053,74 @@ pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
   let assert [_, payload_b64, _] = string.split(id_tok, ".")
   let assert Ok(payload_bytes) = bit_array.base64_url_decode(payload_b64)
   let assert Ok(payload_str) = bit_array.to_string(payload_bytes)
-  let assert Ok(#(amr, email)) =
+  let assert Ok(#(acr, amr, email)) =
     json.parse(payload_str, {
+      use c <- decode.field("acr", decode.string)
       use a <- decode.field("amr", decode.list(decode.string))
       use e <- decode.field("email", decode.string)
-      decode.success(#(a, e))
+      decode.success(#(c, a, e))
     })
+  assert acr == "urn:mikoshi:acr:passkey:uv"
   assert amr == ["pop", "hwk", "user"]
   assert email == "pk-owner@example.test"
+
+  // 6b. Orphaned Passkey reconciliation deletes only stale unlinked rows.
+  let sweep_pool = process.new_name("mikoshi_orphan_sweep_test")
+  let assert Ok(sweep_cfg) = pog.url_config(sweep_pool, test_database_url())
+  let assert Ok(sweep_started) = pog.start(pog.pool_size(sweep_cfg, 1))
+  use <- exception.defer(fn() {
+    process.unlink(sweep_started.pid)
+    process.send_exit(sweep_started.pid)
+  })
+  let sconn = sweep_started.data
+  let now_sec = now_unix_seconds()
+  let assert Ok(now_ts) = mikoshi_kernel.timestamp_from_unix_seconds(now_sec)
+  let dummy_spki = crypto.strong_random_bytes(64)
+  let zero_aaguid = <<0:128>>
+
+  // Age the actively linked credential oldest (created_at = 500) so batch_size = 1
+  // must paginate past it via keyset cursor to reach orphan-stale-cred.
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE yata_passkey_credentials SET created_at = 500, last_used_at = 500 WHERE credential_id = $1",
+    )
+    |> pog.parameter(pog.text(cred_b64))
+    |> pog.execute(sconn)
+  // Insert one stale orphan (should be deleted) and one recent orphan (within grace window).
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO yata_passkey_credentials (credential_id, cose_alg, public_key_spki, sign_count, aaguid, label, created_at, last_used_at) VALUES ($1, -7, $2, 0, $3, 'orphan', $4, $4)",
+    )
+    |> pog.parameter(pog.text("orphan-stale-cred"))
+    |> pog.parameter(pog.bytea(dummy_spki))
+    |> pog.parameter(pog.bytea(zero_aaguid))
+    |> pog.parameter(pog.int(1000))
+    |> pog.execute(sconn)
+  let assert Ok(_) =
+    pog.query(
+      "INSERT INTO yata_passkey_credentials (credential_id, cose_alg, public_key_spki, sign_count, aaguid, label, created_at, last_used_at) VALUES ($1, -7, $2, 0, $3, 'orphan', $4, $4)",
+    )
+    |> pog.parameter(pog.text("orphan-recent-cred"))
+    |> pog.parameter(pog.bytea(dummy_spki))
+    |> pog.parameter(pog.bytea(zero_aaguid))
+    |> pog.parameter(pog.int(now_sec - 10))
+    |> pog.execute(sconn)
+
+  let assert Ok(1) =
+    mikoshi_app.reconcile_orphaned_passkeys_with_limits(sconn, now_ts, 1, 10)
+  let cid_dec = {
+    use cid <- decode.field(0, decode.string)
+    decode.success(cid)
+  }
+  let assert Ok(remaining) =
+    pog.query(
+      "SELECT credential_id FROM yata_passkey_credentials ORDER BY credential_id ASC",
+    )
+    |> pog.returning(cid_dec)
+    |> pog.execute(sconn)
+  assert !list.contains(remaining.rows, "orphan-stale-cred")
+  assert list.contains(remaining.rows, "orphan-recent-cred")
+  assert list.contains(remaining.rows, cred_b64)
 
   // 7. Unlink Passkey succeeds (200).
   let #(unlink_pk, _) =

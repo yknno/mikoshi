@@ -1978,6 +1978,29 @@ pub fn list_usable_identities_by_subject(
   |> result.try(fn(res) { list.try_map(res.rows, decode_identity_row) })
 }
 
+/// Returns the subset of `candidates` that currently have an active
+/// (`unlinked_at IS NULL`) row in `mitama_external_identities` for `provider`.
+pub fn list_active_provider_subs_in(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  provider: String,
+  candidates: List(String),
+) -> Result(List(String), StoreError) {
+  case candidates {
+    [] -> Ok([])
+    ids ->
+      pog.query(
+        "SELECT DISTINCT provider_sub FROM mitama_external_identities WHERE provider = $1 AND provider_sub = ANY($2::text[]) AND unlinked_at IS NULL",
+      )
+      |> pog.parameter(pog.text(provider))
+      |> pog.parameter(pog.array(pog.text, ids))
+      |> pog.returning(decode.at([0], decode.string))
+      |> pog.execute(conn)
+      |> result.map(fn(r) { r.rows })
+      |> result.map_error(classify)
+  }
+}
+
 /// Returns `True` if `normalized_email` is currently held under an active
 /// operator suspension for `org_id` (optionally excluding `exclude_subject_opt`).
 /// Checks historical/active linked identity emails and only the most recent

@@ -36,6 +36,8 @@ pub type CborError {
   InvalidUtf8Text
   DuplicateMapKey
   NonCanonicalEncoding
+  UnsupportedTag
+  MalformedHeader
 }
 
 /// Decodes a single CBOR data item, rejecting trailing bytes.
@@ -109,20 +111,29 @@ fn decode_major(
         Error(Nil) -> Error(InvalidUtf8Text)
       }
     }
-    4 -> {
-      use #(len, tail) <- result.try(read_uint(info, rest))
-      case len >= 0 && len <= max_collection_len {
-        False -> Error(CollectionTooLarge)
-        True -> decode_array(tail, len, depth + 1, [])
+    4 ->
+      case depth >= max_depth {
+        True -> Error(MaxDepthExceeded)
+        False -> {
+          use #(len, tail) <- result.try(read_uint(info, rest))
+          case len >= 0 && len <= max_collection_len {
+            False -> Error(CollectionTooLarge)
+            True -> decode_array(tail, len, depth + 1, [])
+          }
+        }
       }
-    }
-    5 -> {
-      use #(len, tail) <- result.try(read_uint(info, rest))
-      case len >= 0 && len <= max_collection_len {
-        False -> Error(CollectionTooLarge)
-        True -> decode_map(tail, len, depth + 1, [])
+    5 ->
+      case depth >= max_depth {
+        True -> Error(MaxDepthExceeded)
+        False -> {
+          use #(len, tail) <- result.try(read_uint(info, rest))
+          case len >= 0 && len <= max_collection_len {
+            False -> Error(CollectionTooLarge)
+            True -> decode_map(tail, len, depth + 1, [])
+          }
+        }
       }
-    }
+    6 -> Error(UnsupportedTag)
     7 -> decode_simple(info, rest)
     _ -> Error(UnsupportedSimpleOrFloat)
   }
@@ -157,8 +168,9 @@ fn read_uint(info: Int, rest: BitArray) -> Result(#(Int, BitArray), CborError) {
           Error(NonCanonicalEncoding)
         _ -> Error(TruncatedInput)
       }
+    28 | 29 | 30 -> Error(MalformedHeader)
     31 -> Error(IndefiniteLengthUnsupported)
-    _ -> Error(TruncatedInput)
+    _ -> Error(MalformedHeader)
   }
 }
 

@@ -178,7 +178,7 @@ fn dispatch_portal(
     Post, ["mitama", "organizations", raw_org, "members", raw_sub, "role"] ->
       handle_change_role(deps, actor, raw_org, raw_sub, req)
     Post, ["mitama", "organizations", raw_org, "dissolve"] ->
-      handle_dissolve(deps, actor, raw_org)
+      handle_dissolve(deps, passkey_deps, actor, raw_org)
     _, _ -> json_error(404, "not_found", "unknown mitama endpoint")
   }
 }
@@ -263,12 +263,19 @@ fn handle_me(
                 mikoshi_contracts.UnverifiedEmailView(raw) -> Some(raw)
                 mikoshi_contracts.NoEmailView -> None
               }
-              let label_opt = case id.provider == webauthn.passkey_provider {
+              let #(label_opt, algorithm_opt) = case
+                id.provider == webauthn.passkey_provider
+              {
                 True ->
-                  dict.get(pk_meta_map, id.provider_sub)
-                  |> result.map(fn(m) { m.label })
-                  |> option.from_result
-                False -> None
+                  case dict.get(pk_meta_map, id.provider_sub) {
+                    Ok(m) -> #(Some(m.label), case m.cose_alg {
+                      -7 -> Some("ES256")
+                      -257 -> Some("RS256")
+                      _ -> None
+                    })
+                    Error(Nil) -> #(None, None)
+                  }
+                False -> #(None, None)
               }
               let others =
                 list.filter_map(summary.identity_summaries, fn(other) {
@@ -290,6 +297,7 @@ fn handle_me(
                 #("provider_sub", json.string(id.provider_sub)),
                 #("email", json.nullable(email_opt, json.string)),
                 #("label", json.nullable(label_opt, json.string)),
+                #("algorithm", json.nullable(algorithm_opt, json.string)),
                 #(
                   "linked_at",
                   json.int(mikoshi_kernel.timestamp_to_unix_seconds(
@@ -1352,18 +1360,23 @@ fn handle_change_role(
 
 fn handle_dissolve(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
   raw_org: String,
 ) -> Response(String) {
   case mitama_account.new_org_id(raw_org) {
     Error(_) -> json_error(400, "invalid_request", "invalid org_id")
     Ok(org_id) ->
-      case mitama_service.dissolve_organization(deps, actor, org_id) {
-        Ok(_) ->
+      case
+        mitama_service.dissolve_organization_with_unlinked(deps, actor, org_id)
+      {
+        Ok(#(_, unlinked_ids)) -> {
+          cleanup_unlinked_passkeys(passkey_deps, unlinked_ids)
           json_response(
             200,
             json.object([#("status", json.string("dissolved"))]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
   }

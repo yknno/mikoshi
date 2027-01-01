@@ -6,6 +6,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -30,6 +31,8 @@ import yata_authn/attempt
 import yata_authn/webauthn
 
 pub const challenge_ttl_seconds = 300
+
+pub const orphan_grace_seconds = 300
 
 const max_label_bytes = 128
 
@@ -331,6 +334,68 @@ pub fn delete_credential(
   |> result.replace_error(PasskeyStorageError("delete_credential_failed"))
 }
 
+/// Lists passkey `(credential_id, created_at)` pairs created at or before
+/// `max_created_at`, ordered by `(created_at, credential_id)` with optional
+/// keyset cursor so maintenance sweeps do not starve behind active rows.
+pub fn list_credentials_created_before(
+  conn: pog.Connection,
+  max_created_at: Timestamp,
+  after: Option(#(Int, String)),
+  limit: Int,
+) -> Result(List(#(String, Int)), PasskeyError) {
+  let clamped = int.max(1, int.min(500, limit))
+  let cutoff_sec = mikoshi_kernel.timestamp_to_unix_seconds(max_created_at)
+  let decoder = {
+    use cid <- decode.field(0, decode.string)
+    use created_at <- decode.field(1, decode.int)
+    decode.success(#(cid, created_at))
+  }
+  let query = case after {
+    None ->
+      pog.query(
+        "SELECT credential_id, created_at FROM yata_passkey_credentials WHERE created_at <= $1::bigint ORDER BY created_at ASC, credential_id ASC LIMIT $2::bigint",
+      )
+      |> pog.parameter(pog.int(cutoff_sec))
+      |> pog.parameter(pog.int(clamped))
+    Some(#(after_sec, after_id)) ->
+      pog.query(
+        "SELECT credential_id, created_at FROM yata_passkey_credentials WHERE created_at <= $1::bigint AND (created_at, credential_id) > ($2::bigint, $3) ORDER BY created_at ASC, credential_id ASC LIMIT $4::bigint",
+      )
+      |> pog.parameter(pog.int(cutoff_sec))
+      |> pog.parameter(pog.int(after_sec))
+      |> pog.parameter(pog.text(after_id))
+      |> pog.parameter(pog.int(clamped))
+  }
+  query
+  |> pog.returning(decoder)
+  |> pog.execute(conn)
+  |> result.map(fn(r) { r.rows })
+  |> result.replace_error(PasskeyStorageError("list_orphan_candidates_failed"))
+}
+
+pub fn delete_credentials_created_before(
+  conn: pog.Connection,
+  credential_ids: List(String),
+  max_created_at: Timestamp,
+) -> Result(Int, PasskeyError) {
+  case credential_ids {
+    [] -> Ok(0)
+    ids -> {
+      let cutoff_sec = mikoshi_kernel.timestamp_to_unix_seconds(max_created_at)
+      pog.query(
+        "DELETE FROM yata_passkey_credentials WHERE credential_id = ANY($1::text[]) AND created_at <= $2::bigint",
+      )
+      |> pog.parameter(pog.array(pog.text, ids))
+      |> pog.parameter(pog.int(cutoff_sec))
+      |> pog.execute(conn)
+      |> result.map(fn(r) { r.count })
+      |> result.replace_error(PasskeyStorageError(
+        "delete_orphan_credentials_failed",
+      ))
+    }
+  }
+}
+
 pub fn get_credentials_metadata(
   deps: PasskeyDeps,
   credential_ids: List(String),
@@ -393,11 +458,13 @@ pub fn get_credentials_metadata(
 pub fn start_login(
   deps: PasskeyDeps,
   flow_id: AuthFlowId,
-) -> Result(#(String, LoginAttemptCookie, json.Json), PasskeyError) {
+  max_ttl_seconds: Int,
+) -> Result(#(String, LoginAttemptCookie, Int, json.Json), PasskeyError) {
   use rp_id <- result.try(
     webauthn.derive_rp_id(deps.issuer_origin)
     |> result.replace_error(PasskeyNotSupported),
   )
+  let ttl = int.max(1, int.min(challenge_ttl_seconds, max_ttl_seconds))
   let raw_attempt_id = port.random_attempt_id()
   use attempt_id <- result.try(
     mikoshi_kernel.new_login_attempt_id(raw_attempt_id)
@@ -412,7 +479,7 @@ pub fn start_login(
   let challenge_b64 = b64url_encode(crypto.strong_random_bytes(32))
   let challenge_hash = crypto.hash(crypto.Sha256, <<challenge_b64:utf8>>)
   let now_sec = mikoshi_kernel.timestamp_to_unix_seconds(deps.clock.now())
-  let exp_sec = now_sec + challenge_ttl_seconds
+  let exp_sec = now_sec + ttl
   let flow_id_str = mikoshi_kernel.auth_flow_id_to_string(flow_id)
   use _ <- result.try(
     pog.query(
@@ -435,12 +502,12 @@ pub fn start_login(
         json.object([
           #("challenge", json.string(challenge_b64)),
           #("rpId", json.string(rp_id)),
-          #("timeout", json.int(challenge_ttl_seconds * 1000)),
+          #("timeout", json.int(ttl * 1000)),
           #("userVerification", json.string("required")),
         ]),
       ),
     ])
-  Ok(#(raw_attempt_id, cookie, payload))
+  Ok(#(raw_attempt_id, cookie, ttl, payload))
 }
 
 pub fn verify_login_assertion(
@@ -544,19 +611,72 @@ fn do_verify_login_assertion(
     },
   )
   use client_data <- result.try(parse_client_data(cd_bytes))
-  // Atomically verify cookie hash under FOR UPDATE before consuming so a forged
-  // cookie cannot burn a legitimate user's pending login challenge.
-  use challenge_hash <- result.try(consume_login_challenge(
-    deps.conn,
-    raw_attempt_id,
-    flow_id_str,
-    presented_cookie_hash,
-    deps.crypto.hash_equal,
-    now_sec,
-  ))
-
   let tx_res =
     pog.transaction(deps.conn, fn(tx) {
+      // 1. Lock challenge row and verify state + cookie hash before consuming.
+      let ch_decoder = {
+        use cookie_h <- decode.field(0, decode.bit_array)
+        use ch_h <- decode.field(1, decode.bit_array)
+        use expires_at <- decode.field(2, decode.int)
+        use consumed_at <- decode.field(3, decode.optional(decode.int))
+        decode.success(#(cookie_h, ch_h, expires_at, consumed_at))
+      }
+      use ch_res <- result.try(
+        pog.query(
+          "SELECT cookie_hash, challenge_hash, expires_at, consumed_at FROM yata_passkey_challenges WHERE id = $1 AND purpose = 'login' AND flow_id = $2 FOR UPDATE",
+        )
+        |> pog.parameter(pog.text(raw_attempt_id))
+        |> pog.parameter(pog.text(flow_id_str))
+        |> pog.returning(ch_decoder)
+        |> pog.execute(tx)
+        |> result.replace_error(PasskeyStorageError(
+          "select_login_challenge_failed",
+        )),
+      )
+      use #(cb, chb, expires_at, consumed_at) <- result.try(case ch_res.rows {
+        [row] -> Ok(row)
+        _ -> Error(PasskeyChallengeInvalid)
+      })
+      use _ <- result.try(case consumed_at {
+        None -> Ok(Nil)
+        Some(_) -> Error(PasskeyChallengeInvalid)
+      })
+      use _ <- result.try(case expires_at > now_sec {
+        True -> Ok(Nil)
+        False -> Error(PasskeyChallengeInvalid)
+      })
+      use stored_cookie_hash <- result.try(
+        mikoshi_kernel.token_hash_from_bytes(cb)
+        |> result.replace_error(PasskeyStorageError("invalid_cookie_hash")),
+      )
+      use _ <- result.try(
+        case deps.crypto.hash_equal(presented_cookie_hash, stored_cookie_hash) {
+          True -> Ok(Nil)
+          False -> Error(PasskeyCsrfRejected)
+        },
+      )
+      use challenge_hash <- result.try(
+        mikoshi_kernel.token_hash_from_bytes(chb)
+        |> result.replace_error(PasskeyStorageError("invalid_challenge_hash")),
+      )
+      use updated_ch <- result.try(
+        pog.query(
+          "UPDATE yata_passkey_challenges SET consumed_at = $2::bigint WHERE id = $1 AND consumed_at IS NULL",
+        )
+        |> pog.parameter(pog.text(raw_attempt_id))
+        |> pog.parameter(pog.int(now_sec))
+        |> pog.execute(tx)
+        |> result.replace_error(PasskeyStorageError(
+          "consume_login_challenge_failed",
+        )),
+      )
+      use _ <- result.try(case updated_ch.count == 1 {
+        True -> Ok(Nil)
+        False -> Error(PasskeyChallengeInvalid)
+      })
+
+      // 2. Lock credential row in the same TX so transient DB errors roll back
+      // consumed_at while domain assertion failures commit single-use consumption.
       let row_decoder = {
         use alg <- decode.field(0, decode.int)
         use spki <- decode.field(1, decode.bit_array)
@@ -572,46 +692,54 @@ fn do_verify_login_assertion(
         |> pog.execute(tx)
         |> result.replace_error(PasskeyStorageError("load_credential_failed")),
       )
-      use #(cose_alg, spki, stored_sign_count) <- result.try(case qres.rows {
-        [row] -> Ok(row)
-        [] -> Error(PasskeyCredentialNotFound)
+      case qres.rows {
+        [] -> Ok(Error(PasskeyCredentialNotFound))
+        [#(cose_alg, spki, stored_sign_count)] ->
+          case build_signature_verifier(cose_alg, spki) {
+            Error(err) -> Ok(Error(err))
+            Ok(verifier) ->
+              case
+                webauthn.validate_assertion(
+                  credential_id_b64url: cred_id,
+                  client_data: client_data,
+                  authenticator_data: auth_data,
+                  signature_bytes: sig_bytes,
+                  stored_sign_count: stored_sign_count,
+                  expected_origin: deps.issuer_origin,
+                  expected_rp_id: rp_id,
+                  expected_challenge_hash: challenge_hash,
+                  require_user_verification: True,
+                  now: now,
+                  sha256: deps.crypto.sha256,
+                  hash_equal: deps.crypto.hash_equal,
+                  verify_signature: verifier,
+                )
+              {
+                Error(e) ->
+                  Ok(Error(PasskeyVerificationFailed(webauthn_error_code(e))))
+                Ok(verified) -> {
+                  use _ <- result.try(
+                    pog.query(
+                      "UPDATE yata_passkey_credentials SET sign_count = $2::bigint, last_used_at = $3::bigint WHERE credential_id = $1",
+                    )
+                    |> pog.parameter(pog.text(cred_id))
+                    |> pog.parameter(pog.int(verified.next_sign_count))
+                    |> pog.parameter(pog.int(now_sec))
+                    |> pog.execute(tx)
+                    |> result.replace_error(PasskeyStorageError(
+                      "update_credential_failed",
+                    )),
+                  )
+                  Ok(Ok(verified.verified_identity))
+                }
+              }
+          }
         _ -> Error(PasskeyStorageError("duplicate_credential_row"))
-      })
-      use verifier <- result.try(build_signature_verifier(cose_alg, spki))
-      use verified <- result.try(
-        webauthn.validate_assertion(
-          credential_id_b64url: cred_id,
-          client_data: client_data,
-          authenticator_data: auth_data,
-          signature_bytes: sig_bytes,
-          stored_sign_count: stored_sign_count,
-          expected_origin: deps.issuer_origin,
-          expected_rp_id: rp_id,
-          expected_challenge_hash: challenge_hash,
-          require_user_verification: True,
-          now: now,
-          sha256: deps.crypto.sha256,
-          hash_equal: deps.crypto.hash_equal,
-          verify_signature: verifier,
-        )
-        |> result.map_error(fn(e) {
-          PasskeyVerificationFailed(webauthn_error_code(e))
-        }),
-      )
-      use _ <- result.try(
-        pog.query(
-          "UPDATE yata_passkey_credentials SET sign_count = $2::bigint, last_used_at = $3::bigint WHERE credential_id = $1",
-        )
-        |> pog.parameter(pog.text(cred_id))
-        |> pog.parameter(pog.int(verified.next_sign_count))
-        |> pog.parameter(pog.int(now_sec))
-        |> pog.execute(tx)
-        |> result.replace_error(PasskeyStorageError("update_credential_failed")),
-      )
-      Ok(verified.verified_identity)
+      }
     })
   case tx_res {
-    Ok(id) -> Ok(id)
+    Ok(Ok(id)) -> Ok(id)
+    Ok(Error(domain_err)) -> Error(domain_err)
     Error(pog.TransactionRolledBack(err)) -> Error(err)
     Error(pog.TransactionQueryError(_)) ->
       Error(PasskeyStorageError("assertion_tx_failed"))
@@ -644,85 +772,6 @@ fn consume_register_challenge(
       mikoshi_kernel.token_hash_from_bytes(bytes)
       |> result.replace_error(PasskeyStorageError("invalid_challenge_hash"))
     _ -> Error(PasskeyChallengeInvalid)
-  }
-}
-
-fn consume_login_challenge(
-  conn: pog.Connection,
-  attempt_id: String,
-  flow_id: String,
-  presented_cookie_hash: TokenHash,
-  hash_equal: fn(TokenHash, TokenHash) -> Bool,
-  now_sec: Int,
-) -> Result(TokenHash, PasskeyError) {
-  let tx_res =
-    pog.transaction(conn, fn(tx) {
-      let decoder = {
-        use cookie_h <- decode.field(0, decode.bit_array)
-        use ch_h <- decode.field(1, decode.bit_array)
-        use expires_at <- decode.field(2, decode.int)
-        use consumed_at <- decode.field(3, decode.optional(decode.int))
-        decode.success(#(cookie_h, ch_h, expires_at, consumed_at))
-      }
-      use res <- result.try(
-        pog.query(
-          "SELECT cookie_hash, challenge_hash, expires_at, consumed_at FROM yata_passkey_challenges WHERE id = $1 AND purpose = 'login' AND flow_id = $2 FOR UPDATE",
-        )
-        |> pog.parameter(pog.text(attempt_id))
-        |> pog.parameter(pog.text(flow_id))
-        |> pog.returning(decoder)
-        |> pog.execute(tx)
-        |> result.replace_error(PasskeyStorageError(
-          "select_login_challenge_failed",
-        )),
-      )
-      use #(cb, chb, expires_at, consumed_at) <- result.try(case res.rows {
-        [row] -> Ok(row)
-        _ -> Error(PasskeyChallengeInvalid)
-      })
-      use _ <- result.try(case consumed_at {
-        None -> Ok(Nil)
-        Some(_) -> Error(PasskeyChallengeInvalid)
-      })
-      use _ <- result.try(case expires_at > now_sec {
-        True -> Ok(Nil)
-        False -> Error(PasskeyChallengeInvalid)
-      })
-      use stored_cookie_hash <- result.try(
-        mikoshi_kernel.token_hash_from_bytes(cb)
-        |> result.replace_error(PasskeyStorageError("invalid_cookie_hash")),
-      )
-      use _ <- result.try(
-        case hash_equal(presented_cookie_hash, stored_cookie_hash) {
-          True -> Ok(Nil)
-          False -> Error(PasskeyCsrfRejected)
-        },
-      )
-      use ch_hash <- result.try(
-        mikoshi_kernel.token_hash_from_bytes(chb)
-        |> result.replace_error(PasskeyStorageError("invalid_challenge_hash")),
-      )
-      use updated <- result.try(
-        pog.query(
-          "UPDATE yata_passkey_challenges SET consumed_at = $2::bigint WHERE id = $1 AND consumed_at IS NULL",
-        )
-        |> pog.parameter(pog.text(attempt_id))
-        |> pog.parameter(pog.int(now_sec))
-        |> pog.execute(tx)
-        |> result.replace_error(PasskeyStorageError(
-          "consume_login_challenge_failed",
-        )),
-      )
-      case updated.count == 1 {
-        True -> Ok(ch_hash)
-        False -> Error(PasskeyChallengeInvalid)
-      }
-    })
-  case tx_res {
-    Ok(ch_hash) -> Ok(ch_hash)
-    Error(pog.TransactionRolledBack(err)) -> Error(err)
-    Error(pog.TransactionQueryError(_)) ->
-      Error(PasskeyStorageError("consume_login_challenge_tx_failed"))
   }
 }
 
@@ -867,7 +916,25 @@ fn b64url_encode(bytes: BitArray) -> String {
 }
 
 fn b64url_decode(raw: String) -> Result(BitArray, Nil) {
-  bit_array.base64_url_decode(raw)
+  let bytes = <<raw:utf8>>
+  case bit_array.byte_size(bytes) > 0 && is_strict_base64url(bytes) {
+    True -> bit_array.base64_url_decode(raw)
+    False -> Error(Nil)
+  }
+}
+
+fn is_strict_base64url(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<b:unsigned-size(8), rest:bits>>
+      if { b >= 0x41 && b <= 0x5A }
+      || { b >= 0x61 && b <= 0x7A }
+      || { b >= 0x30 && b <= 0x39 }
+      || b == 0x2D
+      || b == 0x5F
+    -> is_strict_base64url(rest)
+    _ -> False
+  }
 }
 
 fn webauthn_error_code(err: webauthn.WebAuthnError) -> String {

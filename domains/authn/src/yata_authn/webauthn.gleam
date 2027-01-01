@@ -18,6 +18,10 @@ pub const cose_alg_es256 = -7
 
 pub const cose_alg_rs256 = -257
 
+pub const acr_passkey_uv = "urn:mikoshi:acr:passkey:uv"
+
+pub const acr_passkey = "urn:mikoshi:acr:passkey"
+
 /// Max raw credential ID byte length so unpadded base64url (`<= 240` bytes)
 /// always fits `mitama`'s `provider_sub <= 255` byte constraint.
 pub const max_credential_id_raw_bytes = 180
@@ -114,31 +118,30 @@ pub fn derive_rp_id(issuer_origin: String) -> Result(String, WebAuthnError) {
         || string.contains(rest, "@")
       {
         True -> Error(InvalidIssuerOrigin)
-        False -> {
+        False ->
           case string.starts_with(rest, "[") {
             True -> Error(IpHostNotSupportedForWebAuthn)
             False -> {
-              let host_raw = case string.split(rest, ":") {
-                [h] -> h
+              use host_raw <- result.try(case string.split(rest, ":") {
+                [h] -> Ok(h)
                 [h, port_str] ->
-                  case int.parse(port_str) {
-                    Ok(p) if p >= 1 && p <= 65_535 -> h
-                    _ -> ""
+                  case is_canonical_port(port_str) {
+                    True -> Ok(h)
+                    False -> Error(InvalidIssuerOrigin)
                   }
-                _ -> ""
-              }
+                _ -> Error(InvalidIssuerOrigin)
+              })
               let host = ascii_lowercase(host_raw)
-              case host == "" {
-                True -> Error(InvalidIssuerOrigin)
-                False ->
-                  case is_ipv4_literal(host) {
-                    True -> Error(IpHostNotSupportedForWebAuthn)
-                    False -> Ok(host)
-                  }
+              use _ <- result.try(case is_valid_dns_hostname(host) {
+                True -> Ok(Nil)
+                False -> Error(InvalidIssuerOrigin)
+              })
+              case is_ip_like_hostname(host) {
+                True -> Error(IpHostNotSupportedForWebAuthn)
+                False -> Ok(host)
               }
             }
           }
-        }
       }
     }
   }
@@ -191,7 +194,7 @@ pub fn validate_registration(
     sha256,
     hash_equal,
   ))
-  use #(uv, at, ed) <- result.try(validate_flags(
+  use #(uv, be, at, ed) <- result.try(validate_flags(
     flags,
     require_user_verification,
   ))
@@ -221,7 +224,8 @@ pub fn validate_registration(
   use #(cose_alg, public_key) <- result.try(validate_cose_public_key(cose_val))
   use _ <- result.try(validate_extension_tail(ed, ext_tail))
 
-  let amr = build_amr(uv)
+  let amr = build_amr(uv, be)
+  let acr = build_acr(uv)
   use verified_identity <- result.try(
     mikoshi_contracts.new_verified_external_identity(
       provider: passkey_provider,
@@ -234,7 +238,7 @@ pub fn validate_registration(
       locale: None,
       authenticated_at: now,
       amr: amr,
-      acr: None,
+      acr: acr,
     )
     |> result.map_error(IdentityRejected),
   )
@@ -287,7 +291,7 @@ pub fn validate_assertion(
     sha256,
     hash_equal,
   ))
-  use #(uv, at, ed) <- result.try(validate_flags(
+  use #(uv, be, at, ed) <- result.try(validate_flags(
     flags,
     require_user_verification,
   ))
@@ -308,7 +312,8 @@ pub fn validate_assertion(
     stored, presented ->
       Error(ClonedCredentialSuspected(stored: stored, presented: presented))
   })
-  let amr = build_amr(uv)
+  let amr = build_amr(uv, be)
+  let acr = build_acr(uv)
   use verified_identity <- result.try(
     mikoshi_contracts.new_verified_external_identity(
       provider: passkey_provider,
@@ -321,7 +326,7 @@ pub fn validate_assertion(
       locale: None,
       authenticated_at: now,
       amr: amr,
-      acr: None,
+      acr: acr,
     )
     |> result.map_error(IdentityRejected),
   )
@@ -406,7 +411,7 @@ fn verify_rp_id_hash(
 fn validate_flags(
   flags: Int,
   require_user_verification: Bool,
-) -> Result(#(Bool, Bool, Bool), WebAuthnError) {
+) -> Result(#(Bool, Bool, Bool, Bool), WebAuthnError) {
   let up = int.bitwise_and(flags, flag_user_present) != 0
   let uv = int.bitwise_and(flags, flag_user_verified) != 0
   let be = int.bitwise_and(flags, flag_backup_eligible) != 0
@@ -425,7 +430,7 @@ fn validate_flags(
     True -> Error(InvalidBackupFlags)
     False -> Ok(Nil)
   })
-  Ok(#(uv, at, ed))
+  Ok(#(uv, be, at, ed))
 }
 
 fn parse_attested_credential_data(
@@ -512,9 +517,8 @@ fn validate_cose_public_key(
       })
       use n <- result.try(lookup_int_key_bytes(entries, -1))
       use e <- result.try(lookup_int_key_bytes(entries, -2))
-      let n_len = bit_array.byte_size(n)
       let e_len = bit_array.byte_size(e)
-      let n_ok = n_len >= 256 && n_len <= 512 && first_byte_nonzero(n)
+      let n_ok = is_valid_rsa_modulus(n)
       let e_ok =
         e_len >= 1
         && e_len <= 8
@@ -547,10 +551,19 @@ fn validate_extension_tail(
   }
 }
 
-fn build_amr(uv: Bool) -> List(String) {
+fn build_amr(uv: Bool, backup_eligible: Bool) -> List(String) {
+  case backup_eligible, uv {
+    False, True -> ["pop", "hwk", "user"]
+    False, False -> ["pop", "hwk"]
+    True, True -> ["pop", "user"]
+    True, False -> ["pop"]
+  }
+}
+
+fn build_acr(uv: Bool) -> Option(String) {
   case uv {
-    True -> ["pop", "hwk", "user"]
-    False -> ["pop", "hwk"]
+    True -> Some(acr_passkey_uv)
+    False -> Some(acr_passkey)
   }
 }
 
@@ -661,6 +674,23 @@ fn lookup_int_key_bytes(
   }
 }
 
+fn is_valid_rsa_modulus(bytes: BitArray) -> Bool {
+  let len = bit_array.byte_size(bytes)
+  case len >= 256 && len <= 512, bytes {
+    True, <<first:unsigned-size(8), _:bits>> -> {
+      let top_ok = case len == 256 {
+        True -> first >= 0x80
+        False -> first != 0
+      }
+      case bit_array.slice(bytes, len - 1, 1) {
+        Ok(<<last:unsigned-size(8)>>) -> top_ok && int.bitwise_and(last, 1) == 1
+        _ -> False
+      }
+    }
+    _, _ -> False
+  }
+}
+
 fn first_byte_nonzero(bytes: BitArray) -> Bool {
   case bytes {
     <<b:unsigned-size(8), _:bits>> -> b != 0
@@ -680,26 +710,77 @@ fn bytes_to_uint(bytes: BitArray, acc: Int) -> Int {
   }
 }
 
-fn is_ipv4_literal(host: String) -> Bool {
-  case string.split(host, ".") {
-    [a, b, c, d] ->
-      is_ipv4_octet(a)
-      && is_ipv4_octet(b)
-      && is_ipv4_octet(c)
-      && is_ipv4_octet(d)
+fn is_canonical_port(raw: String) -> Bool {
+  let bytes = <<raw:utf8>>
+  let size = bit_array.byte_size(bytes)
+  case size >= 1 && size <= 5, bytes {
+    True, <<first:unsigned-size(8), _:bits>> if first >= 0x31 && first <= 0x39 ->
+      all_ascii_digits(bytes)
+      && case int.parse(raw) {
+        Ok(p) -> p >= 1 && p <= 65_535
+        Error(Nil) -> False
+      }
+    _, _ -> False
+  }
+}
+
+fn is_valid_dns_hostname(host: String) -> Bool {
+  let size = bit_array.byte_size(<<host:utf8>>)
+  case
+    size >= 1
+    && size <= 253
+    && !string.starts_with(host, ".")
+    && !string.ends_with(host, ".")
+  {
+    False -> False
+    True -> list.all(string.split(host, "."), is_valid_dns_label)
+  }
+}
+
+fn is_valid_dns_label(label: String) -> Bool {
+  let bytes = <<label:utf8>>
+  let size = bit_array.byte_size(bytes)
+  size >= 1
+  && size <= 63
+  && !string.starts_with(label, "-")
+  && !string.ends_with(label, "-")
+  && all_dns_label_chars(bytes)
+}
+
+fn all_dns_label_chars(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<b:unsigned-size(8), rest:bits>>
+      if { b >= 0x61 && b <= 0x7A } || { b >= 0x30 && b <= 0x39 } || b == 0x2D
+    -> all_dns_label_chars(rest)
     _ -> False
   }
 }
 
-fn is_ipv4_octet(raw: String) -> Bool {
-  let bytes = <<raw:utf8>>
-  let size = bit_array.byte_size(bytes)
-  size >= 1
-  && size <= 3
-  && all_ascii_digits(bytes)
-  && case int.parse(raw) {
-    Ok(n) -> n >= 0 && n <= 255
-    Error(Nil) -> False
+fn is_ip_like_hostname(host: String) -> Bool {
+  let last_label =
+    string.split(host, ".")
+    |> list.last
+    |> result.unwrap("")
+  let last_bytes = <<last_label:utf8>>
+  let is_decimal = last_label != "" && all_ascii_digits(last_bytes)
+  let is_hex = case string.starts_with(last_label, "0x") {
+    False -> False
+    True -> {
+      let suffix = string.drop_start(last_label, 2)
+      suffix != "" && all_ascii_hex(<<suffix:utf8>>)
+    }
+  }
+  is_decimal || is_hex
+}
+
+fn all_ascii_hex(bytes: BitArray) -> Bool {
+  case bytes {
+    <<>> -> True
+    <<b:unsigned-size(8), rest:bits>>
+      if { b >= 0x30 && b <= 0x39 } || { b >= 0x61 && b <= 0x66 }
+    -> all_ascii_hex(rest)
+    _ -> False
   }
 }
 

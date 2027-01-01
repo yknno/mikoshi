@@ -1,11 +1,13 @@
 import gleam/erlang/process
 import gleam/http/request
 import gleam/http/response
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor
 import gleam/result
+import gleam/set
 import gleam/string
 import gleam/uri
 import kukuri/app as kukuri_app
@@ -47,6 +49,7 @@ import yata/passkey as yata_passkey
 import yata/port as yata_port
 import yata/postgres/schema as yata_schema
 import yata/postgres/store as yata_store
+import yata_authn/webauthn
 
 pub type RunningMikoshi {
   RunningMikoshi(
@@ -114,6 +117,107 @@ pub fn all_migration_status(
     Ok(AllMigrationStatus(kukuri: k_status, mitama: m_status, yata: y_status))
   })
   |> result.map_error(kukuri_app.format_start_error)
+}
+
+/// Deletes stale `yata_passkey_credentials` rows older than the grace window
+/// that no longer have an active (`unlinked_at IS NULL`) `mitama` identity.
+/// Runs inside the periodic maintenance hook as a safety net for cross-tx failures.
+pub fn reconcile_orphaned_passkeys(
+  conn: pog.Connection,
+  now: mikoshi_kernel.Timestamp,
+) -> Result(Int, String) {
+  reconcile_orphaned_passkeys_with_limits(conn, now, 200, 50)
+}
+
+/// Paginated variant of `reconcile_orphaned_passkeys` bounded by `batch_size`
+/// and `max_batches` per sweep so active rows cannot starve later orphans.
+pub fn reconcile_orphaned_passkeys_with_limits(
+  conn: pog.Connection,
+  now: mikoshi_kernel.Timestamp,
+  batch_size: Int,
+  max_batches: Int,
+) -> Result(Int, String) {
+  let clamped_batch = int.max(1, int.min(500, batch_size))
+  let cutoff_sec =
+    int.max(
+      0,
+      mikoshi_kernel.timestamp_to_unix_seconds(now)
+        - yata_passkey.orphan_grace_seconds,
+    )
+  use cutoff_ts <- result.try(
+    mikoshi_kernel.timestamp_from_unix_seconds(cutoff_sec)
+    |> result.replace_error("invalid_orphan_cutoff_timestamp"),
+  )
+  reconcile_orphans_loop(conn, cutoff_ts, None, clamped_batch, max_batches, 0)
+}
+
+fn reconcile_orphans_loop(
+  conn: pog.Connection,
+  cutoff_ts: mikoshi_kernel.Timestamp,
+  cursor: Option(#(Int, String)),
+  batch_size: Int,
+  remaining_batches: Int,
+  deleted_total: Int,
+) -> Result(Int, String) {
+  case remaining_batches <= 0 {
+    True -> Ok(deleted_total)
+    False -> {
+      use page <- result.try(
+        yata_passkey.list_credentials_created_before(
+          conn,
+          cutoff_ts,
+          cursor,
+          batch_size,
+        )
+        |> result.map_error(fn(e) {
+          "list_orphan_passkeys_failed:" <> string.inspect(e)
+        }),
+      )
+      case page {
+        [] -> Ok(deleted_total)
+        _ -> {
+          let candidates = list.map(page, fn(row) { row.0 })
+          use active_subs <- result.try(
+            mitama_repo.list_active_provider_subs_in(
+              conn,
+              mitama_port.classify_pg_error,
+              webauthn.passkey_provider,
+              candidates,
+            )
+            |> result.map_error(fn(e) {
+              "list_active_passkeys_failed:" <> string.inspect(e)
+            }),
+          )
+          let active_set = set.from_list(active_subs)
+          let orphans =
+            list.filter(candidates, fn(cid) { !set.contains(active_set, cid) })
+          use deleted <- result.try(
+            yata_passkey.delete_credentials_created_before(
+              conn,
+              orphans,
+              cutoff_ts,
+            )
+            |> result.map_error(fn(e) {
+              "delete_orphan_passkeys_failed:" <> string.inspect(e)
+            }),
+          )
+          let next_total = deleted_total + deleted
+          case list.length(page) < batch_size, list.last(page) {
+            True, _ | _, Error(Nil) -> Ok(next_total)
+            False, Ok(#(last_id, last_created_at)) ->
+              reconcile_orphans_loop(
+                conn,
+                cutoff_ts,
+                Some(#(last_created_at, last_id)),
+                batch_size,
+                remaining_batches - 1,
+                next_total,
+              )
+          }
+        }
+      }
+    }
+  }
 }
 
 /// Starts `kukuri`, `mitama`, and `yata` inside a single BEAM supervision tree
@@ -215,6 +319,14 @@ fn build_composition_fn(
     let metrics_handle =
       yata_metrics.MetricsHandle(process.named_subject(metrics_name))
     let clock = yata_port.system_clock()
+    let passkey_deps =
+      yata_passkey.PasskeyDeps(
+        conn: ctx.conn,
+        issuer_origin: yata_cfg.issuer_origin,
+        clock: clock,
+        crypto: yata_port.default_attempt_crypto(),
+        metrics: Some(metrics_handle),
+      )
 
     let id_token_port =
       id_token_claims.oidc_id_token_claims_with_active_user_loader(fn(sub) {
@@ -290,14 +402,6 @@ fn build_composition_fn(
               crypto: yata_port.default_attempt_crypto(),
               metrics: Some(metrics_handle),
             )
-          let passkey_deps =
-            yata_passkey.PasskeyDeps(
-              conn: ctx.conn,
-              issuer_origin: yata_cfg.issuer_origin,
-              clock: clock,
-              crypto: yata_port.default_attempt_crypto(),
-              metrics: Some(metrics_handle),
-            )
           fn(req) {
             case
               ui.try_handle(
@@ -354,6 +458,7 @@ fn build_composition_fn(
                   internal_api.try_handle(
                     yata_cfg.base_path,
                     mitama_deps,
+                    passkey_deps,
                     cfg.operator_bearer_token,
                     req,
                   )
@@ -385,15 +490,19 @@ fn build_composition_fn(
               "yata_purge_failed:" <> string.inspect(e)
             }),
           )
-          mitama_repo.expire_all_elapsed_pending_invitations(
-            ctx.conn,
-            mitama_port.classify_pg_error,
-            now,
+          use _ <- result.try(
+            mitama_repo.expire_all_elapsed_pending_invitations(
+              ctx.conn,
+              mitama_port.classify_pg_error,
+              now,
+            )
+            |> result.map(fn(_) { Nil })
+            |> result.map_error(fn(e) {
+              "mitama_expire_invites_failed:" <> string.inspect(e)
+            }),
           )
+          reconcile_orphaned_passkeys(ctx.conn, now)
           |> result.map(fn(_) { Nil })
-          |> result.map_error(fn(e) {
-            "mitama_expire_invites_failed:" <> string.inspect(e)
-          })
         }),
       )
     Ok(kukuri_app.AppComposition(

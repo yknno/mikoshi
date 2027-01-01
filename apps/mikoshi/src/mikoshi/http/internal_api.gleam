@@ -5,6 +5,7 @@ import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
+import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -21,12 +22,15 @@ import mitama_account/account
 import mitama_account/invitation
 import mitama_account/membership
 import mitama_account/organization
+import yata/passkey as yata_passkey
+import yata_authn/webauthn
 
 /// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
 /// with the configured Bearer token using constant-time comparison.
 pub fn try_handle(
   base_path: String,
   mitama_deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   operator_token_opt: Option(String),
   req: Request(String),
 ) -> Option(Response(String)) {
@@ -43,9 +47,10 @@ pub fn try_handle(
                 Post ->
                   case require_json_content_type(req) {
                     Error(resp) -> Some(resp)
-                    Ok(Nil) -> Some(dispatch(mitama_deps, rel_path, req))
+                    Ok(Nil) ->
+                      Some(dispatch(mitama_deps, passkey_deps, rel_path, req))
                   }
-                _ -> Some(dispatch(mitama_deps, rel_path, req))
+                _ -> Some(dispatch(mitama_deps, passkey_deps, rel_path, req))
               }
           }
       }
@@ -54,6 +59,7 @@ pub fn try_handle(
 
 fn dispatch(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   rel_path: String,
   req: Request(String),
 ) -> Response(String) {
@@ -76,7 +82,7 @@ fn dispatch(
     Post, ["internal", "mitama", "organizations", raw_org, "resume"] ->
       handle_resume_org(deps, raw_org, req)
     Post, ["internal", "mitama", "organizations", raw_org, "dissolve"] ->
-      handle_dissolve_org(deps, raw_org, req)
+      handle_dissolve_org(deps, passkey_deps, raw_org, req)
     Post, ["internal", "mitama", "accounts", raw_sub, "suspend"] ->
       handle_emergency_suspend(deps, raw_sub, req)
     Post, ["internal", "mitama", "accounts", raw_sub, "resume"] ->
@@ -965,6 +971,7 @@ fn handle_resume_org(
 
 fn handle_dissolve_org(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   raw_org: String,
   req: Request(String),
 ) -> Response(String) {
@@ -980,7 +987,22 @@ fn handle_dissolve_org(
     _, Error(_) -> json_error(400, "invalid_request", "reason is required")
     Ok(org_id), Ok(reason) ->
       case mitama_service.operator_dissolve_organization(deps, org_id, reason) {
-        Ok(outcome) ->
+        Ok(outcome) -> {
+          list.each(outcome.unlinked_identities, fn(id) {
+            case id.provider == webauthn.passkey_provider {
+              False -> Nil
+              True ->
+                case
+                  yata_passkey.delete_credential(passkey_deps, id.provider_sub)
+                {
+                  Ok(Nil) -> Nil
+                  Error(_) ->
+                    io.println_error(
+                      "{\"level\":\"warn\",\"msg\":\"passkey_credential_cleanup_failed\"}",
+                    )
+                }
+            }
+          })
           json_response(
             200,
             json.object([
@@ -1006,6 +1028,7 @@ fn handle_dissolve_org(
               ),
             ]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
   }

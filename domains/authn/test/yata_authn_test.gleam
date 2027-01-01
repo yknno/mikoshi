@@ -576,6 +576,11 @@ pub fn cbor_decoder_edge_cases_test() {
   assert cbor.decode(<<0xa2, 0x01, 0x01, 0x01, 0x02>>)
     == Error(cbor.DuplicateMapKey)
   assert cbor.decode(<<0x18, 0x01>>) == Error(cbor.NonCanonicalEncoding)
+  // Depth-9 empty array, major 6 tag, and reserved info 28 rejected.
+  assert cbor.decode(<<0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x80>>)
+    == Error(cbor.MaxDepthExceeded)
+  assert cbor.decode(<<0xc0, 0x00>>) == Error(cbor.UnsupportedTag)
+  assert cbor.decode(<<0x1c>>) == Error(cbor.MalformedHeader)
   // Map + bool + null.
   assert cbor.decode(<<0xa2, 0x61, "a":utf8, 0xf5, 0x61, "b":utf8, 0xf6>>)
     == Ok(
@@ -928,4 +933,112 @@ pub fn webauthn_registration_and_assertion_validation_test() {
       verify_signature: fn(_m, _s) { False },
     )
     == Error(webauthn.InvalidAssertionSignature)
+
+  // Hardware-bound assertion emits hwk + acr_passkey_uv; synced passkey (BE=1, BS=1, UV=1, UP=1 = 0x1d) omits hwk.
+  assert mikoshi_contracts.verified_identity_acr(reg.verified_identity)
+    == Some(webauthn.acr_passkey_uv)
+  assert mikoshi_contracts.verified_identity_amr(a0.verified_identity)
+    == ["pop", "hwk", "user"]
+  assert mikoshi_contracts.verified_identity_acr(a0.verified_identity)
+    == Some(webauthn.acr_passkey_uv)
+  let synced_assert_auth = <<rp_id_hash:bits, 0x1d:8, 3:32-big>>
+  let assert Ok(a_synced) =
+    webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: synced_assert_auth,
+      signature_bytes: <<"sig":utf8>>,
+      stored_sign_count: 2,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, _s) { True },
+    )
+  assert mikoshi_contracts.verified_identity_amr(a_synced.verified_identity)
+    == ["pop", "user"]
+  assert mikoshi_contracts.verified_identity_acr(a_synced.verified_identity)
+    == Some(webauthn.acr_passkey_uv)
+
+  // Hardened derive_rp_id rejects alternate IPv4 notations, trailing dot, and non-canonical ports.
+  assert webauthn.derive_rp_id("https://127.1")
+    == Error(webauthn.IpHostNotSupportedForWebAuthn)
+  assert webauthn.derive_rp_id("https://0x7f.0.0.1")
+    == Error(webauthn.IpHostNotSupportedForWebAuthn)
+  assert webauthn.derive_rp_id("https://2130706433")
+    == Error(webauthn.IpHostNotSupportedForWebAuthn)
+  assert webauthn.derive_rp_id("https://localhost.")
+    == Error(webauthn.InvalidIssuerOrigin)
+  assert webauthn.derive_rp_id("https://id.example.com:0443")
+    == Error(webauthn.InvalidIssuerOrigin)
+  assert webauthn.derive_rp_id("https://id.example.com:+443")
+    == Error(webauthn.InvalidIssuerOrigin)
+  assert webauthn.derive_rp_id("https://-bad.example.com")
+    == Error(webauthn.InvalidIssuerOrigin)
+  assert webauthn.derive_rp_id("https://localhost:8443") == Ok("localhost")
+  assert webauthn.derive_rp_id("https://ID.Example.COM:8443")
+    == Ok("id.example.com")
+
+  // RS256 2041-bit modulus (256 bytes starting with 0x01) and even modulus rejected.
+  let exp_bytes = <<0x01, 0x00, 0x01>>
+  let mod_2041 = <<0x01, 0:size(2032), 0x01>>
+  let mod_even = <<0x80, 0:size(2032), 0x00>>
+  let encode_rs = fn(m: BitArray) {
+    <<
+      0xa4,
+      0x01,
+      0x03,
+      0x03,
+      0x39,
+      0x01,
+      0x00,
+      0x20,
+      cbor_bytes(m):bits,
+      0x21,
+      cbor_bytes(exp_bytes):bits,
+    >>
+  }
+  let build_rs_att = fn(cose: BitArray) {
+    let ad = <<
+      rp_id_hash:bits,
+      0x45:8,
+      0:32-big,
+      aaguid:bits,
+      8:16-big,
+      cred_raw:bits,
+      cose:bits,
+    >>
+    build_attestation_object("none", ad, True)
+  }
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: build_rs_att(encode_rs(mod_2041)),
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.InvalidCoseKey)
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: build_rs_att(encode_rs(mod_even)),
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.InvalidCoseKey)
 }

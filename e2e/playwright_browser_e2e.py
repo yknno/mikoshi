@@ -371,6 +371,9 @@ def run_scenarios() -> None:
                     page_a.wait_for_selector("#ceremony-banner", state="visible")
                     # Wait until /login/context enables the Google login button.
                     page_a.wait_for_selector("#google-login-btn:not([disabled])")
+                    assert page_a.locator("#passkey-login-btn").is_hidden(), (
+                        "passkey button must stay hidden during managed onboarding"
+                    )
                     page_a.click("#google-login-btn")
 
                     page_a.wait_for_selector("#consent-details", state="visible")
@@ -492,6 +495,9 @@ def run_scenarios() -> None:
                     page_a.click("#register-passkey-btn")
                     page_a.wait_for_selector("#notice-msg:has-text('Passkey を登録しました')")
                     page_a.wait_for_selector("#identity-list:has-text('Playwright Touch ID')")
+                    assert "ES256" in page_a.locator("#identity-list").inner_text(), (
+                        "expected ES256 algorithm badge on registered Passkey"
+                    )
                     unlink_btns = page_a.locator("#identity-list button:has-text('解除')")
                     assert unlink_btns.count() == 1, (
                         f"expected only Passkey to be unlinkable, got {unlink_btns.count()} buttons"

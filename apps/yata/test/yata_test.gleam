@@ -48,7 +48,7 @@ fn db_url() -> String {
 fn start_pg_pool(label: String) -> pog.Connection {
   let pool_name = process.new_name("yata_test_" <> label)
   let assert Ok(cfg) = pog.url_config(pool_name, db_url())
-  let cfg = pog.pool_size(cfg, 4) |> pog.rows_as_map(False)
+  let cfg = pog.pool_size(cfg, 1) |> pog.rows_as_map(False)
   let ready = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
@@ -920,9 +920,15 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
   assert passkey.finish_registration(deps, sub, es_reg_body)
     == Error(passkey.PasskeyChallengeInvalid)
 
-  // Start ES256 login challenge.
-  let assert Ok(#(att_id_str, att_cookie, login_payload)) =
-    passkey.start_login(deps, flow_id)
+  // Start ES256 login challenge (verify TTL clamping to 45s).
+  let assert Ok(#(att_id_str, att_cookie, att_ttl, login_payload)) =
+    passkey.start_login(deps, flow_id, 45)
+  assert att_ttl == 45
+  let assert Ok(45_000) =
+    json.parse(
+      json.to_string(login_payload),
+      decode.at(["public_key", "timeout"], decode.int),
+    )
   let assert Ok(att_id) = mikoshi_kernel.new_login_attempt_id(att_id_str)
   let assert Ok(login_ch) =
     json.parse(
@@ -932,6 +938,21 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
   let es_signer = fn(msg) { ecdsa.sign(ec_priv, msg, hash.Sha256) }
   let es_assert_body =
     build_assert_payload(login_ch, origin, rp_id, es_cred_b64, 2, es_signer)
+
+  // Padded base64url in clientDataJSON is rejected without burning the challenge.
+  let padded_body =
+    string.replace(
+      es_assert_body,
+      "\"clientDataJSON\":\"",
+      "\"clientDataJSON\":\"=",
+    )
+  assert result.is_error(passkey.verify_login_assertion(
+    deps,
+    flow_id,
+    att_id,
+    att_cookie,
+    padded_body,
+  ))
 
   // Forged cookie MUST NOT burn the legitimate pending login challenge.
   let assert Ok(forged_cookie) =
@@ -959,6 +980,8 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
   assert mikoshi_contracts.verified_identity_sub(verified_es) == es_cred_b64
   assert mikoshi_contracts.verified_identity_amr(verified_es)
     == ["pop", "hwk", "user"]
+  assert mikoshi_contracts.verified_identity_acr(verified_es)
+    == Some(webauthn.acr_passkey_uv)
 
   // Replay with same consumed challenge fails.
   assert passkey.verify_login_assertion(
@@ -971,8 +994,8 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
     == Error(passkey.PasskeyChallengeInvalid)
 
   // Stale/cloned sign_count (2 <= 2) is rejected.
-  let assert Ok(#(att_id2_s, att_cookie2, login_payload2)) =
-    passkey.start_login(deps, flow_id)
+  let assert Ok(#(att_id2_s, att_cookie2, _, login_payload2)) =
+    passkey.start_login(deps, flow_id, 300)
   let assert Ok(att_id2) = mikoshi_kernel.new_login_attempt_id(att_id2_s)
   let assert Ok(login_ch2) =
     json.parse(
@@ -1026,8 +1049,8 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
     passkey.finish_registration(deps, sub, rs_reg_body)
   assert stored_rs.cose_alg == webauthn.cose_alg_rs256
 
-  let assert Ok(#(att_id3_s, att_cookie3, login_payload3)) =
-    passkey.start_login(deps, flow_id)
+  let assert Ok(#(att_id3_s, att_cookie3, _, login_payload3)) =
+    passkey.start_login(deps, flow_id, 300)
   let assert Ok(att_id3) = mikoshi_kernel.new_login_attempt_id(att_id3_s)
   let assert Ok(login_ch3) =
     json.parse(
@@ -1057,8 +1080,8 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
   // 3. purge_expired deletes expired yata_passkey_challenges and keeps active ones.
   let expired_deps =
     passkey.PasskeyDeps(..deps, clock: port.fixed_clock(ts(1_759_999_000)))
-  let assert Ok(_) = passkey.start_login(expired_deps, flow_id)
-  let assert Ok(_) = passkey.start_login(deps, flow_id)
+  let assert Ok(_) = passkey.start_login(expired_deps, flow_id, 300)
+  let assert Ok(_) = passkey.start_login(deps, flow_id, 300)
   let assert Ok(_) = attempt_store.purge_expired(conn, now)
   let count_dec = decode.at([0], decode.int)
   let assert Ok(qres) =
@@ -1078,6 +1101,69 @@ pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
     |> pog.execute(conn)
   // 5 earlier challenges + 1 newly created active challenge remain; the 1 expired challenge was deleted.
   assert qres_active.rows == [6]
+
+  // 4. POST /login/passkey/start rejects ManagedAccountBindingNotice staged invite cookies with 400.
+  let mock = mock_google.start("cid-pk-bind", fn() { 1_760_000_000 })
+  let assert Ok(jwks_h) =
+    jwks_actor.start_unsupervised(mock.endpoints, port.fixed_clock(now), None)
+  let bind_ticket =
+    make_ticket("inv_pk_bind", "secret_pk_bind_0123456789abcdef0123")
+  let bind_spec =
+    mikoshi_contracts.AuthCeremonySpec(
+      ticket: bind_ticket,
+      allowed_methods: [mikoshi_contracts.ExternalOidc("google")],
+      expected_email_hint: Some("alice@bind.test"),
+      notice: mikoshi_contracts.ManagedAccountBindingNotice("Bind Corp"),
+      expires_at: ts(1_760_003_600),
+    )
+  let raw_bind_tk = credential.onboarding_ticket_to_string(bind_ticket)
+  let #(fc_n, fc_v) = make_flow_cookie("flow_pk_bind")
+  let http_deps =
+    yata_http.YataHttpDeps(
+      config: port.YataConfig(
+        issuer_origin: origin,
+        base_path: "",
+        google_client_id: "cid-pk-bind",
+        google_client_secret: "sec-pk-bind",
+        endpoints: mock.endpoints,
+        callback_url: origin <> "/login/google/callback",
+        portal_authorize_url: origin <> "/portal?autostart=1",
+      ),
+      conn: conn,
+      jwks: jwks_h,
+      inspector: port.OnboardingInspectorPort(inspect: fn(_) { Ok(bind_spec) }),
+      resolver: port.AccountResolverPort(resolve: fn(_, _) {
+        Error("unexpected")
+      }),
+      flow: port.LoginFlowPort(
+        extend_login: fn(_) {
+          Ok(port.FlowExtensionInfo(
+            expires_at: ts(1_760_000_120),
+            remaining_seconds: 120,
+          ))
+        },
+        complete_login: fn(_, _) { Error(port.FlowExpiredOrClosed) },
+        cancel_login: fn(_) { Error(port.FlowExpiredOrClosed) },
+      ),
+      clock: port.fixed_clock(now),
+      crypto: port.default_attempt_crypto(),
+      metrics: Some(mh),
+    )
+  let bind_start_req =
+    request.new()
+    |> request.set_method(Post)
+    |> request.set_path("/login/passkey/start")
+    |> request.set_header("origin", origin)
+    |> request.set_header("sec-fetch-site", "same-origin")
+    |> request.set_header("content-type", "application/json")
+    |> request.set_header(
+      "cookie",
+      fc_n <> "=" <> fc_v <> "; __Host-yata_invite=" <> raw_bind_tk,
+    )
+    |> request.set_body("{\"flow_id\":\"flow_pk_bind\"}")
+  let assert Some(bind_start_resp) =
+    yata_http.try_handle(http_deps, bind_start_req)
+  assert bind_start_resp.status == 400
 
   // Prometheus counters reflect passkey operations.
   let prom = metrics.render_prometheus(mh)

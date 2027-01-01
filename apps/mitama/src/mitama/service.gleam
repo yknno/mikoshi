@@ -127,6 +127,7 @@ pub type OperatorDissolvedOrganizationOutcome {
     reclaimed_managed_accounts_count: Int,
     ended_host_engagements_count: Int,
     ended_partner_engagements_count: Int,
+    unlinked_identities: List(ExternalIdentity),
   )
 }
 
@@ -1126,11 +1127,21 @@ pub fn operator_dissolve_organization(
       )
       |> result.map_error(AbortStorage),
     )
+    let unlinked_ids =
+      list.filter_map(locked_ids, fn(si) {
+        case
+          list.any(managed_accs, fn(a) { a.subject == si.identity.subject })
+        {
+          True -> Ok(si.identity)
+          False -> Error(Nil)
+        }
+      })
     Ok(OperatorDissolvedOrganizationOutcome(
       organization: dissolved_org,
       reclaimed_managed_accounts_count: reclaimed_count,
       ended_host_engagements_count: ended_host_count,
       ended_partner_engagements_count: ended_partner_count,
+      unlinked_identities: unlinked_ids,
     ))
   })
 }
@@ -3536,6 +3547,15 @@ pub fn dissolve_organization(
   actor_subject: Subject,
   org_id: OrgId,
 ) -> Result(Organization, MitamaError) {
+  dissolve_organization_with_unlinked(deps, actor_subject, org_id)
+  |> result.map(fn(pair) { pair.0 })
+}
+
+pub fn dissolve_organization_with_unlinked(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  org_id: OrgId,
+) -> Result(#(Organization, List(ExternalIdentity)), MitamaError) {
   run_deactivation_tx(deps, metrics.MetricOrgDissolve, fn(ctx) {
     use org <- result.try(require_active_org_locked(
       ctx.conn,
@@ -3727,7 +3747,11 @@ pub fn dissolve_organization(
       )
       |> result.map_error(AbortStorage),
     )
-    Ok(outcome.organization)
+    let unlinked_ids = case outcome.final_owner_deactivation {
+      None -> []
+      Some(_) -> list.map(actor_ids, fn(si) { si.identity })
+    }
+    Ok(#(outcome.organization, unlinked_ids))
   })
 }
 
