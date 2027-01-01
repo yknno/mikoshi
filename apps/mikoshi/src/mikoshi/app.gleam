@@ -43,6 +43,7 @@ import pog
 import yata/http as yata_http
 import yata/jwks_actor
 import yata/metrics as yata_metrics
+import yata/passkey as yata_passkey
 import yata/port as yata_port
 import yata/postgres/schema as yata_schema
 import yata/postgres/store as yata_store
@@ -289,6 +290,14 @@ fn build_composition_fn(
               crypto: yata_port.default_attempt_crypto(),
               metrics: Some(metrics_handle),
             )
+          let passkey_deps =
+            yata_passkey.PasskeyDeps(
+              conn: ctx.conn,
+              issuer_origin: yata_cfg.issuer_origin,
+              clock: clock,
+              crypto: yata_port.default_attempt_crypto(),
+              metrics: Some(metrics_handle),
+            )
           fn(req) {
             case
               ui.try_handle(
@@ -309,6 +318,7 @@ fn build_composition_fn(
                         yata_cfg.base_path,
                         kukuri_deps,
                         mitama_deps,
+                        passkey_deps,
                         cfg.mitama_resource_uri,
                         req,
                       )

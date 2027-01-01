@@ -170,14 +170,28 @@ pub fn purge_expired(
       )
       case locked {
         False -> Ok(0)
-        True ->
-          pog.query("DELETE FROM yata_login_attempts WHERE expires_at <= $1")
-          |> pog.parameter(
-            pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)),
+        True -> {
+          let now_sec = mikoshi_kernel.timestamp_to_unix_seconds(now)
+          use attempts_purged <- result.try(
+            pog.query("DELETE FROM yata_login_attempts WHERE expires_at <= $1")
+            |> pog.parameter(pog.int(now_sec))
+            |> pog.execute(tx)
+            |> result.map(fn(r) { r.count })
+            |> result.replace_error(AttemptStorageFailure("purge_delete_failed")),
           )
-          |> pog.execute(tx)
-          |> result.map(fn(r) { r.count })
-          |> result.replace_error(AttemptStorageFailure("purge_delete_failed"))
+          use challenges_purged <- result.try(
+            pog.query(
+              "DELETE FROM yata_passkey_challenges WHERE expires_at <= $1",
+            )
+            |> pog.parameter(pog.int(now_sec))
+            |> pog.execute(tx)
+            |> result.map(fn(r) { r.count })
+            |> result.replace_error(AttemptStorageFailure(
+              "purge_passkey_delete_failed",
+            )),
+          )
+          Ok(attempts_purged + challenges_purged)
+        }
       }
     })
   case tx_res {

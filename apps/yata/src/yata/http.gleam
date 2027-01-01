@@ -23,6 +23,7 @@ import pog
 import yata/google_client
 import yata/jwks_actor
 import yata/metrics
+import yata/passkey
 import yata/port.{
   type AccountResolverPort, type ClockPort, type LoginFlowPort,
   type OnboardingInspectorPort, type YataConfig, CompletedExternalAuth,
@@ -67,6 +68,8 @@ pub fn try_handle(
         Get, "/login/context" -> Some(handle_login_context(deps, req))
         Post, "/login/google/start" -> Some(handle_google_start(deps, req))
         Get, "/login/google/callback" -> Some(handle_google_callback(deps, req))
+        Post, "/login/passkey/start" -> Some(handle_passkey_start(deps, req))
+        Post, "/login/passkey/finish" -> Some(handle_passkey_finish(deps, req))
         _, _ -> None
       }
   }
@@ -245,7 +248,9 @@ fn handle_login_context(
                     "flow_expired",
                     "authorization flow is expired or missing",
                   )
-                Some(_) ->
+                Some(_) -> {
+                  let pk_supported =
+                    passkey.is_supported(deps.config.issuer_origin)
                   case read_staged_invite_cookie(req) {
                     None ->
                       json_response(
@@ -253,25 +258,33 @@ fn handle_login_context(
                         json.object([
                           #("flow_id", json.string(raw_flow_id)),
                           #("has_invitation", json.bool(False)),
+                          #("passkey_enabled", json.bool(pk_supported)),
                         ]),
                       )
                     Some(ticket) ->
                       case deps.inspector.inspect(ticket) {
-                        Ok(spec) ->
+                        Ok(spec) -> {
+                          let allow_pk = case spec.notice {
+                            ManagedAccountBindingNotice(_) -> False
+                            OrganizationJoinNotice(_) -> pk_supported
+                          }
                           json_response(
                             200,
                             json.object([
                               #("flow_id", json.string(raw_flow_id)),
                               #("has_invitation", json.bool(True)),
+                              #("passkey_enabled", json.bool(allow_pk)),
                               #("ceremony", encode_ceremony_spec(spec)),
                             ]),
                           )
+                        }
                         Error(port.OnboardingTicketInvalid) ->
                           json_response(
                             200,
                             json.object([
                               #("flow_id", json.string(raw_flow_id)),
                               #("has_invitation", json.bool(False)),
+                              #("passkey_enabled", json.bool(pk_supported)),
                             ]),
                           )
                           |> response.prepend_header(
@@ -286,7 +299,341 @@ fn handle_login_context(
                           )
                       }
                   }
+                }
               }
+          }
+      }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POST /login/passkey/start & POST /login/passkey/finish
+// ---------------------------------------------------------------------------
+
+fn passkey_deps_from_http(deps: YataHttpDeps) -> passkey.PasskeyDeps {
+  passkey.PasskeyDeps(
+    conn: deps.conn,
+    issuer_origin: deps.config.issuer_origin,
+    clock: deps.clock,
+    crypto: deps.crypto,
+    metrics: deps.metrics,
+  )
+}
+
+fn handle_passkey_start(
+  deps: YataHttpDeps,
+  req: Request(String),
+) -> Response(String) {
+  case verify_same_origin_post(deps.config.issuer_origin, req) {
+    Error(resp) -> resp
+    Ok(Nil) ->
+      case require_json_content_type(req) {
+        Error(resp) -> resp
+        Ok(Nil) -> {
+          let decoder = {
+            use raw_flow_id <- decode.field("flow_id", decode.string)
+            decode.success(raw_flow_id)
+          }
+          case json.parse(from: req.body, using: decoder) {
+            Error(_) ->
+              json_error(400, "invalid_request", "invalid start payload")
+            Ok(raw_flow_id) ->
+              case mikoshi_kernel.new_auth_flow_id(raw_flow_id) {
+                Error(_) ->
+                  json_error(400, "invalid_request", "invalid flow_id")
+                Ok(flow_id) ->
+                  case read_flow_cookie(req, flow_id) {
+                    None ->
+                      json_error(
+                        400,
+                        "flow_expired",
+                        "authorization flow is expired or missing",
+                      )
+                    Some(flow_cookie) ->
+                      case deps.flow.extend_login(flow_cookie) {
+                        Error(FlowExpiredOrClosed) ->
+                          json_error(
+                            400,
+                            "flow_expired",
+                            "authorization flow is expired or closed",
+                          )
+                        Error(FlowCsrfRejected) ->
+                          json_error(
+                            403,
+                            "access_denied",
+                            "invalid flow cookie",
+                          )
+                        Error(port.FlowOpFailed(_)) ->
+                          json_error(
+                            500,
+                            "server_error",
+                            "failed to extend login flow",
+                          )
+                        Ok(ext) if ext.remaining_seconds <= 0 ->
+                          json_error(
+                            400,
+                            "flow_expired",
+                            "authorization flow is expired or closed",
+                          )
+                        Ok(_) ->
+                          case
+                            passkey.start_login(
+                              passkey_deps_from_http(deps),
+                              flow_id,
+                            )
+                          {
+                            Error(passkey.PasskeyNotSupported) ->
+                              json_error(
+                                400,
+                                "passkey_not_supported",
+                                "passkey is not enabled for this origin",
+                              )
+                            Error(_) ->
+                              json_error(
+                                503,
+                                "temporarily_unavailable",
+                                "failed to start passkey login",
+                              )
+                            Ok(#(_raw_attempt_id, cookie, payload)) -> {
+                              let attempt_id =
+                                credential.login_attempt_cookie_attempt_id(
+                                  cookie,
+                                )
+                              case
+                                credential.login_attempt_cookie_name(attempt_id)
+                              {
+                                Error(_) ->
+                                  json_error(
+                                    500,
+                                    "server_error",
+                                    "failed to construct attempt cookie",
+                                  )
+                                Ok(cookie_name) -> {
+                                  let set_cookie =
+                                    set_host_cookie_header(
+                                      cookie_name,
+                                      credential.login_attempt_cookie_to_string(
+                                        cookie,
+                                      ),
+                                      passkey.challenge_ttl_seconds,
+                                    )
+                                  json_response(200, payload)
+                                  |> response.prepend_header(
+                                    "set-cookie",
+                                    set_cookie,
+                                  )
+                                }
+                              }
+                            }
+                          }
+                      }
+                  }
+              }
+          }
+        }
+      }
+  }
+}
+
+fn handle_passkey_finish(
+  deps: YataHttpDeps,
+  req: Request(String),
+) -> Response(String) {
+  case verify_same_origin_post(deps.config.issuer_origin, req) {
+    Error(resp) -> resp
+    Ok(Nil) ->
+      case require_json_content_type(req) {
+        Error(resp) -> resp
+        Ok(Nil) -> {
+          let decoder = {
+            use raw_flow_id <- decode.field("flow_id", decode.string)
+            use raw_attempt_id <- decode.field("attempt_id", decode.string)
+            decode.success(#(raw_flow_id, raw_attempt_id))
+          }
+          case json.parse(from: req.body, using: decoder) {
+            Error(_) ->
+              json_error(400, "invalid_request", "invalid finish payload")
+            Ok(#(raw_flow_id, raw_attempt_id)) ->
+              case
+                mikoshi_kernel.new_auth_flow_id(raw_flow_id),
+                mikoshi_kernel.new_login_attempt_id(raw_attempt_id)
+              {
+                Ok(flow_id), Ok(attempt_id) ->
+                  case credential.login_attempt_cookie_name(attempt_id) {
+                    Error(_) ->
+                      json_error(400, "invalid_request", "invalid attempt_id")
+                    Ok(cookie_name) -> {
+                      let clear_attempt_hdr =
+                        clear_host_cookie_header(cookie_name)
+                      case
+                        read_flow_cookie(req, flow_id),
+                        read_attempt_cookie(req, cookie_name)
+                      {
+                        None, _ ->
+                          json_error(
+                            400,
+                            "flow_expired",
+                            "authorization flow is expired or missing",
+                          )
+                        _, None ->
+                          json_error(
+                            403,
+                            "access_denied",
+                            "passkey login challenge is missing or invalid",
+                          )
+                        Some(flow_cookie), Some(attempt_cookie) ->
+                          finish_passkey_login(
+                            deps,
+                            flow_id,
+                            flow_cookie,
+                            attempt_id,
+                            attempt_cookie,
+                            req.body,
+                            clear_attempt_hdr,
+                          )
+                      }
+                    }
+                  }
+                _, _ ->
+                  json_error(
+                    400,
+                    "invalid_request",
+                    "invalid flow_id or attempt_id",
+                  )
+              }
+          }
+        }
+      }
+  }
+}
+
+fn finish_passkey_login(
+  deps: YataHttpDeps,
+  flow_id: AuthFlowId,
+  flow_cookie: FlowBrowserCookie,
+  attempt_id: mikoshi_kernel.LoginAttemptId,
+  attempt_cookie: LoginAttemptCookie,
+  raw_body: String,
+  clear_attempt_hdr: String,
+) -> Response(String) {
+  let with_clear = fn(resp: Response(String)) {
+    response.prepend_header(resp, "set-cookie", clear_attempt_hdr)
+  }
+  case
+    passkey.verify_login_assertion(
+      passkey_deps_from_http(deps),
+      flow_id,
+      attempt_id,
+      attempt_cookie,
+      raw_body,
+    )
+  {
+    Error(passkey.PasskeyCsrfRejected) ->
+      json_error(
+        403,
+        "access_denied",
+        "passkey login challenge is missing or invalid",
+      )
+    Error(passkey.PasskeyStorageError(_)) ->
+      json_error(503, "temporarily_unavailable", "temporary error")
+    Error(passkey.PasskeyNotSupported) ->
+      json_error(
+        400,
+        "passkey_not_supported",
+        "passkey is not enabled for this origin",
+      )
+    Error(passkey.PasskeyBadRequest(msg)) ->
+      json_error(400, "invalid_request", msg)
+    Error(passkey.PasskeyChallengeInvalid) ->
+      json_error(
+        400,
+        "invalid_challenge",
+        "passkey login challenge is missing or expired",
+      )
+      |> with_clear
+    Error(_) ->
+      json_error(401, "access_denied", "このアカウントではログインできません。")
+      |> with_clear
+    Ok(verified_identity) ->
+      case deps.flow.extend_login(flow_cookie) {
+        Error(FlowExpiredOrClosed) ->
+          json_error(
+            400,
+            "flow_expired",
+            "authorization flow is expired or closed",
+          )
+          |> with_clear
+        Error(FlowCsrfRejected) ->
+          json_error(403, "access_denied", "invalid flow cookie")
+          |> with_clear
+        Error(port.FlowOpFailed(_)) ->
+          json_error(503, "temporarily_unavailable", "temporary error")
+          |> with_clear
+        Ok(ext) if ext.remaining_seconds <= 0 ->
+          json_error(
+            400,
+            "flow_expired",
+            "authorization flow is expired or closed",
+          )
+          |> with_clear
+        Ok(_) ->
+          case deps.resolver.resolve(verified_identity, None) {
+            Error(_) ->
+              json_error(503, "temporarily_unavailable", "temporary error")
+              |> with_clear
+            Ok(LoginRejected(_audit_reason)) -> {
+              record_login_rejected(deps.metrics)
+              json_error(403, "access_denied", "このアカウントではログインできません。")
+              |> with_clear
+            }
+            Ok(LoginAllowed(subject:, claim_material:)) -> {
+              record_login_allowed(deps.metrics)
+              let completed =
+                CompletedExternalAuth(
+                  subject: subject,
+                  authenticated_at: mikoshi_contracts.verified_identity_authenticated_at(
+                    verified_identity,
+                  ),
+                  amr: mikoshi_contracts.verified_identity_amr(
+                    verified_identity,
+                  ),
+                  acr: mikoshi_contracts.verified_identity_acr(
+                    verified_identity,
+                  ),
+                  claim_material: claim_material,
+                )
+              case deps.flow.complete_login(flow_cookie, completed) {
+                Ok(verifier) -> {
+                  let callback =
+                    deps.config.base_path
+                    <> "/oauth/login/callback?verifier="
+                    <> uri.percent_encode(credential.login_verifier_to_string(
+                      verifier,
+                    ))
+                  json_response(
+                    200,
+                    json.object([
+                      #("status", json.string("ok")),
+                      #("redirect_to", json.string(callback)),
+                    ]),
+                  )
+                  |> with_clear
+                }
+                Error(FlowExpiredOrClosed) ->
+                  json_error(
+                    400,
+                    "flow_expired",
+                    "authorization flow is expired or closed",
+                  )
+                  |> with_clear
+                Error(FlowCsrfRejected) ->
+                  json_error(403, "access_denied", "invalid flow cookie")
+                  |> with_clear
+                Error(port.FlowOpFailed(_)) ->
+                  json_error(503, "temporarily_unavailable", "temporary error")
+                  |> with_clear
+              }
+            }
           }
       }
   }

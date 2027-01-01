@@ -54,7 +54,7 @@ fn truncate_all_tables(db_url: String) -> Nil {
   let assert Ok(started) = pog.start(pog.pool_size(pog_cfg, 1))
   let conn = started.data
   let stmts = [
-    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE yata_passkey_challenges, yata_passkey_credentials, yata_login_attempts, mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
     "DELETE FROM kagura_jobs",
   ]
   list.each(stmts, fn(sql) {

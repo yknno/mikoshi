@@ -15,6 +15,10 @@ pub type MetricsMsg {
   IncGoogleTokenErr
   IncJwksRefreshOk
   IncJwksRefreshErr
+  IncPasskeyRegOk
+  IncPasskeyRegErr
+  IncPasskeyAssertOk
+  IncPasskeyAssertErr
   ObserveGoogleTokenDurationMs(duration_ms: Int)
   Render(reply: Subject(String))
 }
@@ -27,13 +31,17 @@ pub type MetricsState {
     google_token_err: Int,
     jwks_refresh_ok: Int,
     jwks_refresh_err: Int,
+    passkey_reg_ok: Int,
+    passkey_reg_err: Int,
+    passkey_assert_ok: Int,
+    passkey_assert_err: Int,
     google_token_duration_ms_sum: Int,
     google_token_duration_ms_count: Int,
   )
 }
 
 pub fn initial_state() -> MetricsState {
-  MetricsState(0, 0, 0, 0, 0, 0, 0, 0)
+  MetricsState(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 }
 
 pub fn start_unsupervised() -> Result(MetricsHandle, actor.StartError) {
@@ -72,6 +80,22 @@ pub fn inc_google_token_ok(h: MetricsHandle) -> Nil {
 
 pub fn inc_google_token_err(h: MetricsHandle) -> Nil {
   process.send(h.subject, IncGoogleTokenErr)
+}
+
+pub fn inc_passkey_reg_ok(h: MetricsHandle) -> Nil {
+  process.send(h.subject, IncPasskeyRegOk)
+}
+
+pub fn inc_passkey_reg_err(h: MetricsHandle) -> Nil {
+  process.send(h.subject, IncPasskeyRegErr)
+}
+
+pub fn inc_passkey_assert_ok(h: MetricsHandle) -> Nil {
+  process.send(h.subject, IncPasskeyAssertOk)
+}
+
+pub fn inc_passkey_assert_err(h: MetricsHandle) -> Nil {
+  process.send(h.subject, IncPasskeyAssertErr)
 }
 
 pub fn observe_google_token_duration_ms(
@@ -126,6 +150,22 @@ fn handle_msg(
       actor.continue(
         MetricsState(..state, jwks_refresh_err: state.jwks_refresh_err + 1),
       )
+    IncPasskeyRegOk ->
+      actor.continue(
+        MetricsState(..state, passkey_reg_ok: state.passkey_reg_ok + 1),
+      )
+    IncPasskeyRegErr ->
+      actor.continue(
+        MetricsState(..state, passkey_reg_err: state.passkey_reg_err + 1),
+      )
+    IncPasskeyAssertOk ->
+      actor.continue(
+        MetricsState(..state, passkey_assert_ok: state.passkey_assert_ok + 1),
+      )
+    IncPasskeyAssertErr ->
+      actor.continue(
+        MetricsState(..state, passkey_assert_err: state.passkey_assert_err + 1),
+      )
     ObserveGoogleTokenDurationMs(ms) -> {
       let clamped = case ms < 0 {
         True -> 0
@@ -159,6 +199,14 @@ fn handle_msg(
         <> int.to_string(state.jwks_refresh_ok)
         <> "\nyata_jwks_refresh_total{outcome=\"error\"} "
         <> int.to_string(state.jwks_refresh_err)
+        <> "\nyata_passkey_registrations_total{outcome=\"ok\"} "
+        <> int.to_string(state.passkey_reg_ok)
+        <> "\nyata_passkey_registrations_total{outcome=\"error\"} "
+        <> int.to_string(state.passkey_reg_err)
+        <> "\nyata_passkey_assertions_total{outcome=\"ok\"} "
+        <> int.to_string(state.passkey_assert_ok)
+        <> "\nyata_passkey_assertions_total{outcome=\"error\"} "
+        <> int.to_string(state.passkey_assert_err)
         <> "\n"
       process.send(reply, body)
       actor.continue(state)

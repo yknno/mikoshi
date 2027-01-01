@@ -8,8 +8,10 @@ import mikoshi_kernel
 import mikoshi_kernel/credential
 import yata_authn
 import yata_authn/attempt
+import yata_authn/cbor
 import yata_authn/google_id_token
 import yata_authn/jwks_cache
+import yata_authn/webauthn
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -548,4 +550,382 @@ pub fn jwks_cache_rotation_cooldown_and_stale_grace_test() {
 
 fn bit_array_join_strings(items: List(String)) -> String {
   list.fold(items, "", fn(acc, s) { acc <> s })
+}
+
+pub fn cbor_decoder_edge_cases_test() {
+  // Empty input rejected.
+  assert cbor.decode(<<>>) == Error(cbor.EmptyInput)
+  // Indefinite-length array rejected.
+  assert cbor.decode(<<0x9f, 0xff>>) == Error(cbor.IndefiniteLengthUnsupported)
+  // Float rejected.
+  assert cbor.decode(<<0xfb, 0:64>>) == Error(cbor.UnsupportedSimpleOrFloat)
+  // Trailing bytes rejected by decode, returned by decode_prefix.
+  assert cbor.decode(<<0x01, 0x02>>) == Error(cbor.TrailingBytes)
+  assert cbor.decode_prefix(<<0x01, 0x02>>) == Ok(#(cbor.CborInt(1), <<0x02>>))
+  // Negative int: -7 -> major 1, arg 6 (0x26); -257 -> major 1, info 25, arg 256 (0x39, 0x01, 0x00).
+  assert cbor.decode(<<0x26>>) == Ok(cbor.CborInt(-7))
+  assert cbor.decode(<<0x39, 0x01, 0x00>>) == Ok(cbor.CborInt(-257))
+  // Invalid UTF-8 rejected.
+  assert cbor.decode(<<0x62, 0xff, 0xfe>>) == Error(cbor.InvalidUtf8Text)
+  // Too-deep nesting rejected.
+  let deep = <<0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01>>
+  assert cbor.decode(deep) == Error(cbor.MaxDepthExceeded)
+  // Excessive collection length rejected without allocating.
+  assert cbor.decode(<<0x98, 0x41>>) == Error(cbor.CollectionTooLarge)
+  // Duplicate map keys and non-canonical overlong integers rejected.
+  assert cbor.decode(<<0xa2, 0x01, 0x01, 0x01, 0x02>>)
+    == Error(cbor.DuplicateMapKey)
+  assert cbor.decode(<<0x18, 0x01>>) == Error(cbor.NonCanonicalEncoding)
+  // Map + bool + null.
+  assert cbor.decode(<<0xa2, 0x61, "a":utf8, 0xf5, 0x61, "b":utf8, 0xf6>>)
+    == Ok(
+      cbor.CborMap([
+        #(cbor.CborText("a"), cbor.CborBool(True)),
+        #(cbor.CborText("b"), cbor.CborNull),
+      ]),
+    )
+}
+
+fn cbor_uint(major: Int, n: Int) -> BitArray {
+  let prefix = major * 32
+  case n {
+    _ if n < 24 -> <<{ prefix + n }:8>>
+    _ if n < 256 -> <<{ prefix + 24 }:8, n:8>>
+    _ -> <<{ prefix + 25 }:8, n:16-big>>
+  }
+}
+
+fn cbor_bytes(b: BitArray) -> BitArray {
+  let len = bit_array.byte_size(b)
+  <<cbor_uint(2, len):bits, b:bits>>
+}
+
+fn cbor_text(s: String) -> BitArray {
+  let b = <<s:utf8>>
+  let len = bit_array.byte_size(b)
+  <<cbor_uint(3, len):bits, b:bits>>
+}
+
+fn cbor_int(n: Int) -> BitArray {
+  case n >= 0 {
+    True -> cbor_uint(0, n)
+    False -> cbor_uint(1, -1 - n)
+  }
+}
+
+fn build_es256_cose_key(x: BitArray, y: BitArray) -> BitArray {
+  // {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+  <<
+    0xa5,
+    cbor_int(1):bits,
+    cbor_int(2):bits,
+    cbor_int(3):bits,
+    cbor_int(-7):bits,
+    cbor_int(-1):bits,
+    cbor_int(1):bits,
+    cbor_int(-2):bits,
+    cbor_bytes(x):bits,
+    cbor_int(-3):bits,
+    cbor_bytes(y):bits,
+  >>
+}
+
+fn build_attestation_object(
+  fmt: String,
+  auth_data: BitArray,
+  empty_stmt: Bool,
+) -> BitArray {
+  let stmt = case empty_stmt {
+    True -> <<0xa0>>
+    False -> <<0xa1, cbor_text("sig"):bits, cbor_bytes(<<1, 2>>):bits>>
+  }
+  <<
+    0xa3,
+    cbor_text("fmt"):bits,
+    cbor_text(fmt):bits,
+    cbor_text("authData"):bits,
+    cbor_bytes(auth_data):bits,
+    cbor_text("attStmt"):bits,
+    stmt:bits,
+  >>
+}
+
+pub fn webauthn_registration_and_assertion_validation_test() {
+  // RP ID derivation rejects IP literals and non-HTTPS.
+  assert webauthn.derive_rp_id("https://localhost:8443") == Ok("localhost")
+  assert webauthn.derive_rp_id("https://ID.EXAMPLE.COM") == Ok("id.example.com")
+  assert webauthn.derive_rp_id("https://127.0.0.1:8443")
+    == Error(webauthn.IpHostNotSupportedForWebAuthn)
+  assert webauthn.derive_rp_id("https://[::1]:8443")
+    == Error(webauthn.IpHostNotSupportedForWebAuthn)
+  assert webauthn.derive_rp_id("http://localhost:8080")
+    == Error(webauthn.InvalidIssuerOrigin)
+
+  let rp_id = "localhost"
+  let origin = "https://localhost:8443"
+  let rp_id_hash = test_sha256(<<rp_id:utf8>>)
+  let challenge = "challenge-b64url-0123456789"
+  let assert Ok(ch_hash) =
+    mikoshi_kernel.token_hash_from_bytes(test_sha256(<<challenge:utf8>>))
+  let now = ts(1_700_000_000)
+  let cred_raw = <<1, 2, 3, 4, 5, 6, 7, 8>>
+  let cred_b64 = bit_array.base64_url_encode(cred_raw, False)
+  let aaguid = <<0:128>>
+  let x = <<11:256>>
+  let y = <<22:256>>
+  let cose_key = build_es256_cose_key(x, y)
+  // flags: UP (0x01) | UV (0x04) | AT (0x40) = 0x45
+  let reg_auth_data = <<
+    rp_id_hash:bits,
+    0x45:8,
+    0:32-big,
+    aaguid:bits,
+    8:16-big,
+    cred_raw:bits,
+    cose_key:bits,
+  >>
+  let att_obj = build_attestation_object("none", reg_auth_data, True)
+  let reg_cd =
+    webauthn.ClientDataInput(
+      raw_bytes: <<"{\"type\":\"webauthn.create\"}":utf8>>,
+      ceremony_type: "webauthn.create",
+      challenge_b64url: challenge,
+      origin: origin,
+      cross_origin: Some(False),
+    )
+
+  // Valid ES256 registration succeeds.
+  let assert Ok(reg) =
+    webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: att_obj,
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+  assert reg.credential_id_b64url == cred_b64
+  assert reg.cose_alg == -7
+  assert reg.cose_key_bytes == cose_key
+  assert mikoshi_contracts.verified_identity_provider(reg.verified_identity)
+    == "passkey"
+  assert mikoshi_contracts.verified_identity_amr(reg.verified_identity)
+    == [
+      "pop",
+      "hwk",
+      "user",
+    ]
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(reg.verified_identity),
+    )
+    == mikoshi_contracts.NoEmailView
+
+  // `fmt: "none"` with non-empty attStmt rejected.
+  let bad_att = build_attestation_object("none", reg_auth_data, False)
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: bad_att,
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.InvalidAttestationObject)
+
+  // Missing UV rejected when required.
+  let no_uv_auth_data = <<
+    rp_id_hash:bits,
+    0x41:8,
+    0:32-big,
+    aaguid:bits,
+    8:16-big,
+    cred_raw:bits,
+    cose_key:bits,
+  >>
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: build_attestation_object(
+        "none",
+        no_uv_auth_data,
+        True,
+      ),
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.UserNotVerified)
+
+  // Cross-origin rejected.
+  assert webauthn.validate_registration(
+      client_data: webauthn.ClientDataInput(..reg_cd, cross_origin: Some(True)),
+      attestation_object: att_obj,
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.CrossOriginNotAllowed)
+
+  // Credential ID mismatch rejected.
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: att_obj,
+      expected_raw_id_b64url: "wrong-id",
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.CredentialIdMismatch)
+
+  // Invalid backup flags (BS=1, BE=0) rejected.
+  let bad_bs_auth = <<
+    rp_id_hash:bits,
+    0x55:8,
+    0:32-big,
+    aaguid:bits,
+    8:16-big,
+    cred_raw:bits,
+    cose_key:bits,
+  >>
+  assert webauthn.validate_registration(
+      client_data: reg_cd,
+      attestation_object: build_attestation_object("none", bad_bs_auth, True),
+      expected_raw_id_b64url: cred_b64,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      base64url_encode: fn(b) { bit_array.base64_url_encode(b, False) },
+      hash_equal: test_hash_equal,
+    )
+    == Error(webauthn.InvalidBackupFlags)
+
+  // Assertion: valid with sign_count 0 -> 0 and 1 -> 2; clone suspected on 5 -> 5 or 5 -> 4.
+  let get_cd =
+    webauthn.ClientDataInput(
+      raw_bytes: <<"{\"type\":\"webauthn.get\"}":utf8>>,
+      ceremony_type: "webauthn.get",
+      challenge_b64url: challenge,
+      origin: origin,
+      cross_origin: None,
+    )
+  let assert_auth_0 = <<rp_id_hash:bits, 0x05:8, 0:32-big>>
+  let assert Ok(a0) =
+    webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: assert_auth_0,
+      signature_bytes: <<"sig":utf8>>,
+      stored_sign_count: 0,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, s) { s == <<"sig":utf8>> },
+    )
+  assert a0.next_sign_count == 0
+
+  let assert_auth_2 = <<rp_id_hash:bits, 0x05:8, 2:32-big>>
+  let assert Ok(a2) =
+    webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: assert_auth_2,
+      signature_bytes: <<"sig":utf8>>,
+      stored_sign_count: 1,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, _s) { True },
+    )
+  assert a2.next_sign_count == 2
+
+  assert webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: assert_auth_2,
+      signature_bytes: <<"sig":utf8>>,
+      stored_sign_count: 5,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, _s) { True },
+    )
+    == Error(webauthn.ClonedCredentialSuspected(stored: 5, presented: 2))
+
+  // AT flag set during assertion rejected.
+  let assert_with_at = <<rp_id_hash:bits, 0x45:8, 3:32-big>>
+  assert webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: assert_with_at,
+      signature_bytes: <<"sig":utf8>>,
+      stored_sign_count: 0,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, _s) { True },
+    )
+    == Error(webauthn.UnexpectedAttestedDataInAssertion)
+
+  // Invalid signature rejected.
+  assert webauthn.validate_assertion(
+      credential_id_b64url: cred_b64,
+      client_data: get_cd,
+      authenticator_data: assert_auth_2,
+      signature_bytes: <<"bad":utf8>>,
+      stored_sign_count: 0,
+      expected_origin: origin,
+      expected_rp_id: rp_id,
+      expected_challenge_hash: ch_hash,
+      require_user_verification: True,
+      now: now,
+      sha256: test_sha256,
+      hash_equal: test_hash_equal,
+      verify_signature: fn(_m, _s) { False },
+    )
+    == Error(webauthn.InvalidAssertionSignature)
 }

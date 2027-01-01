@@ -31,6 +31,42 @@ pub fn migrations() -> List(Migration) {
       name: "initial_yata_schema",
       statements: v1_ddl_statements(),
     ),
+    Migration(
+      version: 2,
+      name: "passkey_credentials_and_challenges",
+      statements: v2_ddl_statements(),
+    ),
+  ]
+}
+
+pub fn v2_ddl_statements() -> List(String) {
+  [
+    "CREATE TABLE IF NOT EXISTS yata_passkey_credentials (
+      credential_id TEXT COLLATE \"C\" PRIMARY KEY CHECK (octet_length(credential_id) BETWEEN 1 AND 255),
+      cose_alg INTEGER NOT NULL CHECK (cose_alg IN (-7, -257)),
+      public_key_spki BYTEA NOT NULL CHECK (octet_length(public_key_spki) BETWEEN 32 AND 2048),
+      sign_count BIGINT NOT NULL CHECK (sign_count >= 0),
+      aaguid BYTEA NOT NULL CHECK (octet_length(aaguid) = 16),
+      label TEXT NOT NULL CHECK (octet_length(label) BETWEEN 1 AND 128),
+      created_at BIGINT NOT NULL CHECK (created_at >= 0),
+      last_used_at BIGINT NOT NULL CHECK (last_used_at >= created_at)
+    )",
+    "CREATE TABLE IF NOT EXISTS yata_passkey_challenges (
+      id TEXT COLLATE \"C\" PRIMARY KEY,
+      purpose TEXT NOT NULL CHECK (purpose IN ('login', 'register')),
+      flow_id TEXT COLLATE \"C\",
+      cookie_hash BYTEA CHECK (cookie_hash IS NULL OR octet_length(cookie_hash) = 32),
+      subject TEXT COLLATE \"C\",
+      challenge_hash BYTEA NOT NULL CHECK (octet_length(challenge_hash) = 32),
+      created_at BIGINT NOT NULL CHECK (created_at >= 0),
+      expires_at BIGINT NOT NULL CHECK (expires_at > created_at),
+      consumed_at BIGINT CHECK (consumed_at IS NULL OR consumed_at >= created_at),
+      CONSTRAINT yata_passkey_challenges_purpose_chk CHECK (
+        (purpose = 'login' AND flow_id IS NOT NULL AND cookie_hash IS NOT NULL AND subject IS NULL)
+        OR (purpose = 'register' AND subject IS NOT NULL AND flow_id IS NULL AND cookie_hash IS NULL)
+      )
+    )",
+    "CREATE INDEX IF NOT EXISTS yata_passkey_challenges_expires_idx ON yata_passkey_challenges (expires_at)",
   ]
 }
 
@@ -180,7 +216,9 @@ pub fn purge_advisory_lock_key() -> #(Int, Int) {
 }
 
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, String) {
-  pog.query("TRUNCATE TABLE yata_login_attempts")
+  pog.query(
+    "TRUNCATE TABLE yata_login_attempts, yata_passkey_challenges, yata_passkey_credentials",
+  )
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
   |> result.replace_error("truncate_failed")

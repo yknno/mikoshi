@@ -43,7 +43,7 @@ packages = [
   { name = "pgo", version = "0.20.0", build_tools = ["rebar3"], requirements = ["backoff", "opentelemetry_api", "pg_types"], otp_app = "pgo", source = "hex", outer_checksum = "2F11E6649CEB38E569EF56B16BE1D04874AE5B11A02867080A2817CE423C683B" },
   { name = "pog", version = "4.1.0", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_otp", "gleam_stdlib", "gleam_time", "pgo"], otp_app = "pog", source = "hex", outer_checksum = "E4AFBA39A5FAA2E77291836C9683ADE882E65A06AB28CA7D61AE7A3AD61EBBD5" },
   { name = "splitter", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "splitter", source = "hex", outer_checksum = "8F1485306E0D59168A39E12ED8844F9F616EC59C3C63AFCFDAE04DBD68690CBC" },
-  { name = "yata", version = "0.1.0", build_tools = ["gleam"], requirements = ["envoy", "exception", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_httpc", "gleam_json", "gleam_otp", "gleam_stdlib", "gleam_time", "gose", "mikoshi_contracts", "mikoshi_kernel", "mist", "pog", "yata_authn"], source = "local", path = "../yata" },
+  { name = "yata", version = "0.1.0", build_tools = ["gleam"], requirements = ["envoy", "exception", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_httpc", "gleam_json", "gleam_otp", "gleam_stdlib", "gleam_time", "gose", "kryptos", "mikoshi_contracts", "mikoshi_kernel", "mist", "pog", "yata_authn"], source = "local", path = "../yata" },
   { name = "yata_authn", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib", "mikoshi_contracts", "mikoshi_kernel"], source = "local", path = "../../domains/authn" },
 ]
 
@@ -60,6 +60,7 @@ gleam_stdlib = { version = ">= 1.0.0 and < 2.0.0" }
 gleam_time = { version = ">= 1.12.0 and < 2.0.0" }
 gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
 kagura = { path = "../../kagura" }
+kryptos = { version = ">= 1.6.0 and < 2.0.0" }
 kukuri = { path = "../kukuri" }
 kukuri_client = { path = "../../domains/client" }
 kukuri_flow = { path = "../../domains/flow" }

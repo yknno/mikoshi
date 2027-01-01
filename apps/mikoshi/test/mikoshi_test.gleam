@@ -18,6 +18,9 @@ import gleam/string
 import gleam/uri
 import gleeunit
 import kagura
+import kryptos/ec
+import kryptos/ecdsa
+import kryptos/hash
 import kukuri/app as kukuri_app
 import kukuri/config as kukuri_config
 import kukuri/http/internal as kukuri_internal
@@ -94,7 +97,7 @@ fn truncate_all_tables(db_url: String) -> Nil {
   let assert Ok(started) = pog.start(pog.pool_size(pog_cfg, 1))
   let conn = started.data
   let stmts = [
-    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE yata_passkey_challenges, yata_passkey_credentials, yata_login_attempts, mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
     "DELETE FROM kagura_jobs",
   ]
   list.each(stmts, fn(sql) {
@@ -3675,4 +3678,459 @@ pub fn operator_read_apis_and_metrics_http_e2e_test() {
     "yata_google_token_exchange_duration_ms_count ",
   )
   Nil
+}
+
+fn pk_cbor_uint(major: Int, n: Int) -> BitArray {
+  let prefix = major * 32
+  case n {
+    _ if n < 24 -> {
+      let b = prefix + n
+      <<b:size(8)>>
+    }
+    _ if n < 256 -> {
+      let b = prefix + 24
+      <<b:size(8), n:size(8)>>
+    }
+    _ -> {
+      let b = prefix + 25
+      <<b:size(8), n:big-size(16)>>
+    }
+  }
+}
+
+fn pk_cbor_bstr(bytes: BitArray) -> BitArray {
+  <<pk_cbor_uint(2, bit_array.byte_size(bytes)):bits, bytes:bits>>
+}
+
+fn pk_cbor_tstr(text: String) -> BitArray {
+  let bytes = <<text:utf8>>
+  <<pk_cbor_uint(3, bit_array.byte_size(bytes)):bits, bytes:bits>>
+}
+
+fn pk_encode_es256_cose(x: BitArray, y: BitArray) -> BitArray {
+  <<
+    0xA5,
+    pk_cbor_uint(0, 1):bits,
+    pk_cbor_uint(0, 2):bits,
+    pk_cbor_uint(0, 3):bits,
+    0x26,
+    0x20,
+    pk_cbor_uint(0, 1):bits,
+    0x21,
+    pk_cbor_bstr(x):bits,
+    0x22,
+    pk_cbor_bstr(y):bits,
+  >>
+}
+
+fn pk_build_reg_json(
+  challenge_id: String,
+  challenge_b64: String,
+  origin: String,
+  rp_id: String,
+  cred_raw: BitArray,
+  cose_key: BitArray,
+  sign_count: Int,
+  label: String,
+) -> json.Json {
+  let rp_hash = crypto.hash(crypto.Sha256, <<rp_id:utf8>>)
+  let aaguid = <<0:size(128)>>
+  let cred_len = bit_array.byte_size(cred_raw)
+  let auth_data = <<
+    rp_hash:bits,
+    0x45:size(8),
+    sign_count:big-size(32),
+    aaguid:bits,
+    cred_len:big-size(16),
+    cred_raw:bits,
+    cose_key:bits,
+  >>
+  let att_obj = <<
+    0xA3,
+    pk_cbor_tstr("fmt"):bits,
+    pk_cbor_tstr("none"):bits,
+    pk_cbor_tstr("attStmt"):bits,
+    0xA0,
+    pk_cbor_tstr("authData"):bits,
+    pk_cbor_bstr(auth_data):bits,
+  >>
+  let cd_json =
+    json.object([
+      #("type", json.string("webauthn.create")),
+      #("challenge", json.string(challenge_b64)),
+      #("origin", json.string(origin)),
+    ])
+    |> json.to_string
+  let cred_b64 = b64url(cred_raw)
+  json.object([
+    #("challenge_id", json.string(challenge_id)),
+    #("label", json.string(label)),
+    #(
+      "credential",
+      json.object([
+        #("id", json.string(cred_b64)),
+        #("rawId", json.string(cred_b64)),
+        #("type", json.string("public-key")),
+        #(
+          "response",
+          json.object([
+            #("attestationObject", json.string(b64url(att_obj))),
+            #("clientDataJSON", json.string(b64url(<<cd_json:utf8>>))),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+}
+
+fn pk_build_assert_json(
+  flow_id: String,
+  attempt_id: String,
+  challenge_b64: String,
+  origin: String,
+  rp_id: String,
+  cred_b64: String,
+  sign_count: Int,
+  ec_priv: ec.PrivateKey,
+) -> json.Json {
+  let rp_hash = crypto.hash(crypto.Sha256, <<rp_id:utf8>>)
+  let auth_data = <<rp_hash:bits, 0x05:size(8), sign_count:big-size(32)>>
+  let cd_json =
+    json.object([
+      #("type", json.string("webauthn.get")),
+      #("challenge", json.string(challenge_b64)),
+      #("origin", json.string(origin)),
+    ])
+    |> json.to_string
+  let cd_bytes = <<cd_json:utf8>>
+  let cd_hash = crypto.hash(crypto.Sha256, cd_bytes)
+  let sig = ecdsa.sign(ec_priv, <<auth_data:bits, cd_hash:bits>>, hash.Sha256)
+  json.object([
+    #("flow_id", json.string(flow_id)),
+    #("attempt_id", json.string(attempt_id)),
+    #(
+      "credential",
+      json.object([
+        #("id", json.string(cred_b64)),
+        #("rawId", json.string(cred_b64)),
+        #("type", json.string("public-key")),
+        #(
+          "response",
+          json.object([
+            #("authenticatorData", json.string(b64url(auth_data))),
+            #("clientDataJSON", json.string(b64url(cd_bytes))),
+            #("signature", json.string(b64url(sig))),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+}
+
+pub fn passkey_registration_login_claims_and_unlink_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("pk-e2e-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+  let #(c_org, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-pk-e2e")),
+        #("name", json.string("Passkey E2E Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("PK Owner")),
+        #("owner_email", json.string("pk-owner@example.test")),
+      ]),
+    )
+  assert c_org.status == 201
+  let owner_ticket = json_string_field(c_org.body, "onboarding_ticket")
+
+  // 1. Onboard owner via mock Google.
+  let owner =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-pk-owner",
+      "pk-owner@example.test",
+      empty_jar(),
+    )
+  let owner_hdr = [#("authorization", "Bearer " <> owner.access_token)]
+
+  let id_dec = {
+    use id <- decode.field("id", decode.int)
+    use provider <- decode.field("provider", decode.string)
+    use label <- decode.field("label", decode.optional(decode.string))
+    use can_unlink <- decode.field("can_unlink", decode.bool)
+    decode.success(#(id, provider, label, can_unlink))
+  }
+  let me_dec = {
+    use pk_enabled <- decode.field("passkey_enabled", decode.bool)
+    use ids <- decode.field("identities", decode.list(id_dec))
+    decode.success(#(pk_enabled, ids))
+  }
+
+  // 2. GET /mitama/me shows passkey_enabled=true and 1 Google identity (can_unlink=false).
+  let #(me0, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), owner_hdr, "")
+  assert me0.status == 200
+  let assert Ok(#(True, [#(google_id, "google", None, False)])) =
+    json.parse(me0.body, me_dec)
+
+  // 3. Register real ES256 Passkey via /mitama/me/passkeys/register/start & /finish.
+  let #(reg_start, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/passkeys/register/start",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert reg_start.status == 200
+  let reg_cid = json_string_field(reg_start.body, "challenge_id")
+  let assert Ok(reg_ch) =
+    json.parse(
+      reg_start.body,
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+
+  let #(ec_priv, ec_pub) = ec.generate_key_pair(ec.P256)
+  let assert <<0x04, ec_x:bytes-size(32), ec_y:bytes-size(32)>> =
+    ec.public_key_to_raw_point(ec_pub)
+  let cred_raw = crypto.strong_random_bytes(24)
+  let cred_b64 = b64url(cred_raw)
+  let reg_body =
+    pk_build_reg_json(
+      reg_cid,
+      reg_ch,
+      test_issuer,
+      "id.example.com",
+      cred_raw,
+      pk_encode_es256_cose(ec_x, ec_y),
+      1,
+      "E2E Touch ID",
+    )
+  let #(reg_fin, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/passkeys/register/finish",
+      empty_jar(),
+      owner_hdr,
+      reg_body,
+    )
+  assert reg_fin.status == 201
+
+  // 4. GET /mitama/me now has 2 identities (Google can_unlink=false, Passkey can_unlink=true).
+  let #(me1, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), owner_hdr, "")
+  assert me1.status == 200
+  let assert Ok(#(True, ids1)) = json.parse(me1.body, me_dec)
+  assert list.length(ids1) == 2
+  let assert Ok(#(pk_id, "passkey", Some("E2E Touch ID"), True)) =
+    list.find(ids1, fn(x) { x.1 == "passkey" })
+
+  // 5. Unlinking Google corporate email identity returns 409.
+  let #(unlink_g, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(google_id) <> "/unlink",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert unlink_g.status == 409
+
+  // 6. Fresh OAuth PKCE flow completed purely via Passkey login.
+  let #(verifier, challenge) = pkce_pair()
+  let #(auth_r, pk_jar1) =
+    start_authorize_flow(
+      pub_port,
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      Some(test_mitama_aud),
+      challenge,
+      "st-pk-" <> b64url(crypto.strong_random_bytes(8)),
+      empty_jar(),
+    )
+  assert auth_r.status == 303
+  let flow_id = query_param(header_val(auth_r, "location"), "flow_id")
+  let #(lctx, pk_jar2) =
+    get_json(pub_port, "/login/context?flow_id=" <> flow_id, pk_jar1, [])
+  assert lctx.status == 200
+  assert json_bool_field(lctx.body, "passkey_enabled") == True
+
+  let #(pk_start, pk_jar3) =
+    post_json(
+      pub_port,
+      "/login/passkey/start",
+      pk_jar2,
+      [],
+      json.object([#("flow_id", json.string(flow_id))]),
+    )
+  assert pk_start.status == 200
+  let att_id = json_string_field(pk_start.body, "attempt_id")
+  let assert Ok(login_ch) =
+    json.parse(
+      pk_start.body,
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let pk_fin_body =
+    pk_build_assert_json(
+      flow_id,
+      att_id,
+      login_ch,
+      test_issuer,
+      "id.example.com",
+      cred_b64,
+      2,
+      ec_priv,
+    )
+  // Forged __Host-yata_login_<att_id> cookie returns 403 without clearing cookie or burning challenge.
+  let forged_jar =
+    dict.insert(
+      pk_jar3,
+      "__Host-yata_login_" <> att_id,
+      att_id <> ".forged-secret-0123456789abcdef0123456789",
+    )
+  let #(forged_resp, _) =
+    post_json(pub_port, "/login/passkey/finish", forged_jar, [], pk_fin_body)
+  assert forged_resp.status == 403
+  assert !clears_cookie(forged_resp, "__Host-yata_login_" <> att_id)
+
+  let #(pk_fin, pk_jar4) =
+    post_json(pub_port, "/login/passkey/finish", pk_jar3, [], pk_fin_body)
+  assert pk_fin.status == 200
+  assert clears_cookie(pk_fin, "__Host-yata_login_" <> att_id)
+  let cb_loc = json_string_field(pk_fin.body, "redirect_to")
+  let #(kcb_resp, pk_jar5) =
+    send_raw(pub_port, Get, path_and_query_of(cb_loc), pk_jar4, [], "")
+  assert kcb_resp.status == 303
+  let after_cb = header_val(kcb_resp, "location")
+  let rp_cb = case string.contains(after_cb, "/consent") {
+    False -> after_cb
+    True -> {
+      let #(cont, _) =
+        post_json(
+          pub_port,
+          "/oauth/consent/continue",
+          pk_jar5,
+          [],
+          json.object([#("flow_id", json.string(flow_id))]),
+        )
+      assert cont.status == 200
+      json_string_field(cont.body, "redirect_to")
+    }
+  }
+  let code = query_param(rp_cb, "code")
+  let tok_r =
+    post_form(pub_port, "/oauth/token", [], [
+      #("grant_type", "authorization_code"),
+      #("client_id", test_portal_cid),
+      #("code", code),
+      #("redirect_uri", test_portal_redirect),
+      #("code_verifier", verifier),
+      #("resource", test_mitama_aud),
+    ])
+  assert tok_r.status == 200
+  let id_tok = json_string_field(tok_r.body, "id_token")
+  let assert [_, payload_b64, _] = string.split(id_tok, ".")
+  let assert Ok(payload_bytes) = bit_array.base64_url_decode(payload_b64)
+  let assert Ok(payload_str) = bit_array.to_string(payload_bytes)
+  let assert Ok(#(amr, email)) =
+    json.parse(payload_str, {
+      use a <- decode.field("amr", decode.list(decode.string))
+      use e <- decode.field("email", decode.string)
+      decode.success(#(a, e))
+    })
+  assert amr == ["pop", "hwk", "user"]
+  assert email == "pk-owner@example.test"
+
+  // 7. Unlink Passkey succeeds (200).
+  let #(unlink_pk, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(pk_id) <> "/unlink",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert unlink_pk.status == 200
+
+  // 8. Subsequent Passkey login with unlinked credential is rejected (401/403).
+  let #(auth_r2, jar2_1) =
+    start_authorize_flow(
+      pub_port,
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      Some(test_mitama_aud),
+      challenge,
+      "st-pk2-" <> b64url(crypto.strong_random_bytes(8)),
+      empty_jar(),
+    )
+  let flow_id2 = query_param(header_val(auth_r2, "location"), "flow_id")
+  let #(pk_start2, jar2_2) =
+    post_json(
+      pub_port,
+      "/login/passkey/start",
+      jar2_1,
+      [],
+      json.object([#("flow_id", json.string(flow_id2))]),
+    )
+  assert pk_start2.status == 200
+  let att_id2 = json_string_field(pk_start2.body, "attempt_id")
+  let assert Ok(login_ch2) =
+    json.parse(
+      pk_start2.body,
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let #(pk_fin2, _) =
+    post_json(
+      pub_port,
+      "/login/passkey/finish",
+      jar2_2,
+      [],
+      pk_build_assert_json(
+        flow_id2,
+        att_id2,
+        login_ch2,
+        test_issuer,
+        "id.example.com",
+        cred_b64,
+        3,
+        ec_priv,
+      ),
+    )
+  assert pk_fin2.status == 401 || pk_fin2.status == 403
+  assert !string.contains(pk_fin2.body, "verifier")
+
+  // 9. /metrics exposes yata_passkey_* series.
+  let #(metrics_resp, _) =
+    send_raw(ops_port, Get, "/metrics", empty_jar(), [], "")
+  assert metrics_resp.status == 200
+  assert string.contains(
+    metrics_resp.body,
+    "yata_passkey_registrations_total{outcome=\"ok\"} 1",
+  )
+  assert string.contains(
+    metrics_resp.body,
+    "yata_passkey_assertions_total{outcome=\"ok\"} 1",
+  )
 }

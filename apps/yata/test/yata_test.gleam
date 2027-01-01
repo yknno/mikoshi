@@ -1,5 +1,6 @@
 import envoy
 import gleam/bit_array
+import gleam/crypto
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -13,6 +14,10 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import gleeunit
+import kryptos/ec
+import kryptos/ecdsa
+import kryptos/hash
+import kryptos/rsa
 import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
@@ -22,10 +27,12 @@ import yata/http as yata_http
 import yata/jwks_actor
 import yata/metrics
 import yata/mock_google
+import yata/passkey
 import yata/port
 import yata/postgres/schema
 import yata/postgres/store as attempt_store
 import yata_authn/attempt
+import yata_authn/webauthn
 
 pub fn main() -> Nil {
   gleeunit.main()
@@ -660,4 +667,426 @@ pub fn yata_flow_check_before_resolve_headers_cookies_and_base_path_test() {
   assert cb_resp.status == 403
   assert string.contains(cb_resp.body, "/idp/assets/mikoshi.css")
   assert process.receive(resolver_called, within: 50) == Error(Nil)
+}
+
+fn cbor_uint(major: Int, n: Int) -> BitArray {
+  let prefix = major * 32
+  case n {
+    _ if n < 24 -> {
+      let b = prefix + n
+      <<b:size(8)>>
+    }
+    _ if n < 256 -> {
+      let b = prefix + 24
+      <<b:size(8), n:size(8)>>
+    }
+    _ if n < 65_536 -> {
+      let b = prefix + 25
+      <<b:size(8), n:big-size(16)>>
+    }
+    _ -> {
+      let b = prefix + 26
+      <<b:size(8), n:big-size(32)>>
+    }
+  }
+}
+
+fn cbor_nint(n: Int) -> BitArray {
+  cbor_uint(1, -1 - n)
+}
+
+fn cbor_bstr(bytes: BitArray) -> BitArray {
+  <<cbor_uint(2, bit_array.byte_size(bytes)):bits, bytes:bits>>
+}
+
+fn cbor_tstr(text: String) -> BitArray {
+  let bytes = <<text:utf8>>
+  <<cbor_uint(3, bit_array.byte_size(bytes)):bits, bytes:bits>>
+}
+
+fn encode_cose_es256(x: BitArray, y: BitArray) -> BitArray {
+  <<
+    0xA5,
+    cbor_uint(0, 1):bits,
+    cbor_uint(0, 2):bits,
+    cbor_uint(0, 3):bits,
+    cbor_nint(-7):bits,
+    cbor_nint(-1):bits,
+    cbor_uint(0, 1):bits,
+    cbor_nint(-2):bits,
+    cbor_bstr(x):bits,
+    cbor_nint(-3):bits,
+    cbor_bstr(y):bits,
+  >>
+}
+
+fn encode_cose_rs256(n_bytes: BitArray, e_bytes: BitArray) -> BitArray {
+  <<
+    0xA4,
+    cbor_uint(0, 1):bits,
+    cbor_uint(0, 3):bits,
+    cbor_uint(0, 3):bits,
+    cbor_nint(-257):bits,
+    cbor_nint(-1):bits,
+    cbor_bstr(n_bytes):bits,
+    cbor_nint(-2):bits,
+    cbor_bstr(e_bytes):bits,
+  >>
+}
+
+fn encode_att_obj(auth_data: BitArray) -> BitArray {
+  <<
+    0xA3,
+    cbor_tstr("fmt"):bits,
+    cbor_tstr("none"):bits,
+    cbor_tstr("attStmt"):bits,
+    0xA0,
+    cbor_tstr("authData"):bits,
+    cbor_bstr(auth_data):bits,
+  >>
+}
+
+fn build_reg_payload(
+  challenge_id: String,
+  challenge_b64: String,
+  origin: String,
+  rp_id: String,
+  cred_id_raw: BitArray,
+  cose_key: BitArray,
+  sign_count: Int,
+  label: String,
+) -> String {
+  let rp_hash = crypto.hash(crypto.Sha256, <<rp_id:utf8>>)
+  let aaguid = <<0:size(128)>>
+  let cred_len = bit_array.byte_size(cred_id_raw)
+  // Flags: UP (0x01) | UV (0x04) | AT (0x40) = 0x45
+  let auth_data = <<
+    rp_hash:bits,
+    0x45:size(8),
+    sign_count:big-size(32),
+    aaguid:bits,
+    cred_len:big-size(16),
+    cred_id_raw:bits,
+    cose_key:bits,
+  >>
+  let att_obj = encode_att_obj(auth_data)
+  let cd_json =
+    json.object([
+      #("type", json.string("webauthn.create")),
+      #("challenge", json.string(challenge_b64)),
+      #("origin", json.string(origin)),
+    ])
+    |> json.to_string
+  let cred_id_b64 = bit_array.base64_url_encode(cred_id_raw, False)
+  json.object([
+    #("challenge_id", json.string(challenge_id)),
+    #("label", json.string(label)),
+    #(
+      "credential",
+      json.object([
+        #("id", json.string(cred_id_b64)),
+        #("rawId", json.string(cred_id_b64)),
+        #("type", json.string("public-key")),
+        #(
+          "response",
+          json.object([
+            #(
+              "attestationObject",
+              json.string(bit_array.base64_url_encode(att_obj, False)),
+            ),
+            #(
+              "clientDataJSON",
+              json.string(bit_array.base64_url_encode(<<cd_json:utf8>>, False)),
+            ),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  |> json.to_string
+}
+
+fn build_assert_payload(
+  challenge_b64: String,
+  origin: String,
+  rp_id: String,
+  cred_id_b64: String,
+  sign_count: Int,
+  signer: fn(BitArray) -> BitArray,
+) -> String {
+  let rp_hash = crypto.hash(crypto.Sha256, <<rp_id:utf8>>)
+  // Flags: UP (0x01) | UV (0x04) = 0x05
+  let auth_data = <<
+    rp_hash:bits,
+    0x05:size(8),
+    sign_count:big-size(32),
+  >>
+  let cd_json =
+    json.object([
+      #("type", json.string("webauthn.get")),
+      #("challenge", json.string(challenge_b64)),
+      #("origin", json.string(origin)),
+    ])
+    |> json.to_string
+  let cd_bytes = <<cd_json:utf8>>
+  let cd_hash = crypto.hash(crypto.Sha256, cd_bytes)
+  let sig = signer(<<auth_data:bits, cd_hash:bits>>)
+  json.object([
+    #(
+      "credential",
+      json.object([
+        #("id", json.string(cred_id_b64)),
+        #("rawId", json.string(cred_id_b64)),
+        #("type", json.string("public-key")),
+        #(
+          "response",
+          json.object([
+            #(
+              "authenticatorData",
+              json.string(bit_array.base64_url_encode(auth_data, False)),
+            ),
+            #(
+              "clientDataJSON",
+              json.string(bit_array.base64_url_encode(cd_bytes, False)),
+            ),
+            #("signature", json.string(bit_array.base64_url_encode(sig, False))),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  |> json.to_string
+}
+
+pub fn passkey_migration_v2_es256_rs256_csrf_clone_and_purge_test() {
+  let conn = start_pg_pool("yata_passkey")
+  let assert Ok(_) = schema.migrate(conn)
+  let assert Ok(status) = schema.migration_status(conn)
+  assert status.current_version == 2
+  let assert Ok(_) = schema.truncate_all(conn)
+
+  let assert Ok(mh) = metrics.start_unsupervised()
+
+  let origin = "https://id.example.com"
+  let rp_id = "id.example.com"
+  let now = ts(1_760_000_000)
+  let deps =
+    passkey.PasskeyDeps(
+      conn: conn,
+      issuer_origin: origin,
+      clock: port.fixed_clock(now),
+      crypto: port.default_attempt_crypto(),
+      metrics: Some(mh),
+    )
+  let assert Ok(sub) = mikoshi_kernel.new_subject("sub_pk_user")
+  let assert Ok(flow_id) = mikoshi_kernel.new_auth_flow_id("flow_pk_1")
+
+  // 1. Real ES256 registration & assertion with sign_count progression (1 -> 2, then clone 2 -> 2 / 2 -> 1 rejected)
+  let #(ec_priv, ec_pub) = ec.generate_key_pair(ec.P256)
+  let assert <<0x04, ec_x:bytes-size(32), ec_y:bytes-size(32)>> =
+    ec.public_key_to_raw_point(ec_pub)
+  let es_cose = encode_cose_es256(ec_x, ec_y)
+  let es_cred_raw = crypto.strong_random_bytes(24)
+  let es_cred_b64 = bit_array.base64_url_encode(es_cred_raw, False)
+
+  let assert Ok(start_es) =
+    passkey.start_registration(deps, sub, "alice@example.com", "Alice", [])
+  let start_es_json = json.to_string(start_es)
+  let assert Ok(reg_cid) =
+    json.parse(start_es_json, decode.at(["challenge_id"], decode.string))
+  let assert Ok(reg_ch) =
+    json.parse(
+      start_es_json,
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let es_reg_body =
+    build_reg_payload(
+      reg_cid,
+      reg_ch,
+      origin,
+      rp_id,
+      es_cred_raw,
+      es_cose,
+      1,
+      "ES256 Key",
+    )
+  let assert Ok(#(stored_es, _vid_es)) =
+    passkey.finish_registration(deps, sub, es_reg_body)
+  assert stored_es.credential_id == es_cred_b64
+  assert stored_es.cose_alg == webauthn.cose_alg_es256
+  assert stored_es.sign_count == 1
+
+  // Replaying the same registration challenge fails.
+  assert passkey.finish_registration(deps, sub, es_reg_body)
+    == Error(passkey.PasskeyChallengeInvalid)
+
+  // Start ES256 login challenge.
+  let assert Ok(#(att_id_str, att_cookie, login_payload)) =
+    passkey.start_login(deps, flow_id)
+  let assert Ok(att_id) = mikoshi_kernel.new_login_attempt_id(att_id_str)
+  let assert Ok(login_ch) =
+    json.parse(
+      json.to_string(login_payload),
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let es_signer = fn(msg) { ecdsa.sign(ec_priv, msg, hash.Sha256) }
+  let es_assert_body =
+    build_assert_payload(login_ch, origin, rp_id, es_cred_b64, 2, es_signer)
+
+  // Forged cookie MUST NOT burn the legitimate pending login challenge.
+  let assert Ok(forged_cookie) =
+    credential.new_login_attempt_cookie(att_id, port.random_token_secret())
+  assert passkey.verify_login_assertion(
+      deps,
+      flow_id,
+      att_id,
+      forged_cookie,
+      es_assert_body,
+    )
+    == Error(passkey.PasskeyCsrfRejected)
+
+  // Legitimate cookie succeeds and advances sign_count from 1 -> 2.
+  let assert Ok(verified_es) =
+    passkey.verify_login_assertion(
+      deps,
+      flow_id,
+      att_id,
+      att_cookie,
+      es_assert_body,
+    )
+  assert mikoshi_contracts.verified_identity_provider(verified_es)
+    == webauthn.passkey_provider
+  assert mikoshi_contracts.verified_identity_sub(verified_es) == es_cred_b64
+  assert mikoshi_contracts.verified_identity_amr(verified_es)
+    == ["pop", "hwk", "user"]
+
+  // Replay with same consumed challenge fails.
+  assert passkey.verify_login_assertion(
+      deps,
+      flow_id,
+      att_id,
+      att_cookie,
+      es_assert_body,
+    )
+    == Error(passkey.PasskeyChallengeInvalid)
+
+  // Stale/cloned sign_count (2 <= 2) is rejected.
+  let assert Ok(#(att_id2_s, att_cookie2, login_payload2)) =
+    passkey.start_login(deps, flow_id)
+  let assert Ok(att_id2) = mikoshi_kernel.new_login_attempt_id(att_id2_s)
+  let assert Ok(login_ch2) =
+    json.parse(
+      json.to_string(login_payload2),
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let clone_body =
+    build_assert_payload(login_ch2, origin, rp_id, es_cred_b64, 2, es_signer)
+  assert result.is_error(passkey.verify_login_assertion(
+    deps,
+    flow_id,
+    att_id2,
+    att_cookie2,
+    clone_body,
+  ))
+
+  // 2. Real RS256 registration & 0 -> 0 sign_count assertion allowed.
+  let assert Ok(#(rsa_priv, rsa_pub)) = rsa.generate_key_pair(2048)
+  let rs_cose =
+    encode_cose_rs256(
+      rsa.public_key_modulus(rsa_pub),
+      rsa.public_key_exponent_bytes(rsa_pub),
+    )
+  let rs_cred_raw = crypto.strong_random_bytes(24)
+  let rs_cred_b64 = bit_array.base64_url_encode(rs_cred_raw, False)
+
+  let assert Ok(start_rs) =
+    passkey.start_registration(deps, sub, "alice@example.com", "Alice", [
+      es_cred_b64,
+    ])
+  let start_rs_json = json.to_string(start_rs)
+  let assert Ok(rs_reg_cid) =
+    json.parse(start_rs_json, decode.at(["challenge_id"], decode.string))
+  let assert Ok(rs_reg_ch) =
+    json.parse(
+      start_rs_json,
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let rs_reg_body =
+    build_reg_payload(
+      rs_reg_cid,
+      rs_reg_ch,
+      origin,
+      rp_id,
+      rs_cred_raw,
+      rs_cose,
+      0,
+      "RS256 Key",
+    )
+  let assert Ok(#(stored_rs, _)) =
+    passkey.finish_registration(deps, sub, rs_reg_body)
+  assert stored_rs.cose_alg == webauthn.cose_alg_rs256
+
+  let assert Ok(#(att_id3_s, att_cookie3, login_payload3)) =
+    passkey.start_login(deps, flow_id)
+  let assert Ok(att_id3) = mikoshi_kernel.new_login_attempt_id(att_id3_s)
+  let assert Ok(login_ch3) =
+    json.parse(
+      json.to_string(login_payload3),
+      decode.at(["public_key", "challenge"], decode.string),
+    )
+  let rs_signer = fn(msg) { rsa.sign(rsa_priv, msg, hash.Sha256, rsa.Pkcs1v15) }
+  let rs_assert_body =
+    build_assert_payload(login_ch3, origin, rp_id, rs_cred_b64, 0, rs_signer)
+  assert result.is_ok(passkey.verify_login_assertion(
+    deps,
+    flow_id,
+    att_id3,
+    att_cookie3,
+    rs_assert_body,
+  ))
+
+  // Metadata lookup returns both labels.
+  let assert Ok(meta_map) =
+    passkey.get_credentials_metadata(deps, [es_cred_b64, rs_cred_b64])
+  let assert Ok(es_meta) = dict.get(meta_map, es_cred_b64)
+  assert es_meta.label == "ES256 Key"
+  assert es_meta.sign_count == 2
+  let assert Ok(rs_meta) = dict.get(meta_map, rs_cred_b64)
+  assert rs_meta.label == "RS256 Key"
+
+  // 3. purge_expired deletes expired yata_passkey_challenges and keeps active ones.
+  let expired_deps =
+    passkey.PasskeyDeps(..deps, clock: port.fixed_clock(ts(1_759_999_000)))
+  let assert Ok(_) = passkey.start_login(expired_deps, flow_id)
+  let assert Ok(_) = passkey.start_login(deps, flow_id)
+  let assert Ok(_) = attempt_store.purge_expired(conn, now)
+  let count_dec = decode.at([0], decode.int)
+  let assert Ok(qres) =
+    pog.query(
+      "SELECT COUNT(*)::bigint FROM yata_passkey_challenges WHERE expires_at <= $1::bigint",
+    )
+    |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+    |> pog.returning(count_dec)
+    |> pog.execute(conn)
+  assert qres.rows == [0]
+  let assert Ok(qres_active) =
+    pog.query(
+      "SELECT COUNT(*)::bigint FROM yata_passkey_challenges WHERE expires_at > $1::bigint",
+    )
+    |> pog.parameter(pog.int(mikoshi_kernel.timestamp_to_unix_seconds(now)))
+    |> pog.returning(count_dec)
+    |> pog.execute(conn)
+  // 5 earlier challenges + 1 newly created active challenge remain; the 1 expired challenge was deleted.
+  assert qres_active.rows == [6]
+
+  // Prometheus counters reflect passkey operations.
+  let prom = metrics.render_prometheus(mh)
+  assert string.contains(
+    prom,
+    "yata_passkey_registrations_total{outcome=\"ok\"} 2",
+  )
+  assert string.contains(
+    prom,
+    "yata_passkey_assertions_total{outcome=\"ok\"} 2",
+  )
 }

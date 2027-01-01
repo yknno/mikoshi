@@ -32,3 +32,4 @@ envoy = ">= 1.2.0 and < 2.0.0"
 
 [dev_dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"
+kryptos = ">= 1.6.0 and < 2.0.0"

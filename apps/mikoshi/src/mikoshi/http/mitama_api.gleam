@@ -3,6 +3,8 @@ import gleam/dynamic/decode
 import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
+import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -10,6 +12,7 @@ import gleam/result
 import gleam/string
 import kukuri/usecase/types as kukuri_types
 import kukuri/usecase/userinfo_service
+import mikoshi_contracts
 import mikoshi_kernel.{type ResourceUri, type Subject}
 import mikoshi_kernel/credential
 import mitama/port as mitama_port
@@ -21,6 +24,8 @@ import mitama_account/invitation
 import mitama_account/membership
 import mitama_account/organization
 import yata/http as yata_http
+import yata/passkey as yata_passkey
+import yata_authn/webauthn
 
 const scope_access_check = "mitama:access_check"
 
@@ -33,6 +38,7 @@ pub fn try_handle(
   base_path: String,
   kukuri_deps: kukuri_types.Deps,
   mitama_deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   mitama_audience: ResourceUri,
   req: Request(String),
 ) -> Option(Response(String)) {
@@ -67,9 +73,22 @@ pub fn try_handle(
                       case require_json_content_type(req) {
                         Error(resp) -> Some(resp)
                         Ok(Nil) ->
-                          Some(dispatch(mitama_deps, verified, rel_path, req))
+                          Some(dispatch(
+                            mitama_deps,
+                            passkey_deps,
+                            verified,
+                            rel_path,
+                            req,
+                          ))
                       }
-                    _ -> Some(dispatch(mitama_deps, verified, rel_path, req))
+                    _ ->
+                      Some(dispatch(
+                        mitama_deps,
+                        passkey_deps,
+                        verified,
+                        rel_path,
+                        req,
+                      ))
                   }
               }
           }
@@ -79,6 +98,7 @@ pub fn try_handle(
 
 fn dispatch(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   tok: userinfo_service.VerifiedAccessToken,
   rel_path: String,
   req: Request(String),
@@ -105,24 +125,32 @@ fn dispatch(
       })
     _, _ ->
       require_scope(tok, scope_portal, fn() {
-        dispatch_portal(deps, tok.subject, segments, req)
+        dispatch_portal(deps, passkey_deps, tok.subject, segments, req)
       })
   }
 }
 
 fn dispatch_portal(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
   segments: List(String),
   req: Request(String),
 ) -> Response(String) {
   case req.method, segments {
-    Get, ["mitama", "me"] -> handle_me(deps, actor)
+    Get, ["mitama", "me"] -> handle_me(deps, passkey_deps, actor)
+    Post, ["mitama", "me", "passkeys", "register", "start"] ->
+      handle_passkey_register_start(deps, passkey_deps, actor)
+    Post, ["mitama", "me", "passkeys", "register", "finish"] ->
+      handle_passkey_register_finish(deps, passkey_deps, actor, req)
+    Post, ["mitama", "me", "identities", raw_id, "unlink"] ->
+      handle_unlink_identity(deps, passkey_deps, actor, raw_id)
     Get, ["mitama", "organizations", raw_org] ->
       handle_get_org_view(deps, actor, raw_org)
     Post, ["mitama", "invitations", "accept"] ->
       handle_accept_invitation(deps, actor, req)
-    Post, ["mitama", "me", "withdraw"] -> handle_withdraw_self(deps, actor)
+    Post, ["mitama", "me", "withdraw"] ->
+      handle_withdraw_self(deps, passkey_deps, actor)
     Post, ["mitama", "organizations", raw_org, "leave"] ->
       handle_leave(deps, actor, raw_org)
     Post, ["mitama", "organizations", raw_org, "employees"] ->
@@ -134,9 +162,9 @@ fn dispatch_portal(
     Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "resume"]
     -> handle_resume_employee(deps, actor, raw_org, raw_sub)
     Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "reclaim"]
-    -> handle_reclaim_employee(deps, actor, raw_org, raw_sub)
+    -> handle_reclaim_employee(deps, passkey_deps, actor, raw_org, raw_sub)
     Post, ["mitama", "organizations", raw_org, "employees", raw_sub, "rebind"]
-    -> handle_rebind_employee(deps, actor, raw_org, raw_sub, req)
+    -> handle_rebind_employee(deps, passkey_deps, actor, raw_org, raw_sub, req)
     Post, ["mitama", "organizations", raw_org, "engagements"] ->
       handle_create_engagement(deps, actor, raw_org, req)
     Post, ["mitama", "organizations", raw_org, "engagements", raw_eng, "end"] ->
@@ -204,6 +232,7 @@ fn handle_check_access(
 
 fn handle_me(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
 ) -> Response(String) {
   case mitama_service.get_actor_summary(deps, actor) {
@@ -214,37 +243,262 @@ fn handle_me(
           "org:" <> mitama_account.org_id_to_string(oid)
         account.SelfOwned -> "self"
       }
-      let mems =
-        list.map(summary.memberships, fn(m) {
-          json.object([
-            #("org_id", json.string(mitama_account.org_id_to_string(m.org_id))),
-            #("org_name", json.string(m.org_name)),
-            #("role", json.string(role_str(m.role))),
-            #("org_dissolved", json.bool(m.org_dissolved)),
-            #("org_suspended", json.bool(m.org_suspended)),
-            #("org_status", json.string(m.org_status)),
-            #(
-              "engagement_active",
-              json.nullable(m.engagement_active, json.bool),
-            ),
-          ])
+      let passkey_ids =
+        list.filter_map(summary.identity_summaries, fn(entry) {
+          case entry.identity.provider == webauthn.passkey_provider {
+            True -> Ok(entry.identity.provider_sub)
+            False -> Error(Nil)
+          }
         })
-      let managed_orgs = list.map(summary.managed_orgs, serialize_managed_org)
-      json_response(
-        200,
-        json.object([
-          #(
-            "subject",
-            json.string(mikoshi_kernel.subject_to_string(
-              summary.account.subject,
-            )),
-          ),
-          #("ownership", json.string(ownership)),
-          #("memberships", json.preprocessed_array(mems)),
-          #("managed_orgs", json.preprocessed_array(managed_orgs)),
-        ]),
-      )
+      case yata_passkey.get_credentials_metadata(passkey_deps, passkey_ids) {
+        Error(err) -> map_passkey_error(err)
+        Ok(pk_meta_map) -> {
+          let identities =
+            list.map(summary.identity_summaries, fn(entry) {
+              let id = entry.identity
+              let email_opt = case
+                mikoshi_contracts.inspect_asserted_email(id.email)
+              {
+                mikoshi_contracts.VerifiedEmailView(raw:, ..) -> Some(raw)
+                mikoshi_contracts.UnverifiedEmailView(raw) -> Some(raw)
+                mikoshi_contracts.NoEmailView -> None
+              }
+              let label_opt = case id.provider == webauthn.passkey_provider {
+                True ->
+                  dict.get(pk_meta_map, id.provider_sub)
+                  |> result.map(fn(m) { m.label })
+                  |> option.from_result
+                False -> None
+              }
+              let others =
+                list.filter_map(summary.identity_summaries, fn(other) {
+                  case other.id == entry.id {
+                    True -> Error(Nil)
+                    False -> Ok(other.identity)
+                  }
+                })
+              let can_unlink =
+                result.is_ok(account.unlink_self_identity(
+                  summary.account,
+                  id,
+                  others,
+                  summary.account.profile.updated_at,
+                ))
+              json.object([
+                #("id", json.int(entry.id)),
+                #("provider", json.string(id.provider)),
+                #("provider_sub", json.string(id.provider_sub)),
+                #("email", json.nullable(email_opt, json.string)),
+                #("label", json.nullable(label_opt, json.string)),
+                #(
+                  "linked_at",
+                  json.int(mikoshi_kernel.timestamp_to_unix_seconds(
+                    id.linked_at,
+                  )),
+                ),
+                #(
+                  "last_login_at",
+                  json.int(mikoshi_kernel.timestamp_to_unix_seconds(
+                    id.last_login_at,
+                  )),
+                ),
+                #("can_unlink", json.bool(can_unlink)),
+              ])
+            })
+          let mems =
+            list.map(summary.memberships, fn(m) {
+              json.object([
+                #(
+                  "org_id",
+                  json.string(mitama_account.org_id_to_string(m.org_id)),
+                ),
+                #("org_name", json.string(m.org_name)),
+                #("role", json.string(role_str(m.role))),
+                #("org_dissolved", json.bool(m.org_dissolved)),
+                #("org_suspended", json.bool(m.org_suspended)),
+                #("org_status", json.string(m.org_status)),
+                #(
+                  "engagement_active",
+                  json.nullable(m.engagement_active, json.bool),
+                ),
+              ])
+            })
+          let managed_orgs =
+            list.map(summary.managed_orgs, serialize_managed_org)
+          json_response(
+            200,
+            json.object([
+              #(
+                "subject",
+                json.string(mikoshi_kernel.subject_to_string(
+                  summary.account.subject,
+                )),
+              ),
+              #("ownership", json.string(ownership)),
+              #(
+                "passkey_enabled",
+                json.bool(yata_passkey.is_supported(passkey_deps.issuer_origin)),
+              ),
+              #("identities", json.preprocessed_array(identities)),
+              #("memberships", json.preprocessed_array(mems)),
+              #("managed_orgs", json.preprocessed_array(managed_orgs)),
+            ]),
+          )
+        }
+      }
     }
+  }
+}
+
+fn handle_passkey_register_start(
+  deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
+  actor: Subject,
+) -> Response(String) {
+  case mitama_service.get_actor_summary(deps, actor) {
+    Error(err) -> map_mitama_error(err)
+    Ok(summary) -> {
+      let existing_passkey_ids =
+        list.filter_map(summary.identity_summaries, fn(entry) {
+          case entry.identity.provider == webauthn.passkey_provider {
+            True -> Ok(entry.identity.provider_sub)
+            False -> Error(Nil)
+          }
+        })
+      let user_name =
+        list.find_map(summary.identity_summaries, fn(entry) {
+          case mikoshi_contracts.inspect_asserted_email(entry.identity.email) {
+            mikoshi_contracts.VerifiedEmailView(raw:, ..) -> Ok(raw)
+            mikoshi_contracts.UnverifiedEmailView(_)
+            | mikoshi_contracts.NoEmailView -> Error(Nil)
+          }
+        })
+        |> result.unwrap(mikoshi_kernel.subject_to_string(actor))
+      let display_name =
+        option.unwrap(summary.account.profile.display_name, user_name)
+      case
+        yata_passkey.start_registration(
+          passkey_deps,
+          actor,
+          user_name,
+          display_name,
+          existing_passkey_ids,
+        )
+      {
+        Ok(payload) -> json_response(200, payload)
+        Error(err) -> map_passkey_error(err)
+      }
+    }
+  }
+}
+
+fn handle_passkey_register_finish(
+  deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
+  actor: Subject,
+  req: Request(String),
+) -> Response(String) {
+  case mitama_service.get_actor_summary(deps, actor) {
+    Error(err) -> map_mitama_error(err)
+    Ok(_) ->
+      case yata_passkey.finish_registration(passkey_deps, actor, req.body) {
+        Error(err) -> map_passkey_error(err)
+        Ok(#(stored_pk, verified_identity)) ->
+          case
+            mitama_service.link_external_identity_authenticated(
+              deps,
+              actor,
+              verified_identity,
+            )
+          {
+            Ok(id_sum) ->
+              json_response(
+                201,
+                json.object([
+                  #("identity_id", json.int(id_sum.id)),
+                  #("provider", json.string(id_sum.identity.provider)),
+                  #("credential_id", json.string(stored_pk.credential_id)),
+                  #("label", json.string(stored_pk.label)),
+                ]),
+              )
+            Error(err) -> {
+              // Compensate so orphaned credentials do not linger in yata.
+              cleanup_passkey_credential(passkey_deps, stored_pk.credential_id)
+              map_mitama_error(err)
+            }
+          }
+      }
+  }
+}
+
+fn handle_unlink_identity(
+  deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
+  actor: Subject,
+  raw_id: String,
+) -> Response(String) {
+  case int.parse(raw_id) {
+    Error(Nil) -> json_error(400, "invalid_request", "invalid identity id")
+    Ok(id) ->
+      case mitama_service.unlink_own_external_identity(deps, actor, id) {
+        Error(err) -> map_mitama_error(err)
+        Ok(unlinked) -> {
+          cleanup_unlinked_passkeys(passkey_deps, [unlinked])
+          json_response(
+            200,
+            json.object([#("status", json.string("unlinked"))]),
+          )
+        }
+      }
+  }
+}
+
+fn cleanup_passkey_credential(
+  passkey_deps: yata_passkey.PasskeyDeps,
+  credential_id: String,
+) -> Nil {
+  case yata_passkey.delete_credential(passkey_deps, credential_id) {
+    Ok(Nil) -> Nil
+    Error(_) ->
+      io.println_error(
+        "{\"level\":\"warn\",\"msg\":\"passkey_credential_cleanup_failed\"}",
+      )
+  }
+}
+
+fn cleanup_unlinked_passkeys(
+  passkey_deps: yata_passkey.PasskeyDeps,
+  identities: List(account.ExternalIdentity),
+) -> Nil {
+  list.each(identities, fn(id) {
+    case id.provider == webauthn.passkey_provider {
+      True -> cleanup_passkey_credential(passkey_deps, id.provider_sub)
+      False -> Nil
+    }
+  })
+}
+
+fn map_passkey_error(err: yata_passkey.PasskeyError) -> Response(String) {
+  case err {
+    yata_passkey.PasskeyNotSupported ->
+      json_error(
+        400,
+        "passkey_not_supported",
+        "passkeys are not supported for this issuer origin",
+      )
+    yata_passkey.PasskeyBadRequest(msg) ->
+      json_error(400, "invalid_request", msg)
+    yata_passkey.PasskeyCsrfRejected ->
+      json_error(403, "access_denied", "passkey challenge rejected")
+    yata_passkey.PasskeyChallengeInvalid ->
+      json_error(400, "invalid_challenge", "passkey challenge is invalid")
+    yata_passkey.PasskeyCredentialNotFound ->
+      json_error(404, "not_found", "passkey credential not found")
+    yata_passkey.PasskeyVerificationFailed(msg) ->
+      json_error(400, "passkey_verification_failed", msg)
+    yata_passkey.PasskeyConflict(msg) -> json_error(409, "conflict", msg)
+    yata_passkey.PasskeyStorageError(_) ->
+      json_error(503, "temporarily_unavailable", "storage error")
   }
 }
 
@@ -561,11 +815,14 @@ fn is_terminal_invitation_error(reason: String) -> Bool {
 
 fn handle_withdraw_self(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
 ) -> Response(String) {
-  case mitama_service.withdraw_self(deps, actor) {
-    Ok(_) ->
+  case mitama_service.withdraw_self_with_unlinked(deps, actor) {
+    Ok(#(_, unlinked_ids)) -> {
+      cleanup_unlinked_passkeys(passkey_deps, unlinked_ids)
       json_response(200, json.object([#("status", json.string("terminated"))]))
+    }
     Error(err) -> map_mitama_error(err)
   }
 }
@@ -768,18 +1025,28 @@ fn handle_resume_employee(
 
 fn handle_reclaim_employee(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
   raw_org: String,
   raw_sub: String,
 ) -> Response(String) {
   case mitama_account.new_org_id(raw_org), mikoshi_kernel.new_subject(raw_sub) {
     Ok(org_id), Ok(target) ->
-      case mitama_service.reclaim_managed_account(deps, actor, org_id, target) {
-        Ok(_) ->
+      case
+        mitama_service.reclaim_managed_account_with_unlinked(
+          deps,
+          actor,
+          org_id,
+          target,
+        )
+      {
+        Ok(#(_, unlinked_ids)) -> {
+          cleanup_unlinked_passkeys(passkey_deps, unlinked_ids)
           json_response(
             200,
             json.object([#("status", json.string("terminated"))]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
     _, _ -> json_error(400, "invalid_request", "invalid org_id or subject")
@@ -788,6 +1055,7 @@ fn handle_reclaim_employee(
 
 fn handle_rebind_employee(
   deps: mitama_service.MitamaDeps,
+  passkey_deps: yata_passkey.PasskeyDeps,
   actor: Subject,
   raw_org: String,
   raw_sub: String,
@@ -820,7 +1088,8 @@ fn handle_rebind_employee(
           ttl,
         )
       {
-        Ok(out) ->
+        Ok(out) -> {
+          cleanup_unlinked_passkeys(passkey_deps, out.unlinked_identities)
           json_response(
             200,
             json.object([
@@ -836,6 +1105,7 @@ fn handle_rebind_employee(
               ),
             ]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
     _, _, _ -> json_error(400, "invalid_request", "invalid request")
@@ -1253,6 +1523,40 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
         "organization must retain a usable owner",
       )
     mitama_service.ConflictError(m) -> json_error(409, "conflict", m)
+    mitama_service.DomainAccountError(account.CannotUnlinkLastIdentity) ->
+      json_error(
+        409,
+        "cannot_unlink_last_identity",
+        "cannot unlink the last authentication method",
+      )
+    mitama_service.DomainAccountError(
+      account.CannotUnlinkLastVerifiedEmailIdentity,
+    ) ->
+      json_error(
+        409,
+        "cannot_unlink_last_verified_email_identity",
+        "at least one verified email identity must remain linked",
+      )
+    mitama_service.DomainAccountError(
+      account.ManagedAccountCannotUnlinkEmailIdentity,
+    ) ->
+      json_error(
+        409,
+        "managed_account_cannot_unlink_email_identity",
+        "managed accounts cannot unlink corporate email identities",
+      )
+    mitama_service.DomainAccountError(account.IdentityAlreadyLinked) ->
+      json_error(
+        409,
+        "identity_already_linked",
+        "identity is already linked to an active account",
+      )
+    mitama_service.DomainAccountError(account.AccountHasNoUsableIdentity) ->
+      json_error(
+        409,
+        "account_has_no_usable_identity",
+        "account has no usable identity",
+      )
     mitama_service.DomainAccountError(_)
     | mitama_service.DomainOrgError(_)
     | mitama_service.DomainMembershipError(_)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Playwright real-browser E2E test suite for mikoshi (HTTPS + __Host- cookies + strict CSP).
 
-Runs two scenarios against a real single-BEAM mikoshi server wired exclusively
+Runs three scenarios against a real single-BEAM mikoshi server wired exclusively
 to the test-only mock_google server (no Google endpoint env overrides in prod code):
   1. Employee onboarding + consent hash-fragment scrubbing + employee provisioning
-  2. Partner-org collaboration invitation via SSO into an existing browser session,
+  2. Partner-org collaboration invitation via SSO into an existing browser session
+  3. WebAuthn Passkey registration + logout + Passkey login (no mock Google) + unlink,
      plus operator GET inspection API and Prometheus /metrics assertions.
 """
 
@@ -78,9 +79,9 @@ def make_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
             "-days",
             "1",
             "-subj",
-            "/CN=127.0.0.1",
+            "/CN=localhost",
             "-addext",
-            "subjectAltName=IP:127.0.0.1",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
         ],
         check=True,
         stdout=subprocess.DEVNULL,
@@ -296,7 +297,7 @@ def run_scenarios() -> None:
             proxy_srv, proxy_port, _ = start_https_proxy(
                 upstream_box, cert_path, key_path
             )
-            issuer = f"https://127.0.0.1:{proxy_port}"
+            issuer = f"https://localhost:{proxy_port}"
             harness_proc, info = build_and_start_harness(issuer)
             pub_port = int(info["public_port"])
             upstream_box[0] = pub_port
@@ -341,7 +342,10 @@ def run_scenarios() -> None:
             errors: list[str] = []
             launch_kwargs: dict = {
                 "headless": True,
-                "args": ["--no-sandbox"],
+                "args": [
+                    "--no-sandbox",
+                    "--host-resolver-rules=MAP localhost 127.0.0.1",
+                ],
             }
             exe = find_chromium_executable()
             if exe:
@@ -459,6 +463,65 @@ def run_scenarios() -> None:
                     assert "Playwright Corp A [owner]" in final_mems, f"missing Corp A in {final_mems}"
                     assert "Playwright Partner B [member]" in final_mems, f"missing Partner B in {final_mems}"
 
+                    # ---------------------------------------------------------
+                    # Scenario 3: WebAuthn Passkey registration -> logout ->
+                    #             Passkey login (no mock Google) -> unlink
+                    # ---------------------------------------------------------
+                    page_a2.close()
+                    cdp_a = ctx_a.new_cdp_session(page_a)
+                    cdp_a.send("WebAuthn.enable")
+                    cdp_a.send(
+                        "WebAuthn.addVirtualAuthenticator",
+                        {
+                            "options": {
+                                "protocol": "ctap2",
+                                "transport": "internal",
+                                "hasResidentKey": True,
+                                "hasUserVerification": True,
+                                "isUserVerified": True,
+                                "automaticPresenceSimulation": True,
+                            }
+                        },
+                    )
+                    page_a.reload()
+                    page_a.wait_for_selector("#portal-app", state="visible")
+                    page_a.wait_for_selector("#passkey-register-form", state="visible")
+                    owner_a_summary = page_a.locator("#account-summary").inner_text()
+
+                    page_a.fill("#passkey-label-input", "Playwright Touch ID")
+                    page_a.click("#register-passkey-btn")
+                    page_a.wait_for_selector("#notice-msg:has-text('Passkey を登録しました')")
+                    page_a.wait_for_selector("#identity-list:has-text('Playwright Touch ID')")
+                    unlink_btns = page_a.locator("#identity-list button:has-text('解除')")
+                    assert unlink_btns.count() == 1, (
+                        f"expected only Passkey to be unlinkable, got {unlink_btns.count()} buttons"
+                    )
+
+                    # Log out and sign back in using ONLY the Passkey (no mock_google enqueue).
+                    page_a.click("#portal-logout-btn")
+                    page_a.wait_for_selector("#portal-guest", state="visible")
+                    page_a.click("#portal-login-btn")
+                    page_a.wait_for_selector("#passkey-login-btn", state="visible")
+                    page_a.click("#passkey-login-btn")
+
+                    page_a.wait_for_selector("#portal-app", state="visible")
+                    assert page_a.locator("#account-summary").inner_text() == owner_a_summary
+                    assert "Playwright Touch ID" in page_a.locator("#identity-list").inner_text()
+
+                    # Unlink the Passkey and verify Google remains linked.
+                    page_a.locator("#identity-list button:has-text('解除')").click()
+                    page_a.wait_for_selector("#notice-msg:has-text('認証手段を解除しました')")
+                    page_a.wait_for_function(
+                        "() => !document.getElementById('identity-list').innerText.includes('Playwright Touch ID')"
+                    )
+                    remaining_ids = page_a.locator("#identity-list").inner_text()
+                    assert "owner-a@pwa.example" in remaining_ids, (
+                        f"Google identity disappeared after unlink: {remaining_ids}"
+                    )
+                    assert page_a.locator("#identity-list button:has-text('解除')").count() == 0, (
+                        "expected no unlink button remaining after Passkey unlink"
+                    )
+
                     ctx_a.close()
                     ctx_b.close()
                 finally:
@@ -488,12 +551,14 @@ def run_scenarios() -> None:
             assert "engagement.created" in actions
             assert all(isinstance(ev["detail"], dict) for ev in audit_page["events"])
 
-            # Verify Prometheus metrics endpoint includes mitama + yata series.
+            # Verify Prometheus metrics endpoint includes mitama + yata + passkey series.
             st, metrics_text = http_text(f"http://127.0.0.1:{ops_port}/metrics")
             assert st == 200
             assert "mitama_login_resolutions_total" in metrics_text
             assert "yata_google_token_exchange_duration_ms_count" in metrics_text
-            print("Playwright browser E2E passed (2 scenarios + operator API + /metrics)")
+            assert 'yata_passkey_registrations_total{outcome="ok"} 1' in metrics_text
+            assert 'yata_passkey_assertions_total{outcome="ok"} 1' in metrics_text
+            print("Playwright browser E2E passed (3 scenarios + operator API + /metrics)")
         finally:
             if proxy_srv is not None:
                 proxy_srv.shutdown()
