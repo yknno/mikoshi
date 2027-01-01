@@ -5,10 +5,12 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
+import gleam/string
 import gleeunit
 import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
+import mitama/metrics
 import mitama/port
 import mitama/postgres/repo
 import mitama/postgres/schema
@@ -135,7 +137,12 @@ fn make_deps(
       }
       Ok(account.acknowledge_subject_revocation(pending))
     })
-  service.MitamaDeps(tx: runner, clock: clock, crypto: port.default_crypto())
+  service.MitamaDeps(
+    tx: runner,
+    clock: clock,
+    crypto: port.default_crypto(),
+    metrics: None,
+  )
 }
 
 pub fn schema_constraints_enforce_invariants_test() {
@@ -2754,4 +2761,391 @@ pub fn organization_lifecycle_suspend_resume_and_operator_dissolve_test() {
       oid("org-lc-b"),
     )
     == Ok(access.AccessAllowed(membership.OrgOwner))
+}
+
+pub fn migration_v5_indexes_and_metrics_counters_test() {
+  let conn = start_pg_pool("v5_metrics", 2)
+  let t0 = ts(1_700_050_000)
+
+  let assert Ok(st) = schema.migration_status(conn)
+  assert st.current_version == 5
+  assert st.target_version == 5
+  assert st.pending_versions == []
+  assert list.contains(st.applied_versions, 5)
+
+  let assert Ok(idx_res) =
+    pog.query(
+      "SELECT indexname FROM pg_indexes WHERE tablename = 'mitama_audit_events' ORDER BY indexname",
+    )
+    |> pog.returning({
+      use name <- decode.field(0, decode.string)
+      decode.success(name)
+    })
+    |> pog.execute(conn)
+  assert list.contains(idx_res.rows, "mitama_audit_events_org_id_idx")
+  assert list.contains(idx_res.rows, "mitama_audit_events_target_sub_idx")
+  assert list.contains(idx_res.rows, "mitama_audit_events_action_id_idx")
+
+  let assert Ok(m_handle) = metrics.start_unsupervised()
+  let base_deps = make_deps(conn, port.fixed_clock(t0), None)
+  let deps = service.MitamaDeps(..base_deps, metrics: Some(m_handle))
+
+  let assert Ok(org) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-m1")),
+      "Metrics Corp",
+      service.InitialManagedOwner(Some("Owner M1")),
+      "owner@m1.example",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-m1-owner", "owner@m1.example", t0),
+      Some(org.initial_ticket),
+    )
+  // Uninvited login rejected.
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-m1-stranger", "stranger@unknown.example", t0),
+      None,
+    )
+
+  // Domain error (LastOwnerProtected) must NOT increment deactivation error counter.
+  assert service.suspend_managed_account(
+      deps,
+      owner_sub,
+      oid("org-m1"),
+      owner_sub,
+      "self_lockout",
+    )
+    == Error(service.LastOwnerProtected(oid("org-m1")))
+
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-m1"),
+      "emp@m1.example",
+      Some("Emp M1"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-m1-emp", "emp@m1.example", t0),
+      Some(emp.ticket),
+    )
+  let assert Ok(_) =
+    service.suspend_managed_account(
+      deps,
+      owner_sub,
+      oid("org-m1"),
+      emp_sub,
+      "leave",
+    )
+
+  // check_access: unauthorized client, allowed, denied.
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-m1"),
+      owner_sub,
+      oid("org-m1"),
+    )
+    == Error(service.ClientNotAuthorizedForOrg)
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      cid("cc-m1"),
+      oid("org-m1"),
+    )
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-m1"),
+      owner_sub,
+      oid("org-m1"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgOwner))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-m1"),
+      emp_sub,
+      oid("org-m1"),
+    )
+    == Ok(access.AccessDenied(access.AccountNotUsable))
+
+  let prom = metrics.render_prometheus(m_handle)
+  assert string.contains(
+    prom,
+    "mitama_login_resolutions_total{outcome=\"allowed\"} 2",
+  )
+  assert string.contains(
+    prom,
+    "mitama_login_resolutions_total{outcome=\"rejected\"} 1",
+  )
+  assert string.contains(
+    prom,
+    "mitama_deactivations_total{kind=\"account_suspend\",outcome=\"ok\"} 1",
+  )
+  assert string.contains(
+    prom,
+    "mitama_deactivations_total{kind=\"account_suspend\",outcome=\"error\"} 0",
+  )
+  assert string.contains(
+    prom,
+    "mitama_access_checks_total{outcome=\"allowed\"} 1",
+  )
+  assert string.contains(
+    prom,
+    "mitama_access_checks_total{outcome=\"denied\"} 1",
+  )
+  assert string.contains(
+    prom,
+    "mitama_access_checks_total{outcome=\"unauthorized_client\"} 1",
+  )
+  assert string.contains(
+    prom,
+    "mitama_access_checks_total{outcome=\"error\"} 0",
+  )
+  // High-cardinality identifiers must never appear in metrics output.
+  assert !string.contains(prom, "org-m1")
+  assert !string.contains(prom, "owner@m1.example")
+  assert !string.contains(prom, mikoshi_kernel.subject_to_string(owner_sub))
+}
+
+pub fn operator_read_apis_filter_paginate_and_inspect_test() {
+  let conn = start_pg_pool("op_reads", 2)
+  let t0 = ts(1_700_060_000)
+  let t1 = ts(1_700_060_100)
+  let t2 = ts(1_700_060_200)
+  let #(clk_actor, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-r-a")),
+      "Read Corp A",
+      service.InitialManagedOwner(Some("Owner A")),
+      "owner@ra.example",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_a_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-ra-owner", "owner@ra.example", t0),
+      Some(org_a.initial_ticket),
+    )
+  let assert Ok(_org_b) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-r-b")),
+      "Read Corp B",
+      service.InitialManagedOwner(Some("Owner B")),
+      "owner@rb.example",
+      3600,
+    )
+  let assert Ok(_org_c) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-r-c")),
+      "Read Corp C",
+      service.InitialManagedOwner(Some("Owner C")),
+      "owner@rc.example",
+      3600,
+    )
+
+  // Allow check_access client on org-r-a, create engagement + pending invite.
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      cid("cc-reader"),
+      oid("org-r-a"),
+    )
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-r-a"),
+      "emp@ra.example",
+      Some("Emp A"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-ra-emp", "emp@ra.example", t0),
+      Some(emp.ticket),
+    )
+  // Unlink & rebind so emp_sub has both a historical unlinked identity and a new active identity.
+  actor.send(clk_actor, SetTime(t1))
+  let assert Ok(rebind) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-r-a"),
+      emp_sub,
+      "emp-new@ra.example",
+      "google_recreate",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub2, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-ra-emp-new", "emp-new@ra.example", t1),
+      Some(rebind.ticket),
+    )
+  assert emp_sub2 == emp_sub
+
+  let assert Ok(_eng) =
+    service.create_engagement(
+      deps,
+      owner_a_sub,
+      oid("org-r-a"),
+      organization.PartnerIndividual,
+      "Audit Contractor",
+      None,
+    )
+  let assert Ok(_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-r-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "pending@personal.example",
+      3600,
+    )
+
+  // Emergency-suspend emp_sub, suspend org-r-b, dissolve org-r-c.
+  actor.send(clk_actor, SetTime(t2))
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, emp_sub, "compromise")
+  let assert Ok(_) =
+    service.operator_suspend_organization(deps, oid("org-r-b"), "billing")
+  let assert Ok(_) =
+    service.operator_dissolve_organization(deps, oid("org-r-c"), "shutdown")
+
+  // operator_list_organizations: invalid status, pagination, status filters.
+  assert service.operator_list_organizations(deps, Some("bogus"), None, 10)
+    == Error(service.InvalidInput("invalid_status_filter"))
+  assert service.operator_list_organizations(deps, None, None, 0)
+    == Error(service.InvalidInput("invalid_limit"))
+  let assert Ok(p1) = service.operator_list_organizations(deps, None, None, 2)
+  assert list.map(p1.organizations, fn(o) { o.id })
+    == [
+      oid("org-r-a"),
+      oid("org-r-b"),
+    ]
+  assert p1.next_after == Some(oid("org-r-b"))
+  let assert Ok(p2) =
+    service.operator_list_organizations(deps, None, p1.next_after, 2)
+  assert list.map(p2.organizations, fn(o) { o.id }) == [oid("org-r-c")]
+  assert p2.next_after == None
+
+  let assert Ok(active_only) =
+    service.operator_list_organizations(deps, Some("active"), None, 10)
+  assert list.map(active_only.organizations, fn(o) { o.id }) == [oid("org-r-a")]
+  let assert Ok(susp_only) =
+    service.operator_list_organizations(deps, Some("suspended"), None, 10)
+  assert list.map(susp_only.organizations, fn(o) { o.id }) == [oid("org-r-b")]
+  let assert Ok(diss_only) =
+    service.operator_list_organizations(deps, Some("dissolved"), None, 10)
+  assert list.map(diss_only.organizations, fn(o) { o.id }) == [oid("org-r-c")]
+
+  // operator_get_organization: missing -> 404, existing -> full detail.
+  assert service.operator_get_organization(deps, oid("org-does-not-exist"))
+    == Error(service.EntityNotFound("organization_not_found"))
+  let assert Ok(org_a_det) =
+    service.operator_get_organization(deps, oid("org-r-a"))
+  assert org_a_det.access_check_clients == ["cc-reader"]
+  assert list.length(org_a_det.summary.employee_summaries) == 2
+  assert list.length(org_a_det.summary.engagement_summaries) == 1
+  assert list.length(org_a_det.summary.pending_invitations) == 1
+
+  // operator_get_account: missing -> 404, emp_sub -> active + unlinked blocked identities.
+  let assert Ok(missing_sub) = mikoshi_kernel.new_subject("sub-does-not-exist")
+  assert service.operator_get_account(deps, missing_sub)
+    == Error(service.EntityNotFound("account_not_found"))
+  let assert Ok(acc_det) = service.operator_get_account(deps, emp_sub)
+  assert acc_det.has_operator_suspension == True
+  assert acc_det.effective_status == "suspended_operator"
+  assert list.length(acc_det.identities) == 2
+  assert list.all(acc_det.identities, fn(iv) { iv.is_operator_blocked })
+  assert list.any(acc_det.identities, fn(iv) {
+    option.is_some(iv.identity.unlinked_at)
+  })
+  assert list.any(acc_det.identities, fn(iv) {
+    option.is_none(iv.identity.unlinked_at)
+  })
+
+  // Dissolve org-r-a and confirm terminated account retains operator_hold.
+  let assert Ok(_) =
+    service.operator_dissolve_organization(deps, oid("org-r-a"), "closure")
+  let assert Ok(acc_after_diss) = service.operator_get_account(deps, emp_sub)
+  assert acc_after_diss.effective_status == "terminated"
+  assert acc_after_diss.has_operator_suspension == True
+
+  // operator_list_audit_events: filters + descending keyset pagination.
+  let assert Ok(ev_p1) =
+    service.operator_list_audit_events(
+      deps,
+      Some(oid("org-r-a")),
+      None,
+      None,
+      None,
+      3,
+    )
+  assert list.length(ev_p1.events) == 3
+  assert option.is_some(ev_p1.next_before_id)
+  let assert Ok(ev_p2) =
+    service.operator_list_audit_events(
+      deps,
+      Some(oid("org-r-a")),
+      None,
+      None,
+      ev_p1.next_before_id,
+      3,
+    )
+  assert ev_p2.events != []
+  let ids_p1 = list.map(ev_p1.events, fn(e) { e.id })
+  let ids_p2 = list.map(ev_p2.events, fn(e) { e.id })
+  let assert Ok(min_p1) = list.last(ids_p1)
+  let assert Ok(max_p2) = list.first(ids_p2)
+  assert max_p2 < min_p1
+
+  let assert Ok(ev_sub) =
+    service.operator_list_audit_events(
+      deps,
+      None,
+      Some(emp_sub),
+      None,
+      None,
+      50,
+    )
+  assert list.all(ev_sub.events, fn(e) { e.target_subject == Some(emp_sub) })
+  let assert Ok(ev_act) =
+    service.operator_list_audit_events(
+      deps,
+      Some(oid("org-r-b")),
+      None,
+      Some("organization.operator_suspended"),
+      None,
+      10,
+    )
+  assert list.length(ev_act.events) == 1
+  assert ev_act.next_before_id == None
+  assert service.operator_list_audit_events(
+      deps,
+      None,
+      None,
+      None,
+      Some(9_223_372_036_854_775_808),
+      10,
+    )
+    == Error(service.InvalidInput("invalid_before_id"))
 }

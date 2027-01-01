@@ -241,3 +241,7 @@ run = [
   { task = "fmt:yata" },
   { task = "fmt:mikoshi" },
 ]
+
+[tasks."test:browser"]
+description = "Run Playwright real-browser E2E scenarios over HTTPS against local mock_google"
+run = "python3 e2e/playwright_browser_e2e.py"

@@ -9,6 +9,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/time/timestamp
 import gleam/uri
 import mikoshi_contracts.{
   type AuthCeremonySpec, ExternalOidc, LoginAllowed, LoginRejected,
@@ -673,6 +674,7 @@ fn exchange_verify_and_resolve(
   now: Timestamp,
   clear_attempt_hdr: String,
 ) -> Response(String) {
+  let started_ts = timestamp.system_time()
   let token_res =
     google_client.exchange_code_for_id_token(
       endpoints: deps.config.endpoints,
@@ -682,6 +684,8 @@ fn exchange_verify_and_resolve(
       code: code,
       code_verifier: consumed.pkce_verifier,
     )
+  let elapsed_ms = elapsed_ms_between(started_ts, timestamp.system_time())
+  record_google_duration_ms(deps.metrics, elapsed_ms)
   case token_res {
     Error(_) -> {
       record_google_err(deps.metrics)
@@ -1192,5 +1196,28 @@ fn record_login_rejected(m: Option(metrics.MetricsHandle)) -> Nil {
   case m {
     Some(h) -> metrics.inc_login_rejected(h)
     None -> Nil
+  }
+}
+
+fn record_google_duration_ms(
+  m: Option(metrics.MetricsHandle),
+  duration_ms: Int,
+) -> Nil {
+  case m {
+    Some(h) -> metrics.observe_google_token_duration_ms(h, duration_ms)
+    None -> Nil
+  }
+}
+
+fn elapsed_ms_between(
+  start: timestamp.Timestamp,
+  end: timestamp.Timestamp,
+) -> Int {
+  let #(s_sec, s_ns) = timestamp.to_unix_seconds_and_nanoseconds(start)
+  let #(e_sec, e_ns) = timestamp.to_unix_seconds_and_nanoseconds(end)
+  let ms = { e_sec - s_sec } * 1000 + { e_ns - s_ns } / 1_000_000
+  case ms < 0 {
+    True -> 0
+    False -> ms
   }
 }

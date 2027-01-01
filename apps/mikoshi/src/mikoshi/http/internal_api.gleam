@@ -1,19 +1,25 @@
 import gleam/crypto
+import gleam/dict
 import gleam/dynamic/decode
-import gleam/http.{Post}
+import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import gleam/uri
+import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
 import mitama/port as mitama_port
 import mitama/service as mitama_service
 import mitama_account
 import mitama_account/account
+import mitama_account/invitation
+import mitama_account/membership
 import mitama_account/organization
 
 /// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
@@ -56,6 +62,13 @@ fn dispatch(
     |> string.split("/")
     |> list.filter(fn(s) { s != "" })
   case req.method, segments {
+    Get, ["internal", "mitama", "organizations"] -> handle_list_orgs(deps, req)
+    Get, ["internal", "mitama", "organizations", raw_org] ->
+      handle_get_org(deps, raw_org)
+    Get, ["internal", "mitama", "accounts", raw_sub] ->
+      handle_get_account(deps, raw_sub)
+    Get, ["internal", "mitama", "audit-events"] ->
+      handle_list_audit_events(deps, req)
     Post, ["internal", "mitama", "organizations"] ->
       handle_create_org(deps, req)
     Post, ["internal", "mitama", "organizations", raw_org, "suspend"] ->
@@ -76,6 +89,709 @@ fn dispatch(
     Post, ["internal", "mitama", "access-check-clients", "revoke"] ->
       handle_revoke_access_check(deps, req)
     _, _ -> json_error(404, "not_found", "unknown internal mitama endpoint")
+  }
+}
+
+fn handle_list_orgs(
+  deps: mitama_service.MitamaDeps,
+  req: Request(String),
+) -> Response(String) {
+  use params <- with_query_params(req, ["status", "after", "limit"])
+  use status_opt <- with_optional_nonempty_param(params, "status")
+  use after_opt <- with_optional_param(params, "after", fn(raw) {
+    mitama_account.new_org_id(raw)
+    |> result.replace_error("invalid_after")
+  })
+  use limit <- with_limit_param(params, 50)
+  case
+    mitama_service.operator_list_organizations(
+      deps,
+      status_opt,
+      after_opt,
+      limit,
+    )
+  {
+    Error(err) -> map_mitama_error(err)
+    Ok(page) ->
+      json_response(
+        200,
+        json.object([
+          #(
+            "organizations",
+            json.preprocessed_array(list.map(
+              page.organizations,
+              serialize_org_metadata,
+            )),
+          ),
+          #(
+            "next_after",
+            json.nullable(
+              option.map(page.next_after, mitama_account.org_id_to_string),
+              json.string,
+            ),
+          ),
+        ]),
+      )
+  }
+}
+
+fn handle_get_org(
+  deps: mitama_service.MitamaDeps,
+  raw_org: String,
+) -> Response(String) {
+  case mitama_account.new_org_id(raw_org) {
+    Error(_) -> json_error(400, "invalid_request", "invalid org_id")
+    Ok(org_id) ->
+      case mitama_service.operator_get_organization(deps, org_id) {
+        Error(err) -> map_mitama_error(err)
+        Ok(detail) -> json_response(200, serialize_org_detail(detail))
+      }
+  }
+}
+
+fn handle_get_account(
+  deps: mitama_service.MitamaDeps,
+  raw_sub: String,
+) -> Response(String) {
+  case mikoshi_kernel.new_subject(raw_sub) {
+    Error(_) -> json_error(400, "invalid_request", "invalid subject")
+    Ok(subject) ->
+      case mitama_service.operator_get_account(deps, subject) {
+        Error(err) -> map_mitama_error(err)
+        Ok(detail) -> json_response(200, serialize_account_detail(detail))
+      }
+  }
+}
+
+fn handle_list_audit_events(
+  deps: mitama_service.MitamaDeps,
+  req: Request(String),
+) -> Response(String) {
+  use params <- with_query_params(req, [
+    "org_id",
+    "target_subject",
+    "action",
+    "before_id",
+    "limit",
+  ])
+  use org_id_opt <- with_optional_param(params, "org_id", fn(raw) {
+    mitama_account.new_org_id(raw)
+    |> result.replace_error("invalid_org_id")
+  })
+  use target_sub_opt <- with_optional_param(params, "target_subject", fn(raw) {
+    mikoshi_kernel.new_subject(raw)
+    |> result.replace_error("invalid_target_subject")
+  })
+  use action_opt <- with_optional_nonempty_param(params, "action")
+  use before_id_opt <- with_optional_param(params, "before_id", fn(raw) {
+    case int.parse(raw) {
+      Ok(n) if n > 0 && n <= 9_223_372_036_854_775_807 -> Ok(n)
+      _ -> Error("invalid_before_id")
+    }
+  })
+  use limit <- with_limit_param(params, 50)
+  case
+    mitama_service.operator_list_audit_events(
+      deps,
+      org_id_opt,
+      target_sub_opt,
+      action_opt,
+      before_id_opt,
+      limit,
+    )
+  {
+    Error(err) -> map_mitama_error(err)
+    Ok(page) ->
+      json_response(
+        200,
+        json.object([
+          #(
+            "events",
+            json.preprocessed_array(list.map(page.events, serialize_audit_event)),
+          ),
+          #("next_before_id", json.nullable(page.next_before_id, json.int)),
+        ]),
+      )
+  }
+}
+
+fn with_query_params(
+  req: Request(String),
+  allowed_keys: List(String),
+  next: fn(dict.Dict(String, String)) -> Response(String),
+) -> Response(String) {
+  case req.query {
+    None | Some("") -> next(dict.new())
+    Some(q) ->
+      case uri.parse_query(q) {
+        Error(Nil) -> json_error(400, "invalid_request", "invalid query string")
+        Ok(pairs) ->
+          case build_unique_query_dict(pairs, allowed_keys, dict.new()) {
+            Error(msg) -> json_error(400, "invalid_request", msg)
+            Ok(d) -> next(d)
+          }
+      }
+  }
+}
+
+fn build_unique_query_dict(
+  pairs: List(#(String, String)),
+  allowed_keys: List(String),
+  acc: dict.Dict(String, String),
+) -> Result(dict.Dict(String, String), String) {
+  case pairs {
+    [] -> Ok(acc)
+    [#(k, v), ..rest] ->
+      case list.contains(allowed_keys, k) {
+        False -> Error("unknown query parameter: " <> k)
+        True ->
+          case dict.has_key(acc, k) {
+            True -> Error("duplicate query parameter: " <> k)
+            False ->
+              build_unique_query_dict(
+                rest,
+                allowed_keys,
+                dict.insert(acc, k, v),
+              )
+          }
+      }
+  }
+}
+
+fn with_optional_nonempty_param(
+  params: dict.Dict(String, String),
+  key: String,
+  next: fn(Option(String)) -> Response(String),
+) -> Response(String) {
+  case dict.get(params, key) {
+    Error(Nil) -> next(None)
+    Ok("") -> json_error(400, "invalid_request", "empty parameter: " <> key)
+    Ok(val) -> next(Some(val))
+  }
+}
+
+fn with_optional_param(
+  params: dict.Dict(String, String),
+  key: String,
+  parse: fn(String) -> Result(a, String),
+  next: fn(Option(a)) -> Response(String),
+) -> Response(String) {
+  case dict.get(params, key) {
+    Error(Nil) -> next(None)
+    Ok(raw) ->
+      case parse(raw) {
+        Ok(val) -> next(Some(val))
+        Error(msg) -> json_error(400, "invalid_request", msg)
+      }
+  }
+}
+
+fn with_limit_param(
+  params: dict.Dict(String, String),
+  default_limit: Int,
+  next: fn(Int) -> Response(String),
+) -> Response(String) {
+  case dict.get(params, "limit") {
+    Error(Nil) -> next(default_limit)
+    Ok(raw) ->
+      case int.parse(raw) {
+        Ok(n) if n >= 1 && n <= 200 -> next(n)
+        _ -> json_error(400, "invalid_request", "invalid_limit")
+      }
+  }
+}
+
+fn org_metadata_fields(
+  org: organization.Organization,
+) -> List(#(String, json.Json)) {
+  let #(
+    status,
+    suspended,
+    dissolved,
+    suspended_at,
+    suspension_reason,
+    dissolved_at,
+    dissolved_by,
+    dissolution_reason,
+  ) = case org.lifecycle {
+    organization.OrganizationActive -> #(
+      "active",
+      False,
+      False,
+      None,
+      None,
+      None,
+      None,
+      None,
+    )
+    organization.OrganizationSuspended(suspended_at:, reason:) -> #(
+      "suspended",
+      True,
+      False,
+      Some(suspended_at),
+      Some(reason),
+      None,
+      None,
+      None,
+    )
+    organization.OrganizationDissolved(dissolved_at:, kind:) -> {
+      let #(by, reason) = case kind {
+        organization.DissolvedByOwner -> #("owner", None)
+        organization.DissolvedByOperator(r) -> #("operator", Some(r))
+      }
+      #(
+        "dissolved",
+        False,
+        True,
+        None,
+        None,
+        Some(dissolved_at),
+        Some(by),
+        reason,
+      )
+    }
+  }
+  [
+    #("org_id", json.string(mitama_account.org_id_to_string(org.id))),
+    #("name", json.string(org.name)),
+    #("status", json.string(status)),
+    #("dissolved", json.bool(dissolved)),
+    #("suspended", json.bool(suspended)),
+    #(
+      "created_at",
+      json.int(mikoshi_kernel.timestamp_to_unix_seconds(org.created_at)),
+    ),
+    #(
+      "suspended_at",
+      json.nullable(
+        option.map(suspended_at, mikoshi_kernel.timestamp_to_unix_seconds),
+        json.int,
+      ),
+    ),
+    #("suspension_reason", json.nullable(suspension_reason, json.string)),
+    #(
+      "dissolved_at",
+      json.nullable(
+        option.map(dissolved_at, mikoshi_kernel.timestamp_to_unix_seconds),
+        json.int,
+      ),
+    ),
+    #("dissolved_by", json.nullable(dissolved_by, json.string)),
+    #("dissolution_reason", json.nullable(dissolution_reason, json.string)),
+  ]
+}
+
+fn serialize_org_metadata(org: organization.Organization) -> json.Json {
+  json.object(org_metadata_fields(org))
+}
+
+fn serialize_org_detail(detail: mitama_service.OperatorOrgDetail) -> json.Json {
+  let mo = detail.summary
+  let employees =
+    list.map(mo.employee_summaries, fn(e) {
+      json.object([
+        #(
+          "subject",
+          json.string(mikoshi_kernel.subject_to_string(e.account.subject)),
+        ),
+        #(
+          "display_name",
+          json.nullable(e.account.profile.display_name, json.string),
+        ),
+        #("role", json.string(role_str(e.role))),
+        #("status", json.string(e.effective_status)),
+        #("is_bound", json.bool(e.is_bound)),
+        #(
+          "has_operator_hold",
+          json.bool(
+            account.has_operator_suspension(e.account)
+            || e.effective_status == "suspended_operator",
+          ),
+        ),
+        #("active_email", json.nullable(e.active_email, json.string)),
+        #(
+          "pending_invitation_id",
+          json.nullable(
+            option.map(
+              e.pending_invitation_id,
+              mitama_account.invitation_id_to_string,
+            ),
+            json.string,
+          ),
+        ),
+        #(
+          "pending_invitation_email",
+          json.nullable(e.pending_invitation_email, json.string),
+        ),
+        #(
+          "pending_invitation_expires_at",
+          json.nullable(
+            option.map(
+              e.pending_invitation_expires_at,
+              mikoshi_kernel.timestamp_to_unix_seconds,
+            ),
+            json.int,
+          ),
+        ),
+      ])
+    })
+  let members =
+    list.map(mo.member_summaries, fn(m) {
+      json.object([
+        #(
+          "subject",
+          json.string(mikoshi_kernel.subject_to_string(m.membership.subject)),
+        ),
+        #("display_name", json.nullable(m.display_name, json.string)),
+        #("active_email", json.nullable(m.active_email, json.string)),
+        #("basis", json.string(basis_str(m.membership.basis))),
+        #(
+          "engagement_id",
+          json.nullable(
+            case m.membership.basis {
+              membership.UnderEngagement(eid) ->
+                Some(mitama_account.engagement_id_to_string(eid))
+              _ -> None
+            },
+            json.string,
+          ),
+        ),
+        #("role", json.string(role_str(m.membership.role))),
+        #(
+          "owner_org_id",
+          json.nullable(
+            option.map(m.owner_org_id, mitama_account.org_id_to_string),
+            json.string,
+          ),
+        ),
+        #("is_bound", json.bool(m.is_bound)),
+        #("account_status", json.string(m.account_status)),
+      ])
+    })
+  let engagements =
+    list.map(mo.engagement_summaries, fn(es) {
+      let eg = es.engagement
+      let #(partner_kind, partner_org_id) = case eg.partner {
+        organization.PartnerOrg(pid) -> #(
+          "org",
+          Some(mitama_account.org_id_to_string(pid)),
+        )
+        organization.PartnerIndividual -> #("individual", None)
+      }
+      json.object([
+        #(
+          "engagement_id",
+          json.string(mitama_account.engagement_id_to_string(eg.id)),
+        ),
+        #("label", json.string(eg.label)),
+        #("partner_kind", json.string(partner_kind)),
+        #("partner_org_id", json.nullable(partner_org_id, json.string)),
+        #("active", json.bool(es.is_active)),
+        #("expired", json.bool(es.is_expired)),
+        #("partner_suspended", json.bool(es.partner_suspended)),
+        #(
+          "ends_at",
+          json.nullable(
+            option.map(eg.ends_at, mikoshi_kernel.timestamp_to_unix_seconds),
+            json.int,
+          ),
+        ),
+        #(
+          "ended_at",
+          json.nullable(
+            option.map(eg.ended_at, mikoshi_kernel.timestamp_to_unix_seconds),
+            json.int,
+          ),
+        ),
+      ])
+    })
+  let pending_invitations =
+    list.map(mo.pending_invitations, fn(iv) {
+      let #(kind, target_subject, role_opt, eng_opt) = case iv.target {
+        invitation.BindManagedAccount(sub) -> #(
+          "bind_managed",
+          Some(mikoshi_kernel.subject_to_string(sub)),
+          None,
+          None,
+        )
+        invitation.JoinOrganization(invitation.InviteDirect, role) -> #(
+          "join_direct",
+          None,
+          Some(role_str(role)),
+          None,
+        )
+        invitation.JoinOrganization(invitation.InviteUnderEngagement(eid), role) -> #(
+          "join_engagement",
+          None,
+          Some(role_str(role)),
+          Some(mitama_account.engagement_id_to_string(eid)),
+        )
+      }
+      json.object([
+        #(
+          "invitation_id",
+          json.string(mitama_account.invitation_id_to_string(iv.id)),
+        ),
+        #("email", json.string(iv.normalized_email)),
+        #("kind", json.string(kind)),
+        #("target_subject", json.nullable(target_subject, json.string)),
+        #("role", json.nullable(role_opt, json.string)),
+        #("engagement_id", json.nullable(eng_opt, json.string)),
+        #(
+          "expires_at",
+          json.int(mikoshi_kernel.timestamp_to_unix_seconds(iv.expires_at)),
+        ),
+      ])
+    })
+  json.object(
+    list.append(org_metadata_fields(mo.organization), [
+      #("employees", json.preprocessed_array(employees)),
+      #("members", json.preprocessed_array(members)),
+      #("engagements", json.preprocessed_array(engagements)),
+      #("pending_invitations", json.preprocessed_array(pending_invitations)),
+      #(
+        "access_check_clients",
+        json.array(detail.access_check_clients, json.string),
+      ),
+    ]),
+  )
+}
+
+fn serialize_account_detail(
+  detail: mitama_service.OperatorAccountDetail,
+) -> json.Json {
+  let acc = detail.account
+  let #(ownership, owner_org_id) = case acc.ownership {
+    account.OwnedByOrg(oid) -> #(
+      "managed",
+      Some(mitama_account.org_id_to_string(oid)),
+    )
+    account.SelfOwned -> #("self", None)
+  }
+  let #(
+    org_suspended_at,
+    org_suspension_reason,
+    operator_suspended_at,
+    operator_suspension_reason,
+    terminated_at,
+    termination_kind,
+  ) = case acc.lifecycle {
+    account.AccountActive -> #(None, None, None, None, None, None)
+    account.AccountSuspended(account.OrgSuspended(org)) -> #(
+      Some(org.suspended_at),
+      Some(org.reason),
+      None,
+      None,
+      None,
+      None,
+    )
+    account.AccountSuspended(account.OperatorSuspended(op)) -> #(
+      None,
+      None,
+      Some(op.suspended_at),
+      Some(op.reason),
+      None,
+      None,
+    )
+    account.AccountSuspended(account.BothSuspended(org, op)) -> #(
+      Some(org.suspended_at),
+      Some(org.reason),
+      Some(op.suspended_at),
+      Some(op.reason),
+      None,
+      None,
+    )
+    account.AccountTerminated(terminated_at:, kind:, operator_hold:) -> {
+      let kind_str = case kind {
+        account.ReclaimedByOrg -> "reclaimed_by_org"
+        account.WithdrawnBySelf -> "withdrawn_by_self"
+      }
+      let #(op_at, op_reason) = case operator_hold {
+        Some(op) -> #(Some(op.suspended_at), Some(op.reason))
+        None -> #(None, None)
+      }
+      #(None, None, op_at, op_reason, Some(terminated_at), Some(kind_str))
+    }
+  }
+  let profile =
+    json.object([
+      #("display_name", json.nullable(acc.profile.display_name, json.string)),
+      #("given_name", json.nullable(acc.profile.given_name, json.string)),
+      #("family_name", json.nullable(acc.profile.family_name, json.string)),
+      #("picture_url", json.nullable(acc.profile.picture_url, json.string)),
+      #("locale", json.nullable(acc.profile.locale, json.string)),
+      #(
+        "updated_at",
+        json.int(mikoshi_kernel.timestamp_to_unix_seconds(
+          acc.profile.updated_at,
+        )),
+      ),
+    ])
+  let identities =
+    list.map(detail.identities, fn(iv) {
+      let id = iv.identity
+      let #(email_opt, email_verified) = case
+        mikoshi_contracts.inspect_asserted_email(id.email)
+      {
+        mikoshi_contracts.VerifiedEmailView(raw:, ..) -> #(Some(raw), True)
+        mikoshi_contracts.UnverifiedEmailView(raw) -> #(Some(raw), False)
+        mikoshi_contracts.NoEmailView -> #(None, False)
+      }
+      json.object([
+        #("id", json.int(iv.id)),
+        #("provider", json.string(id.provider)),
+        #("provider_sub", json.string(id.provider_sub)),
+        #("email", json.nullable(email_opt, json.string)),
+        #("email_verified", json.bool(email_verified)),
+        #(
+          "linked_at",
+          json.int(mikoshi_kernel.timestamp_to_unix_seconds(id.linked_at)),
+        ),
+        #(
+          "last_login_at",
+          json.int(mikoshi_kernel.timestamp_to_unix_seconds(id.last_login_at)),
+        ),
+        #(
+          "unlinked_at",
+          json.nullable(
+            option.map(id.unlinked_at, mikoshi_kernel.timestamp_to_unix_seconds),
+            json.int,
+          ),
+        ),
+        #("unlink_reason", json.nullable(id.unlink_reason, json.string)),
+        #("is_operator_blocked", json.bool(iv.is_operator_blocked)),
+      ])
+    })
+  let active_memberships =
+    list.map(detail.active_memberships, fn(mv) {
+      let m = mv.membership
+      let eng_id = case m.basis {
+        membership.UnderEngagement(eid) ->
+          Some(mitama_account.engagement_id_to_string(eid))
+        _ -> None
+      }
+      json.object([
+        #("org_id", json.string(mitama_account.org_id_to_string(m.org_id))),
+        #("org_name", json.string(mv.org_name)),
+        #("org_status", json.string(mv.org_status)),
+        #("basis", json.string(basis_str(m.basis))),
+        #("engagement_id", json.nullable(eng_id, json.string)),
+        #("role", json.string(role_str(m.role))),
+        #(
+          "created_at",
+          json.int(mikoshi_kernel.timestamp_to_unix_seconds(m.created_at)),
+        ),
+      ])
+    })
+  json.object([
+    #("subject", json.string(mikoshi_kernel.subject_to_string(acc.subject))),
+    #("ownership", json.string(ownership)),
+    #("owner_org_id", json.nullable(owner_org_id, json.string)),
+    #("status", json.string(detail.effective_status)),
+    #("has_operator_suspension", json.bool(detail.has_operator_suspension)),
+    #(
+      "org_suspended_at",
+      json.nullable(
+        option.map(org_suspended_at, mikoshi_kernel.timestamp_to_unix_seconds),
+        json.int,
+      ),
+    ),
+    #(
+      "org_suspension_reason",
+      json.nullable(org_suspension_reason, json.string),
+    ),
+    #(
+      "operator_suspended_at",
+      json.nullable(
+        option.map(
+          operator_suspended_at,
+          mikoshi_kernel.timestamp_to_unix_seconds,
+        ),
+        json.int,
+      ),
+    ),
+    #(
+      "operator_suspension_reason",
+      json.nullable(operator_suspension_reason, json.string),
+    ),
+    #(
+      "terminated_at",
+      json.nullable(
+        option.map(terminated_at, mikoshi_kernel.timestamp_to_unix_seconds),
+        json.int,
+      ),
+    ),
+    #("termination_kind", json.nullable(termination_kind, json.string)),
+    #(
+      "created_at",
+      json.int(mikoshi_kernel.timestamp_to_unix_seconds(acc.created_at)),
+    ),
+    #("profile", profile),
+    #("identities", json.preprocessed_array(identities)),
+    #("active_memberships", json.preprocessed_array(active_memberships)),
+  ])
+}
+
+fn serialize_audit_event(ev: mitama_service.AuditEventRecord) -> json.Json {
+  let detail_json = case json.parse(ev.detail_json_raw, decode_json_value()) {
+    Ok(parsed) -> parsed
+    Error(_) -> json.object([])
+  }
+  json.object([
+    #("id", json.int(ev.id)),
+    #(
+      "occurred_at",
+      json.int(mikoshi_kernel.timestamp_to_unix_seconds(ev.occurred_at)),
+    ),
+    #("actor_kind", json.string(ev.actor_kind)),
+    #("actor_id", json.nullable(ev.actor_id, json.string)),
+    #("action", json.string(ev.action)),
+    #(
+      "org_id",
+      json.nullable(
+        option.map(ev.org_id, mitama_account.org_id_to_string),
+        json.string,
+      ),
+    ),
+    #(
+      "target_subject",
+      json.nullable(
+        option.map(ev.target_subject, mikoshi_kernel.subject_to_string),
+        json.string,
+      ),
+    ),
+    #("detail", detail_json),
+  ])
+}
+
+fn decode_json_value() -> decode.Decoder(json.Json) {
+  decode.one_of(decode.map(decode.string, json.string), or: [
+    decode.map(decode.bool, json.bool),
+    decode.map(decode.int, json.int),
+    decode.map(decode.float, json.float),
+    decode.map(decode.list(decode.recursive(decode_json_value)), fn(items) {
+      json.preprocessed_array(items)
+    }),
+    decode.map(
+      decode.dict(decode.string, decode.recursive(decode_json_value)),
+      fn(d) { dict.to_list(d) |> json.object },
+    ),
+    decode.map(decode.optional(decode.string), fn(_) { json.null() }),
+  ])
+}
+
+fn role_str(role: membership.OrgRole) -> String {
+  case role {
+    membership.OrgOwner -> "owner"
+    membership.OrgMember -> "member"
+  }
+}
+
+fn basis_str(basis: membership.MembershipBasis) -> String {
+  case basis {
+    membership.HomeMembership -> "home"
+    membership.DirectMembership -> "direct"
+    membership.UnderEngagement(_) -> "under_engagement"
   }
 }
 

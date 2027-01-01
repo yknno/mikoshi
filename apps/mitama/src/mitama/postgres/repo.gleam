@@ -1,5 +1,6 @@
 import gleam/bit_array
 import gleam/dynamic/decode
+import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -2888,6 +2889,211 @@ fn decode_invitation_row(row: InvitationRow) -> Result(Invitation, StoreError) {
     invited_by: invited_by,
     created_at: created_at,
   ))
+}
+
+// ---------------------------------------------------------------------------
+// Operator read-only inspection queries
+// ---------------------------------------------------------------------------
+
+pub type OperatorIdentityView {
+  OperatorIdentityView(
+    id: Int,
+    identity: ExternalIdentity,
+    is_operator_blocked: Bool,
+  )
+}
+
+pub type AuditEventRecord {
+  AuditEventRecord(
+    id: Int,
+    occurred_at: Timestamp,
+    actor_kind: String,
+    actor_id: Option(String),
+    action: String,
+    org_id: Option(OrgId),
+    target_subject: Option(Subject),
+    detail_json_raw: String,
+  )
+}
+
+/// Paginated list of organizations filtered optionally by `status` and
+/// keyset cursor `after_id` (`id COLLATE "C" ASC`).
+pub fn list_organizations_paginated(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  status_filter: Option(String),
+  after_id: Option(OrgId),
+  limit: Int,
+) -> Result(List(Organization), StoreError) {
+  let after_raw = option.map(after_id, mitama_account.org_id_to_string)
+  pog.query(
+    "SELECT "
+    <> org_columns
+    <> " FROM mitama_organizations WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR id > $2) ORDER BY id COLLATE \"C\" ASC LIMIT $3",
+  )
+  |> pog.parameter(pog.nullable(pog.text, status_filter))
+  |> pog.parameter(pog.nullable(pog.text, after_raw))
+  |> pog.parameter(pog.int(limit))
+  |> pog.returning(org_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, decode_org_row) })
+}
+
+/// Returns allowlisted `client_id` values permitted to call `check_access` for `org_id`.
+pub fn list_access_check_clients_by_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+) -> Result(List(String), StoreError) {
+  pog.query(
+    "SELECT client_id FROM mitama_access_check_clients WHERE org_id = $1 ORDER BY client_id COLLATE \"C\" ASC",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.returning({
+    use cid <- decode.field(0, decode.string)
+    decode.success(cid)
+  })
+  |> pog.execute(conn)
+  |> result.map(fn(res) { res.rows })
+  |> result.map_error(classify)
+}
+
+/// Returns all (active and unlinked) external identities for `subject` along
+/// with whether each `(provider, provider_sub)` is currently operator-blocked.
+pub fn list_all_identities_with_block_status_by_subject(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+) -> Result(List(OperatorIdentityView), StoreError) {
+  let decoder = {
+    use row <- decode.then(identity_decoder())
+    use is_blocked <- decode.field(11, decode.bool)
+    decode.success(#(row, is_blocked))
+  }
+  pog.query(
+    "SELECT e.id, e.subject, e.provider, e.provider_sub, e.email, e.normalized_email, e.email_verified, e.linked_at, e.last_login_at, e.unlinked_at, e.unlink_reason, EXISTS (SELECT 1 FROM mitama_operator_identity_blocks b WHERE b.provider = e.provider AND b.provider_sub = e.provider_sub) FROM mitama_external_identities e WHERE e.subject = $1 ORDER BY e.id ASC",
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+  |> pog.returning(decoder)
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    list.try_map(res.rows, fn(pair) {
+      let #(row, is_blocked) = pair
+      use stored <- result.try(decode_identity_row(row))
+      Ok(OperatorIdentityView(
+        id: stored.id,
+        identity: stored.identity,
+        is_operator_blocked: is_blocked,
+      ))
+    })
+  })
+}
+
+/// Keyset-paginated operator query over append-only `mitama_audit_events`.
+pub fn list_audit_events(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id_opt: Option(OrgId),
+  target_subject_opt: Option(Subject),
+  action_opt: Option(String),
+  before_id_opt: Option(Int),
+  limit: Int,
+) -> Result(List(AuditEventRecord), StoreError) {
+  let org_raw = option.map(org_id_opt, mitama_account.org_id_to_string)
+  let sub_raw = option.map(target_subject_opt, mikoshi_kernel.subject_to_string)
+  let decoder = {
+    use id <- decode.field(0, decode.int)
+    use occurred_at <- decode.field(1, decode.int)
+    use actor_kind <- decode.field(2, decode.string)
+    use actor_id <- decode.field(3, decode.optional(decode.string))
+    use action <- decode.field(4, decode.string)
+    use org_id <- decode.field(5, decode.optional(decode.string))
+    use target_subject <- decode.field(6, decode.optional(decode.string))
+    use detail_raw <- decode.field(7, decode.string)
+    decode.success(#(
+      id,
+      occurred_at,
+      actor_kind,
+      actor_id,
+      action,
+      org_id,
+      target_subject,
+      detail_raw,
+    ))
+  }
+  let #(where_sql, params, next_idx) = #([], [], 1)
+  let #(where_sql, params, next_idx) = case org_raw {
+    None -> #(where_sql, params, next_idx)
+    Some(v) -> #(
+      ["org_id = $" <> int.to_string(next_idx), ..where_sql],
+      [pog.text(v), ..params],
+      next_idx + 1,
+    )
+  }
+  let #(where_sql, params, next_idx) = case sub_raw {
+    None -> #(where_sql, params, next_idx)
+    Some(v) -> #(
+      ["target_subject = $" <> int.to_string(next_idx), ..where_sql],
+      [pog.text(v), ..params],
+      next_idx + 1,
+    )
+  }
+  let #(where_sql, params, next_idx) = case action_opt {
+    None -> #(where_sql, params, next_idx)
+    Some(v) -> #(
+      ["action = $" <> int.to_string(next_idx), ..where_sql],
+      [pog.text(v), ..params],
+      next_idx + 1,
+    )
+  }
+  let #(where_sql, params, next_idx) = case before_id_opt {
+    None -> #(where_sql, params, next_idx)
+    Some(v) -> #(
+      ["id < $" <> int.to_string(next_idx), ..where_sql],
+      [pog.int(v), ..params],
+      next_idx + 1,
+    )
+  }
+  let where_clause = case list.reverse(where_sql) {
+    [] -> ""
+    clauses -> " WHERE " <> string.join(clauses, " AND ")
+  }
+  let sql =
+    "SELECT id, occurred_at, actor_kind, actor_id, action, org_id, target_subject, detail_json::text FROM mitama_audit_events"
+    <> where_clause
+    <> " ORDER BY id DESC LIMIT $"
+    <> int.to_string(next_idx)
+  let all_params = list.reverse([pog.int(limit), ..params])
+  list.fold(all_params, pog.query(sql), pog.parameter)
+  |> pog.returning(decoder)
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    list.try_map(res.rows, fn(r) {
+      let #(id, occ_sec, akind, aid, act, oid_opt, tsub_opt, detail_raw) = r
+      use occurred_at <- result.try(parse_ts(occ_sec))
+      use org_id <- result.try(case oid_opt {
+        None -> Ok(None)
+        Some(raw) -> parse_org_id(raw) |> result.map(Some)
+      })
+      use target_subject <- result.try(case tsub_opt {
+        None -> Ok(None)
+        Some(raw) -> parse_subject(raw) |> result.map(Some)
+      })
+      Ok(AuditEventRecord(
+        id: id,
+        occurred_at: occurred_at,
+        actor_kind: akind,
+        actor_id: aid,
+        action: act,
+        org_id: org_id,
+        target_subject: target_subject,
+        detail_json_raw: detail_raw,
+      ))
+    })
+  })
 }
 
 fn first_decoded_invitation(
