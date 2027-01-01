@@ -94,7 +94,7 @@ fn truncate_all_tables(db_url: String) -> Nil {
   let assert Ok(started) = pog.start(pog.pool_size(pog_cfg, 1))
   let conn = started.data
   let stmts = [
-    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_operator_email_blocks, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
     "DELETE FROM kagura_jobs",
   ]
   list.each(stmts, fn(sql) {
@@ -2267,4 +2267,442 @@ pub fn round2_security_and_management_e2e_test() {
   assert js_resp.status == 200
   assert string.contains(js_resp.body, "suspended_operator")
   assert string.contains(js_resp.body, "期限切れ")
+}
+
+fn attempt_rejected_browser_login(
+  pub_port: Int,
+  mock: mock_google.MockGoogle,
+  ticket_opt: Option(String),
+  google_sub: String,
+  google_email: String,
+) -> Response(String) {
+  let jar = case ticket_opt {
+    None -> empty_jar()
+    Some(raw_ticket) -> {
+      let #(prep_resp, jar1) =
+        post_json(
+          pub_port,
+          "/login/invite/prepare",
+          empty_jar(),
+          [],
+          json.object([#("ticket", json.string(raw_ticket))]),
+        )
+      assert prep_resp.status == 200
+      jar1
+    }
+  }
+  let #(_verifier, challenge) = pkce_pair()
+  let #(auth_resp, jar2) =
+    start_authorize_flow(
+      pub_port,
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      Some(test_mitama_aud),
+      challenge,
+      "st-" <> b64url(crypto.strong_random_bytes(8)),
+      jar,
+    )
+  assert #(auth_resp.status, auth_resp.body) == #(303, "")
+  let flow_id = query_param(header_val(auth_resp, "location"), "flow_id")
+  let #(ctx_resp, jar3) =
+    get_json(pub_port, "/login/context?flow_id=" <> flow_id, jar2, [])
+  assert ctx_resp.status == 200
+  let #(start_resp, jar4) =
+    post_json(
+      pub_port,
+      "/login/google/start",
+      jar3,
+      [],
+      json.object([
+        #("flow_id", json.string(flow_id)),
+        #("use_invitation", json.bool(option.is_some(ticket_opt))),
+      ]),
+    )
+  assert start_resp.status == 200
+  let google_url = json_string_field(start_resp.body, "redirect_to")
+  let g_state = query_param(google_url, "state")
+  let g_nonce = query_param(google_url, "nonce")
+  let code_id = "gc-" <> b64url(crypto.strong_random_bytes(8))
+  mock_google.issue_code(
+    mock,
+    code_id,
+    g_nonce,
+    mock_google.default_mock_identity(google_sub, google_email),
+  )
+  let cb_qs = uri.query_to_string([#("code", code_id), #("state", g_state)])
+  let #(gcb_resp, _jar5) =
+    send_raw(pub_port, Get, "/login/google/callback?" <> cb_qs, jar4, [], "")
+  gcb_resp
+}
+
+pub fn operator_suspension_quarantine_and_orthogonal_http_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("op-hard-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+  let assert Ok(issuer_uri) = mikoshi_kernel.new_issuer_uri(test_issuer)
+  let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer_uri)
+  let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
+  let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(rp_cid) = mikoshi_kernel.new_client_id("rp-oh")
+  let assert Ok(rp_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rpoh.example.com/cb")
+  let assert Ok(#(_, rp_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_cid,
+      redirect_uris: [rp_redir],
+      allowed_scopes: [s_openid, s_profile, s_email],
+      allowed_resources: [issuer_res],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rpoh-s1",
+    )
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // Direct kukuri /internal/subjects/withdraw MUST be blocked (404) in mikoshi.
+  let #(direct_withdraw, _) =
+    post_json(
+      int_port,
+      "/internal/subjects/withdraw",
+      empty_jar(),
+      op_hdr,
+      json.object([#("subject", json.string("usr-any"))]),
+    )
+  assert direct_withdraw.status == 404
+  assert json_string_field(direct_withdraw.body, "error") == "not_found"
+
+  // Create org and onboard Owner A.
+  let #(c_org, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-oh")),
+        #("name", json.string("Hard Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner A")),
+        #("owner_email", json.string("owner-a@oh.example")),
+      ]),
+    )
+  assert c_org.status == 201
+  let owner_a =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(c_org.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-oh-owner-a",
+      "owner-a@oh.example",
+      empty_jar(),
+    )
+  let owner_a_hdr = [#("authorization", "Bearer " <> owner_a.access_token)]
+
+  // --- 1) rebind -> operator suspend -> re-provision & browser login blocked -> resume ---
+  let #(prov1, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("quar@e2e.example")),
+        #("display_name", json.string("Quar Emp")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov1.status == 201
+  let sub1 = json_string_field(prov1.body, "subject")
+  let _emp1 =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov1.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-e2e-quar",
+      "quar@e2e.example",
+      empty_jar(),
+    )
+  let #(rebind1, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees/" <> sub1 <> "/rebind",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("quar-rebind@e2e.example")),
+        #("reason", json.string("rotate")),
+      ]),
+    )
+  assert rebind1.status == 200
+  let stale_rebind_ticket = json_string_field(rebind1.body, "onboarding_ticket")
+
+  let #(op_susp1, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> sub1 <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("security_hold"))]),
+    )
+  assert op_susp1.status == 200
+  assert json_string_field(op_susp1.body, "status") == "suspended"
+
+  // Re-provisioning the same email must return 409.
+  let #(reprov_dup, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("quar@e2e.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert reprov_dup.status == 409
+
+  // Provisioning a different email and attempting login with quarantined g-e2e-quar is rejected.
+  let #(prov2, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("quar-alt@e2e.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov2.status == 201
+  let alt_ticket = json_string_field(prov2.body, "onboarding_ticket")
+  let rejected_resp =
+    attempt_rejected_browser_login(
+      pub_port,
+      mock,
+      Some(alt_ticket),
+      "g-e2e-quar",
+      "quar-alt@e2e.example",
+    )
+  assert rejected_resp.status == 403
+  assert string.contains(rejected_resp.body, "login-rejected")
+
+  // Operator resume restores sub1 to active; old rebind ticket remains revoked; fresh reinvite succeeds.
+  let #(op_res1, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> sub1 <> "/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("cleared"))]),
+    )
+  assert op_res1.status == 200
+  assert json_string_field(op_res1.body, "status") == "active"
+
+  let #(stale_prep, _) =
+    post_json(
+      pub_port,
+      "/login/invite/prepare",
+      empty_jar(),
+      [],
+      json.object([#("ticket", json.string(stale_rebind_ticket))]),
+    )
+  assert stale_prep.status == 400
+
+  let #(reinv, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees/" <> sub1 <> "/reinvite",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([#("email", json.string("quar-rebind@e2e.example"))]),
+    )
+  assert reinv.status == 201
+  let fresh_ticket = json_string_field(reinv.body, "onboarding_ticket")
+  process.sleep(1100)
+  let _rebound_ok =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(fresh_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-e2e-quar",
+      "quar-rebind@e2e.example",
+      empty_jar(),
+    )
+
+  // --- 2) Pre-emptive reclaim -> operator suspend -> terminated_quarantined -> resume -> terminated ---
+  let #(prov_rec, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("rec@e2e.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_rec.status == 201
+  let rec_sub = json_string_field(prov_rec.body, "subject")
+  let _rec_tok =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov_rec.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-e2e-rec",
+      "rec@e2e.example",
+      empty_jar(),
+    )
+  let #(reclaim_ok, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees/" <> rec_sub <> "/reclaim",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([]),
+    )
+  assert reclaim_ok.status == 200
+  let #(op_susp_term, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> rec_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("post_reclaim_hold"))]),
+    )
+  assert op_susp_term.status == 200
+  assert json_string_field(op_susp_term.body, "status")
+    == "terminated_quarantined"
+  let #(op_res_term, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> rec_sub <> "/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("cleared_hold"))]),
+    )
+  assert op_res_term.status == 200
+  assert json_string_field(op_res_term.body, "status") == "terminated"
+
+  // --- 3) Orthogonal OrgSuspended -> BothSuspended -> operator resume -> suspended_org ---
+  let #(prov_orth, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("orth@e2e.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_orth.status == 201
+  let orth_sub = json_string_field(prov_orth.body, "subject")
+  let orth_portal =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov_orth.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-e2e-orth",
+      "orth@e2e.example",
+      empty_jar(),
+    )
+  let orth_userinfo_tok =
+    obtain_issuer_tokens_via_sso(
+      pub_port,
+      "rp-oh",
+      "https://rpoh.example.com/cb",
+      rp_sec.raw_secret,
+      "openid profile email",
+      orth_portal.jar,
+    )
+  let #(org_susp_orth, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees/" <> orth_sub <> "/suspend",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([#("reason", json.string("org_leave"))]),
+    )
+  assert org_susp_orth.status == 200
+  // Operator resume on org-only suspension must return 409.
+  let #(op_res_org_only, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> orth_sub <> "/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("mistake"))]),
+    )
+  assert op_res_org_only.status == 409
+  assert json_string_field(op_res_org_only.body, "error")
+    == "account_not_suspended_by_operator"
+  // Escalate to BothSuspended.
+  let #(op_susp_orth, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> orth_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("op_hold"))]),
+    )
+  assert op_susp_orth.status == 200
+  // Operator resume leaves OrgSuspended intact.
+  let #(op_res_both, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> orth_sub <> "/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("op_cleared"))]),
+    )
+  assert op_res_both.status == 200
+  assert json_string_field(op_res_both.body, "status") == "suspended_org"
+  // UserInfo with previous token MUST still return 401.
+  let #(ui_still_blocked, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> orth_userinfo_tok.access_token)],
+      "",
+    )
+  assert ui_still_blocked.status == 401
+  // Org owner resumes -> employee becomes active again.
+  let #(org_res_orth, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees/" <> orth_sub <> "/resume",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([]),
+    )
+  assert org_res_orth.status == 200
 }

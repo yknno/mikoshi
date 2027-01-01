@@ -76,11 +76,32 @@ type AttemptEvent(a) {
 
 /// Retry-safe write transaction helper using `AttemptStarted`/`AttemptFinished`
 /// fencing (mirrors `kukuri/port/store.with_transaction`).
+/// Also retries application-level `AbortStorage(Retryable(_))` aborts (such as
+/// lock-set expansion retries) up to 3 times on both standalone and composed runners.
 pub fn with_write_tx(
   runner: TxRunner,
   body: fn(WriteTxContext) -> Result(a, ScopedAbort(e)),
 ) -> Result(a, ScopedTxError(e)) {
-  run_scoped(runner.run_write, body)
+  run_write_with_app_retry(runner.run_write, body, 1, 3)
+}
+
+fn run_write_with_app_retry(
+  exec: fn(fn(WriteTxContext) -> Result(Nil, TxAbort)) -> Result(Nil, TxError),
+  body: fn(WriteTxContext) -> Result(a, ScopedAbort(e)),
+  attempt: Int,
+  retries_left: Int,
+) -> Result(a, ScopedTxError(e)) {
+  case run_scoped(exec, body) {
+    #(Error(TxStorageError(Retryable(_))) as err, True) ->
+      case retries_left > 0 {
+        True -> {
+          process.sleep(attempt * 5)
+          run_write_with_app_retry(exec, body, attempt + 1, retries_left - 1)
+        }
+        False -> err
+      }
+    #(result, _) -> result
+  }
 }
 
 /// Retry-safe read transaction helper.
@@ -88,13 +109,13 @@ pub fn with_read_tx(
   runner: TxRunner,
   body: fn(ReadTxContext) -> Result(a, ScopedAbort(e)),
 ) -> Result(a, ScopedTxError(e)) {
-  run_scoped(runner.run_read, body)
+  run_scoped(runner.run_read, body).0
 }
 
 fn run_scoped(
   exec: fn(fn(ctx) -> Result(Nil, TxAbort)) -> Result(Nil, TxError),
   body: fn(ctx) -> Result(a, ScopedAbort(e)),
-) -> Result(a, ScopedTxError(e)) {
+) -> #(Result(a, ScopedTxError(e)), Bool) {
   let outcome_box = process.new_subject()
   let tx_res =
     exec(fn(ctx) {
@@ -108,17 +129,32 @@ fn run_scoped(
     })
   let last_outcome = drain_last_outcome(outcome_box, None)
   case tx_res, last_outcome {
-    Ok(Nil), Some(Ok(val)) -> Ok(val)
-    Ok(Nil), Some(Error(_)) ->
-      Error(TxStorageError(StorageFailure("tx_committed_despite_abort")))
-    Ok(Nil), None ->
-      Error(TxStorageError(StorageFailure("tx_missing_callback_outcome")))
-    Error(AbortedByCallback), Some(Error(AbortDomain(e))) -> Error(TxAborted(e))
-    Error(AbortedByCallback), Some(Error(AbortStorage(se))) ->
-      Error(TxStorageError(se))
-    Error(AbortedByCallback), _ ->
-      Error(TxStorageError(StorageFailure("tx_aborted_unexpectedly")))
-    Error(TransactionStoreError(se)), _ -> Error(TxStorageError(se))
+    Ok(Nil), Some(Ok(val)) -> #(Ok(val), False)
+    Ok(Nil), Some(Error(_)) -> #(
+      Error(TxStorageError(StorageFailure("tx_committed_despite_abort"))),
+      False,
+    )
+    Ok(Nil), None -> #(
+      Error(TxStorageError(StorageFailure("tx_missing_callback_outcome"))),
+      False,
+    )
+    Error(AbortedByCallback), Some(Error(AbortDomain(e))) -> #(
+      Error(TxAborted(e)),
+      False,
+    )
+    Error(AbortedByCallback), Some(Error(AbortStorage(Retryable(_) as se))) -> #(
+      Error(TxStorageError(se)),
+      True,
+    )
+    Error(AbortedByCallback), Some(Error(AbortStorage(se))) -> #(
+      Error(TxStorageError(se)),
+      False,
+    )
+    Error(AbortedByCallback), _ -> #(
+      Error(TxStorageError(StorageFailure("tx_aborted_unexpectedly"))),
+      False,
+    )
+    Error(TransactionStoreError(se)), _ -> #(Error(TxStorageError(se)), False)
   }
 }
 

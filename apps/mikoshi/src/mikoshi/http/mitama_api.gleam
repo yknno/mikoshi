@@ -276,7 +276,7 @@ fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
           json.nullable(e.account.profile.display_name, json.string),
         ),
         #("role", json.string(role_str(e.role))),
-        #("status", json.string(lifecycle_status_str(e.account.lifecycle))),
+        #("status", json.string(e.effective_status)),
         #("is_bound", json.bool(e.is_bound)),
         #("active_email", json.nullable(e.active_email, json.string)),
         #(
@@ -1187,16 +1187,6 @@ fn basis_str(basis: membership.MembershipBasis) -> String {
     membership.HomeMembership -> "home"
     membership.DirectMembership -> "direct"
     membership.UnderEngagement(_) -> "engagement"
-  }
-}
-
-fn lifecycle_status_str(lc: account.AccountLifecycle) -> String {
-  case lc {
-    account.AccountActive -> "active"
-    account.AccountSuspended(by: account.SuspendedByOperator, ..) ->
-      "suspended_operator"
-    account.AccountSuspended(by: account.SuspendedByOrg, ..) -> "suspended_org"
-    account.AccountTerminated(..) -> "terminated"
   }
 }
 

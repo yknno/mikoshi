@@ -1128,11 +1128,12 @@ pub fn operator_suspension_and_expire_invitation_test() {
       account.acknowledge_subject_revocation(upgraded_pend),
     )
   assert upgraded_fin.account.lifecycle
-    == account.AccountSuspended(
-      suspended_at: t2,
-      reason: "escalated",
-      by: account.SuspendedByOperator,
-    )
+    == account.AccountSuspended(account.BothSuspended(
+      org: account.SuspensionDetail(suspended_at: t1, reason: "leave"),
+      operator: account.SuspensionDetail(suspended_at: t2, reason: "escalated"),
+    ))
+  assert account.has_operator_suspension(upgraded_fin.account)
+  assert account.has_org_suspension(upgraded_fin.account)
   assert account.resume_managed_account(upgraded_fin.account, org_id)
     == Error(account.CannotResumeOperatorSuspension)
   assert account.suspend_account(
@@ -1157,4 +1158,68 @@ pub fn operator_suspension_and_expire_invitation_test() {
       t2,
     )
     == Error(account.AccountSuspendedByOperator)
+
+  // Operator resume on BothSuspended preserves OrgSuspended; only org owner lifts OrgSuspended.
+  let assert Ok(still_org_suspended) =
+    account.operator_resume_account(upgraded_fin.account)
+  assert still_org_suspended.lifecycle
+    == account.AccountSuspended(
+      account.OrgSuspended(account.SuspensionDetail(
+        suspended_at: t1,
+        reason: "leave",
+      )),
+    )
+  assert !account.has_operator_suspension(still_org_suspended)
+  assert account.has_org_suspension(still_org_suspended)
+  assert !account.is_usable_account(still_org_suspended, [ext])
+  assert account.operator_resume_account(still_org_suspended)
+    == Error(account.AccountNotSuspendedByOperator)
+  let assert Ok(fully_active) =
+    account.resume_managed_account(still_org_suspended, org_id)
+  assert fully_active.lifecycle == account.AccountActive
+  assert account.is_usable_account(fully_active, [ext])
+
+  // Operator emergency hold can be placed on an already-terminated account and lifted without resurrecting it.
+  let assert Ok(rec_pend) =
+    account.reclaim_managed_account(managed, org_id, [ext], t1)
+  let assert Ok(rec_fin) =
+    account.finalize_deactivation(
+      rec_pend,
+      account.acknowledge_subject_revocation(rec_pend),
+    )
+  assert !account.has_operator_suspension(rec_fin.account)
+  assert account.operator_resume_account(rec_fin.account)
+    == Error(account.AccountAlreadyTerminated)
+  let assert Ok(hold_pend) =
+    account.suspend_account(
+      rec_fin.account,
+      "post_term_investigation",
+      account.SuspendedByOperator,
+      t2,
+    )
+  let assert Ok(hold_fin) =
+    account.finalize_deactivation(
+      hold_pend,
+      account.acknowledge_subject_revocation(hold_pend),
+    )
+  assert account.has_operator_suspension(hold_fin.account)
+  assert hold_fin.account.lifecycle
+    == account.AccountTerminated(
+      terminated_at: t1,
+      kind: account.ReclaimedByOrg,
+      operator_hold: Some(account.SuspensionDetail(
+        suspended_at: t2,
+        reason: "post_term_investigation",
+      )),
+    )
+  let assert Ok(hold_cleared) =
+    account.operator_resume_account(hold_fin.account)
+  assert !account.has_operator_suspension(hold_cleared)
+  assert hold_cleared.lifecycle
+    == account.AccountTerminated(
+      terminated_at: t1,
+      kind: account.ReclaimedByOrg,
+      operator_hold: None,
+    )
+  assert !account.is_usable_account(hold_cleared, [ext])
 }

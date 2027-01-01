@@ -46,6 +46,73 @@ pub fn migrations() -> List(Migration) {
       name: "suspended_by_and_expired_invitation_state",
       statements: v2_ddl_statements(),
     ),
+    Migration(
+      version: 3,
+      name: "operator_identity_blocks_and_orthogonal_suspensions",
+      statements: v3_ddl_statements(),
+    ),
+  ]
+}
+
+pub fn v3_ddl_statements() -> List(String) {
+  [
+    "ALTER TABLE mitama_accounts ADD COLUMN IF NOT EXISTS org_suspended_at BIGINT",
+    "ALTER TABLE mitama_accounts ADD COLUMN IF NOT EXISTS org_suspension_reason TEXT",
+    "ALTER TABLE mitama_accounts ADD COLUMN IF NOT EXISTS operator_suspended_at BIGINT",
+    "ALTER TABLE mitama_accounts ADD COLUMN IF NOT EXISTS operator_suspension_reason TEXT",
+    "UPDATE mitama_accounts SET org_suspended_at = suspended_at, org_suspension_reason = suspension_reason WHERE status = 'suspended' AND suspended_by = 'org' AND org_suspended_at IS NULL",
+    "UPDATE mitama_accounts SET operator_suspended_at = suspended_at, operator_suspension_reason = suspension_reason WHERE status = 'suspended' AND suspended_by = 'operator' AND operator_suspended_at IS NULL",
+    "UPDATE mitama_accounts SET suspended_at = NULL, suspension_reason = NULL, suspended_by = NULL WHERE status = 'terminated' AND (suspended_at IS NOT NULL OR suspension_reason IS NOT NULL OR suspended_by IS NOT NULL)",
+    "ALTER TABLE mitama_accounts DROP CONSTRAINT IF EXISTS mitama_accounts_status_chk",
+    "ALTER TABLE mitama_accounts DROP CONSTRAINT IF EXISTS mitama_accounts_suspended_by_check",
+    "ALTER TABLE mitama_accounts DROP CONSTRAINT IF EXISTS mitama_accounts_suspended_by_chk",
+    "ALTER TABLE mitama_accounts ADD CONSTRAINT mitama_accounts_suspended_by_chk CHECK (suspended_by IS NULL OR suspended_by IN ('org', 'operator', 'both'))",
+    "ALTER TABLE mitama_accounts ADD CONSTRAINT mitama_accounts_status_chk CHECK (
+      (
+        status = 'active'
+        AND suspended_at IS NULL AND suspension_reason IS NULL AND suspended_by IS NULL
+        AND org_suspended_at IS NULL AND org_suspension_reason IS NULL
+        AND operator_suspended_at IS NULL AND operator_suspension_reason IS NULL
+        AND terminated_at IS NULL AND termination_kind IS NULL
+      )
+      OR (
+        status = 'suspended'
+        AND suspended_at IS NOT NULL AND suspension_reason IS NOT NULL
+        AND terminated_at IS NULL AND termination_kind IS NULL
+        AND (
+          (suspended_by = 'org' AND org_suspended_at IS NOT NULL AND org_suspension_reason IS NOT NULL AND operator_suspended_at IS NULL AND operator_suspension_reason IS NULL)
+          OR (suspended_by = 'operator' AND operator_suspended_at IS NOT NULL AND operator_suspension_reason IS NOT NULL AND org_suspended_at IS NULL AND org_suspension_reason IS NULL)
+          OR (suspended_by = 'both' AND org_suspended_at IS NOT NULL AND org_suspension_reason IS NOT NULL AND operator_suspended_at IS NOT NULL AND operator_suspension_reason IS NOT NULL)
+        )
+      )
+      OR (
+        status = 'terminated'
+        AND terminated_at IS NOT NULL AND termination_kind IS NOT NULL
+        AND suspended_at IS NULL AND suspension_reason IS NULL AND suspended_by IS NULL
+        AND org_suspended_at IS NULL AND org_suspension_reason IS NULL
+        AND (
+          (operator_suspended_at IS NULL AND operator_suspension_reason IS NULL)
+          OR (operator_suspended_at IS NOT NULL AND operator_suspension_reason IS NOT NULL)
+        )
+      )
+    )",
+    "CREATE TABLE IF NOT EXISTS mitama_operator_identity_blocks (
+      provider TEXT COLLATE \"C\" NOT NULL CHECK (octet_length(provider) BETWEEN 1 AND 64),
+      provider_sub TEXT COLLATE \"C\" NOT NULL CHECK (octet_length(provider_sub) BETWEEN 1 AND 255),
+      source_subject TEXT COLLATE \"C\" NOT NULL REFERENCES mitama_accounts(subject) ON DELETE RESTRICT,
+      blocked_at BIGINT NOT NULL CHECK (blocked_at >= 0),
+      reason TEXT NOT NULL CHECK (octet_length(reason) BETWEEN 1 AND 512),
+      PRIMARY KEY (provider, provider_sub, source_subject)
+    )",
+    "CREATE INDEX IF NOT EXISTS mitama_op_id_blocks_source_idx ON mitama_operator_identity_blocks (source_subject)",
+    "CREATE TABLE IF NOT EXISTS mitama_operator_email_blocks (
+      normalized_email TEXT COLLATE \"C\" NOT NULL CHECK (octet_length(normalized_email) BETWEEN 3 AND 320),
+      source_subject TEXT COLLATE \"C\" NOT NULL REFERENCES mitama_accounts(subject) ON DELETE RESTRICT,
+      blocked_at BIGINT NOT NULL CHECK (blocked_at >= 0),
+      reason TEXT NOT NULL CHECK (octet_length(reason) BETWEEN 1 AND 512),
+      PRIMARY KEY (normalized_email, source_subject)
+    )",
+    "CREATE INDEX IF NOT EXISTS mitama_op_email_blocks_source_idx ON mitama_operator_email_blocks (source_subject)",
   ]
 }
 
@@ -329,7 +396,7 @@ pub fn purge_advisory_lock_key() -> #(Int, Int) {
 
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   pog.query(
-    "TRUNCATE TABLE mitama_audit_events, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE mitama_audit_events, mitama_operator_email_blocks, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations RESTART IDENTITY CASCADE",
   )
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })

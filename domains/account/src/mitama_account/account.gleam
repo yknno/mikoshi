@@ -17,11 +17,22 @@ pub type TerminationKind {
   WithdrawnBySelf
 }
 
-/// Authority that placed an account into `AccountSuspended`.
-/// An organization owner may only resume `SuspendedByOrg` suspensions.
+/// Authority passed when suspending an account.
+/// Organization and operator suspensions are tracked orthogonally so lifting
+/// an operator suspension never clears a pre-existing organization suspension.
 pub type SuspensionAuthority {
   SuspendedByOrg
   SuspendedByOperator
+}
+
+pub type SuspensionDetail {
+  SuspensionDetail(suspended_at: Timestamp, reason: String)
+}
+
+pub type AccountSuspension {
+  OrgSuspended(org: SuspensionDetail)
+  OperatorSuspended(operator: SuspensionDetail)
+  BothSuspended(org: SuspensionDetail, operator: SuspensionDetail)
 }
 
 /// Lifecycle state orthogonal to whether an `ExternalIdentity` is currently linked.
@@ -29,12 +40,12 @@ pub type SuspensionAuthority {
 /// + zero active `ExternalIdentity` rows.
 pub type AccountLifecycle {
   AccountActive
-  AccountSuspended(
-    suspended_at: Timestamp,
-    reason: String,
-    by: SuspensionAuthority,
+  AccountSuspended(suspension: AccountSuspension)
+  AccountTerminated(
+    terminated_at: Timestamp,
+    kind: TerminationKind,
+    operator_hold: Option(SuspensionDetail),
   )
-  AccountTerminated(terminated_at: Timestamp, kind: TerminationKind)
 }
 
 pub type ExternalIdentity {
@@ -76,6 +87,7 @@ pub type DeactivationAction {
   ReclaimAccount
   UnlinkIdentities
   WithdrawSelf
+  QuarantineLinkedSubject
 }
 
 /// Opaque pending deactivation enforcing that `kukuri.withdraw_subject` runs
@@ -116,6 +128,7 @@ pub type AccountError {
   AccountNotSelfOwned
   AccountAlreadySuspended
   AccountNotSuspended
+  AccountNotSuspendedByOperator
   AccountIsSuspended
   AccountSuspendedByOperator
   CannotResumeOperatorSuspension
@@ -320,6 +333,43 @@ pub fn is_owned_by_org(account: Account, org_id: OrgId) -> Bool {
   }
 }
 
+pub fn has_operator_suspension(account: Account) -> Bool {
+  case account.lifecycle {
+    AccountSuspended(OperatorSuspended(..))
+    | AccountSuspended(BothSuspended(..))
+    | AccountTerminated(operator_hold: Some(_), ..) -> True
+    AccountActive
+    | AccountSuspended(OrgSuspended(..))
+    | AccountTerminated(operator_hold: None, ..) -> False
+  }
+}
+
+pub fn has_org_suspension(account: Account) -> Bool {
+  case account.lifecycle {
+    AccountSuspended(OrgSuspended(..)) | AccountSuspended(BothSuspended(..)) ->
+      True
+    AccountActive
+    | AccountSuspended(OperatorSuspended(..))
+    | AccountTerminated(..) -> False
+  }
+}
+
+/// Builds a `PendingAccountDeactivation` solely to revoke `kukuri` sessions,
+/// consents, grants, and in-flight flows on another subject actively holding a
+/// quarantined external identity without mutating that subject's own lifecycle
+/// or ending its memberships.
+pub fn quarantine_linked_account(
+  account: Account,
+  now: Timestamp,
+) -> PendingAccountDeactivation {
+  PendingAccountDeactivation(
+    action: QuarantineLinkedSubject,
+    account: account,
+    identities_to_unlink: [],
+    occurred_at: now,
+  )
+}
+
 pub fn suspend_account(
   account: Account,
   reason: String,
@@ -331,29 +381,78 @@ pub fn suspend_account(
     True -> Ok(Nil)
     False -> Error(InvalidSuspensionReason)
   })
+  let detail = SuspensionDetail(suspended_at: now, reason: clean_reason)
   case account.lifecycle, by {
-    AccountTerminated(..), _ -> Error(AccountAlreadyTerminated)
-    AccountSuspended(by: SuspendedByOperator, ..), SuspendedByOrg ->
-      Error(AccountSuspendedByOperator)
-    AccountSuspended(by: SuspendedByOrg, ..), SuspendedByOrg ->
+    AccountTerminated(..), SuspendedByOrg -> Error(AccountAlreadyTerminated)
+    AccountSuspended(OperatorSuspended(..)), SuspendedByOrg
+    | AccountSuspended(BothSuspended(..)), SuspendedByOrg
+    -> Error(AccountSuspendedByOperator)
+    AccountSuspended(OrgSuspended(..)), SuspendedByOrg ->
       Error(AccountAlreadySuspended)
-    AccountActive, _ | AccountSuspended(..), SuspendedByOperator -> {
-      let next =
-        Account(
-          ..account,
-          lifecycle: AccountSuspended(
-            suspended_at: now,
-            reason: clean_reason,
-            by: by,
-          ),
-        )
+    AccountActive, SuspendedByOrg ->
       Ok(PendingAccountDeactivation(
         action: SuspendAccount,
-        account: next,
+        account: Account(
+          ..account,
+          lifecycle: AccountSuspended(OrgSuspended(detail)),
+        ),
         identities_to_unlink: [],
         occurred_at: now,
       ))
-    }
+    AccountActive, SuspendedByOperator ->
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: Account(
+          ..account,
+          lifecycle: AccountSuspended(OperatorSuspended(detail)),
+        ),
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
+    AccountSuspended(OrgSuspended(org)), SuspendedByOperator ->
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: Account(
+          ..account,
+          lifecycle: AccountSuspended(BothSuspended(org: org, operator: detail)),
+        ),
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
+    AccountSuspended(OperatorSuspended(_)), SuspendedByOperator ->
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: Account(
+          ..account,
+          lifecycle: AccountSuspended(OperatorSuspended(detail)),
+        ),
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
+    AccountSuspended(BothSuspended(org:, operator: _)), SuspendedByOperator ->
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: Account(
+          ..account,
+          lifecycle: AccountSuspended(BothSuspended(org: org, operator: detail)),
+        ),
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
+    AccountTerminated(terminated_at:, kind:, ..), SuspendedByOperator ->
+      Ok(PendingAccountDeactivation(
+        action: SuspendAccount,
+        account: Account(
+          ..account,
+          lifecycle: AccountTerminated(
+            terminated_at: terminated_at,
+            kind: kind,
+            operator_hold: Some(detail),
+          ),
+        ),
+        identities_to_unlink: [],
+        occurred_at: now,
+      ))
   }
 }
 
@@ -366,24 +465,42 @@ pub fn resume_managed_account(
     False -> Error(AccountNotManagedByOrg)
   })
   case account.lifecycle {
-    AccountSuspended(by: SuspendedByOrg, ..) ->
+    AccountSuspended(OrgSuspended(_)) ->
       Ok(Account(..account, lifecycle: AccountActive))
-    AccountSuspended(by: SuspendedByOperator, ..) ->
+    AccountSuspended(OperatorSuspended(_))
+    | AccountSuspended(BothSuspended(..)) ->
       Error(CannotResumeOperatorSuspension)
     AccountActive -> Error(AccountNotSuspended)
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
   }
 }
 
-/// Resumes an account suspended by either an organization owner or a platform operator.
+/// Lifts only the platform operator's suspension or post-termination hold.
+/// Pre-existing organization suspensions are preserved.
 /// Authorization (operator-only) is enforced by the caller.
 pub fn operator_resume_account(
   account: Account,
 ) -> Result(Account, AccountError) {
   case account.lifecycle {
-    AccountSuspended(..) -> Ok(Account(..account, lifecycle: AccountActive))
+    AccountSuspended(OperatorSuspended(_)) ->
+      Ok(Account(..account, lifecycle: AccountActive))
+    AccountSuspended(BothSuspended(org:, operator: _)) ->
+      Ok(Account(..account, lifecycle: AccountSuspended(OrgSuspended(org))))
+    AccountSuspended(OrgSuspended(_)) -> Error(AccountNotSuspendedByOperator)
     AccountActive -> Error(AccountNotSuspended)
-    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+    AccountTerminated(terminated_at:, kind:, operator_hold: Some(_)) ->
+      Ok(
+        Account(
+          ..account,
+          lifecycle: AccountTerminated(
+            terminated_at: terminated_at,
+            kind: kind,
+            operator_hold: None,
+          ),
+        ),
+      )
+    AccountTerminated(operator_hold: None, ..) ->
+      Error(AccountAlreadyTerminated)
   }
 }
 
@@ -399,13 +516,17 @@ pub fn reclaim_managed_account(
   })
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountSuspended(by: SuspendedByOperator, ..) ->
-      Error(AccountSuspendedByOperator)
-    AccountActive | AccountSuspended(by: SuspendedByOrg, ..) -> {
+    AccountSuspended(OperatorSuspended(..))
+    | AccountSuspended(BothSuspended(..)) -> Error(AccountSuspendedByOperator)
+    AccountActive | AccountSuspended(OrgSuspended(..)) -> {
       let next =
         Account(
           ..account,
-          lifecycle: AccountTerminated(terminated_at: now, kind: ReclaimedByOrg),
+          lifecycle: AccountTerminated(
+            terminated_at: now,
+            kind: ReclaimedByOrg,
+            operator_hold: None,
+          ),
         )
       let unlinked =
         active_identities
@@ -444,9 +565,9 @@ pub fn unlink_managed_account_identities(
   }
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountSuspended(by: SuspendedByOperator, ..) ->
-      Error(AccountSuspendedByOperator)
-    AccountActive | AccountSuspended(by: SuspendedByOrg, ..) -> {
+    AccountSuspended(OperatorSuspended(..))
+    | AccountSuspended(BothSuspended(..)) -> Error(AccountSuspendedByOperator)
+    AccountActive | AccountSuspended(OrgSuspended(..)) -> {
       let unlinked =
         active_identities
         |> list.filter(is_identity_active)
@@ -486,6 +607,7 @@ pub fn withdraw_self_account(
           lifecycle: AccountTerminated(
             terminated_at: now,
             kind: WithdrawnBySelf,
+            operator_hold: None,
           ),
         )
       let unlinked =
@@ -551,7 +673,7 @@ pub fn finalize_deactivation(
     True -> {
       let end_memberships = case pending.action {
         ReclaimAccount | WithdrawSelf -> True
-        SuspendAccount | UnlinkIdentities -> False
+        SuspendAccount | UnlinkIdentities | QuarantineLinkedSubject -> False
       }
       Ok(FinalizedDeactivation(
         action: pending.action,

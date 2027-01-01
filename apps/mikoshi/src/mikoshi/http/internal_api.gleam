@@ -13,6 +13,7 @@ import mikoshi_kernel/credential
 import mitama/port as mitama_port
 import mitama/service as mitama_service
 import mitama_account
+import mitama_account/account
 
 /// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
 /// with the configured Bearer token using constant-time comparison.
@@ -189,7 +190,11 @@ fn handle_emergency_suspend(
       case
         mitama_service.operator_emergency_suspend_account(deps, subject, reason)
       {
-        Ok(acc) ->
+        Ok(acc) -> {
+          let status = case acc.lifecycle {
+            account.AccountTerminated(..) -> "terminated_quarantined"
+            _ -> "suspended"
+          }
           json_response(
             200,
             json.object([
@@ -197,9 +202,10 @@ fn handle_emergency_suspend(
                 "subject",
                 json.string(mikoshi_kernel.subject_to_string(acc.subject)),
               ),
-              #("status", json.string("suspended")),
+              #("status", json.string(status)),
             ]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
   }
@@ -328,7 +334,14 @@ fn handle_operator_resume(
     _, Error(_) -> json_error(400, "invalid_request", "reason is required")
     Ok(subject), Ok(reason) ->
       case mitama_service.operator_resume_account(deps, subject, reason) {
-        Ok(acc) ->
+        Ok(acc) -> {
+          let status = case acc.lifecycle {
+            account.AccountActive -> "active"
+            account.AccountSuspended(account.OrgSuspended(..)) ->
+              "suspended_org"
+            account.AccountSuspended(..) -> "suspended_operator"
+            account.AccountTerminated(..) -> "terminated"
+          }
           json_response(
             200,
             json.object([
@@ -336,9 +349,10 @@ fn handle_operator_resume(
                 "subject",
                 json.string(mikoshi_kernel.subject_to_string(acc.subject)),
               ),
-              #("status", json.string("active")),
+              #("status", json.string(status)),
             ]),
           )
+        }
         Error(err) -> map_mitama_error(err)
       }
   }
@@ -482,6 +496,12 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
         "organization must retain a usable owner",
       )
     mitama_service.ConflictError(m) -> json_error(409, "conflict", m)
+    mitama_service.DomainAccountError(account.AccountNotSuspendedByOperator) ->
+      json_error(
+        409,
+        "account_not_suspended_by_operator",
+        "account is not suspended by platform operator",
+      )
     mitama_service.DomainAccountError(_)
     | mitama_service.DomainOrgError(_)
     | mitama_service.DomainMembershipError(_)
