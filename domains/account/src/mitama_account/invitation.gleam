@@ -47,6 +47,7 @@ pub type Invitation {
 pub type InvitationError {
   InvalidInvitationEmail(mikoshi_contracts.IdentityContractError)
   InvalidInvitationExpiry
+  OrganizationSuspended
   OrganizationDissolved
   ManagedTargetOwnershipMismatch
   ManagedTargetTerminated
@@ -67,9 +68,10 @@ pub fn create_bind_managed_invitation(
   invited_by invited_by: Option(Subject),
   created_at created_at: Timestamp,
 ) -> Result(Invitation, InvitationError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationSuspended)
+    organization.OrganizationDissolved(..) -> Error(OrganizationDissolved)
   })
   use _ <- result.try(case account.is_owned_by_org(target_account, org.id) {
     True -> Ok(Nil)
@@ -114,9 +116,10 @@ pub fn create_join_organization_invitation(
   invited_by invited_by: Option(Subject),
   created_at created_at: Timestamp,
 ) -> Result(Invitation, InvitationError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationSuspended)
+    organization.OrganizationDissolved(..) -> Error(OrganizationDissolved)
   })
   use _ <- result.try(case basis {
     InviteDirect -> Ok(Nil)
@@ -235,9 +238,10 @@ pub fn to_auth_ceremony_spec(
   ticket ticket: OnboardingTicket,
   now now: Timestamp,
 ) -> Result(AuthCeremonySpec, InvitationError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationSuspended)
+    organization.OrganizationDissolved(..) -> Error(OrganizationDissolved)
   })
   use _ <- result.try(case inv.state {
     InvitationPending -> Ok(Nil)

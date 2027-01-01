@@ -30,10 +30,14 @@ import mitama_account/membership.{
   UnderEngagement,
 }
 import mitama_account/organization.{
-  type Engagement, type Organization, Engagement, Organization,
-  PartnerIndividual, PartnerOrg,
+  type Engagement, type Organization, DissolvedByOperator, DissolvedByOwner,
+  Engagement, Organization, OrganizationActive, OrganizationDissolved,
+  OrganizationSuspended, PartnerIndividual, PartnerOrg,
 }
 import pog
+
+const org_columns =
+  "id, name, status, created_at, suspended_at, suspension_reason, dissolved_at, dissolved_by, dissolution_reason"
 
 const account_columns =
   "subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, org_suspended_at, org_suspension_reason, operator_suspended_at, operator_suspension_reason, terminated_at"
@@ -62,20 +66,82 @@ pub type AuditActor {
 // M1: Organizations
 // ---------------------------------------------------------------------------
 
+type EncodedOrgLifecycle {
+  EncodedOrgLifecycle(
+    status: String,
+    suspended_at: Option(Timestamp),
+    suspension_reason: Option(String),
+    dissolved_at: Option(Timestamp),
+    dissolved_by: Option(String),
+    dissolution_reason: Option(String),
+  )
+}
+
+fn encode_org_lifecycle(
+  lc: organization.OrganizationLifecycle,
+) -> EncodedOrgLifecycle {
+  case lc {
+    OrganizationActive ->
+      EncodedOrgLifecycle(
+        status: "active",
+        suspended_at: None,
+        suspension_reason: None,
+        dissolved_at: None,
+        dissolved_by: None,
+        dissolution_reason: None,
+      )
+    OrganizationSuspended(suspended_at:, reason:) ->
+      EncodedOrgLifecycle(
+        status: "suspended",
+        suspended_at: Some(suspended_at),
+        suspension_reason: Some(reason),
+        dissolved_at: None,
+        dissolved_by: None,
+        dissolution_reason: None,
+      )
+    OrganizationDissolved(dissolved_at:, kind: DissolvedByOwner) ->
+      EncodedOrgLifecycle(
+        status: "dissolved",
+        suspended_at: None,
+        suspension_reason: None,
+        dissolved_at: Some(dissolved_at),
+        dissolved_by: Some("owner"),
+        dissolution_reason: None,
+      )
+    OrganizationDissolved(dissolved_at:, kind: DissolvedByOperator(reason:)) ->
+      EncodedOrgLifecycle(
+        status: "dissolved",
+        suspended_at: None,
+        suspension_reason: None,
+        dissolved_at: Some(dissolved_at),
+        dissolved_by: Some("operator"),
+        dissolution_reason: Some(reason),
+      )
+  }
+}
+
 pub fn insert_organization(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   org: Organization,
 ) -> Result(Nil, StoreError) {
+  let enc = encode_org_lifecycle(org.lifecycle)
   pog.query(
-    "INSERT INTO mitama_organizations (id, name, created_at, dissolved_at) VALUES ($1, $2, $3, $4)",
+    "INSERT INTO mitama_organizations ("
+    <> org_columns
+    <> ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org.id)))
   |> pog.parameter(pog.text(org.name))
+  |> pog.parameter(pog.text(enc.status))
   |> pog.parameter(
     pog.int(mikoshi_kernel.timestamp_to_unix_seconds(org.created_at)),
   )
-  |> pog.parameter(opt_ts_param(org.dissolved_at))
+  |> pog.parameter(opt_ts_param(enc.suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, enc.suspension_reason))
+  |> pog.parameter(opt_ts_param(enc.dissolved_at))
+  |> pog.parameter(pog.nullable(pog.text, enc.dissolved_by))
+  |> pog.parameter(pog.nullable(pog.text, enc.dissolution_reason))
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
   |> result.map_error(classify)
@@ -92,7 +158,9 @@ pub fn get_organization(
     False -> ""
   }
   pog.query(
-    "SELECT id, name, created_at, dissolved_at FROM mitama_organizations WHERE id = $1"
+    "SELECT "
+    <> org_columns
+    <> " FROM mitama_organizations WHERE id = $1"
     <> lock,
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
@@ -116,7 +184,9 @@ pub fn lock_organizations_sorted(
     [] -> Ok([])
     _ ->
       pog.query(
-        "SELECT id, name, created_at, dissolved_at FROM mitama_organizations WHERE id = ANY($1::text[]) ORDER BY id COLLATE \"C\" FOR UPDATE",
+        "SELECT "
+        <> org_columns
+        <> " FROM mitama_organizations WHERE id = ANY($1::text[]) ORDER BY id COLLATE \"C\" FOR UPDATE",
       )
       |> pog.parameter(pog.array(pog.text, sorted))
       |> pog.returning(org_decoder())
@@ -126,19 +196,33 @@ pub fn lock_organizations_sorted(
   }
 }
 
+pub fn update_organization(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org: Organization,
+) -> Result(Nil, StoreError) {
+  let enc = encode_org_lifecycle(org.lifecycle)
+  pog.query(
+    "UPDATE mitama_organizations SET status = $2, suspended_at = $3, suspension_reason = $4, dissolved_at = $5, dissolved_by = $6, dissolution_reason = $7 WHERE id = $1",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org.id)))
+  |> pog.parameter(pog.text(enc.status))
+  |> pog.parameter(opt_ts_param(enc.suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, enc.suspension_reason))
+  |> pog.parameter(opt_ts_param(enc.dissolved_at))
+  |> pog.parameter(pog.nullable(pog.text, enc.dissolved_by))
+  |> pog.parameter(pog.nullable(pog.text, enc.dissolution_reason))
+  |> pog.execute(conn)
+  |> result.map(fn(_) { Nil })
+  |> result.map_error(classify)
+}
+
 pub fn mark_organization_dissolved(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   org: Organization,
 ) -> Result(Nil, StoreError) {
-  pog.query(
-    "UPDATE mitama_organizations SET dissolved_at = $2 WHERE id = $1 AND dissolved_at IS NULL",
-  )
-  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org.id)))
-  |> pog.parameter(opt_ts_param(org.dissolved_at))
-  |> pog.execute(conn)
-  |> result.map(fn(_) { Nil })
-  |> result.map_error(classify)
+  update_organization(conn, classify, org)
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +734,24 @@ pub fn list_managed_accounts_by_org(
   |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
 }
 
+/// Locks all non-terminated `OwnedByOrg(org_id)` accounts in sorted `subject COLLATE "C"` order (M3).
+pub fn lock_non_terminated_managed_accounts_by_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+) -> Result(List(Account), StoreError) {
+  pog.query(
+    "SELECT "
+    <> account_columns
+    <> " FROM mitama_accounts WHERE owner_org_id = $1 AND status <> 'terminated' ORDER BY subject COLLATE \"C\" FOR UPDATE",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.returning(account_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, decode_account_row) })
+}
+
 /// Finds an active, **never-bound** `OwnedByOrg` `OrgOwner` account for `org_id`
 /// whose `bind_managed` invitation history matches `normalized_email` exclusively,
 /// so operator owner-recovery never hands an existing owner account (e.g. one
@@ -754,6 +856,30 @@ pub fn list_active_identities_by_subject(
   |> pog.execute(conn)
   |> result.map_error(classify)
   |> result.try(fn(res) { list.try_map(res.rows, decode_identity_row) })
+}
+
+/// Locks all active external identities for `subjects` in deterministic `id ASC` order (M4a).
+pub fn lock_active_identities_by_subjects(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(StoredIdentity), StoreError) {
+  let strs =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+  case strs {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT id, subject, provider, provider_sub, email, normalized_email, email_verified, linked_at, last_login_at, unlinked_at, unlink_reason FROM mitama_external_identities WHERE subject = ANY($1::text[]) AND unlinked_at IS NULL ORDER BY id ASC FOR UPDATE",
+      )
+      |> pog.parameter(pog.array(pog.text, strs))
+      |> pog.returning(identity_decoder())
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, decode_identity_row) })
+  }
 }
 
 pub fn update_identity(
@@ -1063,6 +1189,62 @@ pub fn end_all_memberships_for_org(
   |> result.map_error(classify)
 }
 
+/// Atomically locks all active memberships belonging to `org_id` OR held by
+/// any subject in `subjects` in deterministic `id ASC` order, then marks them
+/// ended. Eliminates AB-BA deadlocks during concurrent org dissolutions.
+pub fn end_memberships_for_org_and_subjects(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  subjects: List(Subject),
+  ended_at: Timestamp,
+) -> Result(Nil, StoreError) {
+  let sub_strs =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+  let lock_res = case sub_strs {
+    [] ->
+      pog.query(
+        "SELECT id FROM mitama_memberships WHERE org_id = $1 AND ended_at IS NULL ORDER BY id ASC FOR UPDATE",
+      )
+      |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+      |> pog.returning({
+        use id <- decode.field(0, decode.int)
+        decode.success(id)
+      })
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+    _ ->
+      pog.query(
+        "SELECT id FROM mitama_memberships WHERE (org_id = $1 OR subject = ANY($2::text[])) AND ended_at IS NULL ORDER BY id ASC FOR UPDATE",
+      )
+      |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+      |> pog.parameter(pog.array(pog.text, sub_strs))
+      |> pog.returning({
+        use id <- decode.field(0, decode.int)
+        decode.success(id)
+      })
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+  }
+  use res <- result.try(lock_res)
+  case res.rows {
+    [] -> Ok(Nil)
+    ids ->
+      pog.query(
+        "UPDATE mitama_memberships SET ended_at = $2 WHERE id = ANY($1::bigint[]) AND ended_at IS NULL",
+      )
+      |> pog.parameter(pog.array(pog.int, ids))
+      |> pog.parameter(
+        pog.int(mikoshi_kernel.timestamp_to_unix_seconds(ended_at)),
+      )
+      |> pog.execute(conn)
+      |> result.map(fn(_) { Nil })
+      |> result.map_error(classify)
+  }
+}
+
 /// Loads `OwnerSnapshot` rows for an organization whose `M1` lock is already held.
 pub fn load_owner_snapshots(
   conn: pog.Connection,
@@ -1094,15 +1276,24 @@ pub fn load_owner_snapshots(
           classify,
           acc.subject,
         ))
-        use ids <- result.try(case blocked {
-          True -> Ok([])
-          False ->
+        use owning_active <- result.try(case acc.ownership {
+          SelfOwned -> Ok(True)
+          OwnedByOrg(owner_org_id) ->
+            get_organization(conn, classify, owner_org_id, False)
+            |> result.map(fn(oo) {
+              option.map(oo, organization.is_organization_active)
+              |> option.unwrap(False)
+            })
+        })
+        use ids <- result.try(case blocked, owning_active {
+          False, True ->
             list_usable_identities_by_subject(
               conn,
               classify,
               acc.subject,
               False,
             )
+          _, _ -> Ok([])
         })
         Ok(OwnerSnapshot(
           membership: sm.membership,
@@ -2114,26 +2305,74 @@ fn parse_token_hash(bytes: BitArray) -> Result(TokenHash, StoreError) {
 }
 
 type OrgRow {
-  OrgRow(id: String, name: String, created_at: Int, dissolved_at: Option(Int))
+  OrgRow(
+    id: String,
+    name: String,
+    status: String,
+    created_at: Int,
+    suspended_at: Option(Int),
+    suspension_reason: Option(String),
+    dissolved_at: Option(Int),
+    dissolved_by: Option(String),
+    dissolution_reason: Option(String),
+  )
 }
 
 fn org_decoder() -> decode.Decoder(OrgRow) {
   use id <- decode.field(0, decode.string)
   use name <- decode.field(1, decode.string)
-  use created_at <- decode.field(2, decode.int)
-  use dissolved_at <- decode.field(3, decode.optional(decode.int))
-  decode.success(OrgRow(id:, name:, created_at:, dissolved_at:))
+  use status <- decode.field(2, decode.string)
+  use created_at <- decode.field(3, decode.int)
+  use suspended_at <- decode.field(4, decode.optional(decode.int))
+  use suspension_reason <- decode.field(5, decode.optional(decode.string))
+  use dissolved_at <- decode.field(6, decode.optional(decode.int))
+  use dissolved_by <- decode.field(7, decode.optional(decode.string))
+  use dissolution_reason <- decode.field(8, decode.optional(decode.string))
+  decode.success(OrgRow(
+    id:,
+    name:,
+    status:,
+    created_at:,
+    suspended_at:,
+    suspension_reason:,
+    dissolved_at:,
+    dissolved_by:,
+    dissolution_reason:,
+  ))
 }
 
 fn decode_org_row(row: OrgRow) -> Result(Organization, StoreError) {
   use id <- result.try(parse_org_id(row.id))
   use created_at <- result.try(parse_ts(row.created_at))
+  use suspended_at <- result.try(parse_opt_ts(row.suspended_at))
   use dissolved_at <- result.try(parse_opt_ts(row.dissolved_at))
+  use lifecycle <- result.try(
+    case
+      row.status,
+      suspended_at,
+      row.suspension_reason,
+      dissolved_at,
+      row.dissolved_by,
+      row.dissolution_reason
+    {
+      "active", None, None, None, None, None -> Ok(OrganizationActive)
+      "suspended", Some(sa), Some(sr), None, None, None ->
+        Ok(OrganizationSuspended(suspended_at: sa, reason: sr))
+      "dissolved", None, None, Some(da), Some("owner"), None ->
+        Ok(OrganizationDissolved(dissolved_at: da, kind: DissolvedByOwner))
+      "dissolved", None, None, Some(da), Some("operator"), Some(dr) ->
+        Ok(OrganizationDissolved(
+          dissolved_at: da,
+          kind: DissolvedByOperator(reason: dr),
+        ))
+      _, _, _, _, _, _ -> Error(StorageFailure("invalid_org_lifecycle_in_db"))
+    },
+  )
   Ok(Organization(
     id: id,
     name: row.name,
+    lifecycle: lifecycle,
     created_at: created_at,
-    dissolved_at: dissolved_at,
   ))
 }
 

@@ -2857,3 +2857,461 @@ pub fn operator_suspension_quarantine_and_orthogonal_http_test() {
   assert json_string_field(diss_resp.body, "status") == "dissolved"
   Nil
 }
+
+pub fn organization_lifecycle_http_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("org-lc-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+  let assert Ok(issuer_uri) = mikoshi_kernel.new_issuer_uri(test_issuer)
+  let issuer_res = mikoshi_kernel.issuer_uri_to_resource_uri(issuer_uri)
+  let assert Ok(mitama_res) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
+  let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(s_offline) = mikoshi_kernel.new_scope("offline_access")
+  let assert Ok(s_access_check) =
+    mikoshi_kernel.new_scope("mitama:access_check")
+  let assert Ok(s_portal) = mikoshi_kernel.new_scope("mitama:portal")
+  let assert Ok(rp_cid) = mikoshi_kernel.new_client_id("rp-org-lc")
+  let assert Ok(rp_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rplc.example.com/cb")
+  let assert Ok(#(_, rp_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_cid,
+      redirect_uris: [rp_redir],
+      allowed_scopes: [s_openid, s_profile, s_email, s_offline, s_portal],
+      allowed_resources: [issuer_res, mitama_res],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rplc-s1",
+    )
+  let assert Ok(cc_cid) = mikoshi_kernel.new_client_id("cc-org-lc")
+  let assert Ok(#(_, cc_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: cc_cid,
+      redirect_uris: [rp_redir],
+      allowed_scopes: [s_access_check],
+      allowed_resources: [mitama_res],
+      backchannel_logout_uri: None,
+      initial_secret_id: "cclc-s1",
+    )
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // Create Org X (managed owner), Host Org A (managed owner), and SelfOwned co-owner alice_self.
+  let #(c_org_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-hlc-x")),
+        #("name", json.string("HLC X")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner X")),
+        #("owner_email", json.string("owner-x@hlcx.example")),
+      ]),
+    )
+  assert c_org_x.status == 201
+  let owner_x =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(c_org_x.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-hlc-owner-x",
+      "owner-x@hlcx.example",
+      empty_jar(),
+    )
+  let owner_x_hdr = [#("authorization", "Bearer " <> owner_x.access_token)]
+
+  let #(c_org_a, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-hlc-a")),
+        #("name", json.string("HLC A")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner A")),
+        #("owner_email", json.string("owner-a@hlca.example")),
+      ]),
+    )
+  assert c_org_a.status == 201
+  let owner_a =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(c_org_a.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-hlc-owner-a",
+      "owner-a@hlca.example",
+      empty_jar(),
+    )
+  let owner_a_hdr = [#("authorization", "Bearer " <> owner_a.access_token)]
+
+  // Allow cc-org-lc to call /mitama/access/check for both Org X and Org A.
+  let #(allow_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("cc-org-lc")),
+        #("org_id", json.string("org-hlc-x")),
+      ]),
+    )
+  assert allow_x.status == 200
+  let #(allow_a, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("cc-org-lc")),
+        #("org_id", json.string("org-hlc-a")),
+      ]),
+    )
+  assert allow_a.status == 200
+  let cc_tok =
+    client_credentials_token(pub_port, "cc-org-lc", cc_sec.raw_secret)
+  let cc_hdr = [#("authorization", "Bearer " <> cc_tok)]
+
+  // Invite SelfOwned co-owner alice_self to Org X.
+  let #(inv_alice, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-hlc-x/invitations",
+      empty_jar(),
+      owner_x_hdr,
+      json.object([
+        #("email", json.string("alice-hlc@personal.example")),
+        #("role", json.string("owner")),
+      ]),
+    )
+  assert inv_alice.status == 201
+  let alice_portal =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(inv_alice.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-hlc-alice",
+      "alice-hlc@personal.example",
+      empty_jar(),
+    )
+  let alice_ui =
+    obtain_issuer_tokens_via_sso(
+      pub_port,
+      "rp-org-lc",
+      "https://rplc.example.com/cb",
+      rp_sec.raw_secret,
+      "openid profile email offline_access",
+      alice_portal.jar,
+    )
+  let alice_portal_hdr = [
+    #("authorization", "Bearer " <> alice_portal.access_token),
+  ]
+
+  // Provision managed employee in Org X and join Host Org A via PartnerOrg(org-hlc-x) engagement.
+  let #(prov_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-hlc-x/employees",
+      empty_jar(),
+      owner_x_hdr,
+      json.object([
+        #("email", json.string("emp@hlcx.example")),
+        #("display_name", json.string("Emp X")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_emp.status == 201
+  let emp_sub = json_string_field(prov_emp.body, "subject")
+  let emp_tokens =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov_emp.body, "onboarding_ticket")),
+      "rp-org-lc",
+      "https://rplc.example.com/cb",
+      Some(rp_sec.raw_secret),
+      "openid profile email offline_access mitama:portal",
+      "g-hlc-emp",
+      "emp@hlcx.example",
+      empty_jar(),
+    )
+  let emp_ui =
+    obtain_issuer_tokens_via_sso(
+      pub_port,
+      "rp-org-lc",
+      "https://rplc.example.com/cb",
+      rp_sec.raw_secret,
+      "openid profile email offline_access",
+      emp_tokens.jar,
+    )
+  let assert Some(emp_rt) = emp_tokens.refresh_token
+
+  let #(eng_ax, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-hlc-a/engagements",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("partner_kind", json.string("org")),
+        #("partner_org_id", json.string("org-hlc-x")),
+        #("label", json.string("HLC A-X")),
+      ]),
+    )
+  assert eng_ax.status == 201
+  let eng_ax_id = json_string_field(eng_ax.body, "engagement_id")
+  let #(inv_ax, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-hlc-a/invitations",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("emp@hlcx.example")),
+        #("role", json.string("member")),
+        #("engagement_id", json.string(eng_ax_id)),
+      ]),
+    )
+  assert inv_ax.status == 201
+  let emp_portal =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(inv_ax.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-hlc-emp",
+      "emp@hlcx.example",
+      empty_jar(),
+    )
+  let _ = emp_portal
+
+  // Resume on active org returns 409 organization_not_suspended.
+  let #(bad_resume, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("too_early"))]),
+    )
+  assert bad_resume.status == 409
+  assert json_string_field(bad_resume.body, "error")
+    == "organization_not_suspended"
+
+  // Suspend Org X over internal API.
+  let #(susp_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("incident"))]),
+    )
+  assert susp_x.status == 200
+  assert json_string_field(susp_x.body, "status") == "suspended"
+
+  // Employee's UserInfo -> 401 and refresh token grant -> 400 invalid_grant.
+  let #(emp_ui_resp, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> emp_ui.access_token)],
+      "",
+    )
+  assert emp_ui_resp.status == 401
+
+  let basic_hdr =
+    "Basic "
+    <> bit_array.base64_encode(
+      <<"rp-org-lc":utf8, ":", rp_sec.raw_secret:utf8>>,
+      True,
+    )
+  let emp_refresh =
+    post_form(pub_port, "/oauth/token", [#("authorization", basic_hdr)], [
+      #("grant_type", "refresh_token"),
+      #("refresh_token", emp_rt),
+    ])
+  assert emp_refresh.status == 400
+  assert json_string_field(emp_refresh.body, "error") == "invalid_grant"
+
+  // /mitama/access/check reports organization_suspended on Org X and account_not_usable on Host Org A.
+  let #(chk_x, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      cc_hdr,
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-hlc-x")),
+      ]),
+    )
+  assert chk_x.status == 200
+  assert json_bool_field(chk_x.body, "allowed") == False
+  assert json_string_field(chk_x.body, "reason") == "organization_suspended"
+
+  let #(chk_a, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      cc_hdr,
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-hlc-a")),
+      ]),
+    )
+  assert chk_a.status == 200
+  assert json_bool_field(chk_a.body, "allowed") == False
+  assert json_string_field(chk_a.body, "reason") == "account_not_usable"
+
+  // SelfOwned co-owner alice_self stays usable on UserInfo and /mitama/me, with org_suspended=true.
+  let #(alice_ui_resp, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/oauth/userinfo",
+      empty_jar(),
+      [#("authorization", "Bearer " <> alice_ui.access_token)],
+      "",
+    )
+  assert alice_ui_resp.status == 200
+  let #(alice_me, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), alice_portal_hdr, "")
+  assert alice_me.status == 200
+  assert string.contains(alice_me.body, "\"org_suspended\":true")
+  assert string.contains(alice_me.body, "\"org_status\":\"suspended\"")
+
+  // Mutations by alice_self on suspended Org X return 403 organization_suspended.
+  let #(blocked_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-hlc-x/employees",
+      empty_jar(),
+      alice_portal_hdr,
+      json.object([
+        #("email", json.string("blocked@hlcx.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert blocked_emp.status == 403
+  assert json_string_field(blocked_emp.body, "error")
+    == "organization_suspended"
+
+  // Host Org A management view reports partner_suspended=true, expired=false for eng_ax while Org X is suspended.
+  let #(a_view, _) =
+    send_raw(
+      pub_port,
+      Get,
+      "/mitama/organizations/org-hlc-a",
+      empty_jar(),
+      owner_a_hdr,
+      "",
+    )
+  assert a_view.status == 200
+  assert string.contains(a_view.body, "\"partner_suspended\":true")
+  assert string.contains(a_view.body, "\"expired\":false")
+
+  // Resume Org X -> 200, and employee can log in again.
+  let #(res_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("resolved"))]),
+    )
+  assert res_x.status == 200
+  assert json_string_field(res_x.body, "status") == "active"
+
+  process.sleep(1100)
+  let _emp_after_resume =
+    full_browser_login(
+      pub_port,
+      mock,
+      None,
+      "rp-org-lc",
+      "https://rplc.example.com/cb",
+      Some(rp_sec.raw_secret),
+      "openid profile email mitama:portal",
+      "g-hlc-emp",
+      "emp@hlcx.example",
+      empty_jar(),
+    )
+
+  // Forced operator dissolution -> 200, then subsequent suspend/resume -> 409 organization_already_dissolved.
+  let #(diss_x, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/dissolve",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("shutdown"))]),
+    )
+  assert diss_x.status == 200
+  assert json_string_field(diss_x.body, "status") == "dissolved"
+  assert json_string_field(diss_x.body, "dissolved_by") == "operator"
+
+  let #(susp_after_diss, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("late"))]),
+    )
+  assert susp_after_diss.status == 409
+  assert json_string_field(susp_after_diss.body, "error")
+    == "organization_already_dissolved"
+
+  let #(res_after_diss, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-hlc-x/resume",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("late"))]),
+    )
+  assert res_after_diss.status == 409
+  assert json_string_field(res_after_diss.body, "error")
+    == "organization_already_dissolved"
+
+  // Portal JS includes suspended org badge and orgEditable guard.
+  let #(js_resp, _) =
+    send_raw(pub_port, Get, "/assets/mikoshi.js", empty_jar(), [], "")
+  assert js_resp.status == 200
+  assert string.contains(js_resp.body, "運営停止中")
+  assert string.contains(js_resp.body, "相手組織停止中")
+  assert string.contains(js_resp.body, "orgEditable")
+  Nil
+}

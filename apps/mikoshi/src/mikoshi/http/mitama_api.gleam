@@ -221,6 +221,8 @@ fn handle_me(
             #("org_name", json.string(m.org_name)),
             #("role", json.string(role_str(m.role))),
             #("org_dissolved", json.bool(m.org_dissolved)),
+            #("org_suspended", json.bool(m.org_suspended)),
+            #("org_status", json.string(m.org_status)),
             #(
               "engagement_active",
               json.nullable(m.engagement_active, json.bool),
@@ -357,7 +359,8 @@ fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
         #("partner_kind", json.string(partner_kind)),
         #("partner_org_id", json.nullable(partner_org_id, json.string)),
         #("active", json.bool(es.is_active)),
-        #("expired", json.bool(!es.is_active && option.is_none(eg.ended_at))),
+        #("expired", json.bool(es.is_expired)),
+        #("partner_suspended", json.bool(es.partner_suspended)),
         #(
           "ends_at",
           json.nullable(
@@ -418,7 +421,22 @@ fn serialize_managed_org(mo: mitama_service.ManagedOrgSummary) -> json.Json {
       json.string(mitama_account.org_id_to_string(mo.organization.id)),
     ),
     #("name", json.string(mo.organization.name)),
-    #("dissolved", json.bool(option.is_some(mo.organization.dissolved_at))),
+    #(
+      "dissolved",
+      json.bool(organization.is_organization_dissolved(mo.organization)),
+    ),
+    #(
+      "suspended",
+      json.bool(organization.is_organization_suspended(mo.organization)),
+    ),
+    #(
+      "status",
+      json.string(case mo.organization.lifecycle {
+        organization.OrganizationActive -> "active"
+        organization.OrganizationSuspended(..) -> "suspended"
+        organization.OrganizationDissolved(..) -> "dissolved"
+      }),
+    ),
     #("member_count", json.int(list.length(mo.memberships))),
     #("engagement_count", json.int(list.length(mo.engagements))),
     #("pending_invitation_count", json.int(list.length(mo.pending_invitations))),
@@ -1193,6 +1211,7 @@ fn basis_str(basis: membership.MembershipBasis) -> String {
 fn denial_str(reason: access.AccessDenialReason) -> String {
   case reason {
     access.AccountNotUsable -> "account_not_usable"
+    access.OrganizationSuspended -> "organization_suspended"
     access.OrganizationDissolved -> "organization_dissolved"
     access.MembershipInactiveOrMissing -> "membership_inactive_or_missing"
     access.EngagementInactiveOrMissing -> "engagement_inactive_or_missing"
@@ -1215,6 +1234,14 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
         403,
         "cannot_resume_operator_suspension",
         "operator suspension can only be lifted by platform operator",
+      )
+    mitama_service.DomainOrgError(organization.OrganizationIsSuspended)
+    | mitama_service.DomainMembershipError(membership.OrganizationIsSuspended)
+    | mitama_service.DomainInvitationError(invitation.OrganizationSuspended) ->
+      json_error(
+        403,
+        "organization_suspended",
+        "organization is suspended by platform operator",
       )
     mitama_service.EntityNotFound(m) -> json_error(404, "not_found", m)
     mitama_service.InvalidInput(m) | mitama_service.InvalidInvitation(m) ->

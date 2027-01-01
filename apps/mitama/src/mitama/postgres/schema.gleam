@@ -51,6 +51,57 @@ pub fn migrations() -> List(Migration) {
       name: "operator_identity_blocks_and_orthogonal_suspensions",
       statements: v3_ddl_statements(),
     ),
+    Migration(
+      version: 4,
+      name: "organization_lifecycle_suspension_and_dissolution",
+      statements: v4_ddl_statements(),
+    ),
+  ]
+}
+
+pub fn v4_ddl_statements() -> List(String) {
+  [
+    "ALTER TABLE mitama_organizations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
+    "ALTER TABLE mitama_organizations ADD COLUMN IF NOT EXISTS suspended_at BIGINT",
+    "ALTER TABLE mitama_organizations ADD COLUMN IF NOT EXISTS suspension_reason TEXT",
+    "ALTER TABLE mitama_organizations ADD COLUMN IF NOT EXISTS dissolved_by TEXT",
+    "ALTER TABLE mitama_organizations ADD COLUMN IF NOT EXISTS dissolution_reason TEXT",
+    "UPDATE mitama_organizations SET status = 'dissolved', dissolved_by = 'owner' WHERE dissolved_at IS NOT NULL AND status = 'active'",
+    "ALTER TABLE mitama_organizations DROP CONSTRAINT IF EXISTS mitama_organizations_status_chk",
+    "ALTER TABLE mitama_organizations ADD CONSTRAINT mitama_organizations_status_chk CHECK (
+      (
+        status = 'active'
+        AND suspended_at IS NULL
+        AND suspension_reason IS NULL
+        AND dissolved_at IS NULL
+        AND dissolved_by IS NULL
+        AND dissolution_reason IS NULL
+      )
+      OR (
+        status = 'suspended'
+        AND suspended_at IS NOT NULL
+        AND suspended_at >= created_at
+        AND suspension_reason IS NOT NULL
+        AND octet_length(suspension_reason) BETWEEN 1 AND 512
+        AND dissolved_at IS NULL
+        AND dissolved_by IS NULL
+        AND dissolution_reason IS NULL
+      )
+      OR (
+        status = 'dissolved'
+        AND dissolved_at IS NOT NULL
+        AND suspended_at IS NULL
+        AND suspension_reason IS NULL
+        AND (
+          (dissolved_by = 'owner' AND dissolution_reason IS NULL)
+          OR (
+            dissolved_by = 'operator'
+            AND dissolution_reason IS NOT NULL
+            AND octet_length(dissolution_reason) BETWEEN 1 AND 512
+          )
+        )
+      )
+    )",
   ]
 }
 

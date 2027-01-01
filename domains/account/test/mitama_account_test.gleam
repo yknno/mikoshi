@@ -1245,3 +1245,118 @@ pub fn operator_suspension_and_expire_invitation_test() {
     )
   assert !account.is_usable_account(hold_cleared, [ext])
 }
+
+pub fn organization_lifecycle_state_machine_test() {
+  let t0 = ts(1_700_000_000)
+  let t1 = ts(1_700_000_100)
+  let t2 = ts(1_700_000_200)
+  let assert Ok(org) =
+    organization.create_organization(oid("org-lc"), "LC Corp", t0)
+  assert org.lifecycle == organization.OrganizationActive
+  assert organization.is_organization_active(org)
+  assert !organization.is_organization_suspended(org)
+  assert !organization.is_organization_dissolved(org)
+  assert organization.resume_organization(org)
+    == Error(organization.OrganizationNotSuspended)
+  assert organization.suspend_organization(org, "   ", t1)
+    == Error(organization.InvalidOrganizationReason)
+
+  let assert Ok(susp_org) =
+    organization.suspend_organization(org, "billing_hold", t1)
+  assert !organization.is_organization_active(susp_org)
+  assert organization.is_organization_suspended(susp_org)
+  assert !organization.is_organization_dissolved(susp_org)
+  assert susp_org.lifecycle
+    == organization.OrganizationSuspended(
+      suspended_at: t1,
+      reason: "billing_hold",
+    )
+
+  // Owner cannot dissolve a suspended organization.
+  assert organization.mark_organization_dissolved(susp_org, t2)
+    == Error(organization.OrganizationIsSuspended)
+
+  // Mutations on suspended org are rejected with OrganizationSuspended / OrganizationIsSuspended.
+  let assert Ok(em) = mikoshi_contracts.verified_email("owner@lc.test")
+  let ver_id = make_verified_identity("g-self-lc", em, t0)
+  let self_acc = account.create_self_owned_account(sub("u-self-lc"), ver_id, t0)
+  let self_id = account.link_external_identity(self_acc.subject, ver_id, t0)
+  let assert Ok(dir_mem) =
+    membership.create_direct_membership(org, self_acc, membership.OrgOwner, t0)
+  assert access.check_access(
+      account: self_acc,
+      identities: [self_id],
+      org: susp_org,
+      membership_opt: Some(dir_mem),
+      engagement_opt: None,
+      now: t1,
+    )
+    == access.AccessDenied(access.OrganizationSuspended)
+  assert organization.create_engagement(
+      eid("eng-lc"),
+      susp_org,
+      organization.PartnerIndividual,
+      "Bad",
+      None,
+      t1,
+    )
+    == Error(organization.OrganizationIsSuspended)
+  assert membership.create_direct_membership(
+      susp_org,
+      self_acc,
+      membership.OrgMember,
+      t1,
+    )
+    == Error(membership.OrganizationIsSuspended)
+  assert membership.ensure_org_retains_usable_owner(
+      susp_org,
+      [
+        membership.OwnerSnapshot(
+          membership: dir_mem,
+          account: self_acc,
+          identities: [self_id],
+        ),
+      ],
+      self_acc.subject,
+    )
+    == Error(membership.LastOwnerProtection(susp_org.id))
+  assert invitation.create_join_organization_invitation(
+      id: iid("inv-lc"),
+      org: susp_org,
+      basis: invitation.InviteDirect,
+      engagement_opt: None,
+      role: membership.OrgMember,
+      email: "x@lc.test",
+      token_hash: hash(1),
+      expires_at: ts(1_700_005_000),
+      invited_by: None,
+      created_at: t1,
+    )
+    == Error(invitation.OrganizationSuspended)
+
+  // Resume returns org to active.
+  let assert Ok(resumed) = organization.resume_organization(susp_org)
+  assert resumed.lifecycle == organization.OrganizationActive
+
+  // Operator forced dissolution works from both active and suspended.
+  let assert Ok(op_diss_active) =
+    organization.operator_dissolve_organization(resumed, "closure", t2)
+  assert op_diss_active.lifecycle
+    == organization.OrganizationDissolved(
+      dissolved_at: t2,
+      kind: organization.DissolvedByOperator(reason: "closure"),
+    )
+  assert organization.is_organization_dissolved(op_diss_active)
+  assert organization.suspend_organization(op_diss_active, "late", t2)
+    == Error(organization.OrganizationAlreadyDissolved)
+  assert organization.resume_organization(op_diss_active)
+    == Error(organization.OrganizationAlreadyDissolved)
+
+  let assert Ok(op_diss_susp) =
+    organization.operator_dissolve_organization(susp_org, "tos_violation", t2)
+  assert op_diss_susp.lifecycle
+    == organization.OrganizationDissolved(
+      dissolved_at: t2,
+      kind: organization.DissolvedByOperator(reason: "tos_violation"),
+    )
+}

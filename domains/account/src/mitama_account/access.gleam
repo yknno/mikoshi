@@ -9,6 +9,7 @@ import mitama_account/organization.{type Engagement, type Organization}
 
 pub type AccessDenialReason {
   AccountNotUsable
+  OrganizationSuspended
   OrganizationDissolved
   MembershipInactiveOrMissing
   EngagementInactiveOrMissing
@@ -21,7 +22,7 @@ pub type AccessDecision {
 
 /// Evaluates `check_access(subject, org_id, now)` per Spec v3 §2.3:
 /// 1. `account` satisfies `is_usable_account` (active + >= 1 active identity)
-/// 2. `org` is not dissolved
+/// 2. `org` is active (not suspended or dissolved)
 /// 3. `membership` exists, matches `(org.id, account.subject)`, and is active
 /// 4. If `UnderEngagement(eng_id)`, matching `engagement` is active at `now`
 pub fn check_access(
@@ -35,9 +36,12 @@ pub fn check_access(
   case account.is_usable_account(account, identities) {
     False -> AccessDenied(AccountNotUsable)
     True ->
-      case organization.is_organization_active(org) {
-        False -> AccessDenied(OrganizationDissolved)
-        True ->
+      case org.lifecycle {
+        organization.OrganizationDissolved(..) ->
+          AccessDenied(OrganizationDissolved)
+        organization.OrganizationSuspended(..) ->
+          AccessDenied(OrganizationSuspended)
+        organization.OrganizationActive ->
           case membership_opt {
             None -> AccessDenied(MembershipInactiveOrMissing)
             Some(membership) ->

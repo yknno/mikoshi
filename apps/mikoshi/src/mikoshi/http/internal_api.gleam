@@ -14,6 +14,7 @@ import mitama/port as mitama_port
 import mitama/service as mitama_service
 import mitama_account
 import mitama_account/account
+import mitama_account/organization
 
 /// Handles operator-only `<base_path>/internal/mitama/*` endpoints authenticated
 /// with the configured Bearer token using constant-time comparison.
@@ -57,6 +58,12 @@ fn dispatch(
   case req.method, segments {
     Post, ["internal", "mitama", "organizations"] ->
       handle_create_org(deps, req)
+    Post, ["internal", "mitama", "organizations", raw_org, "suspend"] ->
+      handle_suspend_org(deps, raw_org, req)
+    Post, ["internal", "mitama", "organizations", raw_org, "resume"] ->
+      handle_resume_org(deps, raw_org, req)
+    Post, ["internal", "mitama", "organizations", raw_org, "dissolve"] ->
+      handle_dissolve_org(deps, raw_org, req)
     Post, ["internal", "mitama", "accounts", raw_sub, "suspend"] ->
       handle_emergency_suspend(deps, raw_sub, req)
     Post, ["internal", "mitama", "accounts", raw_sub, "resume"] ->
@@ -168,6 +175,123 @@ fn handle_create_org(
         Error(msg), _ | _, Error(msg) -> json_error(400, "invalid_request", msg)
       }
     }
+  }
+}
+
+fn handle_suspend_org(
+  deps: mitama_service.MitamaDeps,
+  raw_org: String,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use reason <- decode.field("reason", decode.string)
+    decode.success(reason)
+  }
+  case
+    mitama_account.new_org_id(raw_org),
+    json.parse(from: req.body, using: decoder)
+  {
+    Error(_), _ -> json_error(400, "invalid_request", "invalid org_id")
+    _, Error(_) -> json_error(400, "invalid_request", "reason is required")
+    Ok(org_id), Ok(reason) ->
+      case mitama_service.operator_suspend_organization(deps, org_id, reason) {
+        Ok(outcome) ->
+          json_response(
+            200,
+            json.object([
+              #(
+                "org_id",
+                json.string(mitama_account.org_id_to_string(
+                  outcome.organization.id,
+                )),
+              ),
+              #("status", json.string("suspended")),
+              #(
+                "revoked_managed_subjects_count",
+                json.int(outcome.revoked_managed_subjects_count),
+              ),
+            ]),
+          )
+        Error(err) -> map_mitama_error(err)
+      }
+  }
+}
+
+fn handle_resume_org(
+  deps: mitama_service.MitamaDeps,
+  raw_org: String,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use reason <- decode.field("reason", decode.string)
+    decode.success(reason)
+  }
+  case
+    mitama_account.new_org_id(raw_org),
+    json.parse(from: req.body, using: decoder)
+  {
+    Error(_), _ -> json_error(400, "invalid_request", "invalid org_id")
+    _, Error(_) -> json_error(400, "invalid_request", "reason is required")
+    Ok(org_id), Ok(reason) ->
+      case mitama_service.operator_resume_organization(deps, org_id, reason) {
+        Ok(org) ->
+          json_response(
+            200,
+            json.object([
+              #("org_id", json.string(mitama_account.org_id_to_string(org.id))),
+              #("status", json.string("active")),
+            ]),
+          )
+        Error(err) -> map_mitama_error(err)
+      }
+  }
+}
+
+fn handle_dissolve_org(
+  deps: mitama_service.MitamaDeps,
+  raw_org: String,
+  req: Request(String),
+) -> Response(String) {
+  let decoder = {
+    use reason <- decode.field("reason", decode.string)
+    decode.success(reason)
+  }
+  case
+    mitama_account.new_org_id(raw_org),
+    json.parse(from: req.body, using: decoder)
+  {
+    Error(_), _ -> json_error(400, "invalid_request", "invalid org_id")
+    _, Error(_) -> json_error(400, "invalid_request", "reason is required")
+    Ok(org_id), Ok(reason) ->
+      case mitama_service.operator_dissolve_organization(deps, org_id, reason) {
+        Ok(outcome) ->
+          json_response(
+            200,
+            json.object([
+              #(
+                "org_id",
+                json.string(mitama_account.org_id_to_string(
+                  outcome.organization.id,
+                )),
+              ),
+              #("status", json.string("dissolved")),
+              #("dissolved_by", json.string("operator")),
+              #(
+                "reclaimed_managed_accounts_count",
+                json.int(outcome.reclaimed_managed_accounts_count),
+              ),
+              #(
+                "ended_host_engagements_count",
+                json.int(outcome.ended_host_engagements_count),
+              ),
+              #(
+                "ended_partner_engagements_count",
+                json.int(outcome.ended_partner_engagements_count),
+              ),
+            ]),
+          )
+        Error(err) -> map_mitama_error(err)
+      }
   }
 }
 
@@ -502,6 +626,26 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
         "account_not_suspended_by_operator",
         "account is not suspended by platform operator",
       )
+    mitama_service.DomainOrgError(organization.OrganizationNotSuspended) ->
+      json_error(
+        409,
+        "organization_not_suspended",
+        "organization is not suspended",
+      )
+    mitama_service.DomainOrgError(organization.OrganizationAlreadyDissolved) ->
+      json_error(
+        409,
+        "organization_already_dissolved",
+        "organization is already dissolved",
+      )
+    mitama_service.DomainOrgError(organization.OrganizationIsSuspended) ->
+      json_error(
+        409,
+        "organization_suspended",
+        "organization is suspended by platform operator",
+      )
+    mitama_service.DomainOrgError(organization.InvalidOrganizationReason) ->
+      json_error(400, "invalid_request", "invalid reason")
     mitama_service.DomainAccountError(_)
     | mitama_service.DomainOrgError(_)
     | mitama_service.DomainMembershipError(_)

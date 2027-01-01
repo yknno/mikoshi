@@ -2214,3 +2214,544 @@ pub fn v3_migration_backfills_unlinked_operator_suspended_identities_test() {
     )
   assert reloaded_inv.state == invitation.InvitationRevoked(t0)
 }
+
+fn drain_revoked_subjects(
+  box: process.Subject(#(mikoshi_kernel.Subject, mikoshi_kernel.Timestamp)),
+  acc: List(mikoshi_kernel.Subject),
+) -> List(mikoshi_kernel.Subject) {
+  case process.receive(box, within: 0) {
+    Ok(#(s, _)) -> drain_revoked_subjects(box, [s, ..acc])
+    Error(Nil) -> acc
+  }
+}
+
+pub fn organization_lifecycle_suspend_resume_and_operator_dissolve_test() {
+  let conn = start_pg_pool("org_lifecycle", 4)
+  let t0 = ts(1_700_010_000)
+  let t1 = ts(1_700_010_100)
+  let t2 = ts(1_700_010_200)
+  let t3 = ts(1_700_010_300)
+  let t4 = ts(1_700_010_400)
+  let #(clk_actor, clock) = new_fake_clock(t0)
+  let revoked_box = process.new_subject()
+  let deps = make_deps(conn, clock, Some(revoked_box))
+
+  // Create Org X (target), Org A (host partner), Org B (isolated org), Org Solo (LastOwner test).
+  let assert Ok(org_x) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-lc-x")),
+      "Org X",
+      service.InitialManagedOwner(Some("Owner X")),
+      "owner-x@lcx.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_x_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-owner-x", "owner-x@lcx.test", t0),
+      Some(org_x.initial_ticket),
+    )
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-lc-a")),
+      "Org A",
+      service.InitialManagedOwner(Some("Owner A")),
+      "owner-a@lca.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_a_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-owner-a", "owner-a@lca.test", t0),
+      Some(org_a.initial_ticket),
+    )
+
+  let assert Ok(org_b) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-lc-b")),
+      "Org B",
+      service.InitialDirectOwner,
+      "alice-self@personal.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: alice_self_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-alice", "alice-self@personal.test", t0),
+      Some(org_b.initial_ticket),
+    )
+
+  let assert Ok(org_solo) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-lc-solo")),
+      "Org Solo",
+      service.InitialDirectOwner,
+      "alice-self@personal.test",
+      3600,
+    )
+  let assert Ok(_) =
+    service.accept_invitation_authenticated(
+      deps,
+      alice_self_sub,
+      org_solo.initial_ticket,
+    )
+
+  // Add a second Direct owner to Org B so LastOwner check hits suspended Org Solo.
+  let assert Ok(carol_b_inv) =
+    service.invite_collaborator(
+      deps,
+      alice_self_sub,
+      oid("org-lc-b"),
+      invitation.InviteDirect,
+      membership.OrgOwner,
+      "carol-b@personal.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: _carol_b_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-carol", "carol-b@personal.test", t0),
+      Some(carol_b_inv.ticket),
+    )
+
+  // Invite alice_self as SelfOwned Direct co-owner of Org X.
+  let assert Ok(alice_x_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      invitation.InviteDirect,
+      membership.OrgOwner,
+      "alice-self@personal.test",
+      3600,
+    )
+  let assert Ok(_) =
+    service.accept_invitation_authenticated(
+      deps,
+      alice_self_sub,
+      alice_x_inv.ticket,
+    )
+
+  // Provision managed employees in Org X: active, org-suspended, operator-suspended, unbound.
+  let assert Ok(emp_active_prov) =
+    service.provision_employee(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      "active@lcx.test",
+      Some("Emp Active"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_active_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-active", "active@lcx.test", t0),
+      Some(emp_active_prov.ticket),
+    )
+
+  let assert Ok(emp_org_susp_prov) =
+    service.provision_employee(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      "orgsusp@lcx.test",
+      Some("Emp OrgSusp"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_org_susp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-orgsusp", "orgsusp@lcx.test", t0),
+      Some(emp_org_susp_prov.ticket),
+    )
+
+  let assert Ok(emp_op_susp_prov) =
+    service.provision_employee(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      "opsusp@lcx.test",
+      Some("Emp OpSusp"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_op_susp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-opsusp", "opsusp@lcx.test", t0),
+      Some(emp_op_susp_prov.ticket),
+    )
+
+  let assert Ok(emp_unbound_prov) =
+    service.provision_employee(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      "unbound@lcx.test",
+      Some("Emp Unbound"),
+      membership.OrgMember,
+      3600,
+    )
+  let emp_unbound_sub = emp_unbound_prov.account.subject
+
+  // Host Org A creates PartnerOrg(org-lc-x) engagement; emp_active joins, and a pending invite remains.
+  let assert Ok(eng_ax) =
+    service.create_engagement(
+      deps,
+      owner_a_sub,
+      oid("org-lc-a"),
+      organization.PartnerOrg(oid("org-lc-x")),
+      "Partner A-X",
+      None,
+    )
+  let assert Ok(eng_inv_active) =
+    service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-lc-a"),
+      invitation.InviteUnderEngagement(eng_ax.id),
+      membership.OrgMember,
+      "active@lcx.test",
+      3600,
+    )
+  let assert Ok(_) =
+    service.accept_invitation_authenticated(
+      deps,
+      emp_active_sub,
+      eng_inv_active.ticket,
+    )
+  let assert Ok(eng_inv_pending) =
+    service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-lc-a"),
+      invitation.InviteUnderEngagement(eng_ax.id),
+      membership.OrgMember,
+      "pending-partner@lcx.test",
+      3600,
+    )
+
+  // Allow access checks on Org X, Org A, and Org B.
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      cid("cc-lc"),
+      oid("org-lc-x"),
+    )
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      cid("cc-lc"),
+      oid("org-lc-a"),
+    )
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      cid("cc-lc"),
+      oid("org-lc-b"),
+    )
+
+  // Apply individual suspensions on emp_org_susp and emp_op_susp before org suspend.
+  let assert Ok(_) =
+    service.suspend_managed_account(
+      deps,
+      owner_x_sub,
+      oid("org-lc-x"),
+      emp_org_susp_sub,
+      "individual_org_leave",
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(
+      deps,
+      emp_op_susp_sub,
+      "individual_op_hold",
+    )
+  let _ = drain_revoked_subjects(revoked_box, [])
+
+  // --- Phase 1: Operator suspends Org X and Org Solo ---
+  actor.send(clk_actor, SetTime(t1))
+  let assert Ok(susp_outcome) =
+    service.operator_suspend_organization(
+      deps,
+      oid("org-lc-x"),
+      "compliance_hold",
+    )
+  assert susp_outcome.revoked_managed_subjects_count == 5
+  assert susp_outcome.organization.lifecycle
+    == organization.OrganizationSuspended(
+      suspended_at: t1,
+      reason: "compliance_hold",
+    )
+  let revoked_on_susp = drain_revoked_subjects(revoked_box, [])
+  assert list.length(revoked_on_susp) == 5
+  assert list.contains(revoked_on_susp, owner_x_sub)
+  assert list.contains(revoked_on_susp, emp_active_sub)
+  assert list.contains(revoked_on_susp, emp_org_susp_sub)
+  assert list.contains(revoked_on_susp, emp_op_susp_sub)
+  assert list.contains(revoked_on_susp, emp_unbound_sub)
+  assert !list.contains(revoked_on_susp, alice_self_sub)
+
+  let assert Ok(_) =
+    service.operator_suspend_organization(deps, oid("org-lc-solo"), "solo_hold")
+
+  // emp_active fails login, claims, actor summary, and check_access on both Org X and Org A.
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-active", "active@lcx.test", t1),
+      None,
+    )
+    == Ok(mikoshi_contracts.LoginRejected("owning_organization_not_active"))
+  assert service.load_active_subject_claims(deps, emp_active_sub)
+    == Error(mikoshi_contracts.SubjectInactive)
+  assert service.get_actor_summary(deps, emp_active_sub)
+    == Error(service.Unauthenticated)
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      emp_active_sub,
+      oid("org-lc-x"),
+    )
+    == Ok(access.AccessDenied(access.OrganizationSuspended))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      emp_active_sub,
+      oid("org-lc-a"),
+    )
+    == Ok(access.AccessDenied(access.AccountNotUsable))
+
+  // Unbound employee's bind_managed ticket fails inspection and login.
+  assert service.inspect_onboarding_ticket(deps, emp_unbound_prov.ticket)
+    == Error(service.TicketUnavailable("invitation_unavailable"))
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-unbound", "unbound@lcx.test", t1),
+      Some(emp_unbound_prov.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("organization_not_active"))
+
+  // Pending partner engagement invite fails inspection, login, and new issuance.
+  assert service.inspect_onboarding_ticket(deps, eng_inv_pending.ticket)
+    == Error(service.TicketUnavailable("partner_organization_not_active"))
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-pending-partner", "pending-partner@lcx.test", t1),
+      Some(eng_inv_pending.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("engagement_not_active"))
+  assert service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-lc-a"),
+      invitation.InviteUnderEngagement(eng_ax.id),
+      membership.OrgMember,
+      "new-partner@lcx.test",
+      3600,
+    )
+    == Error(service.ConflictError("partner_organization_not_active"))
+
+  // alice_self (SelfOwned) remains usable on Org B, blocked on Org X, and protected by LastOwner on Org Solo.
+  assert result.is_ok(service.load_active_subject_claims(deps, alice_self_sub))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      alice_self_sub,
+      oid("org-lc-b"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgOwner))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      alice_self_sub,
+      oid("org-lc-x"),
+    )
+    == Ok(access.AccessDenied(access.OrganizationSuspended))
+  let assert Ok(alice_summary) = service.get_actor_summary(deps, alice_self_sub)
+  let assert Ok(alice_x_mem) =
+    list.find(alice_summary.memberships, fn(m) { m.org_id == oid("org-lc-x") })
+  assert alice_x_mem.org_suspended == True
+  assert alice_x_mem.org_dissolved == False
+  assert alice_x_mem.org_status == "suspended"
+
+  // High #1 regression: owner_x (OwnedByOrg(org-lc-x)) must NOT count as usable while org-lc-x is suspended.
+  let assert Ok(x_owner_snaps) =
+    repo.load_owner_snapshots(conn, port.classify_pg_error, oid("org-lc-x"))
+  assert membership.count_usable_owners(x_owner_snaps) == 1
+
+  // Medium #5 regression: Host Org A's engagement with suspended Org X reports partner_suspended=true, is_expired=false.
+  let assert Ok(a_view) =
+    service.get_organization_management_view(deps, owner_a_sub, oid("org-lc-a"))
+  let assert Ok(eng_ax_sum) =
+    list.find(a_view.engagement_summaries, fn(es) {
+      es.engagement.id == eng_ax.id
+    })
+  assert eng_ax_sum.is_active == False
+  assert eng_ax_sum.is_expired == False
+  assert eng_ax_sum.partner_suspended == True
+
+  // Mutations on suspended Org X fail with OrganizationIsSuspended.
+  assert service.provision_employee(
+      deps,
+      alice_self_sub,
+      oid("org-lc-x"),
+      "blocked@lcx.test",
+      Some("Blocked"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.DomainOrgError(organization.OrganizationIsSuspended))
+  assert service.dissolve_organization(deps, alice_self_sub, oid("org-lc-x"))
+    == Error(service.DomainOrgError(organization.OrganizationIsSuspended))
+  assert service.withdraw_self(deps, alice_self_sub)
+    == Error(service.LastOwnerProtected(oid("org-lc-solo")))
+
+  // Resume on active Org B fails with OrganizationNotSuspended.
+  assert service.operator_resume_organization(deps, oid("org-lc-b"), "mistake")
+    == Error(service.DomainOrgError(organization.OrganizationNotSuspended))
+
+  // --- Phase 2: Operator resumes Org X ---
+  actor.send(clk_actor, SetTime(t2))
+  let assert Ok(resumed_x) =
+    service.operator_resume_organization(deps, oid("org-lc-x"), "hold_cleared")
+  assert resumed_x.lifecycle == organization.OrganizationActive
+
+  // emp_active can log in again and access both Org X and Host Org A (eng_ax stayed unended).
+  assert result.is_ok(service.resolve_external_login(
+    deps,
+    make_verified_id("g-lc-emp-active", "active@lcx.test", t2),
+    None,
+  ))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      emp_active_sub,
+      oid("org-lc-x"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgMember))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      emp_active_sub,
+      oid("org-lc-a"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgMember))
+
+  // Individual suspensions remain intact after org resume.
+  let assert Ok(Some(reloaded_org_susp)) =
+    repo.get_account(conn, port.classify_pg_error, emp_org_susp_sub, False)
+  assert reloaded_org_susp.lifecycle
+    == account.AccountSuspended(
+      account.OrgSuspended(account.SuspensionDetail(
+        suspended_at: t0,
+        reason: "individual_org_leave",
+      )),
+    )
+  let assert Ok(Some(reloaded_op_susp)) =
+    repo.get_account(conn, port.classify_pg_error, emp_op_susp_sub, False)
+  assert account.has_operator_suspension(reloaded_op_susp)
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-opsusp", "opsusp@lcx.test", t2),
+      None,
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+
+  // --- Phase 3: Re-suspend and operator-dissolve Org X ---
+  actor.send(clk_actor, SetTime(t3))
+  let assert Ok(_) =
+    service.operator_suspend_organization(deps, oid("org-lc-x"), "re_suspend")
+  actor.send(clk_actor, SetTime(t4))
+  let assert Ok(diss_outcome) =
+    service.operator_dissolve_organization(
+      deps,
+      oid("org-lc-x"),
+      "forced_closure",
+    )
+  assert diss_outcome.organization.lifecycle
+    == organization.OrganizationDissolved(
+      dissolved_at: t4,
+      kind: organization.DissolvedByOperator(reason: "forced_closure"),
+    )
+  assert diss_outcome.reclaimed_managed_accounts_count == 5
+  assert diss_outcome.ended_partner_engagements_count == 1
+
+  // All managed accounts are reclaimed; emp_op_susp preserves operator_hold.
+  let assert Ok(Some(term_active)) =
+    repo.get_account(conn, port.classify_pg_error, emp_active_sub, False)
+  assert term_active.lifecycle
+    == account.AccountTerminated(
+      terminated_at: t4,
+      kind: account.ReclaimedByOrg,
+      operator_hold: None,
+    )
+  let assert Ok(Some(term_op)) =
+    repo.get_account(conn, port.classify_pg_error, emp_op_susp_sub, False)
+  assert account.is_account_terminated(term_op)
+  assert account.has_operator_suspension(term_op)
+
+  // Engagement eng_ax is permanently ended and all Org X memberships are ended.
+  let assert Ok(Some(reloaded_eng_ax)) =
+    repo.get_engagement(conn, port.classify_pg_error, eng_ax.id, False)
+  assert reloaded_eng_ax.ended_at == Some(t4)
+  let assert Ok(remaining_mems_x) =
+    repo.list_active_memberships_by_org(
+      conn,
+      port.classify_pg_error,
+      oid("org-lc-x"),
+      False,
+    )
+  assert remaining_mems_x == []
+
+  // emp_op_susp's Google identity remains globally blocked, while emp_active's can join Org B as a new SelfOwned subject.
+  let assert Ok(inv_b_opsusp) =
+    service.invite_collaborator(
+      deps,
+      alice_self_sub,
+      oid("org-lc-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "opsusp-retry@personal.test",
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-opsusp", "opsusp-retry@personal.test", t4),
+      Some(inv_b_opsusp.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+
+  let assert Ok(inv_b_active) =
+    service.invite_collaborator(
+      deps,
+      alice_self_sub,
+      oid("org-lc-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "active-new@personal.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: new_self_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-lc-emp-active", "active-new@personal.test", t4),
+      Some(inv_b_active.ticket),
+    )
+  assert new_self_sub != emp_active_sub
+
+  // alice_self remains usable and owns Org B.
+  assert result.is_ok(service.load_active_subject_claims(deps, alice_self_sub))
+  assert service.check_access_for_client(
+      deps,
+      cid("cc-lc"),
+      alice_self_sub,
+      oid("org-lc-b"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgOwner))
+}
