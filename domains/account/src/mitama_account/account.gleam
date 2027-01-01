@@ -516,16 +516,22 @@ pub fn reclaim_managed_account(
   })
   case account.lifecycle {
     AccountTerminated(..) -> Error(AccountAlreadyTerminated)
-    AccountSuspended(OperatorSuspended(..))
-    | AccountSuspended(BothSuspended(..)) -> Error(AccountSuspendedByOperator)
-    AccountActive | AccountSuspended(OrgSuspended(..)) -> {
+    AccountActive
+    | AccountSuspended(OrgSuspended(..))
+    | AccountSuspended(OperatorSuspended(..))
+    | AccountSuspended(BothSuspended(..)) -> {
+      let preserved_hold = case account.lifecycle {
+        AccountSuspended(OperatorSuspended(op))
+        | AccountSuspended(BothSuspended(org: _, operator: op)) -> Some(op)
+        _ -> None
+      }
       let next =
         Account(
           ..account,
           lifecycle: AccountTerminated(
             terminated_at: now,
             kind: ReclaimedByOrg,
-            operator_hold: None,
+            operator_hold: preserved_hold,
           ),
         )
       let unlinked =

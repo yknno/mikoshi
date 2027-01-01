@@ -129,6 +129,8 @@ pub fn v3_ddl_statements() -> List(String) {
        AND i.target_subject = a.subject
        AND i.state = 'pending'
        AND a.operator_suspended_at IS NOT NULL",
+    "ALTER TABLE mitama_invitations ADD COLUMN IF NOT EXISTS seq BIGINT GENERATED ALWAYS AS IDENTITY",
+    "CREATE INDEX IF NOT EXISTS mitama_invitations_bind_target_seq_idx ON mitama_invitations (target_subject, created_at DESC, seq DESC) WHERE target_kind = 'bind_managed'",
   ]
 }
 

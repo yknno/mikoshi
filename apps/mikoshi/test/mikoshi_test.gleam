@@ -2182,17 +2182,6 @@ pub fn round2_security_and_management_e2e_test() {
   assert try_resume.status == 403
   assert json_string_field(try_resume.body, "error")
     == "cannot_resume_operator_suspension"
-  let #(try_reclaim, _) =
-    post_json(
-      pub_port,
-      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/reclaim",
-      empty_jar(),
-      owner_a_hdr,
-      json.object([]),
-    )
-  assert try_reclaim.status == 403
-  assert json_string_field(try_reclaim.body, "error")
-    == "account_suspended_by_operator"
   let #(try_rebind, _) =
     post_json(
       pub_port,
@@ -2204,6 +2193,51 @@ pub fn round2_security_and_management_e2e_test() {
   assert try_rebind.status == 403
   assert json_string_field(try_rebind.body, "error")
     == "account_suspended_by_operator"
+  // Reclaim succeeds so the org can still be dissolved, while quarantine stays intact.
+  let #(try_reclaim, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees/" <> emp_sub <> "/reclaim",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([]),
+    )
+  assert try_reclaim.status == 200
+  assert json_string_field(try_reclaim.body, "status") == "terminated"
+  let #(reprov_emp_dup, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("emp@r2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert reprov_emp_dup.status == 409
+  let #(prov_bypass, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-r2/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("emp-bypass@r2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_bypass.status == 201
+  let bypass_resp =
+    attempt_rejected_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov_bypass.body, "onboarding_ticket")),
+      "g-r2-emp",
+      "emp-bypass@r2.example",
+    )
+  assert bypass_resp.status == 403
+  assert string.contains(bypass_resp.body, "login-rejected")
 
   // 3) Pending invitation email collision returns 409 (not 503).
   let #(dup_emp, _) =
@@ -2762,7 +2796,7 @@ pub fn operator_suspension_quarantine_and_orthogonal_http_test() {
   assert reprov_oh_bob.status == 409
 
   // Innocent org-oh-2 owner can still complete browser login normally.
-  let _bob_oh2_logged_in =
+  let bob_oh2_logged_in =
     full_browser_login(
       pub_port,
       mock,
@@ -2775,5 +2809,51 @@ pub fn operator_suspension_quarantine_and_orthogonal_http_test() {
       "bob@oh2.example",
       empty_jar(),
     )
+  let bob_oh2_hdr = [
+    #("authorization", "Bearer " <> bob_oh2_logged_in.access_token),
+  ]
+  // Provision an employee in org-oh-2, operator-suspend, reclaim, and dissolve org-oh-2.
+  let #(prov_diss, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh-2/employees",
+      empty_jar(),
+      bob_oh2_hdr,
+      json.object([
+        #("email", json.string("diss-emp@oh2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_diss.status == 201
+  let diss_emp_sub = json_string_field(prov_diss.body, "subject")
+  let #(op_susp_diss, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> diss_emp_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("diss_test_hold"))]),
+    )
+  assert op_susp_diss.status == 200
+  let #(reclaim_diss, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh-2/employees/" <> diss_emp_sub <> "/reclaim",
+      empty_jar(),
+      bob_oh2_hdr,
+      json.object([]),
+    )
+  assert reclaim_diss.status == 200
+  assert json_string_field(reclaim_diss.body, "status") == "terminated"
+  let #(diss_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh-2/dissolve",
+      empty_jar(),
+      bob_oh2_hdr,
+      json.object([]),
+    )
+  assert diss_resp.status == 200
+  assert json_string_field(diss_resp.body, "status") == "dissolved"
   Nil
 }

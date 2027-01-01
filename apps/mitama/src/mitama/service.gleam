@@ -1139,12 +1139,12 @@ fn effective_account_status(
   acc: Account,
   blocked_subs: List(Subject),
 ) -> String {
-  case account.has_operator_suspension(acc) {
-    True -> "suspended_operator"
+  case account.is_account_terminated(acc) {
+    True -> "terminated"
     False ->
       case
-        !account.is_account_terminated(acc)
-        && list.contains(blocked_subs, acc.subject)
+        account.has_operator_suspension(acc)
+        || list.contains(blocked_subs, acc.subject)
       {
         True -> "suspended_operator"
         False -> account_status_string(acc.lifecycle)
@@ -1650,11 +1650,6 @@ pub fn reclaim_managed_account(
       True -> Ok(Nil)
       False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
     })
-    use _ <- result.try(ensure_not_operator_held(
-      ctx.conn,
-      ctx.classify_error,
-      target,
-    ))
     use _ <- result.try(check_last_owner_across_orgs(
       ctx.conn,
       ctx.classify_error,
@@ -1729,7 +1724,12 @@ pub fn reclaim_managed_account(
         action: "employee.reclaimed",
         org_id: Some(org_id),
         target_subject: Some(target_subject),
-        detail: json.object([]),
+        detail: json.object([
+          #(
+            "preserved_operator_hold",
+            json.bool(account.has_operator_suspension(finalized.account)),
+          ),
+        ]),
       )
       |> result.map_error(AbortStorage),
     )

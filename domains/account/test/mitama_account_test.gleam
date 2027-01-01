@@ -1143,13 +1143,35 @@ pub fn operator_suspension_and_expire_invitation_test() {
       t2,
     )
     == Error(account.AccountSuspendedByOperator)
-  assert account.reclaim_managed_account(
-      upgraded_fin.account,
-      org_id,
-      [ext],
-      t2,
+  let assert Ok(reclaim_op_pend) =
+    account.reclaim_managed_account(upgraded_fin.account, org_id, [ext], t2)
+  let assert Ok(reclaim_op_fin) =
+    account.finalize_deactivation(
+      reclaim_op_pend,
+      account.acknowledge_subject_revocation(reclaim_op_pend),
     )
-    == Error(account.AccountSuspendedByOperator)
+  assert reclaim_op_fin.account.lifecycle
+    == account.AccountTerminated(
+      terminated_at: t2,
+      kind: account.ReclaimedByOrg,
+      operator_hold: Some(account.SuspensionDetail(
+        suspended_at: t2,
+        reason: "escalated",
+      )),
+    )
+  assert account.has_operator_suspension(reclaim_op_fin.account)
+  assert !account.has_org_suspension(reclaim_op_fin.account)
+  assert account.is_account_terminated(reclaim_op_fin.account)
+  let assert Ok(reclaim_op_cleared) =
+    account.operator_resume_account(reclaim_op_fin.account)
+  assert reclaim_op_cleared.lifecycle
+    == account.AccountTerminated(
+      terminated_at: t2,
+      kind: account.ReclaimedByOrg,
+      operator_hold: None,
+    )
+  assert !account.has_operator_suspension(reclaim_op_cleared)
+  assert account.is_account_terminated(reclaim_op_cleared)
   assert account.unlink_managed_account_identities(
       upgraded_fin.account,
       org_id,

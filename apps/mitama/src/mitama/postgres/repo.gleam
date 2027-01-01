@@ -1817,7 +1817,7 @@ pub fn has_operator_held_email_for_org(
              FROM mitama_invitations i
              WHERE i.target_kind = 'bind_managed'
                AND i.target_subject = a.subject
-             ORDER BY i.created_at DESC, i.id DESC
+             ORDER BY i.created_at DESC, i.seq DESC
              LIMIT 1
            ) = $2
          )
