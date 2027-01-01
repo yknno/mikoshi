@@ -1,4 +1,5 @@
 import envoy
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
@@ -3148,4 +3149,241 @@ pub fn operator_read_apis_filter_paginate_and_inspect_test() {
       10,
     )
     == Error(service.InvalidInput("invalid_before_id"))
+}
+
+fn make_secondary_id(
+  provider_sub: String,
+  authenticated_at: mikoshi_kernel.Timestamp,
+) -> mikoshi_contracts.VerifiedExternalIdentity {
+  let assert Ok(id) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "secondary_idp",
+      provider_sub: provider_sub,
+      email: mikoshi_contracts.no_asserted_email(),
+      display_name: None,
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: authenticated_at,
+      amr: ["fed"],
+      acr: None,
+    )
+  id
+}
+
+pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
+  let conn = start_pg_pool("multi_identity", 2)
+  let t1 = ts(1_760_000_000)
+  let t2 = ts(1_760_000_100)
+  let t3 = ts(1_760_000_200)
+  let #(clk_actor, clock) = new_fake_clock(t1)
+  let deps = make_deps(conn, clock, None)
+
+  // Create org with managed owner.
+  let assert Ok(created) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-mi")),
+      "Multi Identity Corp",
+      service.InitialManagedOwner(Some("Owner MI")),
+      "owner@mi.example",
+      3600,
+    )
+  let assert Some(owner_sub) = created.initial_owner_subject
+  let owner_google = make_verified_id("g-mi-owner", "owner@mi.example", t1)
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: s_o, ..)) =
+    service.resolve_external_login(
+      deps,
+      owner_google,
+      Some(created.initial_ticket),
+    )
+  assert s_o == owner_sub
+
+  // Unlinking the sole corporate Google identity fails with ManagedAccountCannotUnlinkEmailIdentity.
+  let assert Ok(summary0) = service.get_actor_summary(deps, owner_sub)
+  assert list.length(summary0.identity_summaries) == 1
+  let assert [google_row] = summary0.identity_summaries
+  assert service.unlink_own_external_identity(deps, owner_sub, google_row.id)
+    == Error(service.DomainAccountError(
+      account.ManagedAccountCannotUnlinkEmailIdentity,
+    ))
+
+  // Link email-less secondary identity onto managed owner.
+  let sec_owner = make_secondary_id("sec-owner-1", t2)
+  actor.send(clk_actor, SetTime(t2))
+  let assert Ok(sec_row) =
+    service.link_external_identity_authenticated(deps, owner_sub, sec_owner)
+  assert sec_row.identity.provider == "secondary_idp"
+  assert sec_row.identity.provider_sub == "sec-owner-1"
+
+  // Duplicate link of same secondary identity is rejected.
+  assert service.link_external_identity_authenticated(
+      deps,
+      owner_sub,
+      sec_owner,
+    )
+    == Error(service.ConflictError("identity_already_linked"))
+
+  // Secondary identity login succeeds and preserves sibling Google VerifiedEmail in ClaimMaterial.
+  let assert Ok(mikoshi_contracts.LoginAllowed(
+    subject: s_sec,
+    claim_material: sec_claims,
+  )) = service.resolve_external_login(deps, sec_owner, None)
+  assert s_sec == owner_sub
+  let sec_dict = mikoshi_contracts.claim_material_claims(sec_claims)
+  assert dict.get(sec_dict, "email")
+    == Ok(mikoshi_contracts.StringClaim("owner@mi.example"))
+  assert dict.get(sec_dict, "email_verified")
+    == Ok(mikoshi_contracts.BoolClaim(True))
+
+  let assert Ok(loaded_claims) =
+    service.load_active_subject_claims(deps, owner_sub)
+  let loaded_dict = mikoshi_contracts.claim_material_claims(loaded_claims)
+  assert dict.get(loaded_dict, "email")
+    == Ok(mikoshi_contracts.StringClaim("owner@mi.example"))
+
+  // Managed owner still cannot unlink their corporate Google email identity.
+  assert service.unlink_own_external_identity(deps, owner_sub, google_row.id)
+    == Error(service.DomainAccountError(
+      account.ManagedAccountCannotUnlinkEmailIdentity,
+    ))
+
+  // Self-service unlink of secondary identity succeeds; Google continues working, secondary is rejected.
+  let assert Ok(unlinked_sec) =
+    service.unlink_own_external_identity(deps, owner_sub, sec_row.id)
+  assert unlinked_sec.provider == "secondary_idp"
+  assert unlinked_sec.provider_sub == "sec-owner-1"
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, sec_owner, None)
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: s_g2, ..)) =
+    service.resolve_external_login(deps, owner_google, None)
+  assert s_g2 == owner_sub
+
+  // Self-owned external collaborator: link secondary identity, cannot unlink sole verified-email Google identity.
+  let assert Ok(inv) =
+    service.invite_collaborator(
+      deps,
+      owner_sub,
+      oid("org-mi"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "collab@personal.example",
+      3600,
+    )
+  let collab_google =
+    make_verified_id("g-mi-collab", "collab@personal.example", t2)
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: collab_sub, ..)) =
+    service.resolve_external_login(deps, collab_google, Some(inv.ticket))
+  let assert Ok(collab_sum0) = service.get_actor_summary(deps, collab_sub)
+  let assert [collab_g_row] = collab_sum0.identity_summaries
+  assert service.unlink_own_external_identity(deps, collab_sub, collab_g_row.id)
+    == Error(service.DomainAccountError(account.CannotUnlinkLastIdentity))
+
+  let collab_sec = make_secondary_id("sec-collab-1", t2)
+  let assert Ok(collab_sec_row) =
+    service.link_external_identity_authenticated(deps, collab_sub, collab_sec)
+  // Even with secondary identity linked, SelfOwned cannot unlink sole verified-email Google identity.
+  assert service.unlink_own_external_identity(deps, collab_sub, collab_g_row.id)
+    == Error(service.DomainAccountError(
+      account.CannotUnlinkLastVerifiedEmailIdentity,
+    ))
+  // Linking a second verified-email Google identity allows unlinking the first verified-email identity.
+  let collab_google2 =
+    make_verified_id("g-mi-collab-2", "collab2@personal.example", t2)
+  let assert Ok(collab_g2_row) =
+    service.link_external_identity_authenticated(
+      deps,
+      collab_sub,
+      collab_google2,
+    )
+  let assert Ok(_) =
+    service.unlink_own_external_identity(deps, collab_sub, collab_g_row.id)
+  let assert Ok(_) =
+    service.unlink_own_external_identity(deps, collab_sub, collab_sec_row.id)
+  assert service.unlink_own_external_identity(
+      deps,
+      collab_sub,
+      collab_g2_row.id,
+    )
+    == Error(service.DomainAccountError(account.CannotUnlinkLastIdentity))
+
+  // Re-link secondary identity on owner, verify operator emergency suspend blocks BOTH Google and secondary.
+  actor.send(clk_actor, SetTime(t3))
+  let sec_owner2 = make_secondary_id("sec-owner-2", t3)
+  let assert Ok(_) =
+    service.link_external_identity_authenticated(deps, owner_sub, sec_owner2)
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, owner_sub, "incident")
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, owner_google, None)
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, sec_owner2, None)
+
+  // Provision employee, bind Google + secondary, then unlink_and_reinvite unlinks BOTH.
+  let assert Ok(_) = service.operator_resume_account(deps, owner_sub, "cleared")
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-mi"),
+      "emp@mi.example",
+      Some("Emp MI"),
+      membership.OrgMember,
+      3600,
+    )
+  let emp_sub = emp.account.subject
+  let emp_google = make_verified_id("g-mi-emp", "emp@mi.example", t3)
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: s_e, ..)) =
+    service.resolve_external_login(deps, emp_google, Some(emp.ticket))
+  assert s_e == emp_sub
+  let emp_sec = make_secondary_id("sec-emp-1", t3)
+  let assert Ok(_) =
+    service.link_external_identity_authenticated(deps, emp_sub, emp_sec)
+  let assert Ok(_) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_sub,
+      oid("org-mi"),
+      emp_sub,
+      "emp2@mi.example",
+      "device_lost",
+      3600,
+    )
+  assert service.get_actor_summary(deps, emp_sub)
+    == Error(service.Unauthenticated)
+  let assert Ok(emp_op_after) = service.operator_get_account(deps, emp_sub)
+  assert list.all(emp_op_after.identities, fn(iv) {
+    option.is_some(iv.identity.unlinked_at)
+  })
+  assert list.length(emp_op_after.identities) == 2
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, emp_google, None)
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, emp_sec, None)
+
+  // Reclaim also unlinks all identities including secondary on a fresh employee.
+  let assert Ok(emp2) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-mi"),
+      "emp3@mi.example",
+      Some("Emp 3"),
+      membership.OrgMember,
+      3600,
+    )
+  let emp2_sub = emp2.account.subject
+  let emp2_google = make_verified_id("g-mi-emp2", "emp3@mi.example", t3)
+  let assert Ok(_) =
+    service.resolve_external_login(deps, emp2_google, Some(emp2.ticket))
+  let emp2_sec = make_secondary_id("sec-emp-2", t3)
+  let assert Ok(_) =
+    service.link_external_identity_authenticated(deps, emp2_sub, emp2_sec)
+  let assert Ok(_) =
+    service.reclaim_managed_account(deps, owner_sub, oid("org-mi"), emp2_sub)
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, emp2_google, None)
+  let assert Ok(mikoshi_contracts.LoginRejected(_)) =
+    service.resolve_external_login(deps, emp2_sec, None)
 }

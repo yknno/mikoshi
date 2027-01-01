@@ -111,7 +111,7 @@ fn portal_html(
   <> escape_attr(redirect_uri)
   <> "\" data-audience=\""
   <> escape_attr(audience)
-  <> "\"><main class=\"card wide\"><h1>mikoshi ポータル</h1><div id=\"portal-guest\" hidden><section id=\"guest-invite\" class=\"notice\" hidden><h2>未承諾の招待があります</h2><p id=\"guest-invite-text\"></p></section><p>アカウント情報・招待・組織の管理にはログインしてください。</p><button id=\"portal-login-btn\" type=\"button\">ログイン</button></div><div id=\"portal-app\" hidden><section id=\"pending-invite\" class=\"notice\" hidden><h2>未承諾の招待があります</h2><p id=\"pending-invite-text\"></p><div class=\"actions\"><button id=\"accept-invite-btn\" type=\"button\">現在のアカウントで承諾する</button><button id=\"switch-account-btn\" type=\"button\" class=\"secondary\">別のアカウントに切り替える</button></div></section><section><h2>アカウント</h2><p id=\"account-summary\"></p><ul id=\"membership-list\"></ul></section><section id=\"org-admin-section\" hidden><h2>管理中の組織</h2><div id=\"org-list\"></div></section><button id=\"portal-logout-btn\" type=\"button\" class=\"secondary\">ログアウト</button></div><p id=\"notice-msg\" class=\"notice\" hidden></p><p id=\"error-msg\" class=\"error\" hidden></p></main></body></html>"
+  <> "\"><main class=\"card wide\"><h1>mikoshi ポータル</h1><div id=\"portal-guest\" hidden><section id=\"guest-invite\" class=\"notice\" hidden><h2>未承諾の招待があります</h2><p id=\"guest-invite-text\"></p></section><p>アカウント情報・招待・組織の管理にはログインしてください。</p><button id=\"portal-login-btn\" type=\"button\">ログイン</button></div><div id=\"portal-app\" hidden><section id=\"pending-invite\" class=\"notice\" hidden><h2>未承諾の招待があります</h2><p id=\"pending-invite-text\"></p><div class=\"actions\"><button id=\"accept-invite-btn\" type=\"button\">現在のアカウントで承諾する</button><button id=\"switch-account-btn\" type=\"button\" class=\"secondary\">別のアカウントに切り替える</button></div></section><section><h2>アカウント</h2><p id=\"account-summary\"></p><ul id=\"membership-list\"></ul><h3>認証手段</h3><ul id=\"identity-list\" class=\"admin-list\"></ul></section><section id=\"org-admin-section\" hidden><h2>管理中の組織</h2><div id=\"org-list\"></div></section><button id=\"portal-logout-btn\" type=\"button\" class=\"secondary\">ログアウト</button></div><p id=\"notice-msg\" class=\"notice\" hidden></p><p id=\"error-msg\" class=\"error\" hidden></p></main></body></html>"
 }
 
 fn stylesheet() -> String {
@@ -143,7 +143,7 @@ fn script_js() -> String {
   <> "const qs=new URLSearchParams(window.location.search);"
   <> "const inviteLabel=(c)=>c.notice_kind===\"managed_binding\"?c.org_name+\" の組織管理アカウントに外部アカウントを紐づけます。\":c.org_name+\" へ参加します。\";"
   <> "const mkEl=(tag,cls,txt)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=String(txt);return e;};"
-  <> "const mkBtn=(label,cls,onClick)=>{const b=mkEl(\"button\",cls?\"small \"+cls:\"small\",label);b.type=\"button\";b.addEventListener(\"click\",onClick);return b;};"
+  <> "const mkBtn=(label,cls,onClick)=>{const b=mkEl(\"button\",cls?\"small \"+cls:\"small\",label);b.type=\"button\";b.addEventListener(\"click\",async()=>{if(b.disabled)return;b.disabled=true;try{await onClick();}finally{b.disabled=false;}});return b;};"
   <> "if(page===\"invite\"){"
   <> "const hp=parseHash();const token=hp.get(\"token\");clearHash();"
   <> "const status=document.getElementById(\"status\");"
@@ -197,7 +197,7 @@ fn script_js() -> String {
   <> "document.getElementById(\"deny-btn\").addEventListener(\"click\",()=>decide(\"/oauth/consent/deny\"));"
   <> "}else if(page===\"portal\"){"
   <> "const cid=document.body.dataset.clientId;const redir=document.body.dataset.redirectUri;const aud=document.body.dataset.audience;"
-  <> "const b64u=(buf)=>btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\\+/g,\"-\").replace(/\\//g,\"_\").replace(/=+$/,\"\");"
+  <> "const b64u=(buf)=>{const b=new Uint8Array(buf);let s=\"\";for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\\+/g,\"-\").replace(/\\//g,\"_\").replace(/=+$/,\"\");};"
   <> "const startLogin=async()=>{const raw=crypto.getRandomValues(new Uint8Array(32));const verifier=b64u(raw);"
   <> "const ch=b64u(await crypto.subtle.digest(\"SHA-256\",new TextEncoder().encode(verifier)));"
   <> "const st=b64u(crypto.getRandomValues(new Uint8Array(16)));sessionStorage.setItem(\"mikoshi_pkce_verifier\",verifier);sessionStorage.setItem(\"mikoshi_oauth_state\",st);"
@@ -282,6 +282,12 @@ fn script_js() -> String {
   <> "const me=await meRes.json();"
   <> "document.getElementById(\"account-summary\").textContent=me.subject+\" (\"+me.ownership+\")\";"
   <> "const ml=document.getElementById(\"membership-list\");ml.textContent=\"\";(me.memberships||[]).forEach((m)=>{ml.appendChild(mkEl(\"li\",\"\",m.org_name+\" [\"+m.role+\"]\"+(m.org_dissolved?\" (解散済)\":(m.org_suspended?\" (運営停止中)\":\"\"))));});"
+  <> "const idl=document.getElementById(\"identity-list\");if(idl){idl.textContent=\"\";(me.identities||[]).forEach((id)=>{const li=mkEl(\"li\",\"admin-item\");const info=mkEl(\"span\");"
+  <> "info.appendChild(mkEl(\"span\",\"badge\",id.provider));"
+  <> "info.appendChild(document.createTextNode(\" \"+(id.email||id.provider_sub)));"
+  <> "li.appendChild(info);"
+  <> "if(id.can_unlink){li.appendChild(mkBtn(\"解除\",\"danger\",async()=>{try{await apiPost(tok,\"/mitama/me/identities/\"+encodeURIComponent(String(id.id))+\"/unlink\",{});showNotice(\"認証手段を解除しました\");await renderPortal(tok);}catch(err){showError(err.message);}}));}"
+  <> "idl.appendChild(li);});}"
   <> "renderOrgs(tok,me.managed_orgs||[]);"
   <> "document.getElementById(\"portal-logout-btn\").onclick=async()=>{if(await doLogout())window.location.reload();};};"
   <> "const code=qs.get(\"code\");const st=qs.get(\"state\");const oauthErr=qs.get(\"error\");const autostart=qs.get(\"autostart\")===\"1\";"

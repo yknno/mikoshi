@@ -36,6 +36,7 @@ import mikoshi/http/ui
 import mikoshi_contracts
 import mikoshi_kernel
 import mikoshi_kernel/credential
+import mitama/service as mitama_service
 import mitama_account
 import mitama_account/account
 import mitama_account/claims_projection
@@ -3675,4 +3676,227 @@ pub fn operator_read_apis_and_metrics_http_e2e_test() {
     "yata_google_token_exchange_duration_ms_count ",
   )
   Nil
+}
+
+pub fn multi_identity_self_service_http_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("mi-e2e-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+  let #(c_org, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-mi-e2e")),
+        #("name", json.string("Multi Identity E2E Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("MI Owner")),
+        #("owner_email", json.string("mi-owner@example.test")),
+      ]),
+    )
+  assert c_org.status == 201
+  let owner_ticket = json_string_field(c_org.body, "onboarding_ticket")
+
+  // 1. Onboard managed owner via mock Google.
+  let owner =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(owner_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-mi-e2e-owner",
+      "mi-owner@example.test",
+      empty_jar(),
+    )
+  let owner_hdr = [#("authorization", "Bearer " <> owner.access_token)]
+
+  let id_dec = {
+    use id <- decode.field("id", decode.int)
+    use provider <- decode.field("provider", decode.string)
+    use provider_sub <- decode.field("provider_sub", decode.string)
+    use email <- decode.field("email", decode.optional(decode.string))
+    use can_unlink <- decode.field("can_unlink", decode.bool)
+    decode.success(#(id, provider, provider_sub, email, can_unlink))
+  }
+  let me_dec = {
+    use sub <- decode.field("subject", decode.string)
+    use ids <- decode.field("identities", decode.list(id_dec))
+    decode.success(#(sub, ids))
+  }
+
+  // 2. Managed owner GET /mitama/me returns 1 Google identity (can_unlink=false).
+  let #(owner_me, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), owner_hdr, "")
+  assert owner_me.status == 200
+  let assert Ok(#(
+    _,
+    [
+      #(
+        owner_gid,
+        "google",
+        "g-mi-e2e-owner",
+        Some("mi-owner@example.test"),
+        False,
+      ),
+    ],
+  )) = json.parse(owner_me.body, me_dec)
+
+  // Unlinking managed corporate email identity returns 409; non-numeric id returns 400.
+  let #(unlink_owner, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(owner_gid) <> "/unlink",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert unlink_owner.status == 409
+  assert json_string_field(unlink_owner.body, "error")
+    == "managed_account_cannot_unlink_email_identity"
+
+  let #(unlink_bad_id, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/not-a-number/unlink",
+      empty_jar(),
+      owner_hdr,
+      json.object([]),
+    )
+  assert unlink_bad_id.status == 400
+
+  // 3. Invite and onboard a SelfOwned external collaborator.
+  let #(inv_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-mi-e2e/invitations",
+      empty_jar(),
+      owner_hdr,
+      json.object([
+        #("email", json.string("collab1@personal.example")),
+        #("role", json.string("member")),
+        #("engagement_id", json.null()),
+      ]),
+    )
+  assert inv_resp.status == 201
+  let collab_ticket = json_string_field(inv_resp.body, "onboarding_ticket")
+
+  let collab =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(collab_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-mi-collab-1",
+      "collab1@personal.example",
+      empty_jar(),
+    )
+  let collab_hdr = [#("authorization", "Bearer " <> collab.access_token)]
+
+  // 4. Collaborator sees 1 identity (can_unlink=false); unlink returns 409 cannot_unlink_last_identity.
+  let #(collab_me0, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), collab_hdr, "")
+  assert collab_me0.status == 200
+  let assert Ok(#(
+    collab_raw_sub,
+    [
+      #(
+        collab_g1_id,
+        "google",
+        "g-mi-collab-1",
+        Some("collab1@personal.example"),
+        False,
+      ),
+    ],
+  )) = json.parse(collab_me0.body, me_dec)
+
+  let #(unlink_last, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(collab_g1_id) <> "/unlink",
+      empty_jar(),
+      collab_hdr,
+      json.object([]),
+    )
+  assert unlink_last.status == 409
+  assert json_string_field(unlink_last.body, "error")
+    == "cannot_unlink_last_identity"
+
+  // 5. Link a second verified-email identity onto the collaborator account.
+  let assert Ok(collab_subject) = mikoshi_kernel.new_subject(collab_raw_sub)
+  let assert Ok(second_email) =
+    mikoshi_contracts.verified_email("collab2@personal.example")
+  let assert Ok(now_ts) =
+    mikoshi_kernel.timestamp_from_unix_seconds(now_unix_seconds())
+  let assert Ok(second_verified_id) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "google",
+      provider_sub: "g-collab-secondary",
+      email: second_email,
+      display_name: Some("Collab Two"),
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: now_ts,
+      amr: ["fed"],
+      acr: None,
+    )
+  let assert Ok(second_row) =
+    mitama_service.link_external_identity_authenticated(
+      running.mitama_deps,
+      collab_subject,
+      second_verified_id,
+    )
+
+  // 6. GET /mitama/me now shows 2 identities, both with can_unlink=true.
+  let #(collab_me1, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), collab_hdr, "")
+  assert collab_me1.status == 200
+  let assert Ok(#(_, ids1)) = json.parse(collab_me1.body, me_dec)
+  assert list.length(ids1) == 2
+  assert list.all(ids1, fn(entry) { entry.4 == True })
+
+  // 7. Unlink the second identity (200); remaining identity reverts to can_unlink=false; double unlink returns 404.
+  let #(unlink_ok, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(second_row.id) <> "/unlink",
+      empty_jar(),
+      collab_hdr,
+      json.object([]),
+    )
+  assert unlink_ok.status == 200
+  assert json_string_field(unlink_ok.body, "status") == "unlinked"
+
+  let #(collab_me2, _) =
+    send_raw(pub_port, Get, "/mitama/me", empty_jar(), collab_hdr, "")
+  assert collab_me2.status == 200
+  let assert Ok(#(_, [#(rem_id, "google", "g-mi-collab-1", _, False)])) =
+    json.parse(collab_me2.body, me_dec)
+  assert rem_id == collab_g1_id
+
+  let #(unlink_again, _) =
+    post_json(
+      pub_port,
+      "/mitama/me/identities/" <> int.to_string(second_row.id) <> "/unlink",
+      empty_jar(),
+      collab_hdr,
+      json.object([]),
+    )
+  assert unlink_again.status == 404
 }
