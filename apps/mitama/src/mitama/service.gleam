@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -122,6 +123,7 @@ pub type ManagedEmployeeSummary {
     account: Account,
     role: OrgRole,
     is_bound: Bool,
+    effective_status: String,
     active_email: Option(String),
     pending_invitation_id: Option(InvitationId),
     pending_invitation_email: Option(String),
@@ -300,7 +302,11 @@ pub fn operator_create_organization(
 }
 
 /// Emergency operator suspension bypassing `LastOwner` protection (Spec v3 §2.2/§2.4).
-/// Requires a non-empty reason recorded in both `mitama_accounts` and `mitama_audit_events`.
+/// Also quarantines every historical or active `(provider, provider_sub)` linked
+/// to `target_subject` (and bind-invitation emails when never bound), revokes
+/// pending `bind_managed` invitations, and withdraws any other subject currently
+/// holding a quarantined identity in the same PostgreSQL transaction.
+/// Allowed on `AccountTerminated` accounts to place a post-termination hold.
 pub fn operator_emergency_suspend_account(
   deps: MitamaDeps,
   target_subject: Subject,
@@ -308,16 +314,40 @@ pub fn operator_emergency_suspend_account(
 ) -> Result(Account, MitamaError) {
   let clean_reason = string.trim(reason)
   use _ <- result.try(case clean_reason != "" {
-    True -> Ok(Nil)
+    True ->
+      case bit_array.byte_size(<<clean_reason:utf8>>) <= 512 {
+        True -> Ok(Nil)
+        False -> Error(InvalidInput("invalid_reason"))
+      }
     False -> Error(InvalidInput("reason_required"))
   })
   run_mitama_tx(deps, fn(ctx) {
-    use #(_orgs, acc_opt, _owner_orgs) <- result.try(
-      repo.lock_orgs_and_account_for_owner_check(
+    // Pre-read all historical/active identity keys and any other subjects holding them
+    // so M1 -> M3 -> M4 locks are acquired in strict deterministic order.
+    use keys_pre <- result.try(
+      repo.list_all_identity_keys_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use other_subs_pre <- result.try(
+      repo.list_active_subjects_for_identity_keys(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        keys_pre,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use #(_orgs, acc_opt, locked_accs, _owner_orgs) <- result.try(
+      repo.lock_orgs_and_accounts_for_owner_check_returning_all(
         ctx.conn,
         ctx.classify_error,
         [],
         target_subject,
+        other_subs_pre,
       )
       |> result.map_error(AbortStorage),
     )
@@ -325,7 +355,58 @@ pub fn operator_emergency_suspend_account(
       None -> Error(AbortDomain(EntityNotFound("account_not_found")))
       Some(a) -> Ok(a)
     })
-    // Sample `now` strictly AFTER acquiring M3 Account FOR UPDATE lock (Spec v3 §3.2).
+    let was_terminated = account.is_account_terminated(acc)
+    // Re-read identity keys after M3 lock; email holds are strictly org-scoped
+    // via `has_operator_held_email_for_org`, so only external identities are quarantined globally.
+    use keys <- result.try(
+      repo.list_all_identity_keys_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use held_emails <- result.try(
+      repo.list_all_held_emails_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    // M4 advisory locks serialize concurrent login/binding and provisioning.
+    use _ <- result.try(
+      repo.lock_external_identity_keys_sorted(
+        ctx.conn,
+        ctx.classify_error,
+        keys,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.lock_email_keys_sorted(ctx.conn, ctx.classify_error, held_emails)
+      |> result.map_error(AbortStorage),
+    )
+    use other_subs <- result.try(
+      repo.list_active_subjects_for_identity_keys(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        keys,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let locked_other_strs =
+      list.map(other_subs_pre, mikoshi_kernel.subject_to_string)
+    let missing_other =
+      list.any(other_subs, fn(sub) {
+        !list.contains(locked_other_strs, mikoshi_kernel.subject_to_string(sub))
+      })
+    use _ <- result.try(case missing_other {
+      True -> Error(AbortStorage(Retryable("active_identity_holder_changed")))
+      False -> Ok(Nil)
+    })
+    // Sample `now` strictly AFTER acquiring M3 and M4 locks (Spec v3 §3.2).
     let now = deps.clock.now()
     use pending <- result.try(
       account.suspend_account(
@@ -336,12 +417,53 @@ pub fn operator_emergency_suspend_account(
       )
       |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
     )
+    // M6: revoke any pending bind_managed invitations for target_subject.
+    use _ <- result.try(
+      repo.revoke_pending_bind_invitations_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        now,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    // M7: persist operator identity blocks (global, verified provider_sub only).
+    use _ <- result.try(
+      repo.upsert_operator_identity_blocks(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        keys,
+        now,
+        clean_reason,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    // Kukuri revocations inside the exact same PG transaction and timestamp.
     use receipt <- result.try(
       ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
     )
     use finalized <- result.try(
       account.finalize_deactivation(pending, receipt)
       |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use _ <- result.try(
+      list.try_each(other_subs, fn(other_sub) {
+        use other_acc <- result.try(
+          case list.find(locked_accs, fn(a) { a.subject == other_sub }) {
+            Ok(a) -> Ok(a)
+            Error(Nil) ->
+              Error(AbortStorage(Retryable("active_identity_holder_changed")))
+          },
+        )
+        let other_pending = account.quarantine_linked_account(other_acc, now)
+        use other_receipt <- result.try(
+          ctx.revoke_subject(other_pending) |> result.map_error(AbortStorage),
+        )
+        account.finalize_deactivation(other_pending, other_receipt)
+        |> result.map(fn(_) { Nil })
+        |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) })
+      }),
     )
     use _ <- result.try(
       repo.update_account(ctx.conn, ctx.classify_error, finalized.account)
@@ -360,6 +482,9 @@ pub fn operator_emergency_suspend_account(
           #("reason", json.string(clean_reason)),
           #("last_owner_bypassed", json.bool(True)),
           #("suspended_by", json.string("operator")),
+          #("was_terminated", json.bool(was_terminated)),
+          #("quarantined_identities_count", json.int(list.length(keys))),
+          #("revoked_linked_subjects_count", json.int(list.length(other_subs))),
         ]),
       )
       |> result.map_error(AbortStorage),
@@ -368,8 +493,9 @@ pub fn operator_emergency_suspend_account(
   })
 }
 
-/// Platform-operator resume endpoint able to lift both `SuspendedByOperator`
-/// and `SuspendedByOrg` suspensions.
+/// Platform-operator resume endpoint lifting only the operator's suspension
+/// or post-termination hold and clearing M7 blocks owned by `target_subject`.
+/// Pre-existing organization suspensions are preserved.
 pub fn operator_resume_account(
   deps: MitamaDeps,
   target_subject: Subject,
@@ -377,7 +503,11 @@ pub fn operator_resume_account(
 ) -> Result(Account, MitamaError) {
   let clean_reason = string.trim(reason)
   use _ <- result.try(case clean_reason != "" {
-    True -> Ok(Nil)
+    True ->
+      case bit_array.byte_size(<<clean_reason:utf8>>) <= 512 {
+        True -> Ok(Nil)
+        False -> Error(InvalidInput("invalid_reason"))
+      }
     False -> Error(InvalidInput("reason_required"))
   })
   run_mitama_tx(deps, fn(ctx) {
@@ -393,7 +523,43 @@ pub fn operator_resume_account(
       account.operator_resume_account(acc)
       |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
     )
+    use keys <- result.try(
+      repo.list_all_identity_keys_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use held_emails <- result.try(
+      repo.list_all_held_emails_for_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.lock_external_identity_keys_sorted(
+        ctx.conn,
+        ctx.classify_error,
+        keys,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.lock_email_keys_sorted(ctx.conn, ctx.classify_error, held_emails)
+      |> result.map_error(AbortStorage),
+    )
     let now = deps.clock.now()
+    use _ <- result.try(
+      repo.delete_operator_blocks_for_source_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
     use _ <- result.try(
       repo.update_account(ctx.conn, ctx.classify_error, resumed)
       |> result.map_error(AbortStorage),
@@ -407,7 +573,13 @@ pub fn operator_resume_account(
         action: "account.operator_resumed",
         org_id: ownership_org_opt(resumed),
         target_subject: Some(target_subject),
-        detail: json.object([#("reason", json.string(clean_reason))]),
+        detail: json.object([
+          #("reason", json.string(clean_reason)),
+          #(
+            "resulting_status",
+            json.string(account_status_string(resumed.lifecycle)),
+          ),
+        ]),
       )
       |> result.map_error(AbortStorage),
     )
@@ -439,6 +611,23 @@ pub fn operator_issue_owner_recovery_invitation(
     )
     case owner_kind {
       InitialManagedOwner(display_name:) -> {
+        // Lock M3 before any M4c email advisory locks or M6 invitation updates to preserve strict M1 -> M2 -> M3 -> M4 -> M5 -> M6 order.
+        use reusable_opt <- result.try(
+          repo.find_reusable_unbound_owner_account(
+            ctx.conn,
+            ctx.classify_error,
+            org_id,
+            norm_email,
+          )
+          |> result.map_error(AbortStorage),
+        )
+        use _ <- result.try(ensure_email_not_operator_held(
+          ctx.conn,
+          ctx.classify_error,
+          org_id,
+          norm_email,
+          None,
+        ))
         use dup_email <- result.try(
           repo.has_active_managed_identity_with_email(
             ctx.conn,
@@ -455,16 +644,6 @@ pub fn operator_issue_owner_recovery_invitation(
             )
           False -> Ok(Nil)
         })
-        // Lock M3 before any M6 invitation updates to preserve strict M1 -> M2 -> M3 -> M4 -> M5 -> M6 order.
-        use reusable_opt <- result.try(
-          repo.find_reusable_unbound_owner_account(
-            ctx.conn,
-            ctx.classify_error,
-            org_id,
-            norm_email,
-          )
-          |> result.map_error(AbortStorage),
-        )
         use #(acc, reused) <- result.try(case reusable_opt {
           Some(existing) -> Ok(#(existing, True))
           None -> {
@@ -555,6 +734,13 @@ pub fn operator_issue_owner_recovery_invitation(
         Ok(IssuedInvitation(invitation: inv, ticket: ticket))
       }
       InitialDirectOwner -> {
+        use _ <- result.try(ensure_email_not_operator_held(
+          ctx.conn,
+          ctx.classify_error,
+          org_id,
+          norm_email,
+          None,
+        ))
         use _ <- result.try(
           repo.expire_elapsed_pending_invitations_for_org(
             ctx.conn,
@@ -856,6 +1042,14 @@ fn load_managed_org_summary(
         repo.list_active_identities_by_subjects(conn, classify, all_subjects)
         |> result.map_error(AbortStorage),
       )
+      use blocked_subs <- result.try(
+        repo.list_subjects_with_operator_blocked_active_identity(
+          conn,
+          classify,
+          all_subjects,
+        )
+        |> result.map_error(AbortStorage),
+      )
       let employee_summaries =
         list.map(managed_accs, fn(acc) {
           let active_ids =
@@ -886,6 +1080,7 @@ fn load_managed_org_summary(
             account: acc,
             role: role,
             is_bound: !list.is_empty(active_ids),
+            effective_status: effective_account_status(acc, blocked_subs),
             active_email: active_email,
             pending_invitation_id: pinv_id,
             pending_invitation_email: pinv_email,
@@ -901,7 +1096,7 @@ fn load_managed_org_summary(
             Ok(a) -> #(
               a.profile.display_name,
               ownership_org_opt(a),
-              account_status_string(a.lifecycle),
+              effective_account_status(a, blocked_subs),
             )
             Error(Nil) -> #(None, None, "unknown")
           }
@@ -940,12 +1135,30 @@ fn primary_identity_email(ids: List(repo.StoredIdentity)) -> Option(String) {
   }
 }
 
+fn effective_account_status(
+  acc: Account,
+  blocked_subs: List(Subject),
+) -> String {
+  case account.is_account_terminated(acc) {
+    True -> "terminated"
+    False ->
+      case
+        account.has_operator_suspension(acc)
+        || list.contains(blocked_subs, acc.subject)
+      {
+        True -> "suspended_operator"
+        False -> account_status_string(acc.lifecycle)
+      }
+  }
+}
+
 fn account_status_string(lc: account.AccountLifecycle) -> String {
   case lc {
     account.AccountActive -> "active"
-    account.AccountSuspended(by: account.SuspendedByOperator, ..) ->
+    account.AccountSuspended(account.OperatorSuspended(..))
+    | account.AccountSuspended(account.BothSuspended(..)) ->
       "suspended_operator"
-    account.AccountSuspended(by: account.SuspendedByOrg, ..) -> "suspended_org"
+    account.AccountSuspended(account.OrgSuspended(..)) -> "suspended_org"
     account.AccountTerminated(..) -> "terminated"
   }
 }
@@ -975,6 +1188,13 @@ pub fn provision_employee(
       ctx.classify_error,
       org_id,
       actor_subject,
+    ))
+    use _ <- result.try(ensure_email_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      norm_email,
+      None,
     ))
     use dup_email <- result.try(
       repo.has_active_managed_identity_with_email(
@@ -1120,12 +1340,7 @@ pub fn reissue_managed_bind_invitation(
     use _ <- result.try(case target.lifecycle {
       account.AccountTerminated(..) ->
         Error(AbortDomain(DomainAccountError(account.AccountAlreadyTerminated)))
-      account.AccountSuspended(by: account.SuspendedByOperator, ..) ->
-        Error(
-          AbortDomain(DomainAccountError(account.AccountSuspendedByOperator)),
-        )
-      account.AccountActive
-      | account.AccountSuspended(by: account.SuspendedByOrg, ..) -> Ok(Nil)
+      _ -> ensure_not_operator_held(ctx.conn, ctx.classify_error, target)
     })
     use stored_ids <- result.try(
       repo.list_active_identities_by_subject(
@@ -1143,6 +1358,13 @@ pub fn reissue_managed_bind_invitation(
           AbortDomain(ConflictError("account_already_bound_use_unlink_reinvite")),
         )
     })
+    use _ <- result.try(ensure_email_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      norm_email,
+      Some(target_subject),
+    ))
     use dup_email <- result.try(
       repo.has_other_active_managed_identity_with_email(
         ctx.conn,
@@ -1267,6 +1489,11 @@ pub fn suspend_managed_account(
       True -> Ok(Nil)
       False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
     })
+    use _ <- result.try(ensure_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      target,
+    ))
     use _ <- result.try(check_last_owner_across_orgs(
       ctx.conn,
       ctx.classify_error,
@@ -1338,6 +1565,25 @@ pub fn resume_managed_account(
       case list.find(locked_accs, fn(a) { a.subject == target_subject }) {
         Error(Nil) -> Error(AbortDomain(EntityNotFound("account_not_found")))
         Ok(a) -> Ok(a)
+      },
+    )
+    use has_blocked <- result.try(
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        target.subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      case account.has_operator_suspension(target) || has_blocked {
+        True ->
+          Error(
+            AbortDomain(DomainAccountError(
+              account.CannotResumeOperatorSuspension,
+            )),
+          )
+        False -> Ok(Nil)
       },
     )
     use resumed <- result.try(
@@ -1478,7 +1724,12 @@ pub fn reclaim_managed_account(
         action: "employee.reclaimed",
         org_id: Some(org_id),
         target_subject: Some(target_subject),
-        detail: json.object([]),
+        detail: json.object([
+          #(
+            "preserved_operator_hold",
+            json.bool(account.has_operator_suspension(finalized.account)),
+          ),
+        ]),
       )
       |> result.map_error(AbortStorage),
     )
@@ -1526,12 +1777,33 @@ pub fn unlink_and_reinvite_managed_account(
       True -> Ok(Nil)
       False -> Error(AbortDomain(Forbidden("account_not_managed_by_org")))
     })
+    use _ <- result.try(ensure_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      target,
+    ))
     use _ <- result.try(check_last_owner_across_orgs(
       ctx.conn,
       ctx.classify_error,
       locked_orgs,
       owner_orgs,
       target_subject,
+    ))
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        target_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(ensure_email_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      norm_email,
+      Some(target_subject),
     ))
     use dup_email <- result.try(
       repo.has_other_active_managed_identity_with_email(
@@ -1548,15 +1820,6 @@ pub fn unlink_and_reinvite_managed_account(
         Error(AbortDomain(ConflictError("active_managed_email_already_exists")))
       False -> Ok(Nil)
     })
-    use stored_ids <- result.try(
-      repo.list_active_identities_by_subject(
-        ctx.conn,
-        ctx.classify_error,
-        target_subject,
-        True,
-      )
-      |> result.map_error(AbortStorage),
-    )
     let now = deps.clock.now()
     use expires_at <- result.try(
       add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
@@ -1837,6 +2100,13 @@ pub fn invite_collaborator(
       org_id,
       actor_subject,
     ))
+    use _ <- result.try(ensure_email_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      org_id,
+      norm_email,
+      None,
+    ))
     let now = deps.clock.now()
     use expires_at <- result.try(
       add_ttl(now, invite_ttl_seconds) |> result.map_error(AbortDomain),
@@ -1913,17 +2183,45 @@ pub fn revoke_invitation(
   invitation_id: InvitationId,
 ) -> Result(Invitation, MitamaError) {
   run_mitama_tx(deps, fn(ctx) {
+    // Pre-peek invitation to lock M1 -> M3 (actor + bind target) -> M6 in strict order.
+    use inv_peek_opt <- result.try(
+      repo.get_invitation(ctx.conn, ctx.classify_error, invitation_id, False)
+      |> result.map_error(AbortStorage),
+    )
+    use inv_peek <- result.try(case inv_peek_opt {
+      Some(i) if i.org_id == org_id -> Ok(i)
+      Some(_) -> Error(AbortDomain(Forbidden("invitation_org_mismatch")))
+      None -> Error(AbortDomain(EntityNotFound("invitation_not_found")))
+    })
     use _org <- result.try(require_active_org_locked(
       ctx.conn,
       ctx.classify_error,
       org_id,
     ))
-    use _ <- result.try(require_usable_org_owner_locked(
+    let subjects_to_lock = case inv_peek.target {
+      BindManagedAccount(tsub) -> [actor_subject, tsub]
+      JoinOrganization(..) -> [actor_subject]
+    }
+    use locked_accs <- result.try(
+      repo.lock_accounts_sorted(ctx.conn, ctx.classify_error, subjects_to_lock)
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(require_usable_org_owner_after_m3_lock(
       ctx.conn,
       ctx.classify_error,
       org_id,
       actor_subject,
+      locked_accs,
     ))
+    use _ <- result.try(case inv_peek.target {
+      BindManagedAccount(tsub) ->
+        case list.find(locked_accs, fn(a) { a.subject == tsub }) {
+          Error(Nil) -> Error(AbortDomain(EntityNotFound("account_not_found")))
+          Ok(target_acc) ->
+            ensure_not_operator_held(ctx.conn, ctx.classify_error, target_acc)
+        }
+      JoinOrganization(..) -> Ok(Nil)
+    })
     use inv_opt <- result.try(
       repo.get_invitation(ctx.conn, ctx.classify_error, invitation_id, True)
       |> result.map_error(AbortStorage),
@@ -2059,13 +2357,11 @@ pub fn change_member_role(
         Ok(a) -> Ok(a)
       },
     )
-    use _ <- result.try(case target.lifecycle {
-      account.AccountSuspended(by: account.SuspendedByOperator, ..) ->
-        Error(
-          AbortDomain(DomainAccountError(account.AccountSuspendedByOperator)),
-        )
-      _ -> Ok(Nil)
-    })
+    use _ <- result.try(ensure_not_operator_held(
+      ctx.conn,
+      ctx.classify_error,
+      target,
+    ))
     use sm_opt <- result.try(
       repo.get_active_membership(
         ctx.conn,
@@ -2197,6 +2493,18 @@ pub fn withdraw_self(
       )
       |> result.map_error(AbortStorage),
     )
+    use has_blocked <- result.try(
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case has_blocked {
+      True -> Error(AbortDomain(Unauthenticated))
+      False -> Ok(Nil)
+    })
     let ids = list.map(stored_ids, fn(si) { si.identity })
     use _ <- result.try(case account.is_usable_account(acc, ids) {
       True -> Ok(Nil)
@@ -2300,6 +2608,18 @@ pub fn dissolve_organization(
       )
       |> result.map_error(AbortStorage),
     )
+    use actor_has_blocked <- result.try(
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case actor_has_blocked {
+      True -> Error(AbortDomain(Unauthenticated))
+      False -> Ok(Nil)
+    })
     use active_mems <- result.try(
       repo.list_active_memberships_by_org(
         ctx.conn,
@@ -2499,6 +2819,48 @@ pub fn accept_invitation_authenticated(
       )
       |> result.map_error(AbortStorage),
     )
+    use _ <- result.try(
+      repo.lock_external_identity_keys_sorted(
+        ctx.conn,
+        ctx.classify_error,
+        list.map(stored_ids, fn(si) {
+          #(si.identity.provider, si.identity.provider_sub)
+        }),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.lock_email_keys_sorted(ctx.conn, ctx.classify_error, [
+        inv_peek.normalized_email,
+      ])
+      |> result.map_error(AbortStorage),
+    )
+    use id_blocked <- result.try(
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case id_blocked {
+      True -> Error(AbortDomain(Unauthenticated))
+      False -> Ok(Nil)
+    })
+    use email_held <- result.try(
+      repo.has_operator_held_email_for_org(
+        ctx.conn,
+        ctx.classify_error,
+        org.id,
+        inv_peek.normalized_email,
+        None,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case email_held {
+      True -> Error(AbortDomain(InvalidInvitation("invitation_unavailable")))
+      False -> Ok(Nil)
+    })
     use _ <- result.try(
       case
         account.is_usable_account(
@@ -2806,69 +3168,111 @@ fn resolve_uninvited_tx(
     )
     |> result.map_error(AbortStorage),
   )
-  let now = deps.clock.now()
-  let bound = option.map(bound_opt, fn(pair) { #(pair.0, { pair.1 }.identity) })
-  case
-    login_resolution.resolve_login(
-      identity,
-      login_resolution.UninvitedLogin(bound: bound),
-      now,
+  use _ <- result.try(
+    repo.lock_external_identity_keys_sorted(ctx.conn, ctx.classify_error, [
+      #(provider, provider_sub),
+    ])
+    |> result.map_error(AbortStorage),
+  )
+  use id_blocked <- result.try(
+    repo.is_external_identity_blocked_by_operator(
+      ctx.conn,
+      ctx.classify_error,
+      provider,
+      provider_sub,
     )
-  {
-    login_resolution.AllowExistingAccount(account:, updated_identity:) -> {
-      let assert Some(#(_, stored_id)) = bound_opt
-      use _ <- result.try(
-        repo.update_account(ctx.conn, ctx.classify_error, account)
-        |> result.map_error(AbortStorage),
+    |> result.map_error(AbortStorage),
+  )
+  use subject_blocked <- result.try(case bound_opt {
+    Some(#(acc, _)) ->
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        acc.subject,
       )
-      use _ <- result.try(
-        repo.update_identity(
-          ctx.conn,
-          ctx.classify_error,
-          stored_id.id,
-          updated_identity,
-        )
-        |> result.map_error(AbortStorage),
-      )
-      use all_ids <- result.try(
-        repo.list_active_identities_by_subject(
-          ctx.conn,
-          ctx.classify_error,
-          account.subject,
-          False,
-        )
-        |> result.map_error(AbortStorage),
-      )
-      use mat <- result.try(
-        claims_projection.project_oidc_claims(
-          account,
-          list.map(all_ids, fn(si) { si.identity }),
-          Some(updated_identity),
-        )
-        |> result.replace_error(
-          AbortStorage(StorageFailure("claim_projection_failed")),
-        ),
-      )
-      Ok(LoginAllowed(subject: account.subject, claim_material: mat))
-    }
-    login_resolution.RejectLogin(audit_reason:) -> {
+      |> result.map_error(AbortStorage)
+    None -> Ok(False)
+  })
+  let blocked = id_blocked || subject_blocked
+  let now = deps.clock.now()
+  case blocked {
+    True -> {
       let target_sub = option.map(bound_opt, fn(p) { { p.0 }.subject })
-      use _ <- result.try(
-        repo.insert_audit_event(
-          ctx.conn,
-          ctx.classify_error,
-          occurred_at: now,
-          actor: repo.SystemActor,
-          action: "login.rejected",
-          org_id: None,
-          target_subject: target_sub,
-          detail: json.object([#("reason", json.string(audit_reason))]),
-        )
-        |> result.map_error(AbortStorage),
-      )
-      Ok(LoginRejected(audit_reason: audit_reason))
+      use _ <- result.try(record_login_rejection(
+        ctx,
+        now,
+        None,
+        target_sub,
+        "identity_blocked_by_operator",
+      ))
+      Ok(LoginRejected(audit_reason: "identity_blocked_by_operator"))
     }
-    _ -> Ok(LoginRejected(audit_reason: "unexpected_resolution"))
+    False -> {
+      let bound =
+        option.map(bound_opt, fn(pair) { #(pair.0, { pair.1 }.identity) })
+      case
+        login_resolution.resolve_login(
+          identity,
+          login_resolution.UninvitedLogin(bound: bound),
+          now,
+        )
+      {
+        login_resolution.AllowExistingAccount(account:, updated_identity:) -> {
+          let assert Some(#(_, stored_id)) = bound_opt
+          use _ <- result.try(
+            repo.update_account(ctx.conn, ctx.classify_error, account)
+            |> result.map_error(AbortStorage),
+          )
+          use _ <- result.try(
+            repo.update_identity(
+              ctx.conn,
+              ctx.classify_error,
+              stored_id.id,
+              updated_identity,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use all_ids <- result.try(
+            repo.list_usable_identities_by_subject(
+              ctx.conn,
+              ctx.classify_error,
+              account.subject,
+              False,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use mat <- result.try(
+            claims_projection.project_oidc_claims(
+              account,
+              list.map(all_ids, fn(si) { si.identity }),
+              Some(updated_identity),
+            )
+            |> result.replace_error(
+              AbortStorage(StorageFailure("claim_projection_failed")),
+            ),
+          )
+          Ok(LoginAllowed(subject: account.subject, claim_material: mat))
+        }
+        login_resolution.RejectLogin(audit_reason:) -> {
+          let target_sub = option.map(bound_opt, fn(p) { { p.0 }.subject })
+          use _ <- result.try(
+            repo.insert_audit_event(
+              ctx.conn,
+              ctx.classify_error,
+              occurred_at: now,
+              actor: repo.SystemActor,
+              action: "login.rejected",
+              org_id: None,
+              target_subject: target_sub,
+              detail: json.object([#("reason", json.string(audit_reason))]),
+            )
+            |> result.map_error(AbortStorage),
+          )
+          Ok(LoginRejected(audit_reason: audit_reason))
+        }
+        _ -> Ok(LoginRejected(audit_reason: "unexpected_resolution"))
+      }
+    }
   }
 }
 
@@ -3016,100 +3420,192 @@ fn resolve_with_ticket_tx(
             }
             None -> Ok(Nil)
           })
-          // M5 Membership lock (strictly BEFORE M6 Invitation lock!)
-          use prev_mem_opt <- result.try(case inv_peek.target, bound_pair_opt {
-            JoinOrganization(..), Some(#(acc, _)) ->
-              repo.get_active_membership(
-                ctx.conn,
-                ctx.classify_error,
-                org.id,
-                acc.subject,
-                True,
-              )
-              |> result.map_error(AbortStorage)
-            _, _ -> Ok(None)
-          })
-          // M6 Invitation lock
-          use inv_opt <- result.try(
-            repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
+          // M4 advisory locks & M7 operator quarantine checks (strictly BEFORE M5/M6 locks!).
+          let checked_emails =
+            list.unique([
+              inv_peek.normalized_email,
+              ..verified_normalized_email_list(identity)
+            ])
+          use _ <- result.try(
+            repo.lock_external_identity_keys_sorted(
+              ctx.conn,
+              ctx.classify_error,
+              [#(provider, provider_sub)],
+            )
             |> result.map_error(AbortStorage),
           )
-          case inv_opt {
-            None -> {
+          use _ <- result.try(
+            repo.lock_email_keys_sorted(
+              ctx.conn,
+              ctx.classify_error,
+              checked_emails,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use id_blocked <- result.try(
+            repo.is_external_identity_blocked_by_operator(
+              ctx.conn,
+              ctx.classify_error,
+              provider,
+              provider_sub,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use org_email_held <- result.try(
+            is_any_email_operator_held_for_org(
+              ctx.conn,
+              ctx.classify_error,
+              org.id,
+              checked_emails,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use bound_subject_blocked <- result.try(case bound_pair_opt {
+            Some(#(acc, _)) ->
+              repo.has_operator_blocked_active_identity(
+                ctx.conn,
+                ctx.classify_error,
+                acc.subject,
+              )
+              |> result.map_error(AbortStorage)
+            None -> Ok(False)
+          })
+          use target_subject_blocked <- result.try(case inv_peek.target {
+            BindManagedAccount(tsub) ->
+              repo.has_operator_blocked_active_identity(
+                ctx.conn,
+                ctx.classify_error,
+                tsub,
+              )
+              |> result.map_error(AbortStorage)
+            JoinOrganization(..) -> Ok(False)
+          })
+          let identity_quarantined =
+            id_blocked || bound_subject_blocked || target_subject_blocked
+          let rejection_reason = case identity_quarantined, org_email_held {
+            True, _ -> Some("identity_blocked_by_operator")
+            False, True -> Some("email_held_by_operator_suspension")
+            False, False -> None
+          }
+          case rejection_reason {
+            Some(reason) -> {
               let now = deps.clock.now()
               use _ <- result.try(record_login_rejection(
                 ctx,
                 now,
                 Some(org.id),
-                None,
-                "invitation_not_found",
+                option.map(bound_pair_opt, fn(p) { { p.0 }.subject }),
+                reason,
               ))
-              Ok(LoginRejected(audit_reason: "invitation_not_found"))
+              Ok(LoginRejected(audit_reason: reason))
             }
-            Some(inv) -> {
-              let bound_for_domain =
-                option.map(bound_pair_opt, fn(p) { #(p.0, { p.1 }.identity) })
-              let now = deps.clock.now()
-              use input <- result.try(case inv.target {
-                BindManagedAccount(target_subject:) -> {
-                  use target_opt <- result.try(
-                    repo.get_account(
-                      ctx.conn,
-                      ctx.classify_error,
-                      target_subject,
-                      False,
-                    )
-                    |> result.map_error(AbortStorage),
-                  )
-                  use target <- result.try(case target_opt {
-                    None ->
-                      Error(AbortStorage(StorageFailure("bind_target_missing")))
-                    Some(t) -> Ok(t)
-                  })
-                  Ok(login_resolution.BindManagedLogin(
-                    invitation: inv,
-                    org: org,
-                    target_account: target,
-                    bound: bound_for_domain,
-                  ))
-                }
-                JoinOrganization(..) -> {
-                  use owners <- result.try(
-                    repo.load_owner_snapshots(
+            None -> {
+              // M5 Membership lock (strictly BEFORE M6 Invitation lock!)
+              use prev_mem_opt <- result.try(
+                case inv_peek.target, bound_pair_opt {
+                  JoinOrganization(..), Some(#(acc, _)) ->
+                    repo.get_active_membership(
                       ctx.conn,
                       ctx.classify_error,
                       org.id,
+                      acc.subject,
+                      True,
                     )
-                    |> result.map_error(AbortStorage),
-                  )
-                  use new_sub <- result.try(
-                    gen_subject(deps)
-                    |> result.replace_error(
-                      AbortStorage(StorageFailure("subject_generation_failed")),
-                    ),
-                  )
-                  Ok(login_resolution.JoinOrgLogin(
-                    invitation: inv,
-                    org: org,
-                    engagement_opt: eng_opt,
-                    bound: bound_for_domain,
-                    existing_membership_opt: option.map(prev_mem_opt, fn(sm) {
-                      sm.membership
-                    }),
-                    current_owners: owners,
-                    new_subject: new_sub,
-                  ))
-                }
-              })
-              let action = login_resolution.resolve_login(identity, input, now)
-              persist_resolution_action(
-                ctx,
-                org.id,
-                inv.id,
-                bound_pair_opt,
-                action,
-                now,
+                    |> result.map_error(AbortStorage)
+                  _, _ -> Ok(None)
+                },
               )
+              // M6 Invitation lock
+              use inv_opt <- result.try(
+                repo.get_invitation(ctx.conn, ctx.classify_error, inv_id, True)
+                |> result.map_error(AbortStorage),
+              )
+              case inv_opt {
+                None -> {
+                  let now = deps.clock.now()
+                  use _ <- result.try(record_login_rejection(
+                    ctx,
+                    now,
+                    Some(org.id),
+                    None,
+                    "invitation_not_found",
+                  ))
+                  Ok(LoginRejected(audit_reason: "invitation_not_found"))
+                }
+                Some(inv) -> {
+                  let bound_for_domain =
+                    option.map(bound_pair_opt, fn(p) {
+                      #(p.0, { p.1 }.identity)
+                    })
+                  let now = deps.clock.now()
+                  use input <- result.try(case inv.target {
+                    BindManagedAccount(target_subject:) -> {
+                      use target_opt <- result.try(
+                        repo.get_account(
+                          ctx.conn,
+                          ctx.classify_error,
+                          target_subject,
+                          False,
+                        )
+                        |> result.map_error(AbortStorage),
+                      )
+                      use target <- result.try(case target_opt {
+                        None ->
+                          Error(
+                            AbortStorage(StorageFailure("bind_target_missing")),
+                          )
+                        Some(t) -> Ok(t)
+                      })
+                      Ok(login_resolution.BindManagedLogin(
+                        invitation: inv,
+                        org: org,
+                        target_account: target,
+                        bound: bound_for_domain,
+                      ))
+                    }
+                    JoinOrganization(..) -> {
+                      use owners <- result.try(
+                        repo.load_owner_snapshots(
+                          ctx.conn,
+                          ctx.classify_error,
+                          org.id,
+                        )
+                        |> result.map_error(AbortStorage),
+                      )
+                      use new_sub <- result.try(
+                        gen_subject(deps)
+                        |> result.replace_error(
+                          AbortStorage(StorageFailure(
+                            "subject_generation_failed",
+                          )),
+                        ),
+                      )
+                      Ok(login_resolution.JoinOrgLogin(
+                        invitation: inv,
+                        org: org,
+                        engagement_opt: eng_opt,
+                        bound: bound_for_domain,
+                        existing_membership_opt: option.map(
+                          prev_mem_opt,
+                          fn(sm) { sm.membership },
+                        ),
+                        current_owners: owners,
+                        new_subject: new_sub,
+                      ))
+                    }
+                  })
+                  let action =
+                    login_resolution.resolve_login(identity, input, now)
+                  persist_resolution_action(
+                    ctx,
+                    org.id,
+                    inv.id,
+                    bound_pair_opt,
+                    action,
+                    now,
+                  )
+                }
+              }
             }
           }
         }
@@ -3326,7 +3822,7 @@ fn project_allowed(
   preferred: ExternalIdentity,
 ) -> Result(LoginResolution, ScopedAbort(StoreError)) {
   use all_ids <- result.try(
-    repo.list_active_identities_by_subject(
+    repo.list_usable_identities_by_subject(
       ctx.conn,
       ctx.classify_error,
       acc.subject,
@@ -3383,8 +3879,20 @@ pub fn load_active_subject_claims(
         None -> Error(AbortDomain(SubjectInactive))
         Some(a) -> Ok(a)
       })
+      use has_blocked <- result.try(
+        repo.has_operator_blocked_active_identity(
+          ctx.conn,
+          ctx.classify_error,
+          subject,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      use _ <- result.try(case has_blocked {
+        True -> Error(AbortDomain(SubjectInactive))
+        False -> Ok(Nil)
+      })
       use stored_ids <- result.try(
-        repo.list_active_identities_by_subject(
+        repo.list_usable_identities_by_subject(
           ctx.conn,
           ctx.classify_error,
           subject,
@@ -3445,71 +3953,89 @@ pub fn check_access_for_client(
         None, _ -> Ok(access.AccessDenied(access.OrganizationDissolved))
         _, None -> Ok(access.AccessDenied(access.AccountNotUsable))
         Some(org), Some(acc) -> {
-          use stored_ids <- result.try(
-            repo.list_active_identities_by_subject(
+          use has_blocked <- result.try(
+            repo.has_operator_blocked_active_identity(
               ctx.conn,
               ctx.classify_error,
               subject,
-              False,
             )
             |> result.map_error(AbortStorage),
           )
-          use mem_opt <- result.try(
-            repo.get_active_membership(
-              ctx.conn,
-              ctx.classify_error,
-              org_id,
-              subject,
-              False,
-            )
-            |> result.map_error(AbortStorage),
-          )
-          use eng_opt <- result.try(case mem_opt {
-            Some(sm) ->
-              case sm.membership.basis {
-                UnderEngagement(eid) ->
-                  repo.get_engagement(ctx.conn, ctx.classify_error, eid, False)
-                  |> result.map_error(AbortStorage)
-                  |> result.try(fn(eo) {
-                    case eo {
-                      None -> Ok(None)
-                      Some(eng) ->
-                        case eng.partner {
-                          PartnerIndividual -> Ok(Some(eng))
-                          PartnerOrg(pid) ->
-                            repo.get_organization(
-                              ctx.conn,
-                              ctx.classify_error,
-                              pid,
-                              False,
-                            )
-                            |> result.map_error(AbortStorage)
-                            |> result.map(fn(po) {
-                              case
-                                option.map(
-                                  po,
-                                  organization.is_organization_active,
+          case has_blocked {
+            True -> Ok(access.AccessDenied(access.AccountNotUsable))
+            False -> {
+              use stored_ids <- result.try(
+                repo.list_usable_identities_by_subject(
+                  ctx.conn,
+                  ctx.classify_error,
+                  subject,
+                  False,
+                )
+                |> result.map_error(AbortStorage),
+              )
+              use mem_opt <- result.try(
+                repo.get_active_membership(
+                  ctx.conn,
+                  ctx.classify_error,
+                  org_id,
+                  subject,
+                  False,
+                )
+                |> result.map_error(AbortStorage),
+              )
+              use eng_opt <- result.try(case mem_opt {
+                Some(sm) ->
+                  case sm.membership.basis {
+                    UnderEngagement(eid) ->
+                      repo.get_engagement(
+                        ctx.conn,
+                        ctx.classify_error,
+                        eid,
+                        False,
+                      )
+                      |> result.map_error(AbortStorage)
+                      |> result.try(fn(eo) {
+                        case eo {
+                          None -> Ok(None)
+                          Some(eng) ->
+                            case eng.partner {
+                              PartnerIndividual -> Ok(Some(eng))
+                              PartnerOrg(pid) ->
+                                repo.get_organization(
+                                  ctx.conn,
+                                  ctx.classify_error,
+                                  pid,
+                                  False,
                                 )
-                              {
-                                Some(True) -> Some(eng)
-                                _ -> None
-                              }
-                            })
+                                |> result.map_error(AbortStorage)
+                                |> result.map(fn(po) {
+                                  case
+                                    option.map(
+                                      po,
+                                      organization.is_organization_active,
+                                    )
+                                  {
+                                    Some(True) -> Some(eng)
+                                    _ -> None
+                                  }
+                                })
+                            }
                         }
-                    }
-                  })
-                HomeMembership | DirectMembership -> Ok(None)
-              }
-            None -> Ok(None)
-          })
-          Ok(access.check_access(
-            account: acc,
-            identities: list.map(stored_ids, fn(si) { si.identity }),
-            org: org,
-            membership_opt: option.map(mem_opt, fn(sm) { sm.membership }),
-            engagement_opt: eng_opt,
-            now: now,
-          ))
+                      })
+                    HomeMembership | DirectMembership -> Ok(None)
+                  }
+                None -> Ok(None)
+              })
+              Ok(access.check_access(
+                account: acc,
+                identities: list.map(stored_ids, fn(si) { si.identity }),
+                org: org,
+                membership_opt: option.map(mem_opt, fn(sm) { sm.membership }),
+                engagement_opt: eng_opt,
+                now: now,
+              ))
+            }
+          }
         }
       }
     })
@@ -3592,8 +4118,16 @@ fn require_usable_actor(
     None -> Error(AbortDomain(Unauthenticated))
     Some(a) -> Ok(a)
   })
+  use has_blocked <- result.try(
+    repo.has_operator_blocked_active_identity(conn, classify, subject)
+    |> result.map_error(AbortStorage),
+  )
+  use _ <- result.try(case has_blocked {
+    True -> Error(AbortDomain(Unauthenticated))
+    False -> Ok(Nil)
+  })
   use stored_ids <- result.try(
-    repo.list_active_identities_by_subject(conn, classify, subject, False)
+    repo.list_usable_identities_by_subject(conn, classify, subject, False)
     |> result.map_error(AbortStorage),
   )
   let ids = list.map(stored_ids, fn(si) { si.identity })
@@ -3620,6 +4154,14 @@ fn require_usable_actor_locked(
     repo.list_active_identities_by_subject(conn, classify, subject, True)
     |> result.map_error(AbortStorage),
   )
+  use has_blocked <- result.try(
+    repo.has_operator_blocked_active_identity(conn, classify, subject)
+    |> result.map_error(AbortStorage),
+  )
+  use _ <- result.try(case has_blocked {
+    True -> Error(AbortDomain(Unauthenticated))
+    False -> Ok(Nil)
+  })
   let ids = list.map(stored_ids, fn(si) { si.identity })
   case account.is_usable_account(acc, ids) {
     True -> Ok(#(acc, ids))
@@ -3678,6 +4220,14 @@ fn require_usable_org_owner_after_m3_lock(
     repo.list_active_identities_by_subject(conn, classify, actor_subject, True)
     |> result.map_error(AbortStorage),
   )
+  use has_blocked <- result.try(
+    repo.has_operator_blocked_active_identity(conn, classify, actor_subject)
+    |> result.map_error(AbortStorage),
+  )
+  use _ <- result.try(case has_blocked {
+    True -> Error(AbortDomain(Unauthenticated))
+    False -> Ok(Nil)
+  })
   let ids = list.map(stored_ids, fn(si) { si.identity })
   use _ <- result.try(case account.is_usable_account(acc, ids) {
     True -> Ok(Nil)
@@ -3690,6 +4240,96 @@ fn require_usable_org_owner_after_m3_lock(
   case mem_opt {
     Some(sm) if sm.membership.role == OrgOwner -> Ok(Nil)
     _ -> Error(AbortDomain(Forbidden("org_owner_required")))
+  }
+}
+
+fn ensure_not_operator_held(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  target: Account,
+) -> Result(Nil, ScopedAbort(MitamaError)) {
+  case account.has_operator_suspension(target) {
+    True ->
+      Error(AbortDomain(DomainAccountError(account.AccountSuspendedByOperator)))
+    False -> {
+      use blocked <- result.try(
+        repo.has_operator_blocked_active_identity(
+          conn,
+          classify,
+          target.subject,
+        )
+        |> result.map_error(AbortStorage),
+      )
+      case blocked {
+        True ->
+          Error(
+            AbortDomain(DomainAccountError(account.AccountSuspendedByOperator)),
+          )
+        False -> Ok(Nil)
+      }
+    }
+  }
+}
+
+fn ensure_email_not_operator_held(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  exclude_subject_opt: Option(Subject),
+) -> Result(Nil, ScopedAbort(MitamaError)) {
+  use _ <- result.try(
+    repo.lock_email_keys_sorted(conn, classify, [normalized_email])
+    |> result.map_error(AbortStorage),
+  )
+  use held <- result.try(
+    repo.has_operator_held_email_for_org(
+      conn,
+      classify,
+      org_id,
+      normalized_email,
+      exclude_subject_opt,
+    )
+    |> result.map_error(AbortStorage),
+  )
+  case held {
+    True ->
+      Error(AbortDomain(ConflictError("email_held_by_operator_suspension")))
+    False -> Ok(Nil)
+  }
+}
+
+fn is_any_email_operator_held_for_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_emails: List(String),
+) -> Result(Bool, StoreError) {
+  list.try_fold(normalized_emails, False, fn(acc, email) {
+    case acc {
+      True -> Ok(True)
+      False ->
+        repo.has_operator_held_email_for_org(
+          conn,
+          classify,
+          org_id,
+          email,
+          None,
+        )
+    }
+  })
+}
+
+fn verified_normalized_email_list(
+  identity: VerifiedExternalIdentity,
+) -> List(String) {
+  case
+    mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.verified_identity_email(identity),
+    )
+  {
+    mikoshi_contracts.VerifiedEmailView(normalized:, ..) -> [normalized]
+    mikoshi_contracts.NoEmailView | mikoshi_contracts.UnverifiedEmailView(_) -> []
   }
 }
 

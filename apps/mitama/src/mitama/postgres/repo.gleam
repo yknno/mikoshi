@@ -13,11 +13,12 @@ import mitama/postgres/schema
 import mitama_account.{type EngagementId, type InvitationId, type OrgId}
 import mitama_account/account.{
   type Account, type AccountLifecycle, type ExternalIdentity,
-  type SuspensionAuthority, type TerminationKind, Account, AccountActive,
-  AccountProfile, AccountSuspended, AccountTerminated, ExternalIdentity,
-  OwnedByOrg, ReclaimedByOrg, SelfOwned, SuspendedByOperator, SuspendedByOrg,
-  WithdrawnBySelf,
+  type SuspensionDetail, type TerminationKind, Account, AccountActive,
+  AccountProfile, AccountSuspended, AccountTerminated, BothSuspended,
+  ExternalIdentity, OperatorSuspended, OrgSuspended, OwnedByOrg, ReclaimedByOrg,
+  SelfOwned, SuspensionDetail, WithdrawnBySelf,
 }
+
 import mitama_account/invitation.{
   type Invitation, type InvitationState, BindManagedAccount, Invitation,
   InvitationAccepted, InvitationExpiredState, InvitationPending,
@@ -33,6 +34,12 @@ import mitama_account/organization.{
   PartnerIndividual, PartnerOrg,
 }
 import pog
+
+const account_columns =
+  "subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, org_suspended_at, org_suspension_reason, operator_suspended_at, operator_suspension_reason, terminated_at"
+
+const account_columns_a =
+  "a.subject, a.owner_org_id, a.status, a.termination_kind, a.display_name, a.given_name, a.family_name, a.picture_url, a.locale, a.profile_updated_at, a.created_at, a.suspended_at, a.suspension_reason, a.suspended_by, a.org_suspended_at, a.org_suspension_reason, a.operator_suspended_at, a.operator_suspension_reason, a.terminated_at"
 
 /// Stored identity row including its surrogate `id` for exact updates.
 pub type StoredIdentity {
@@ -315,7 +322,9 @@ pub fn lock_accounts_sorted(
     [] -> Ok([])
     _ ->
       pog.query(
-        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR UPDATE",
+        "SELECT "
+        <> account_columns
+        <> " FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR UPDATE",
       )
       |> pog.parameter(pog.array(pog.text, sorted))
       |> pog.returning(account_decoder())
@@ -340,7 +349,9 @@ pub fn lock_accounts_no_key_update_sorted(
     [] -> Ok([])
     _ ->
       pog.query(
-        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR NO KEY UPDATE",
+        "SELECT "
+        <> account_columns
+        <> " FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\" FOR NO KEY UPDATE",
       )
       |> pog.parameter(pog.array(pog.text, sorted))
       |> pog.returning(account_decoder())
@@ -363,6 +374,31 @@ pub fn lock_orgs_and_accounts_for_owner_check(
   target_subject: Subject,
   extra_subjects: List(Subject),
 ) -> Result(#(List(Organization), Option(Account), List(OrgId)), StoreError) {
+  use #(locked_orgs, acc_opt, _locked_accs, post_owner_orgs) <- result.try(
+    lock_orgs_and_accounts_for_owner_check_returning_all(
+      conn,
+      classify,
+      extra_org_ids,
+      target_subject,
+      extra_subjects,
+    ),
+  )
+  Ok(#(locked_orgs, acc_opt, post_owner_orgs))
+}
+
+/// Same protocol as `lock_orgs_and_accounts_for_owner_check` but also returns
+/// all locked `Account` rows so callers operating on linked subjects (e.g.
+/// operator identity quarantine) avoid issuing a second SELECT.
+pub fn lock_orgs_and_accounts_for_owner_check_returning_all(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  extra_org_ids: List(OrgId),
+  target_subject: Subject,
+  extra_subjects: List(Subject),
+) -> Result(
+  #(List(Organization), Option(Account), List(Account), List(OrgId)),
+  StoreError,
+) {
   use pre_owner_orgs <- result.try(list_active_owner_org_ids(
     conn,
     classify,
@@ -392,7 +428,7 @@ pub fn lock_orgs_and_accounts_for_owner_check(
     })
   case missing {
     True -> Error(Retryable("owner_org_set_changed_during_lock"))
-    False -> Ok(#(locked_orgs, acc_opt, post_owner_orgs))
+    False -> Ok(#(locked_orgs, acc_opt, locked_accs, post_owner_orgs))
   }
 }
 
@@ -443,15 +479,27 @@ pub fn insert_account(
     OwnedByOrg(oid) -> Some(mitama_account.org_id_to_string(oid))
     SelfOwned -> None
   }
-  let #(status, term_kind, susp_at, susp_reason, susp_by, term_at) =
-    encode_lifecycle(acc.lifecycle)
+  let EncodedLifecycle(
+    status:,
+    termination_kind:,
+    suspended_at:,
+    suspension_reason:,
+    suspended_by:,
+    org_suspended_at:,
+    org_suspension_reason:,
+    operator_suspended_at:,
+    operator_suspension_reason:,
+    terminated_at:,
+  ) = encode_lifecycle(acc.lifecycle)
   pog.query(
-    "INSERT INTO mitama_accounts (subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+    "INSERT INTO mitama_accounts ("
+    <> account_columns
+    <> ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(acc.subject)))
   |> pog.parameter(pog.nullable(pog.text, owner_org))
   |> pog.parameter(pog.text(status))
-  |> pog.parameter(pog.nullable(pog.text, term_kind))
+  |> pog.parameter(pog.nullable(pog.text, termination_kind))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.display_name))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.given_name))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.family_name))
@@ -463,10 +511,14 @@ pub fn insert_account(
   |> pog.parameter(
     pog.int(mikoshi_kernel.timestamp_to_unix_seconds(acc.created_at)),
   )
-  |> pog.parameter(opt_ts_param(susp_at))
-  |> pog.parameter(pog.nullable(pog.text, susp_reason))
-  |> pog.parameter(pog.nullable(pog.text, susp_by))
-  |> pog.parameter(opt_ts_param(term_at))
+  |> pog.parameter(opt_ts_param(suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, suspension_reason))
+  |> pog.parameter(pog.nullable(pog.text, suspended_by))
+  |> pog.parameter(opt_ts_param(org_suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, org_suspension_reason))
+  |> pog.parameter(opt_ts_param(operator_suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, operator_suspension_reason))
+  |> pog.parameter(opt_ts_param(terminated_at))
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
   |> result.map_error(classify)
@@ -500,7 +552,9 @@ fn get_account_with_lock(
   lock: String,
 ) -> Result(Option(Account), StoreError) {
   pog.query(
-    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = $1"
+    "SELECT "
+    <> account_columns
+    <> " FROM mitama_accounts WHERE subject = $1"
     <> lock,
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
@@ -515,14 +569,24 @@ pub fn update_account(
   classify: fn(pog.QueryError) -> StoreError,
   acc: Account,
 ) -> Result(Nil, StoreError) {
-  let #(status, term_kind, susp_at, susp_reason, susp_by, term_at) =
-    encode_lifecycle(acc.lifecycle)
+  let EncodedLifecycle(
+    status:,
+    termination_kind:,
+    suspended_at:,
+    suspension_reason:,
+    suspended_by:,
+    org_suspended_at:,
+    org_suspension_reason:,
+    operator_suspended_at:,
+    operator_suspension_reason:,
+    terminated_at:,
+  ) = encode_lifecycle(acc.lifecycle)
   pog.query(
-    "UPDATE mitama_accounts SET status = $2, termination_kind = $3, display_name = $4, given_name = $5, family_name = $6, picture_url = $7, locale = $8, profile_updated_at = $9, suspended_at = $10, suspension_reason = $11, suspended_by = $12, terminated_at = $13 WHERE subject = $1",
+    "UPDATE mitama_accounts SET status = $2, termination_kind = $3, display_name = $4, given_name = $5, family_name = $6, picture_url = $7, locale = $8, profile_updated_at = $9, suspended_at = $10, suspension_reason = $11, suspended_by = $12, org_suspended_at = $13, org_suspension_reason = $14, operator_suspended_at = $15, operator_suspension_reason = $16, terminated_at = $17 WHERE subject = $1",
   )
   |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(acc.subject)))
   |> pog.parameter(pog.text(status))
-  |> pog.parameter(pog.nullable(pog.text, term_kind))
+  |> pog.parameter(pog.nullable(pog.text, termination_kind))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.display_name))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.given_name))
   |> pog.parameter(pog.nullable(pog.text, acc.profile.family_name))
@@ -531,10 +595,14 @@ pub fn update_account(
   |> pog.parameter(
     pog.int(mikoshi_kernel.timestamp_to_unix_seconds(acc.profile.updated_at)),
   )
-  |> pog.parameter(opt_ts_param(susp_at))
-  |> pog.parameter(pog.nullable(pog.text, susp_reason))
-  |> pog.parameter(pog.nullable(pog.text, susp_by))
-  |> pog.parameter(opt_ts_param(term_at))
+  |> pog.parameter(opt_ts_param(suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, suspension_reason))
+  |> pog.parameter(pog.nullable(pog.text, suspended_by))
+  |> pog.parameter(opt_ts_param(org_suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, org_suspension_reason))
+  |> pog.parameter(opt_ts_param(operator_suspended_at))
+  |> pog.parameter(pog.nullable(pog.text, operator_suspension_reason))
+  |> pog.parameter(opt_ts_param(terminated_at))
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })
   |> result.map_error(classify)
@@ -571,7 +639,9 @@ pub fn list_managed_accounts_by_org(
   org_id: OrgId,
 ) -> Result(List(Account), StoreError) {
   pog.query(
-    "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE owner_org_id = $1 ORDER BY subject COLLATE \"C\"",
+    "SELECT "
+    <> account_columns
+    <> " FROM mitama_accounts WHERE owner_org_id = $1 ORDER BY subject COLLATE \"C\"",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
   |> pog.returning(account_decoder())
@@ -591,8 +661,7 @@ pub fn find_reusable_unbound_owner_account(
   org_id: OrgId,
   normalized_email: String,
 ) -> Result(Option(Account), StoreError) {
-  pog.query(
-    "SELECT a.subject, a.owner_org_id, a.status, a.termination_kind, a.display_name, a.given_name, a.family_name, a.picture_url, a.locale, a.profile_updated_at, a.created_at, a.suspended_at, a.suspension_reason, a.suspended_by, a.terminated_at
+  pog.query("SELECT " <> account_columns_a <> "
      FROM mitama_accounts a
      JOIN mitama_memberships m ON m.subject = a.subject AND m.org_id = a.owner_org_id AND m.basis = 'home' AND m.role = 'owner' AND m.ended_at IS NULL
      WHERE a.owner_org_id = $1
@@ -602,8 +671,7 @@ pub fn find_reusable_unbound_owner_account(
        AND NOT EXISTS (SELECT 1 FROM mitama_invitations i2 WHERE i2.org_id = a.owner_org_id AND i2.target_kind = 'bind_managed' AND i2.target_subject = a.subject AND i2.normalized_email <> $2)
      ORDER BY a.created_at ASC, a.subject COLLATE \"C\"
      LIMIT 1
-     FOR UPDATE OF a",
-  )
+     FOR UPDATE OF a")
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
   |> pog.parameter(pog.text(normalized_email))
   |> pog.returning(account_decoder())
@@ -797,7 +865,9 @@ pub fn list_accounts_by_subjects(
     [] -> Ok([])
     _ ->
       pog.query(
-        "SELECT subject, owner_org_id, status, termination_kind, display_name, given_name, family_name, picture_url, locale, profile_updated_at, created_at, suspended_at, suspension_reason, suspended_by, terminated_at FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\"",
+        "SELECT "
+        <> account_columns
+        <> " FROM mitama_accounts WHERE subject = ANY($1::text[]) ORDER BY subject COLLATE \"C\"",
       )
       |> pog.parameter(pog.array(pog.text, strs))
       |> pog.returning(account_decoder())
@@ -1019,12 +1089,21 @@ pub fn load_owner_snapshots(
     case acc_opt {
       None -> Error(StorageFailure("owner_membership_missing_account"))
       Some(acc) -> {
-        use ids <- result.try(list_active_identities_by_subject(
+        use blocked <- result.try(has_operator_blocked_active_identity(
           conn,
           classify,
           acc.subject,
-          False,
         ))
+        use ids <- result.try(case blocked {
+          True -> Ok([])
+          False ->
+            list_usable_identities_by_subject(
+              conn,
+              classify,
+              acc.subject,
+              False,
+            )
+        })
         Ok(OwnerSnapshot(
           membership: sm.membership,
           account: acc,
@@ -1438,6 +1517,330 @@ pub fn is_access_check_client_allowed(
 }
 
 // ---------------------------------------------------------------------------
+// M4 advisory locks & M7 Operator Identity / Email Quarantine
+// ---------------------------------------------------------------------------
+
+/// Acquires M4 transaction-scoped advisory locks for `(provider, provider_sub)`
+/// keys in sorted order to serialize identity binding against operator quarantine.
+pub fn lock_external_identity_keys_sorted(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  keys: List(#(String, String)),
+) -> Result(Nil, StoreError) {
+  let sorted =
+    keys
+    |> list.unique
+    |> list.sort(fn(a, b) {
+      case string.compare(a.0, b.0) {
+        order.Eq -> string.compare(a.1, b.1)
+        other -> other
+      }
+    })
+  list.try_each(sorted, fn(k) {
+    pog.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended('mitama:ext_id:' || octet_length($1::text)::text || ':' || $1::text || ':' || $2::text, 0))::text",
+    )
+    |> pog.parameter(pog.text(k.0))
+    |> pog.parameter(pog.text(k.1))
+    |> pog.execute(conn)
+    |> result.map(fn(_) { Nil })
+    |> result.map_error(classify)
+  })
+}
+
+/// Acquires M4 transaction-scoped advisory locks for normalized email keys in
+/// sorted order to serialize onboarding/provisioning against operator quarantine.
+pub fn lock_email_keys_sorted(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  emails: List(String),
+) -> Result(Nil, StoreError) {
+  let sorted =
+    emails
+    |> list.unique
+    |> list.sort(string.compare)
+  list.try_each(sorted, fn(email) {
+    pog.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended('mitama:email:' || $1::text, 0))::text",
+    )
+    |> pog.parameter(pog.text(email))
+    |> pog.execute(conn)
+    |> result.map(fn(_) { Nil })
+    |> result.map_error(classify)
+  })
+}
+
+/// Lists all `(provider, provider_sub)` keys ever linked to `subject`
+/// (including already unlinked historical identities).
+pub fn list_all_identity_keys_for_subject(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+) -> Result(List(#(String, String)), StoreError) {
+  pog.query(
+    "SELECT DISTINCT provider, provider_sub FROM mitama_external_identities WHERE subject = $1 ORDER BY provider, provider_sub",
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+  |> pog.returning({
+    use provider <- decode.field(0, decode.string)
+    use provider_sub <- decode.field(1, decode.string)
+    decode.success(#(provider, provider_sub))
+  })
+  |> pog.execute(conn)
+  |> result.map(fn(res) { res.rows })
+  |> result.map_error(classify)
+}
+
+/// Lists all normalized emails ever linked to `subject` (via external identities
+/// or `bind_managed` invitations) in sorted order, used to acquire M4c email
+/// advisory locks during `operator_emergency_suspend_account` / `operator_resume_account`.
+pub fn list_all_held_emails_for_subject(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+) -> Result(List(String), StoreError) {
+  pog.query(
+    "SELECT normalized_email FROM (
+       SELECT normalized_email FROM mitama_external_identities WHERE subject = $1 AND normalized_email IS NOT NULL
+       UNION
+       SELECT normalized_email FROM mitama_invitations WHERE target_kind = 'bind_managed' AND target_subject = $1
+     ) AS held ORDER BY normalized_email",
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+  |> pog.returning({
+    use email <- decode.field(0, decode.string)
+    decode.success(email)
+  })
+  |> pog.execute(conn)
+  |> result.map(fn(res) { res.rows })
+  |> result.map_error(classify)
+}
+
+/// Lists unique sorted subjects (excluding `exclude_subject`) currently holding
+/// an active (`unlinked_at IS NULL`) link to any `(provider, provider_sub)` in `keys`.
+pub fn list_active_subjects_for_identity_keys(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  exclude_subject: Subject,
+  keys: List(#(String, String)),
+) -> Result(List(Subject), StoreError) {
+  let exclude_str = mikoshi_kernel.subject_to_string(exclude_subject)
+  use raw_groups <- result.try(
+    list.try_map(keys, fn(k) {
+      pog.query(
+        "SELECT DISTINCT subject FROM mitama_external_identities WHERE provider = $1 AND provider_sub = $2 AND unlinked_at IS NULL AND subject <> $3 ORDER BY subject",
+      )
+      |> pog.parameter(pog.text(k.0))
+      |> pog.parameter(pog.text(k.1))
+      |> pog.parameter(pog.text(exclude_str))
+      |> pog.returning({
+        use sub <- decode.field(0, decode.string)
+        decode.success(sub)
+      })
+      |> pog.execute(conn)
+      |> result.map(fn(res) { res.rows })
+      |> result.map_error(classify)
+    }),
+  )
+  raw_groups
+  |> list.flatten
+  |> list.unique
+  |> list.sort(string.compare)
+  |> list.try_map(parse_subject)
+}
+
+pub fn upsert_operator_identity_blocks(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  source_subject: Subject,
+  keys: List(#(String, String)),
+  blocked_at: Timestamp,
+  reason: String,
+) -> Result(Nil, StoreError) {
+  let source_str = mikoshi_kernel.subject_to_string(source_subject)
+  let blocked_sec = mikoshi_kernel.timestamp_to_unix_seconds(blocked_at)
+  list.try_each(keys, fn(k) {
+    pog.query(
+      "INSERT INTO mitama_operator_identity_blocks (provider, provider_sub, source_subject, blocked_at, reason) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (provider, provider_sub, source_subject) DO UPDATE SET blocked_at = EXCLUDED.blocked_at, reason = EXCLUDED.reason",
+    )
+    |> pog.parameter(pog.text(k.0))
+    |> pog.parameter(pog.text(k.1))
+    |> pog.parameter(pog.text(source_str))
+    |> pog.parameter(pog.int(blocked_sec))
+    |> pog.parameter(pog.text(reason))
+    |> pog.execute(conn)
+    |> result.map(fn(_) { Nil })
+    |> result.map_error(classify)
+  })
+}
+
+pub fn delete_operator_blocks_for_source_subject(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  source_subject: Subject,
+) -> Result(Nil, StoreError) {
+  let source_str = mikoshi_kernel.subject_to_string(source_subject)
+  pog.query(
+    "DELETE FROM mitama_operator_identity_blocks WHERE source_subject = $1",
+  )
+  |> pog.parameter(pog.text(source_str))
+  |> pog.execute(conn)
+  |> result.map(fn(_) { Nil })
+  |> result.map_error(classify)
+}
+
+pub fn is_external_identity_blocked_by_operator(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  provider: String,
+  provider_sub: String,
+) -> Result(Bool, StoreError) {
+  pog.query(
+    "SELECT EXISTS (SELECT 1 FROM mitama_operator_identity_blocks WHERE provider = $1 AND provider_sub = $2)",
+  )
+  |> pog.parameter(pog.text(provider))
+  |> pog.parameter(pog.text(provider_sub))
+  |> pog.returning({
+    use blocked <- decode.field(0, decode.bool)
+    decode.success(blocked)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [blocked] -> Ok(blocked)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
+}
+
+pub fn has_operator_blocked_active_identity(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+) -> Result(Bool, StoreError) {
+  pog.query(
+    "SELECT EXISTS (SELECT 1 FROM mitama_external_identities e JOIN mitama_operator_identity_blocks b ON b.provider = e.provider AND b.provider_sub = e.provider_sub WHERE e.subject = $1 AND e.unlinked_at IS NULL)",
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+  |> pog.returning({
+    use blocked <- decode.field(0, decode.bool)
+    decode.success(blocked)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [blocked] -> Ok(blocked)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
+}
+
+pub fn list_subjects_with_operator_blocked_active_identity(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subjects: List(Subject),
+) -> Result(List(Subject), StoreError) {
+  let strs =
+    subjects
+    |> list.map(mikoshi_kernel.subject_to_string)
+    |> list.unique
+  case strs {
+    [] -> Ok([])
+    _ ->
+      pog.query(
+        "SELECT DISTINCT e.subject FROM mitama_external_identities e JOIN mitama_operator_identity_blocks b ON b.provider = e.provider AND b.provider_sub = e.provider_sub WHERE e.subject = ANY($1::text[]) AND e.unlinked_at IS NULL ORDER BY e.subject",
+      )
+      |> pog.parameter(pog.array(pog.text, strs))
+      |> pog.returning({
+        use sub <- decode.field(0, decode.string)
+        decode.success(sub)
+      })
+      |> pog.execute(conn)
+      |> result.map_error(classify)
+      |> result.try(fn(res) { list.try_map(res.rows, parse_subject) })
+  }
+}
+
+/// Lists active (`unlinked_at IS NULL`) identities for `subject` excluding any
+/// `(provider, provider_sub)` currently quarantined in `mitama_operator_identity_blocks`.
+pub fn list_usable_identities_by_subject(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  subject: Subject,
+  for_update: Bool,
+) -> Result(List(StoredIdentity), StoreError) {
+  let lock = case for_update {
+    True -> " FOR UPDATE OF e"
+    False -> ""
+  }
+  pog.query(
+    "SELECT e.id, e.subject, e.provider, e.provider_sub, e.email, e.normalized_email, e.email_verified, e.linked_at, e.last_login_at, e.unlinked_at, e.unlink_reason FROM mitama_external_identities e WHERE e.subject = $1 AND e.unlinked_at IS NULL AND NOT EXISTS (SELECT 1 FROM mitama_operator_identity_blocks b WHERE b.provider = e.provider AND b.provider_sub = e.provider_sub) ORDER BY e.id ASC"
+    <> lock,
+  )
+  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
+  |> pog.returning(identity_decoder())
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) { list.try_map(res.rows, decode_identity_row) })
+}
+
+/// Returns `True` if `normalized_email` is currently held under an active
+/// operator suspension for `org_id` (optionally excluding `exclude_subject_opt`).
+/// Checks historical/active linked identity emails and only the most recent
+/// `bind_managed` invitation email per suspended account (preventing superseded
+/// typo emails from locking out colleagues within the same organization).
+pub fn has_operator_held_email_for_org(
+  conn: pog.Connection,
+  classify: fn(pog.QueryError) -> StoreError,
+  org_id: OrgId,
+  normalized_email: String,
+  exclude_subject_opt: Option(Subject),
+) -> Result(Bool, StoreError) {
+  let exclude_str =
+    option.map(exclude_subject_opt, mikoshi_kernel.subject_to_string)
+  pog.query(
+    "SELECT EXISTS (
+       SELECT 1 FROM mitama_accounts a
+       WHERE a.owner_org_id = $1
+         AND a.operator_suspended_at IS NOT NULL
+         AND ($3::text IS NULL OR a.subject <> $3::text)
+         AND (
+           EXISTS (
+             SELECT 1 FROM mitama_external_identities e
+             WHERE e.subject = a.subject
+               AND e.normalized_email = $2
+           )
+           OR (
+             SELECT i.normalized_email
+             FROM mitama_invitations i
+             WHERE i.target_kind = 'bind_managed'
+               AND i.target_subject = a.subject
+             ORDER BY i.created_at DESC, i.seq DESC
+             LIMIT 1
+           ) = $2
+         )
+     )",
+  )
+  |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
+  |> pog.parameter(pog.text(normalized_email))
+  |> pog.parameter(pog.nullable(pog.text, exclude_str))
+  |> pog.returning({
+    use held <- decode.field(0, decode.bool)
+    decode.success(held)
+  })
+  |> pog.execute(conn)
+  |> result.map_error(classify)
+  |> result.try(fn(res) {
+    case res.rows {
+      [held] -> Ok(held)
+      _ -> Error(StorageFailure("exists_query_failed"))
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Append-only audit events
 // ---------------------------------------------------------------------------
 
@@ -1505,42 +1908,95 @@ fn decode_role(raw: String) -> Result(OrgRole, StoreError) {
   }
 }
 
-fn encode_lifecycle(
-  lc: AccountLifecycle,
-) -> #(
-  String,
-  Option(String),
-  Option(Timestamp),
-  Option(String),
-  Option(String),
-  Option(Timestamp),
-) {
+type EncodedLifecycle {
+  EncodedLifecycle(
+    status: String,
+    termination_kind: Option(String),
+    suspended_at: Option(Timestamp),
+    suspension_reason: Option(String),
+    suspended_by: Option(String),
+    org_suspended_at: Option(Timestamp),
+    org_suspension_reason: Option(String),
+    operator_suspended_at: Option(Timestamp),
+    operator_suspension_reason: Option(String),
+    terminated_at: Option(Timestamp),
+  )
+}
+
+fn encode_lifecycle(lc: AccountLifecycle) -> EncodedLifecycle {
   case lc {
-    AccountActive -> #("active", None, None, None, None, None)
-    AccountSuspended(suspended_at:, reason:, by:) -> {
-      let by_str = case by {
-        SuspendedByOrg -> "org"
-        SuspendedByOperator -> "operator"
-      }
-      #("suspended", None, Some(suspended_at), Some(reason), Some(by_str), None)
-    }
-    AccountTerminated(terminated_at:, kind:) -> {
+    AccountActive ->
+      EncodedLifecycle(
+        status: "active",
+        termination_kind: None,
+        suspended_at: None,
+        suspension_reason: None,
+        suspended_by: None,
+        org_suspended_at: None,
+        org_suspension_reason: None,
+        operator_suspended_at: None,
+        operator_suspension_reason: None,
+        terminated_at: None,
+      )
+    AccountSuspended(OrgSuspended(org)) ->
+      EncodedLifecycle(
+        status: "suspended",
+        termination_kind: None,
+        suspended_at: Some(org.suspended_at),
+        suspension_reason: Some(org.reason),
+        suspended_by: Some("org"),
+        org_suspended_at: Some(org.suspended_at),
+        org_suspension_reason: Some(org.reason),
+        operator_suspended_at: None,
+        operator_suspension_reason: None,
+        terminated_at: None,
+      )
+    AccountSuspended(OperatorSuspended(op)) ->
+      EncodedLifecycle(
+        status: "suspended",
+        termination_kind: None,
+        suspended_at: Some(op.suspended_at),
+        suspension_reason: Some(op.reason),
+        suspended_by: Some("operator"),
+        org_suspended_at: None,
+        org_suspension_reason: None,
+        operator_suspended_at: Some(op.suspended_at),
+        operator_suspension_reason: Some(op.reason),
+        terminated_at: None,
+      )
+    AccountSuspended(BothSuspended(org:, operator: op)) ->
+      EncodedLifecycle(
+        status: "suspended",
+        termination_kind: None,
+        suspended_at: Some(op.suspended_at),
+        suspension_reason: Some(op.reason),
+        suspended_by: Some("both"),
+        org_suspended_at: Some(org.suspended_at),
+        org_suspension_reason: Some(org.reason),
+        operator_suspended_at: Some(op.suspended_at),
+        operator_suspension_reason: Some(op.reason),
+        terminated_at: None,
+      )
+    AccountTerminated(terminated_at:, kind:, operator_hold:) -> {
       let kind_str = case kind {
         ReclaimedByOrg -> "reclaimed"
         WithdrawnBySelf -> "withdrawn"
       }
-      #("terminated", Some(kind_str), None, None, None, Some(terminated_at))
+      EncodedLifecycle(
+        status: "terminated",
+        termination_kind: Some(kind_str),
+        suspended_at: None,
+        suspension_reason: None,
+        suspended_by: None,
+        org_suspended_at: None,
+        org_suspension_reason: None,
+        operator_suspended_at: option.map(operator_hold, fn(d) {
+          d.suspended_at
+        }),
+        operator_suspension_reason: option.map(operator_hold, fn(d) { d.reason }),
+        terminated_at: Some(terminated_at),
+      )
     }
-  }
-}
-
-fn decode_suspension_authority(
-  raw: String,
-) -> Result(SuspensionAuthority, StoreError) {
-  case raw {
-    "org" -> Ok(SuspendedByOrg)
-    "operator" -> Ok(SuspendedByOperator)
-    _ -> Error(StorageFailure("invalid_suspension_authority_in_db"))
   }
 }
 
@@ -1771,6 +2227,10 @@ type AccountRow {
     suspended_at: Option(Int),
     suspension_reason: Option(String),
     suspended_by: Option(String),
+    org_suspended_at: Option(Int),
+    org_suspension_reason: Option(String),
+    operator_suspended_at: Option(Int),
+    operator_suspension_reason: Option(String),
     terminated_at: Option(Int),
   )
 }
@@ -1790,7 +2250,14 @@ fn account_decoder() -> decode.Decoder(AccountRow) {
   use suspended_at <- decode.field(11, decode.optional(decode.int))
   use suspension_reason <- decode.field(12, decode.optional(decode.string))
   use suspended_by <- decode.field(13, decode.optional(decode.string))
-  use terminated_at <- decode.field(14, decode.optional(decode.int))
+  use org_suspended_at <- decode.field(14, decode.optional(decode.int))
+  use org_suspension_reason <- decode.field(15, decode.optional(decode.string))
+  use operator_suspended_at <- decode.field(16, decode.optional(decode.int))
+  use operator_suspension_reason <- decode.field(
+    17,
+    decode.optional(decode.string),
+  )
+  use terminated_at <- decode.field(18, decode.optional(decode.int))
   decode.success(AccountRow(
     subject:,
     owner_org_id:,
@@ -1806,8 +2273,20 @@ fn account_decoder() -> decode.Decoder(AccountRow) {
     suspended_at:,
     suspension_reason:,
     suspended_by:,
+    org_suspended_at:,
+    org_suspension_reason:,
+    operator_suspended_at:,
+    operator_suspension_reason:,
     terminated_at:,
   ))
+}
+
+fn decode_suspension_detail(
+  at_sec: Int,
+  reason: String,
+) -> Result(SuspensionDetail, StoreError) {
+  use ts <- result.try(parse_ts(at_sec))
+  Ok(SuspensionDetail(suspended_at: ts, reason: reason))
 }
 
 fn decode_account_row(row: AccountRow) -> Result(Account, StoreError) {
@@ -1818,30 +2297,82 @@ fn decode_account_row(row: AccountRow) -> Result(Account, StoreError) {
   })
   use profile_updated_at <- result.try(parse_ts(row.profile_updated_at))
   use created_at <- result.try(parse_ts(row.created_at))
-  use lifecycle <- result.try(
-    case
-      row.status,
-      row.suspended_at,
-      row.suspension_reason,
-      row.suspended_by,
-      row.terminated_at,
-      row.termination_kind
-    {
-      "active", None, None, None, None, None -> Ok(AccountActive)
-      "suspended", Some(sa), Some(reason), Some(sb), None, None -> {
-        use ts <- result.try(parse_ts(sa))
-        use by <- result.try(decode_suspension_authority(sb))
-        Ok(AccountSuspended(suspended_at: ts, reason: reason, by: by))
+  use lifecycle <- result.try(case row.status {
+    "active" ->
+      case
+        row.suspended_at,
+        row.suspension_reason,
+        row.suspended_by,
+        row.org_suspended_at,
+        row.org_suspension_reason,
+        row.operator_suspended_at,
+        row.operator_suspension_reason,
+        row.terminated_at,
+        row.termination_kind
+      {
+        None, None, None, None, None, None, None, None, None ->
+          Ok(AccountActive)
+        _, _, _, _, _, _, _, _, _ ->
+          Error(StorageFailure("invalid_account_lifecycle_in_db"))
       }
-      "terminated", _, _, _, Some(ta), Some(tk) -> {
-        use ts <- result.try(parse_ts(ta))
-        use kind <- result.try(decode_termination_kind(tk))
-        Ok(AccountTerminated(terminated_at: ts, kind: kind))
+    "suspended" ->
+      case
+        row.suspended_by,
+        row.org_suspended_at,
+        row.org_suspension_reason,
+        row.operator_suspended_at,
+        row.operator_suspension_reason,
+        row.terminated_at,
+        row.termination_kind
+      {
+        Some("org"), Some(oa), Some(or), None, None, None, None -> {
+          use org_detail <- result.try(decode_suspension_detail(oa, or))
+          Ok(AccountSuspended(OrgSuspended(org_detail)))
+        }
+        Some("operator"), None, None, Some(pa), Some(pr), None, None -> {
+          use op_detail <- result.try(decode_suspension_detail(pa, pr))
+          Ok(AccountSuspended(OperatorSuspended(op_detail)))
+        }
+        Some("both"), Some(oa), Some(or), Some(pa), Some(pr), None, None -> {
+          use org_detail <- result.try(decode_suspension_detail(oa, or))
+          use op_detail <- result.try(decode_suspension_detail(pa, pr))
+          Ok(
+            AccountSuspended(BothSuspended(org: org_detail, operator: op_detail)),
+          )
+        }
+        _, _, _, _, _, _, _ ->
+          Error(StorageFailure("invalid_account_lifecycle_in_db"))
       }
-      _, _, _, _, _, _ ->
-        Error(StorageFailure("invalid_account_lifecycle_in_db"))
-    },
-  )
+    "terminated" ->
+      case
+        row.terminated_at,
+        row.termination_kind,
+        row.operator_suspended_at,
+        row.operator_suspension_reason
+      {
+        Some(ta), Some(tk), None, None -> {
+          use ts <- result.try(parse_ts(ta))
+          use kind <- result.try(decode_termination_kind(tk))
+          Ok(AccountTerminated(
+            terminated_at: ts,
+            kind: kind,
+            operator_hold: None,
+          ))
+        }
+        Some(ta), Some(tk), Some(pa), Some(pr) -> {
+          use ts <- result.try(parse_ts(ta))
+          use kind <- result.try(decode_termination_kind(tk))
+          use hold <- result.try(decode_suspension_detail(pa, pr))
+          Ok(AccountTerminated(
+            terminated_at: ts,
+            kind: kind,
+            operator_hold: Some(hold),
+          ))
+        }
+        _, _, _, _ -> Error(StorageFailure("invalid_account_lifecycle_in_db"))
+      }
+    _ -> Error(StorageFailure("invalid_account_lifecycle_in_db"))
+  })
   Ok(Account(
     subject: subject,
     ownership: ownership,

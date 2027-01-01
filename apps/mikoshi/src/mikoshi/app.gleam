@@ -3,7 +3,7 @@ import gleam/http/request
 import gleam/http/response
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/otp/static_supervisor
 import gleam/result
 import gleam/string
@@ -313,8 +313,8 @@ fn build_composition_fn(
         }),
         wrap_internal_handler: Some(fn(_kukuri_deps, next) {
           fn(req: request.Request(String)) {
-            case is_blocked_internal_login_path(req.path, yata_cfg.base_path) {
-              True ->
+            case blocked_kukuri_internal_route(req.path, yata_cfg.base_path) {
+              Some(desc) ->
                 response.new(404)
                 |> response.set_header(
                   "content-type",
@@ -326,16 +326,11 @@ fn build_composition_fn(
                   json.to_string(
                     json.object([
                       #("error", json.string("not_found")),
-                      #(
-                        "error_description",
-                        json.string(
-                          "external login completion endpoint is disabled in mikoshi",
-                        ),
-                      ),
+                      #("error_description", json.string(desc)),
                     ]),
                   ),
                 )
-              False ->
+              None ->
                 case
                   internal_api.try_handle(
                     yata_cfg.base_path,
@@ -443,7 +438,10 @@ fn ensure_portal_client_seeded(
   }
 }
 
-fn is_blocked_internal_login_path(path: String, base_path: String) -> Bool {
+fn blocked_kukuri_internal_route(
+  path: String,
+  base_path: String,
+) -> Option(String) {
   let rel = case base_path {
     "" -> path
     prefix ->
@@ -457,8 +455,13 @@ fn is_blocked_internal_login_path(path: String, base_path: String) -> Bool {
     |> string.split("/")
     |> list.filter(fn(s) { s != "" })
   case segments {
-    ["internal", "login", ..] -> True
-    _ -> False
+    ["internal", "login", ..] ->
+      Some("external login completion endpoint is disabled in mikoshi")
+    ["internal", "subjects", "withdraw"] ->
+      Some(
+        "direct kukuri subject withdrawal is disabled in mikoshi; use /internal/mitama/accounts/:subject/suspend",
+      )
+    _ -> None
   }
 }
 

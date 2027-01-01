@@ -612,7 +612,7 @@ pub fn concurrent_suspension_vs_login_and_last_owner_pg_test() {
             repo.get_account(tx_conn, port.classify_pg_error, emp_sub, True)
           let assert Ok(_) =
             pog.query(
-              "UPDATE mitama_accounts SET status = 'suspended', suspended_at = 1700000050, suspension_reason = 'lock_test', suspended_by = 'org' WHERE subject = $1",
+              "UPDATE mitama_accounts SET status = 'suspended', suspended_at = 1700000050, suspension_reason = 'lock_test', suspended_by = 'org', org_suspended_at = 1700000050, org_suspension_reason = 'lock_test' WHERE subject = $1",
             )
             |> pog.parameter(
               pog.text(mikoshi_kernel.subject_to_string(emp_sub)),
@@ -1168,12 +1168,14 @@ pub fn recovery_reuse_operator_override_pending_dup_and_expired_eng_test() {
   let assert Ok(op_susp) =
     service.operator_emergency_suspend_account(deps, emp_sub, "security_hold")
   assert op_susp.lifecycle
-    == account.AccountSuspended(
-      suspended_at: t1,
-      reason: "security_hold",
-      by: account.SuspendedByOperator,
-    )
-  // Org owner cannot resume, reclaim, unlink/rebind, or reissue bind invite.
+    == account.AccountSuspended(account.BothSuspended(
+      org: account.SuspensionDetail(suspended_at: t1, reason: "temp_leave"),
+      operator: account.SuspensionDetail(
+        suspended_at: t1,
+        reason: "security_hold",
+      ),
+    ))
+  // Org owner cannot resume, unlink/rebind, reissue bind invite, or promote role.
   assert service.resume_managed_account(
       deps,
       diff_owner_sub,
@@ -1181,13 +1183,6 @@ pub fn recovery_reuse_operator_override_pending_dup_and_expired_eng_test() {
       emp_sub,
     )
     == Error(service.DomainAccountError(account.CannotResumeOperatorSuspension))
-  assert service.reclaim_managed_account(
-      deps,
-      diff_owner_sub,
-      oid("org-r2-1"),
-      emp_sub,
-    )
-    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
   assert service.unlink_and_reinvite_managed_account(
       deps,
       diff_owner_sub,
@@ -1215,6 +1210,43 @@ pub fn recovery_reuse_operator_override_pending_dup_and_expired_eng_test() {
       membership.OrgOwner,
     )
     == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+  // Org owner CAN reclaim the operator-suspended account (e.g. for org dissolution),
+  // but operator_hold, org email hold, and global identity quarantine remain intact.
+  let assert Ok(reclaimed_emp) =
+    service.reclaim_managed_account(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      emp_sub,
+    )
+  assert account.is_account_terminated(reclaimed_emp)
+  assert account.has_operator_suspension(reclaimed_emp)
+  assert service.provision_employee(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      "emp@r2.test",
+      Some("Emp Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  let assert Ok(emp_rehire) =
+    service.provision_employee(
+      deps,
+      diff_owner_sub,
+      oid("org-r2-1"),
+      "emp-rehire@r2.test",
+      Some("Emp Rehire"),
+      membership.OrgMember,
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp-r2", "emp-rehire@r2.test", t1),
+      Some(emp_rehire.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
 
   // --- 3. Live pending invitation email collision returns ConflictError (not StorageError) ---
   let assert Ok(_) =
@@ -1270,4 +1302,915 @@ pub fn recovery_reuse_operator_override_pending_dup_and_expired_eng_test() {
     list.find(view.engagement_summaries, fn(s) { s.engagement.id == exp_eng.id })
   assert es.engagement.ended_at == None
   assert es.is_active == False
+}
+
+pub fn operator_suspension_hardening_test() {
+  let conn = start_pg_pool("op_susp_hardening_pg", 4)
+  let t0 = ts(1_700_000_000)
+  let #(set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+  let assert Ok(client_a) = mikoshi_kernel.new_client_id("client-hard-a")
+
+  let assert Ok(org_a) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-hard-a")),
+      "Hard Org A",
+      service.InitialManagedOwner(Some("Owner A")),
+      "owner-a@hard.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_a_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-hard-owner-a", "owner-a@hard.test", t0),
+      Some(org_a.initial_ticket),
+    )
+  let assert Ok(org_b) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-hard-b")),
+      "Hard Org B",
+      service.InitialManagedOwner(Some("Owner B")),
+      "owner-b@hard.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_b_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-hard-owner-b", "owner-b@hard.test", t0),
+      Some(org_b.initial_ticket),
+    )
+  let assert Ok(Nil) =
+    service.operator_allow_access_check_client(
+      deps,
+      client_a,
+      oid("org-hard-a"),
+    )
+
+  let t1 = ts(1_700_000_010)
+  process.send(set_clock, SetTime(t1))
+
+  // --- Case 1: Unlink (rebind) -> Operator Suspend -> Re-provision & Collaborator Invite Blocked ---
+  let assert Ok(emp1) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp1@hard.test",
+      Some("Emp 1"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp1_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp1", "emp1@hard.test", t1),
+      Some(emp1.ticket),
+    )
+  let assert Ok(rebind1) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      emp1_sub,
+      "emp1-temp@hard.test",
+      "rebind_before_op_suspend",
+      3600,
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, emp1_sub, "incident_1")
+
+  // Pending bind invitation was auto-revoked on operator suspend.
+  let assert Ok(Some(reloaded_rebind_inv)) =
+    repo.get_invitation(
+      conn,
+      port.classify_pg_error,
+      rebind1.invitation.id,
+      False,
+    )
+  assert reloaded_rebind_inv.state == invitation.InvitationRevoked(t1)
+
+  // Calling revoke_invitation on an operator-suspended bind target is rejected (403).
+  assert service.revoke_invitation(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      rebind1.invitation.id,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+
+  // Re-provisioning or inviting the same email is blocked (409).
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp1@hard.test",
+      Some("Emp 1 New"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  assert service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "emp1@hard.test",
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  // The latest bind_managed rebind email is also held within owning org A only.
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp1-temp@hard.test",
+      Some("Emp 1 Temp Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  let assert Ok(org_b_temp_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "emp1-temp@hard.test",
+      3600,
+    )
+  // An unrelated Google identity is NOT blocked in org B by org A's email hold.
+  assert result.is_ok(service.resolve_external_login(
+    deps,
+    make_verified_id("g-unrelated-temp", "emp1-temp@hard.test", t1),
+    Some(org_b_temp_inv.ticket),
+  ))
+
+  // Quarantined identity (g-emp1) cannot bind a newly provisioned sub_2 OR join org_B.
+  let assert Ok(emp1_alt) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp1-alt@hard.test",
+      Some("Emp 1 Alt"),
+      membership.OrgMember,
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp1", "emp1-alt@hard.test", t1),
+      Some(emp1_alt.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+  let assert Ok(org_b_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "emp1-orgb@hard.test",
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp1", "emp1-orgb@hard.test", t1),
+      Some(org_b_inv.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+
+  // Operator resume clears quarantine while old rebind ticket remains revoked.
+  let assert Ok(_) =
+    service.operator_resume_account(deps, emp1_sub, "cleared_1")
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp1", "emp1-temp@hard.test", t1),
+      Some(rebind1.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("invitation_unavailable"))
+  // Fresh invite now succeeds.
+  assert result.is_ok(service.resolve_external_login(
+    deps,
+    make_verified_id("g-emp1", "emp1-alt@hard.test", t1),
+    Some(emp1_alt.ticket),
+  ))
+
+  // --- Case 2: Unlink -> Re-bind to sub_2 BEFORE Operator Suspends sub_1 ---
+  let assert Ok(emp2) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp2@hard.test",
+      Some("Emp 2"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp2_sub1, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp2", "emp2@hard.test", t1),
+      Some(emp2.ticket),
+    )
+  let assert Ok(_) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      emp2_sub1,
+      "emp2-old@hard.test",
+      "rotate",
+      3600,
+    )
+  let assert Ok(emp2_new) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "emp2-new@hard.test",
+      Some("Emp 2 Rebound"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp2_sub2, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-emp2", "emp2-new@hard.test", t1),
+      Some(emp2_new.ticket),
+    )
+  // Attach a second active identity to emp2_sub2 (1 Subject : N ExternalIdentity).
+  let assert Ok(second_em) =
+    mikoshi_contracts.verified_email("emp2-second@hard.test")
+  let assert Ok(Nil) =
+    repo.insert_external_identity(
+      conn,
+      port.classify_pg_error,
+      account.ExternalIdentity(
+        subject: emp2_sub2,
+        provider: "secondary_oidc",
+        provider_sub: "sec-emp2",
+        email: second_em,
+        linked_at: t1,
+        last_login_at: t1,
+        unlinked_at: None,
+        unlink_reason: None,
+      ),
+    )
+  let assert Ok(emp2_second_verified) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "secondary_oidc",
+      provider_sub: "sec-emp2",
+      email: second_em,
+      display_name: Some("Emp 2 Second"),
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: Some("ja"),
+      authenticated_at: t1,
+      amr: ["ext_oidc"],
+      acr: None,
+    )
+  // Now operator suspends the OLD sub_1; sub_2 must be immediately unusable & locked
+  // across ALL active identities (fail-closed).
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, emp2_sub1, "incident_2")
+  assert service.resolve_external_login(deps, emp2_second_verified, None)
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+  assert service.load_active_subject_claims(deps, emp2_sub2)
+    == Error(mikoshi_contracts.SubjectInactive)
+  assert service.check_access_for_client(
+      deps,
+      client_a,
+      emp2_sub2,
+      oid("org-hard-a"),
+    )
+    == Ok(access.AccessDenied(access.AccountNotUsable))
+  assert service.get_actor_summary(deps, emp2_sub2)
+    == Error(service.Unauthenticated)
+  assert service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      emp2_sub2,
+      "emp2-escape@hard.test",
+      "escape",
+      3600,
+    )
+    == Error(service.DomainAccountError(account.AccountSuspendedByOperator))
+  // Effective status in org management view reflects operator quarantine on sub_2.
+  let assert Ok(org_view) =
+    service.get_organization_management_view(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+    )
+  let assert Ok(emp2_summary) =
+    list.find(org_view.employee_summaries, fn(s) {
+      s.account.subject == emp2_sub2
+    })
+  assert emp2_summary.effective_status == "suspended_operator"
+  // Resuming sub_1 clears the quarantine and restores sub_2 (including second identity login).
+  let assert Ok(_) =
+    service.operator_resume_account(deps, emp2_sub1, "cleared_2")
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: sec_login_sub, ..)) =
+    service.resolve_external_login(deps, emp2_second_verified, None)
+  assert sec_login_sub == emp2_sub2
+  assert result.is_ok(service.load_active_subject_claims(deps, emp2_sub2))
+  assert service.check_access_for_client(
+      deps,
+      client_a,
+      emp2_sub2,
+      oid("org-hard-a"),
+    )
+    == Ok(access.AccessAllowed(membership.OrgMember))
+
+  // --- Case 3: Org-scoped email hold never blocks unrelated orgs (Finding 1) ---
+  // Org B has bound employee bob_b and unbound employee pending_b.
+  let assert Ok(bob_b) =
+    service.provision_employee(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      "bob-b@hard.test",
+      Some("Bob B"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: bob_b_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-bob-b", "bob-b@hard.test", t1),
+      Some(bob_b.ticket),
+    )
+  let assert Ok(pending_b) =
+    service.provision_employee(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      "never@hard.test",
+      Some("Pending B"),
+      membership.OrgMember,
+      3600,
+    )
+  // Org A creates managed accounts using the same emails, then operator suspends them.
+  let assert Ok(fake_bob_a) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "bob-b@hard.test",
+      Some("Fake Bob A"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(
+      deps,
+      fake_bob_a.account.subject,
+      "incident_3_bob",
+    )
+  let assert Ok(never_emp) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "never@hard.test",
+      Some("Never Bound"),
+      membership.OrgMember,
+      3600,
+    )
+  let never_sub = never_emp.account.subject
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, never_sub, "incident_3")
+  // Within owning Org A, both emails are held against re-provision & collaborator invites.
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "bob-b@hard.test",
+      Some("Bob A Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "never@hard.test",
+      Some("Never Again"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  assert service.invite_collaborator(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "never@hard.test",
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  // Org B's bound employee bob_b can STILL log in normally without interference!
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: bob_b_login_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-bob-b", "bob-b@hard.test", t1),
+      None,
+    )
+  assert bob_b_login_sub == bob_b_sub
+  // Org B's unbound employee pending_b can STILL bind with never@hard.test!
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: pending_b_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-never", "never@hard.test", t1),
+      Some(pending_b.ticket),
+    )
+  assert pending_b_sub == pending_b.account.subject
+  // Resuming Org A's suspended accounts releases Org A's email holds.
+  let assert Ok(_) =
+    service.operator_resume_account(
+      deps,
+      fake_bob_a.account.subject,
+      "cleared_3_bob",
+    )
+  let assert Ok(_) =
+    service.operator_resume_account(deps, never_sub, "cleared_3")
+  assert result.is_ok(service.invite_collaborator(
+    deps,
+    owner_a_sub,
+    oid("org-hard-a"),
+    invitation.InviteDirect,
+    membership.OrgMember,
+    "never@hard.test",
+    3600,
+  ))
+
+  // Corrected historical typo invite email must NOT be held even within the owning org.
+  let assert Ok(typo_emp) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "typo-innocent@hard.test",
+      Some("Typo Emp"),
+      membership.OrgMember,
+      3600,
+    )
+  let t_reissue = ts(1_700_000_011)
+  process.send(set_clock, SetTime(t_reissue))
+  let assert Ok(_) =
+    service.reissue_managed_bind_invitation(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      typo_emp.account.subject,
+      "never-latest@hard.test",
+      3600,
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(
+      deps,
+      typo_emp.account.subject,
+      "incident_3b",
+    )
+  // Latest email IS held within Org A.
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "never-latest@hard.test",
+      Some("Latest Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  // Superseded typo email is NOT held even within Org A.
+  assert result.is_ok(service.provision_employee(
+    deps,
+    owner_a_sub,
+    oid("org-hard-a"),
+    "typo-innocent@hard.test",
+    Some("Real Typo Owner"),
+    membership.OrgMember,
+    3600,
+  ))
+  let assert Ok(_) =
+    service.operator_resume_account(
+      deps,
+      typo_emp.account.subject,
+      "cleared_3b",
+    )
+  process.send(set_clock, SetTime(t1))
+
+  // --- Case 4: Pre-emptive reclaim and withdraw_self followed by operator suspend ---
+  let assert Ok(rec_emp) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "reclaim-me@hard.test",
+      Some("Reclaim Me"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: rec_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-reclaim-me", "reclaim-me@hard.test", t1),
+      Some(rec_emp.ticket),
+    )
+  let assert Ok(_) =
+    service.reclaim_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      rec_sub,
+    )
+  let assert Ok(rec_held) =
+    service.operator_emergency_suspend_account(deps, rec_sub, "post_reclaim")
+  assert account.has_operator_suspension(rec_held)
+  // Owning org must NOT be able to re-provision the same email while operator_hold is active (Audit #4).
+  assert service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "reclaim-me@hard.test",
+      Some("Reclaim Dup"),
+      membership.OrgMember,
+      3600,
+    )
+    == Error(service.ConflictError("email_held_by_operator_suspension"))
+  let assert Ok(org_b_rec_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "reclaim-me@hard.test",
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-reclaim-me", "reclaim-me@hard.test", t1),
+      Some(org_b_rec_inv.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+  let assert Ok(rec_cleared) =
+    service.operator_resume_account(deps, rec_sub, "clear_post_reclaim")
+  assert !account.has_operator_suspension(rec_cleared)
+  assert account.is_account_terminated(rec_cleared)
+  // Once operator hold is lifted on the reclaimed account, owning org can re-provision the email.
+  assert result.is_ok(service.provision_employee(
+    deps,
+    owner_a_sub,
+    oid("org-hard-a"),
+    "reclaim-me@hard.test",
+    Some("Reclaim Rehire"),
+    membership.OrgMember,
+    3600,
+  ))
+
+  let assert Ok(self_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "self-bye@hard.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: self_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-self-bye", "self-bye@hard.test", t1),
+      Some(self_inv.ticket),
+    )
+  let assert Ok(_) = service.withdraw_self(deps, self_sub)
+  let assert Ok(self_held) =
+    service.operator_emergency_suspend_account(deps, self_sub, "post_withdraw")
+  assert account.has_operator_suspension(self_held)
+  let assert Ok(org_b_self_inv2) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "self-bye@hard.test",
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-self-bye", "self-bye@hard.test", t1),
+      Some(org_b_self_inv2.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+  let assert Ok(self_cleared) =
+    service.operator_resume_account(deps, self_sub, "clear_post_withdraw")
+  assert !account.has_operator_suspension(self_cleared)
+  assert account.is_account_terminated(self_cleared)
+
+  // --- Case 5: Orthogonal OrgSuspended + OperatorSuspended ---
+  let assert Ok(orth_emp) =
+    service.provision_employee(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      "orth@hard.test",
+      Some("Orth"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: orth_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-orth", "orth@hard.test", t1),
+      Some(orth_emp.ticket),
+    )
+  let assert Ok(_) =
+    service.suspend_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      orth_sub,
+      "org_leave",
+    )
+  // Operator cannot resume an org-only suspension.
+  assert service.operator_resume_account(deps, orth_sub, "mistake")
+    == Error(service.DomainAccountError(account.AccountNotSuspendedByOperator))
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, orth_sub, "op_hold")
+  // Operator resume leaves OrgSuspended intact.
+  let assert Ok(after_op_resume) =
+    service.operator_resume_account(deps, orth_sub, "op_done")
+  assert after_op_resume.lifecycle
+    == account.AccountSuspended(
+      account.OrgSuspended(account.SuspensionDetail(
+        suspended_at: t1,
+        reason: "org_leave",
+      )),
+    )
+  assert service.load_active_subject_claims(deps, orth_sub)
+    == Error(mikoshi_contracts.SubjectInactive)
+  // Org resume finally restores access.
+  let assert Ok(after_org_resume) =
+    service.resume_managed_account(
+      deps,
+      owner_a_sub,
+      oid("org-hard-a"),
+      orth_sub,
+    )
+  assert after_org_resume.lifecycle == account.AccountActive
+  assert result.is_ok(service.load_active_subject_claims(deps, orth_sub))
+
+  // --- Case 6: Reclaiming operator-suspended employees unblocks org dissolution ---
+  let assert Ok(org_diss) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-hard-diss")),
+      "Hard Dissolve Org",
+      service.InitialManagedOwner(Some("Diss Owner")),
+      "owner@diss.hard.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: diss_owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-diss-owner", "owner@diss.hard.test", t1),
+      Some(org_diss.initial_ticket),
+    )
+  let assert Ok(diss_bound) =
+    service.provision_employee(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+      "bound@diss.hard.test",
+      Some("Bound Diss"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: diss_bound_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-diss-bound", "bound@diss.hard.test", t1),
+      Some(diss_bound.ticket),
+    )
+  let assert Ok(diss_unbound) =
+    service.provision_employee(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+      "unbound@diss.hard.test",
+      Some("Unbound Diss"),
+      membership.OrgMember,
+      3600,
+    )
+  let diss_unbound_sub = diss_unbound.account.subject
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(
+      deps,
+      diss_bound_sub,
+      "diss_bound_hold",
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(
+      deps,
+      diss_unbound_sub,
+      "diss_unbound_hold",
+    )
+  // Dissolution must fail while non-terminated managed employees remain.
+  assert service.dissolve_organization(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+    )
+    == Error(
+      service.DomainMembershipError(
+        membership.OrganizationHasActiveManagedAccounts(oid("org-hard-diss")),
+      ),
+    )
+  // Reclaim both operator-suspended employees.
+  let assert Ok(rec_bound) =
+    service.reclaim_managed_account(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+      diss_bound_sub,
+    )
+  assert account.is_account_terminated(rec_bound)
+  assert account.has_operator_suspension(rec_bound)
+  let assert Ok(rec_unbound) =
+    service.reclaim_managed_account(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+      diss_unbound_sub,
+    )
+  assert account.is_account_terminated(rec_unbound)
+  assert account.has_operator_suspension(rec_unbound)
+  // Management view reports "terminated" for both reclaimed accounts.
+  let assert Ok(diss_view) =
+    service.get_organization_management_view(
+      deps,
+      diss_owner_sub,
+      oid("org-hard-diss"),
+    )
+  let assert Ok(bs) =
+    list.find(diss_view.employee_summaries, fn(s) {
+      s.account.subject == diss_bound_sub
+    })
+  let assert Ok(us) =
+    list.find(diss_view.employee_summaries, fn(s) {
+      s.account.subject == diss_unbound_sub
+    })
+  assert bs.effective_status == "terminated"
+  assert us.effective_status == "terminated"
+  // Organization dissolution now succeeds.
+  assert result.is_ok(service.dissolve_organization(
+    deps,
+    diss_owner_sub,
+    oid("org-hard-diss"),
+  ))
+  // Even after org dissolution, quarantined identity g-diss-bound stays blocked globally until operator resumes it.
+  let assert Ok(org_b_diss_inv) =
+    service.invite_collaborator(
+      deps,
+      owner_b_sub,
+      oid("org-hard-b"),
+      invitation.InviteDirect,
+      membership.OrgMember,
+      "diss-bound-try@hard.test",
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-diss-bound", "diss-bound-try@hard.test", t1),
+      Some(org_b_diss_inv.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+  let assert Ok(_) =
+    service.operator_resume_account(deps, diss_bound_sub, "cleared_after_diss")
+  assert result.is_ok(service.resolve_external_login(
+    deps,
+    make_verified_id("g-diss-bound", "diss-bound-try@hard.test", t1),
+    Some(org_b_diss_inv.ticket),
+  ))
+}
+
+pub fn v3_migration_backfills_unlinked_operator_suspended_identities_test() {
+  let conn = start_pg_pool("v3_backfill_pg", 4)
+  let t0 = ts(1_700_000_000)
+  let #(_set_clock, clock) = new_fake_clock(t0)
+  let deps = make_deps(conn, clock, None)
+
+  let assert Ok(org) =
+    service.operator_create_organization(
+      deps,
+      Some(oid("org-v3-bf")),
+      "V3 Backfill Org",
+      service.InitialManagedOwner(Some("Owner BF")),
+      "owner@v3bf.test",
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: owner_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-v3-owner", "owner@v3bf.test", t0),
+      Some(org.initial_ticket),
+    )
+  let assert Ok(emp) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-v3-bf"),
+      "legacy@v2.test",
+      Some("Legacy Emp"),
+      membership.OrgMember,
+      3600,
+    )
+  let assert Ok(mikoshi_contracts.LoginAllowed(subject: emp_sub, ..)) =
+    service.resolve_external_login(
+      deps,
+      make_verified_id("g-v2-legacy", "legacy@v2.test", t0),
+      Some(emp.ticket),
+    )
+  let assert Ok(rebind) =
+    service.unlink_and_reinvite_managed_account(
+      deps,
+      owner_sub,
+      oid("org-v3-bf"),
+      emp_sub,
+      "legacy-rebind@v2.test",
+      "unlink_in_v2",
+      3600,
+    )
+  let assert Ok(_) =
+    service.operator_emergency_suspend_account(deps, emp_sub, "v2_op_suspend")
+
+  // Simulate pre-v3 database state (no mitama_operator_identity_blocks,
+  // unrevoked bind_managed invitation, operator_suspended_* not yet backfilled).
+  let assert Ok(_) =
+    pog.query("DROP TABLE mitama_operator_identity_blocks") |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query(
+      "ALTER TABLE mitama_accounts DROP CONSTRAINT IF EXISTS mitama_accounts_status_chk",
+    )
+    |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE mitama_accounts SET operator_suspended_at = NULL, operator_suspension_reason = NULL WHERE subject = $1",
+    )
+    |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(emp_sub)))
+    |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query(
+      "UPDATE mitama_invitations SET state = 'pending', resolved_at = NULL WHERE id = $1",
+    )
+    |> pog.parameter(
+      pog.text(mitama_account.invitation_id_to_string(rebind.invitation.id)),
+    )
+    |> pog.execute(conn)
+  let assert Ok(_) =
+    pog.query("DELETE FROM mitama_schema_migrations WHERE version = 3")
+    |> pog.execute(conn)
+
+  // Re-run Migration v3.
+  let assert Ok(Nil) = schema.migrate(conn)
+
+  // 1) Historical unlinked identity g-v2-legacy MUST be quarantined even under a different email.
+  let assert Ok(emp_new) =
+    service.provision_employee(
+      deps,
+      owner_sub,
+      oid("org-v3-bf"),
+      "legacy-different@v2.test",
+      Some("Legacy Reissued"),
+      membership.OrgMember,
+      3600,
+    )
+  assert service.resolve_external_login(
+      deps,
+      make_verified_id("g-v2-legacy", "legacy-different@v2.test", t0),
+      Some(emp_new.ticket),
+    )
+    == Ok(mikoshi_contracts.LoginRejected("identity_blocked_by_operator"))
+
+  // 2) Lingering pending bind_managed invitation MUST be revoked by Migration v3.
+  let assert Ok(Some(reloaded_inv)) =
+    repo.get_invitation(
+      conn,
+      port.classify_pg_error,
+      rebind.invitation.id,
+      False,
+    )
+  assert reloaded_inv.state == invitation.InvitationRevoked(t0)
 }
