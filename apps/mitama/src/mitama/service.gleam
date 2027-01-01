@@ -356,8 +356,8 @@ pub fn operator_emergency_suspend_account(
       Some(a) -> Ok(a)
     })
     let was_terminated = account.is_account_terminated(acc)
-    // Re-read identity keys after M3 lock; only quarantine bind-invitation emails
-    // when the account has never been linked to any external identity.
+    // Re-read identity keys after M3 lock; email holds are strictly org-scoped
+    // via `has_operator_held_email_for_org`, so only external identities are quarantined globally.
     use keys <- result.try(
       repo.list_all_identity_keys_for_subject(
         ctx.conn,
@@ -366,16 +366,6 @@ pub fn operator_emergency_suspend_account(
       )
       |> result.map_error(AbortStorage),
     )
-    use bind_emails <- result.try(case list.is_empty(keys) {
-      True ->
-        repo.list_bind_invitation_emails_for_subject(
-          ctx.conn,
-          ctx.classify_error,
-          target_subject,
-        )
-        |> result.map_error(AbortStorage)
-      False -> Ok([])
-    })
     use held_emails <- result.try(
       repo.list_all_held_emails_for_subject(
         ctx.conn,
@@ -437,24 +427,13 @@ pub fn operator_emergency_suspend_account(
       )
       |> result.map_error(AbortStorage),
     )
-    // M7: persist operator identity and never-bound email blocks.
+    // M7: persist operator identity blocks (global, verified provider_sub only).
     use _ <- result.try(
       repo.upsert_operator_identity_blocks(
         ctx.conn,
         ctx.classify_error,
         target_subject,
         keys,
-        now,
-        clean_reason,
-      )
-      |> result.map_error(AbortStorage),
-    )
-    use _ <- result.try(
-      repo.upsert_operator_email_blocks(
-        ctx.conn,
-        ctx.classify_error,
-        target_subject,
-        bind_emails,
         now,
         clean_reason,
       )
@@ -505,7 +484,6 @@ pub fn operator_emergency_suspend_account(
           #("suspended_by", json.string("operator")),
           #("was_terminated", json.bool(was_terminated)),
           #("quarantined_identities_count", json.int(list.length(keys))),
-          #("quarantined_emails_count", json.int(list.length(bind_emails))),
           #("revoked_linked_subjects_count", json.int(list.length(other_subs))),
         ]),
       )
@@ -561,14 +539,6 @@ pub fn operator_resume_account(
       )
       |> result.map_error(AbortStorage),
     )
-    use blocked_emails <- result.try(
-      repo.list_blocked_emails_for_source_subject(
-        ctx.conn,
-        ctx.classify_error,
-        target_subject,
-      )
-      |> result.map_error(AbortStorage),
-    )
     use _ <- result.try(
       repo.lock_external_identity_keys_sorted(
         ctx.conn,
@@ -578,11 +548,7 @@ pub fn operator_resume_account(
       |> result.map_error(AbortStorage),
     )
     use _ <- result.try(
-      repo.lock_email_keys_sorted(
-        ctx.conn,
-        ctx.classify_error,
-        list.append(held_emails, blocked_emails),
-      )
+      repo.lock_email_keys_sorted(ctx.conn, ctx.classify_error, held_emails)
       |> result.map_error(AbortStorage),
     )
     let now = deps.clock.now()
@@ -2845,7 +2811,7 @@ pub fn accept_invitation_authenticated(
       Some(a) -> Ok(a)
     })
     use stored_ids <- result.try(
-      repo.list_usable_identities_by_subject(
+      repo.list_active_identities_by_subject(
         ctx.conn,
         ctx.classify_error,
         actor_subject,
@@ -2881,15 +2847,17 @@ pub fn accept_invitation_authenticated(
       True -> Error(AbortDomain(Unauthenticated))
       False -> Ok(Nil)
     })
-    use email_blocked <- result.try(
-      repo.is_email_blocked_by_operator(
+    use email_held <- result.try(
+      repo.has_operator_held_email_for_org(
         ctx.conn,
         ctx.classify_error,
+        org.id,
         inv_peek.normalized_email,
+        None,
       )
       |> result.map_error(AbortStorage),
     )
-    use _ <- result.try(case email_blocked {
+    use _ <- result.try(case email_held {
       True -> Error(AbortDomain(InvalidInvitation("invitation_unavailable")))
       False -> Ok(Nil)
     })
@@ -3200,24 +3168,18 @@ fn resolve_uninvited_tx(
     )
     |> result.map_error(AbortStorage),
   )
-  let verified_emails = verified_normalized_email_list(identity)
   use _ <- result.try(
     repo.lock_external_identity_keys_sorted(ctx.conn, ctx.classify_error, [
       #(provider, provider_sub),
     ])
     |> result.map_error(AbortStorage),
   )
-  use _ <- result.try(
-    repo.lock_email_keys_sorted(ctx.conn, ctx.classify_error, verified_emails)
-    |> result.map_error(AbortStorage),
-  )
-  use id_or_email_blocked <- result.try(
-    is_identity_or_emails_blocked_by_operator(
+  use id_blocked <- result.try(
+    repo.is_external_identity_blocked_by_operator(
       ctx.conn,
       ctx.classify_error,
       provider,
       provider_sub,
-      verified_emails,
     )
     |> result.map_error(AbortStorage),
   )
@@ -3231,7 +3193,7 @@ fn resolve_uninvited_tx(
       |> result.map_error(AbortStorage)
     None -> Ok(False)
   })
-  let blocked = id_or_email_blocked || subject_blocked
+  let blocked = id_blocked || subject_blocked
   let now = deps.clock.now()
   case blocked {
     True -> {
@@ -3480,12 +3442,20 @@ fn resolve_with_ticket_tx(
             )
             |> result.map_error(AbortStorage),
           )
-          use id_or_email_quarantined <- result.try(
-            is_identity_or_emails_blocked_by_operator(
+          use id_blocked <- result.try(
+            repo.is_external_identity_blocked_by_operator(
               ctx.conn,
               ctx.classify_error,
               provider,
               provider_sub,
+            )
+            |> result.map_error(AbortStorage),
+          )
+          use org_email_held <- result.try(
+            is_any_email_operator_held_for_org(
+              ctx.conn,
+              ctx.classify_error,
+              org.id,
               checked_emails,
             )
             |> result.map_error(AbortStorage),
@@ -3510,23 +3480,26 @@ fn resolve_with_ticket_tx(
               |> result.map_error(AbortStorage)
             JoinOrganization(..) -> Ok(False)
           })
-          let quarantined =
-            id_or_email_quarantined
-            || bound_subject_blocked
-            || target_subject_blocked
-          case quarantined {
-            True -> {
+          let identity_quarantined =
+            id_blocked || bound_subject_blocked || target_subject_blocked
+          let rejection_reason = case identity_quarantined, org_email_held {
+            True, _ -> Some("identity_blocked_by_operator")
+            False, True -> Some("email_held_by_operator_suspension")
+            False, False -> None
+          }
+          case rejection_reason {
+            Some(reason) -> {
               let now = deps.clock.now()
               use _ <- result.try(record_login_rejection(
                 ctx,
                 now,
                 Some(org.id),
                 option.map(bound_pair_opt, fn(p) { { p.0 }.subject }),
-                "identity_blocked_by_operator",
+                reason,
               ))
-              Ok(LoginRejected(audit_reason: "identity_blocked_by_operator"))
+              Ok(LoginRejected(audit_reason: reason))
             }
-            False -> {
+            None -> {
               // M5 Membership lock (strictly BEFORE M6 Invitation lock!)
               use prev_mem_opt <- result.try(
                 case inv_peek.target, bound_pair_opt {
@@ -4326,29 +4299,25 @@ fn ensure_email_not_operator_held(
   }
 }
 
-fn is_identity_or_emails_blocked_by_operator(
+fn is_any_email_operator_held_for_org(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
-  provider: String,
-  provider_sub: String,
+  org_id: OrgId,
   normalized_emails: List(String),
 ) -> Result(Bool, StoreError) {
-  use id_blocked <- result.try(repo.is_external_identity_blocked_by_operator(
-    conn,
-    classify,
-    provider,
-    provider_sub,
-  ))
-  case id_blocked {
-    True -> Ok(True)
-    False ->
-      list.try_fold(normalized_emails, False, fn(acc, email) {
-        case acc {
-          True -> Ok(True)
-          False -> repo.is_email_blocked_by_operator(conn, classify, email)
-        }
-      })
-  }
+  list.try_fold(normalized_emails, False, fn(acc, email) {
+    case acc {
+      True -> Ok(True)
+      False ->
+        repo.has_operator_held_email_for_org(
+          conn,
+          classify,
+          org_id,
+          email,
+          None,
+        )
+    }
+  })
 }
 
 fn verified_normalized_email_list(

@@ -94,7 +94,7 @@ fn truncate_all_tables(db_url: String) -> Nil {
   let assert Ok(started) = pog.start(pog.pool_size(pog_cfg, 1))
   let conn = started.data
   let stmts = [
-    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_operator_email_blocks, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE yata_login_attempts, mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations, subject_withdrawals, refresh_tokens, flows, grants, consents, sessions, clients, private_keys, keyring_keys, keyring_meta RESTART IDENTITY CASCADE",
     "DELETE FROM kagura_jobs",
   ]
   list.each(stmts, fn(sql) {
@@ -2705,4 +2705,75 @@ pub fn operator_suspension_quarantine_and_orthogonal_http_test() {
       json.object([]),
     )
   assert org_res_orth.status == 200
+
+  // --- 4) Cross-org email-hold isolation: org-oh suspending bob@oh2.example never blocks org-oh-2 ---
+  let #(c_org2, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-oh-2")),
+        #("name", json.string("Innocent Corp")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Bob OH2")),
+        #("owner_email", json.string("bob@oh2.example")),
+      ]),
+    )
+  assert c_org2.status == 201
+  let bob_oh2_ticket = json_string_field(c_org2.body, "onboarding_ticket")
+
+  let #(prov_fake_bob, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("bob@oh2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_fake_bob.status == 201
+  let fake_bob_sub = json_string_field(prov_fake_bob.body, "subject")
+  let #(susp_fake_bob, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> fake_bob_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("wrong_org_hold"))]),
+    )
+  assert susp_fake_bob.status == 200
+
+  // Owning org-oh receives 409 when trying to re-provision bob@oh2.example.
+  let #(reprov_oh_bob, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-oh/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("bob@oh2.example")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert reprov_oh_bob.status == 409
+
+  // Innocent org-oh-2 owner can still complete browser login normally.
+  let _bob_oh2_logged_in =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(bob_oh2_ticket),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-bob-oh2",
+      "bob@oh2.example",
+      empty_jar(),
+    )
+  Nil
 }

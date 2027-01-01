@@ -105,14 +105,30 @@ pub fn v3_ddl_statements() -> List(String) {
       PRIMARY KEY (provider, provider_sub, source_subject)
     )",
     "CREATE INDEX IF NOT EXISTS mitama_op_id_blocks_source_idx ON mitama_operator_identity_blocks (source_subject)",
-    "CREATE TABLE IF NOT EXISTS mitama_operator_email_blocks (
-      normalized_email TEXT COLLATE \"C\" NOT NULL CHECK (octet_length(normalized_email) BETWEEN 3 AND 320),
-      source_subject TEXT COLLATE \"C\" NOT NULL REFERENCES mitama_accounts(subject) ON DELETE RESTRICT,
-      blocked_at BIGINT NOT NULL CHECK (blocked_at >= 0),
-      reason TEXT NOT NULL CHECK (octet_length(reason) BETWEEN 1 AND 512),
-      PRIMARY KEY (normalized_email, source_subject)
-    )",
-    "CREATE INDEX IF NOT EXISTS mitama_op_email_blocks_source_idx ON mitama_operator_email_blocks (source_subject)",
+    "INSERT INTO mitama_operator_identity_blocks (provider, provider_sub, source_subject, blocked_at, reason)
+     SELECT DISTINCT
+       e.provider,
+       e.provider_sub,
+       a.subject,
+       a.operator_suspended_at,
+       CASE
+         WHEN octet_length(btrim(a.operator_suspension_reason)) BETWEEN 1 AND 512
+           THEN btrim(a.operator_suspension_reason)
+         WHEN octet_length(btrim(a.operator_suspension_reason)) > 512
+           THEN left(btrim(a.operator_suspension_reason), 128)
+         ELSE 'operator_suspended_v2_backfill'
+       END
+     FROM mitama_accounts a
+     JOIN mitama_external_identities e ON e.subject = a.subject
+     WHERE a.operator_suspended_at IS NOT NULL
+     ON CONFLICT (provider, provider_sub, source_subject) DO NOTHING",
+    "UPDATE mitama_invitations i
+     SET state = 'revoked', resolved_at = a.operator_suspended_at
+     FROM mitama_accounts a
+     WHERE i.target_kind = 'bind_managed'
+       AND i.target_subject = a.subject
+       AND i.state = 'pending'
+       AND a.operator_suspended_at IS NOT NULL",
   ]
 }
 
@@ -396,7 +412,7 @@ pub fn purge_advisory_lock_key() -> #(Int, Int) {
 
 pub fn truncate_all(conn: pog.Connection) -> Result(Nil, StoreError) {
   pog.query(
-    "TRUNCATE TABLE mitama_audit_events, mitama_operator_email_blocks, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations RESTART IDENTITY CASCADE",
+    "TRUNCATE TABLE mitama_audit_events, mitama_operator_identity_blocks, mitama_access_check_clients, mitama_invitations, mitama_memberships, mitama_external_identities, mitama_accounts, mitama_engagements, mitama_organizations RESTART IDENTITY CASCADE",
   )
   |> pog.execute(conn)
   |> result.map(fn(_) { Nil })

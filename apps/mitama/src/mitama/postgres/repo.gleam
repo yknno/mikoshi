@@ -1591,45 +1591,6 @@ pub fn list_all_identity_keys_for_subject(
   |> result.map_error(classify)
 }
 
-/// Lists the most recent normalized email from `bind_managed` invitations
-/// targeting `subject`, avoiding global lockouts from older corrected/revoked typos.
-pub fn list_bind_invitation_emails_for_subject(
-  conn: pog.Connection,
-  classify: fn(pog.QueryError) -> StoreError,
-  subject: Subject,
-) -> Result(List(String), StoreError) {
-  pog.query(
-    "SELECT normalized_email FROM mitama_invitations WHERE target_kind = 'bind_managed' AND target_subject = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
-  )
-  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(subject)))
-  |> pog.returning({
-    use email <- decode.field(0, decode.string)
-    decode.success(email)
-  })
-  |> pog.execute(conn)
-  |> result.map(fn(res) { res.rows })
-  |> result.map_error(classify)
-}
-
-/// Lists all normalized emails currently blocked by `source_subject` in M7.
-pub fn list_blocked_emails_for_source_subject(
-  conn: pog.Connection,
-  classify: fn(pog.QueryError) -> StoreError,
-  source_subject: Subject,
-) -> Result(List(String), StoreError) {
-  pog.query(
-    "SELECT normalized_email FROM mitama_operator_email_blocks WHERE source_subject = $1 ORDER BY normalized_email",
-  )
-  |> pog.parameter(pog.text(mikoshi_kernel.subject_to_string(source_subject)))
-  |> pog.returning({
-    use email <- decode.field(0, decode.string)
-    decode.success(email)
-  })
-  |> pog.execute(conn)
-  |> result.map(fn(res) { res.rows })
-  |> result.map_error(classify)
-}
-
 /// Lists all normalized emails ever linked to `subject` (via external identities
 /// or `bind_managed` invitations) in sorted order, used to acquire M4c email
 /// advisory locks during `operator_emergency_suspend_account` / `operator_resume_account`.
@@ -1713,47 +1674,14 @@ pub fn upsert_operator_identity_blocks(
   })
 }
 
-pub fn upsert_operator_email_blocks(
-  conn: pog.Connection,
-  classify: fn(pog.QueryError) -> StoreError,
-  source_subject: Subject,
-  emails: List(String),
-  blocked_at: Timestamp,
-  reason: String,
-) -> Result(Nil, StoreError) {
-  let source_str = mikoshi_kernel.subject_to_string(source_subject)
-  let blocked_sec = mikoshi_kernel.timestamp_to_unix_seconds(blocked_at)
-  list.try_each(emails, fn(email) {
-    pog.query(
-      "INSERT INTO mitama_operator_email_blocks (normalized_email, source_subject, blocked_at, reason) VALUES ($1, $2, $3, $4) ON CONFLICT (normalized_email, source_subject) DO UPDATE SET blocked_at = EXCLUDED.blocked_at, reason = EXCLUDED.reason",
-    )
-    |> pog.parameter(pog.text(email))
-    |> pog.parameter(pog.text(source_str))
-    |> pog.parameter(pog.int(blocked_sec))
-    |> pog.parameter(pog.text(reason))
-    |> pog.execute(conn)
-    |> result.map(fn(_) { Nil })
-    |> result.map_error(classify)
-  })
-}
-
 pub fn delete_operator_blocks_for_source_subject(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
   source_subject: Subject,
 ) -> Result(Nil, StoreError) {
   let source_str = mikoshi_kernel.subject_to_string(source_subject)
-  use _ <- result.try(
-    pog.query(
-      "DELETE FROM mitama_operator_identity_blocks WHERE source_subject = $1",
-    )
-    |> pog.parameter(pog.text(source_str))
-    |> pog.execute(conn)
-    |> result.map(fn(_) { Nil })
-    |> result.map_error(classify),
-  )
   pog.query(
-    "DELETE FROM mitama_operator_email_blocks WHERE source_subject = $1",
+    "DELETE FROM mitama_operator_identity_blocks WHERE source_subject = $1",
   )
   |> pog.parameter(pog.text(source_str))
   |> pog.execute(conn)
@@ -1772,29 +1700,6 @@ pub fn is_external_identity_blocked_by_operator(
   )
   |> pog.parameter(pog.text(provider))
   |> pog.parameter(pog.text(provider_sub))
-  |> pog.returning({
-    use blocked <- decode.field(0, decode.bool)
-    decode.success(blocked)
-  })
-  |> pog.execute(conn)
-  |> result.map_error(classify)
-  |> result.try(fn(res) {
-    case res.rows {
-      [blocked] -> Ok(blocked)
-      _ -> Error(StorageFailure("exists_query_failed"))
-    }
-  })
-}
-
-pub fn is_email_blocked_by_operator(
-  conn: pog.Connection,
-  classify: fn(pog.QueryError) -> StoreError,
-  normalized_email: String,
-) -> Result(Bool, StoreError) {
-  pog.query(
-    "SELECT EXISTS (SELECT 1 FROM mitama_operator_email_blocks WHERE normalized_email = $1)",
-  )
-  |> pog.parameter(pog.text(normalized_email))
   |> pog.returning({
     use blocked <- decode.field(0, decode.bool)
     decode.success(blocked)
@@ -1882,7 +1787,10 @@ pub fn list_usable_identities_by_subject(
 }
 
 /// Returns `True` if `normalized_email` is currently held under an active
-/// operator suspension or email block for `org_id` (optionally excluding `exclude_subject_opt`).
+/// operator suspension for `org_id` (optionally excluding `exclude_subject_opt`).
+/// Checks historical/active linked identity emails and only the most recent
+/// `bind_managed` invitation email per suspended account (preventing superseded
+/// typo emails from locking out colleagues within the same organization).
 pub fn has_operator_held_email_for_org(
   conn: pog.Connection,
   classify: fn(pog.QueryError) -> StoreError,
@@ -1893,30 +1801,26 @@ pub fn has_operator_held_email_for_org(
   let exclude_str =
     option.map(exclude_subject_opt, mikoshi_kernel.subject_to_string)
   pog.query(
-    "SELECT (
-       EXISTS (
-         SELECT 1 FROM mitama_operator_email_blocks b
-         JOIN mitama_accounts a ON a.subject = b.source_subject
-         WHERE a.owner_org_id = $1 AND b.normalized_email = $2
-           AND ($3::text IS NULL OR a.subject <> $3::text)
-       )
-       OR EXISTS (
-         SELECT 1 FROM mitama_external_identities e
-         JOIN mitama_accounts a ON a.subject = e.subject
-         WHERE a.owner_org_id = $1
-           AND a.operator_suspended_at IS NOT NULL
-           AND e.normalized_email = $2
-           AND ($3::text IS NULL OR a.subject <> $3::text)
-       )
-       OR EXISTS (
-         SELECT 1 FROM mitama_invitations i
-         JOIN mitama_accounts a ON a.subject = i.target_subject
-         WHERE a.owner_org_id = $1
-           AND a.operator_suspended_at IS NOT NULL
-           AND i.target_kind = 'bind_managed'
-           AND i.normalized_email = $2
-           AND ($3::text IS NULL OR a.subject <> $3::text)
-       )
+    "SELECT EXISTS (
+       SELECT 1 FROM mitama_accounts a
+       WHERE a.owner_org_id = $1
+         AND a.operator_suspended_at IS NOT NULL
+         AND ($3::text IS NULL OR a.subject <> $3::text)
+         AND (
+           EXISTS (
+             SELECT 1 FROM mitama_external_identities e
+             WHERE e.subject = a.subject
+               AND e.normalized_email = $2
+           )
+           OR (
+             SELECT i.normalized_email
+             FROM mitama_invitations i
+             WHERE i.target_kind = 'bind_managed'
+               AND i.target_subject = a.subject
+             ORDER BY i.created_at DESC, i.id DESC
+             LIMIT 1
+           ) = $2
+         )
      )",
   )
   |> pog.parameter(pog.text(mitama_account.org_id_to_string(org_id)))
