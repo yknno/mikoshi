@@ -3315,3 +3315,364 @@ pub fn organization_lifecycle_http_e2e_test() {
   assert string.contains(js_resp.body, "orgEditable")
   Nil
 }
+
+pub fn operator_read_apis_and_metrics_http_e2e_test() {
+  truncate_all_tables(test_database_url())
+  let mock = mock_google.start(test_google_cid, now_unix_seconds)
+  let #(running, pub_port, int_port, ops_port) = start_test_mikoshi(mock)
+  use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
+
+  let kdeps = kukuri_app.deps(running.kukuri_app)
+  let assert Ok(kid) = mikoshi_kernel.new_key_id("ops-read-k1")
+  let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+  let assert Ok(mitama_res) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(s_access_check) =
+    mikoshi_kernel.new_scope("mitama:access_check")
+  let assert Ok(rp_redir) =
+    mikoshi_kernel.new_redirect_uri("https://opsread.example.com/cb")
+  let assert Ok(cc_cid) = mikoshi_kernel.new_client_id("cc-ops-read")
+  let assert Ok(#(_, cc_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: cc_cid,
+      redirect_uris: [rp_redir],
+      allowed_scopes: [s_access_check],
+      allowed_resources: [mitama_res],
+      backchannel_logout_uri: None,
+      initial_secret_id: "ccor-s1",
+    )
+  let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
+
+  // 1. Unauthenticated GET requests return 401.
+  list.each(
+    [
+      "/internal/mitama/organizations",
+      "/internal/mitama/organizations/org-ops-a",
+      "/internal/mitama/accounts/sub-missing",
+      "/internal/mitama/audit-events",
+    ],
+    fn(path) {
+      let #(resp, _) = send_raw(int_port, Get, path, empty_jar(), [], "")
+      assert resp.status == 401
+    },
+  )
+
+  // 2. Invalid query parameters return 400.
+  list.each(
+    [
+      "/internal/mitama/organizations?limit=0",
+      "/internal/mitama/organizations?limit=201",
+      "/internal/mitama/organizations?limit=abc",
+      "/internal/mitama/organizations?status=bogus",
+      "/internal/mitama/organizations?limit=1&limit=2",
+      "/internal/mitama/organizations?orgid=foo",
+      "/internal/mitama/audit-events?before_id=0",
+      "/internal/mitama/audit-events?before_id=9223372036854775808",
+      "/internal/mitama/audit-events?before_id=18446744073709551618",
+      "/internal/mitama/audit-events?orgid=org-ops-a",
+    ],
+    fn(path) {
+      let #(resp, _) = send_raw(int_port, Get, path, empty_jar(), op_hdr, "")
+      assert resp.status == 400
+    },
+  )
+
+  // 3. Missing org/account return 404.
+  let #(nf_org, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/organizations/org-does-not-exist",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert nf_org.status == 404
+  let #(nf_acc, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/accounts/sub-does-not-exist",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert nf_acc.status == 404
+
+  // Seed two organizations, onboard Owner A, provision & suspend an employee, check access.
+  let #(c_org_a, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-ops-a")),
+        #("name", json.string("Ops Corp A")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner A")),
+        #("owner_email", json.string("owner-a@opsa.example")),
+      ]),
+    )
+  assert c_org_a.status == 201
+  let #(c_org_b, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("org_id", json.string("org-ops-b")),
+        #("name", json.string("Ops Corp B")),
+        #("initial_owner_kind", json.string("managed")),
+        #("owner_display_name", json.string("Owner B")),
+        #("owner_email", json.string("owner-b@opsb.example")),
+      ]),
+    )
+  assert c_org_b.status == 201
+
+  let owner_a =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(c_org_a.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-ops-owner-a",
+      "owner-a@opsa.example",
+      empty_jar(),
+    )
+  let owner_a_hdr = [#("authorization", "Bearer " <> owner_a.access_token)]
+
+  let #(allow_cc, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/access-check-clients",
+      empty_jar(),
+      op_hdr,
+      json.object([
+        #("client_id", json.string("cc-ops-read")),
+        #("org_id", json.string("org-ops-a")),
+      ]),
+    )
+  assert allow_cc.status == 200
+
+  let #(prov_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-ops-a/employees",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([
+        #("email", json.string("emp@opsa.example")),
+        #("display_name", json.string("Emp Ops")),
+        #("role", json.string("member")),
+      ]),
+    )
+  assert prov_emp.status == 201
+  let emp_sub = json_string_field(prov_emp.body, "subject")
+  let _emp_login =
+    full_browser_login(
+      pub_port,
+      mock,
+      Some(json_string_field(prov_emp.body, "onboarding_ticket")),
+      test_portal_cid,
+      test_portal_redirect,
+      None,
+      "openid profile email mitama:portal",
+      "g-ops-emp",
+      "emp@opsa.example",
+      empty_jar(),
+    )
+
+  // Suspend emp via owner, emergency-suspend via operator, and suspend org-ops-b.
+  let #(susp_emp, _) =
+    post_json(
+      pub_port,
+      "/mitama/organizations/org-ops-a/employees/" <> emp_sub <> "/suspend",
+      empty_jar(),
+      owner_a_hdr,
+      json.object([#("reason", json.string("leave"))]),
+    )
+  assert susp_emp.status == 200
+  let #(op_susp_emp, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/accounts/" <> emp_sub <> "/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("security_hold"))]),
+    )
+  assert op_susp_emp.status == 200
+  let #(susp_b, _) =
+    post_json(
+      int_port,
+      "/internal/mitama/organizations/org-ops-b/suspend",
+      empty_jar(),
+      op_hdr,
+      json.object([#("reason", json.string("billing"))]),
+    )
+  assert susp_b.status == 200
+
+  // Trigger check_access over public API.
+  let cc_tok =
+    client_credentials_token(pub_port, "cc-ops-read", cc_sec.raw_secret)
+  let #(cc_resp, _) =
+    post_json(
+      pub_port,
+      "/mitama/access/check",
+      empty_jar(),
+      [#("authorization", "Bearer " <> cc_tok)],
+      json.object([
+        #("subject", json.string(emp_sub)),
+        #("org_id", json.string("org-ops-a")),
+      ]),
+    )
+  assert cc_resp.status == 200
+
+  // 4. GET /organizations with status filter & cursor pagination.
+  let #(list_p1, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/organizations?limit=1",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert list_p1.status == 200
+  let assert Ok(next_after) =
+    json.parse(list_p1.body, {
+      use na <- decode.field("next_after", decode.string)
+      decode.success(na)
+    })
+  assert next_after == "org-ops-a"
+  let #(list_p2, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/organizations?limit=1&after=" <> next_after,
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert list_p2.status == 200
+  assert string.contains(list_p2.body, "org-ops-b")
+  let #(list_susp, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/organizations?status=suspended",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert list_susp.status == 200
+  assert string.contains(list_susp.body, "org-ops-b")
+  assert !string.contains(list_susp.body, "org-ops-a")
+
+  // GET /organizations/:org_id includes access_check_clients and has_operator_hold.
+  let #(org_det, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/organizations/org-ops-a",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert org_det.status == 200
+  assert string.contains(
+    org_det.body,
+    "\"access_check_clients\":[\"cc-ops-read\"]",
+  )
+  assert string.contains(org_det.body, "\"has_operator_hold\":true")
+
+  // GET /accounts/:subject includes is_operator_blocked=true on identities.
+  let #(acc_det, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/accounts/" <> emp_sub,
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert acc_det.status == 200
+  assert string.contains(acc_det.body, "\"has_operator_suspension\":true")
+  assert string.contains(acc_det.body, "\"is_operator_blocked\":true")
+  assert string.contains(acc_det.body, "\"status\":\"suspended_both\"")
+
+  // GET /audit-events returns real JSON object in "detail" and working next_before_id cursor.
+  let #(ev1, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/audit-events?org_id=org-ops-a&limit=2",
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert ev1.status == 200
+  let assert Ok(#(ev1_count, next_before)) =
+    json.parse(ev1.body, {
+      let ev_decoder = {
+        use id <- decode.field("id", decode.int)
+        use _detail <- decode.field(
+          "detail",
+          decode.dict(decode.string, decode.dynamic),
+        )
+        decode.success(id)
+      }
+      use evs <- decode.field("events", decode.list(ev_decoder))
+      use nb <- decode.field("next_before_id", decode.int)
+      decode.success(#(list.length(evs), nb))
+    })
+  assert ev1_count == 2
+  let #(ev2, _) =
+    send_raw(
+      int_port,
+      Get,
+      "/internal/mitama/audit-events?org_id=org-ops-a&limit=2&before_id="
+        <> int.to_string(next_before),
+      empty_jar(),
+      op_hdr,
+      "",
+    )
+  assert ev2.status == 200
+  let assert Ok(ev2_ids) =
+    json.parse(ev2.body, {
+      let ev_decoder = {
+        use id <- decode.field("id", decode.int)
+        decode.success(id)
+      }
+      use evs <- decode.field("events", decode.list(ev_decoder))
+      decode.success(evs)
+    })
+  assert ev2_ids != []
+  assert list.all(ev2_ids, fn(id) { id < next_before })
+
+  // 5. GET /metrics exposes mitama_* and yata_google_token_exchange_duration_ms_count.
+  let #(metrics_resp, _) =
+    send_raw(ops_port, Get, "/metrics", empty_jar(), [], "")
+  assert metrics_resp.status == 200
+  assert string.contains(
+    metrics_resp.body,
+    "mitama_login_resolutions_total{outcome=\"allowed\"}",
+  )
+  assert string.contains(
+    metrics_resp.body,
+    "mitama_deactivations_total{kind=\"account_suspend\",outcome=\"ok\"}",
+  )
+  assert string.contains(
+    metrics_resp.body,
+    "mitama_access_checks_total{outcome=\"denied\"}",
+  )
+  assert string.contains(
+    metrics_resp.body,
+    "yata_google_token_exchange_duration_ms_count ",
+  )
+  Nil
+}

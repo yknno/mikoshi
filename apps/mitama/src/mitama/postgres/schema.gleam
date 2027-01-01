@@ -56,6 +56,19 @@ pub fn migrations() -> List(Migration) {
       name: "organization_lifecycle_suspension_and_dissolution",
       statements: v4_ddl_statements(),
     ),
+    Migration(
+      version: 5,
+      name: "audit_event_query_indexes",
+      statements: v5_ddl_statements(),
+    ),
+  ]
+}
+
+pub fn v5_ddl_statements() -> List(String) {
+  [
+    "CREATE INDEX IF NOT EXISTS mitama_audit_events_org_id_idx ON mitama_audit_events (org_id, id DESC) WHERE org_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS mitama_audit_events_target_sub_idx ON mitama_audit_events (target_subject, id DESC) WHERE target_subject IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS mitama_audit_events_action_id_idx ON mitama_audit_events (action, id DESC)",
   ]
 }
 

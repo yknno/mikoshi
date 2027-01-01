@@ -12,6 +12,7 @@ import mikoshi_contracts.{
 }
 import mikoshi_kernel.{type ClientId, type Subject, type Timestamp}
 import mikoshi_kernel/credential.{type OnboardingTicket}
+import mitama/metrics
 import mitama/port.{
   type ClockPort, type CryptoPort, type ScopedAbort, type StoreError,
   type TxRunner, AbortDomain, AbortStorage, Conflict, NotFound, Retryable,
@@ -42,7 +43,12 @@ import pog
 pub const default_invite_ttl_seconds = 604_800
 
 pub type MitamaDeps {
-  MitamaDeps(tx: TxRunner, clock: ClockPort, crypto: CryptoPort)
+  MitamaDeps(
+    tx: TxRunner,
+    clock: ClockPort,
+    crypto: CryptoPort,
+    metrics: Option(metrics.MetricsHandle),
+  )
 }
 
 pub type InitialOwnerKind {
@@ -344,7 +350,7 @@ pub fn operator_emergency_suspend_account(
       }
     False -> Error(InvalidInput("reason_required"))
   })
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricAccountSuspend, fn(ctx) {
     // Pre-read all historical/active identity keys and any other subjects holding them
     // so M1 -> M3 -> M4 locks are acquired in strict deterministic order.
     use keys_pre <- result.try(
@@ -825,7 +831,7 @@ pub fn operator_suspend_organization(
   org_id: OrgId,
   reason: String,
 ) -> Result(SuspendedOrganizationOutcome, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricOrgSuspend, fn(ctx) {
     // Lock order: M1 Organization -> M2 Engagements -> M3 Managed Accounts.
     use org_opt <- result.try(
       repo.get_organization(ctx.conn, ctx.classify_error, org_id, True)
@@ -953,7 +959,7 @@ pub fn operator_dissolve_organization(
   org_id: OrgId,
   reason: String,
 ) -> Result(OperatorDissolvedOrganizationOutcome, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricOrgDissolve, fn(ctx) {
     // Lock order: M1 Organization -> M2 Engagements -> M3 Managed Accounts -> M4a Identities.
     use org_opt <- result.try(
       repo.get_organization(ctx.conn, ctx.classify_error, org_id, True)
@@ -1204,6 +1210,250 @@ pub fn operator_revoke_access_check_client(
     )
     |> result.map_error(AbortStorage)
   })
+}
+
+pub type OperatorOrganizationPage {
+  OperatorOrganizationPage(
+    organizations: List(Organization),
+    next_after: Option(OrgId),
+  )
+}
+
+pub type OperatorOrgDetail {
+  OperatorOrgDetail(
+    summary: ManagedOrgSummary,
+    access_check_clients: List(String),
+  )
+}
+
+pub type OperatorAccountMembershipView {
+  OperatorAccountMembershipView(
+    membership: Membership,
+    org_name: String,
+    org_status: String,
+  )
+}
+
+pub type OperatorAccountDetail {
+  OperatorAccountDetail(
+    account: Account,
+    effective_status: String,
+    has_operator_suspension: Bool,
+    identities: List(repo.OperatorIdentityView),
+    active_memberships: List(OperatorAccountMembershipView),
+  )
+}
+
+pub type OperatorAuditEventPage {
+  OperatorAuditEventPage(
+    events: List(repo.AuditEventRecord),
+    next_before_id: Option(Int),
+  )
+}
+
+pub fn operator_list_organizations(
+  deps: MitamaDeps,
+  status_filter: Option(String),
+  after_id: Option(OrgId),
+  limit: Int,
+) -> Result(OperatorOrganizationPage, MitamaError) {
+  use _ <- result.try(validate_page_limit(limit))
+  use _ <- result.try(case status_filter {
+    None | Some("active") | Some("suspended") | Some("dissolved") -> Ok(Nil)
+    Some(_) -> Error(InvalidInput("invalid_status_filter"))
+  })
+  run_mitama_read_tx(deps, fn(ctx) {
+    use rows <- result.try(
+      repo.list_organizations_paginated(
+        ctx.conn,
+        ctx.classify_error,
+        status_filter,
+        after_id,
+        limit + 1,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let page = list.take(rows, limit)
+    let next_after = case list.length(rows) > limit {
+      True ->
+        list.last(page)
+        |> result.map(fn(o) { Some(o.id) })
+        |> result.unwrap(None)
+      False -> None
+    }
+    Ok(OperatorOrganizationPage(organizations: page, next_after: next_after))
+  })
+}
+
+pub fn operator_get_organization(
+  deps: MitamaDeps,
+  org_id: OrgId,
+) -> Result(OperatorOrgDetail, MitamaError) {
+  let now = deps.clock.now()
+  run_mitama_read_tx(deps, fn(ctx) {
+    use summary <- result.try(
+      load_managed_org_summary(ctx.conn, ctx.classify_error, org_id, now)
+      |> result.map_error(fn(ab) {
+        case ab {
+          AbortDomain(EntityNotFound("org_not_found")) ->
+            AbortDomain(EntityNotFound("organization_not_found"))
+          other -> other
+        }
+      }),
+    )
+    use clients <- result.try(
+      repo.list_access_check_clients_by_org(
+        ctx.conn,
+        ctx.classify_error,
+        org_id,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(OperatorOrgDetail(summary: summary, access_check_clients: clients))
+  })
+}
+
+pub fn operator_get_account(
+  deps: MitamaDeps,
+  subject: Subject,
+) -> Result(OperatorAccountDetail, MitamaError) {
+  run_mitama_read_tx(deps, fn(ctx) {
+    use acc_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, subject, False)
+      |> result.map_error(AbortStorage),
+    )
+    use acc <- result.try(case acc_opt {
+      None -> Error(AbortDomain(EntityNotFound("account_not_found")))
+      Some(a) -> Ok(a)
+    })
+    use identities <- result.try(
+      repo.list_all_identities_with_block_status_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use mems <- result.try(
+      repo.list_active_memberships_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        subject,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use mem_views <- result.try(
+      list.try_map(mems, fn(sm) {
+        use org_opt <- result.try(
+          repo.get_organization(
+            ctx.conn,
+            ctx.classify_error,
+            sm.membership.org_id,
+            False,
+          )
+          |> result.map_error(AbortStorage),
+        )
+        let #(org_name, org_status) = case org_opt {
+          Some(o) -> #(o.name, org_status_string(o))
+          None -> #("", "dissolved")
+        }
+        Ok(OperatorAccountMembershipView(
+          membership: sm.membership,
+          org_name: org_name,
+          org_status: org_status,
+        ))
+      }),
+    )
+    let has_active_blocked_id =
+      list.any(identities, fn(iv) {
+        iv.is_operator_blocked && account.is_identity_active(iv.identity)
+      })
+    let has_op_susp =
+      account.has_operator_suspension(acc) || has_active_blocked_id
+    let effective_status = case acc.lifecycle {
+      account.AccountTerminated(..) -> "terminated"
+      account.AccountSuspended(account.BothSuspended(..)) -> "suspended_both"
+      account.AccountSuspended(account.OperatorSuspended(..)) ->
+        "suspended_operator"
+      account.AccountSuspended(account.OrgSuspended(..)) ->
+        case has_active_blocked_id {
+          True -> "suspended_both"
+          False -> "suspended_org"
+        }
+      account.AccountActive ->
+        case has_active_blocked_id {
+          True -> "suspended_operator"
+          False -> "active"
+        }
+    }
+    Ok(OperatorAccountDetail(
+      account: acc,
+      effective_status: effective_status,
+      has_operator_suspension: has_op_susp,
+      identities: identities,
+      active_memberships: mem_views,
+    ))
+  })
+}
+
+pub type AuditEventRecord =
+  repo.AuditEventRecord
+
+const max_pg_bigint = 9_223_372_036_854_775_807
+
+pub fn operator_list_audit_events(
+  deps: MitamaDeps,
+  org_id_opt: Option(OrgId),
+  target_subject_opt: Option(Subject),
+  action_opt: Option(String),
+  before_id_opt: Option(Int),
+  limit: Int,
+) -> Result(OperatorAuditEventPage, MitamaError) {
+  use _ <- result.try(validate_page_limit(limit))
+  use _ <- result.try(case before_id_opt {
+    Some(id) if id <= 0 || id > max_pg_bigint ->
+      Error(InvalidInput("invalid_before_id"))
+    _ -> Ok(Nil)
+  })
+  use clean_action <- result.try(case action_opt {
+    None -> Ok(None)
+    Some(raw) ->
+      case string.trim(raw) {
+        "" -> Error(InvalidInput("invalid_action"))
+        trimmed -> Ok(Some(trimmed))
+      }
+  })
+  run_mitama_read_tx(deps, fn(ctx) {
+    use rows <- result.try(
+      repo.list_audit_events(
+        ctx.conn,
+        ctx.classify_error,
+        org_id_opt,
+        target_subject_opt,
+        clean_action,
+        before_id_opt,
+        limit + 1,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let page = list.take(rows, limit)
+    let next_before_id = case list.length(rows) > limit {
+      True ->
+        list.last(page)
+        |> result.map(fn(e) { Some(e.id) })
+        |> result.unwrap(None)
+      False -> None
+    }
+    Ok(OperatorAuditEventPage(events: page, next_before_id: next_before_id))
+  })
+}
+
+fn validate_page_limit(limit: Int) -> Result(Nil, MitamaError) {
+  case limit >= 1 && limit <= 200 {
+    True -> Ok(Nil)
+    False -> Error(InvalidInput("invalid_limit"))
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1816,7 +2066,7 @@ pub fn suspend_managed_account(
   target_subject: Subject,
   reason: String,
 ) -> Result(Account, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricAccountSuspend, fn(ctx) {
     use #(locked_orgs, target_opt, owner_orgs) <- result.try(
       repo.lock_orgs_and_accounts_for_owner_check(
         ctx.conn,
@@ -1977,7 +2227,7 @@ pub fn reclaim_managed_account(
   org_id: OrgId,
   target_subject: Subject,
 ) -> Result(Account, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricAccountReclaim, fn(ctx) {
     use #(locked_orgs, target_opt, owner_orgs) <- result.try(
       repo.lock_orgs_and_accounts_for_owner_check(
         ctx.conn,
@@ -2104,7 +2354,7 @@ pub fn unlink_and_reinvite_managed_account(
     mikoshi_contracts.normalize_email(new_email)
     |> result.replace_error(InvalidInput("invalid_email")),
   )
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricIdentityUnlink, fn(ctx) {
     use #(locked_orgs, target_opt, owner_orgs) <- result.try(
       repo.lock_orgs_and_accounts_for_owner_check(
         ctx.conn,
@@ -2838,7 +3088,7 @@ pub fn withdraw_self(
   deps: MitamaDeps,
   actor_subject: Subject,
 ) -> Result(Account, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricSelfWithdraw, fn(ctx) {
     use #(locked_orgs, acc_opt, owner_orgs) <- result.try(
       repo.lock_orgs_and_account_for_owner_check(
         ctx.conn,
@@ -2951,7 +3201,7 @@ pub fn dissolve_organization(
   actor_subject: Subject,
   org_id: OrgId,
 ) -> Result(Organization, MitamaError) {
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricOrgDissolve, fn(ctx) {
     use org <- result.try(require_active_org_locked(
       ctx.conn,
       ctx.classify_error,
@@ -3527,7 +3777,14 @@ pub fn resolve_external_login(
       }
     })
   case res {
-    Ok(outcome) -> Ok(outcome)
+    Ok(outcome) -> {
+      case deps.metrics, outcome {
+        Some(h), LoginAllowed(..) -> metrics.inc_login_allowed(h)
+        Some(h), LoginRejected(..) -> metrics.inc_login_rejected(h)
+        None, _ -> Nil
+      }
+      Ok(outcome)
+    }
     Error(TxAborted(se)) | Error(TxStorageError(se)) -> Error(se)
   }
 }
@@ -4512,9 +4769,29 @@ pub fn check_access_for_client(
       }
     })
   case res {
-    Ok(dec) -> Ok(dec)
+    Ok(dec) -> {
+      case deps.metrics, dec {
+        Some(h), access.AccessAllowed(_) -> metrics.inc_access_check_allowed(h)
+        Some(h), access.AccessDenied(_) -> metrics.inc_access_check_denied(h)
+        None, _ -> Nil
+      }
+      Ok(dec)
+    }
+    Error(TxAborted(ClientNotAuthorizedForOrg)) -> {
+      case deps.metrics {
+        Some(h) -> metrics.inc_access_check_unauthorized_client(h)
+        None -> Nil
+      }
+      Error(ClientNotAuthorizedForOrg)
+    }
     Error(TxAborted(e)) -> Error(e)
-    Error(TxStorageError(se)) -> Error(CheckAccessStorageError(se))
+    Error(TxStorageError(se)) -> {
+      case deps.metrics {
+        Some(h) -> metrics.inc_access_check_error(h)
+        None -> Nil
+      }
+      Error(CheckAccessStorageError(se))
+    }
   }
 }
 
@@ -4531,6 +4808,20 @@ fn run_mitama_tx(
     Error(TxAborted(e)) -> Error(e)
     Error(TxStorageError(se)) -> Error(StorageError(se))
   }
+}
+
+fn run_deactivation_tx(
+  deps: MitamaDeps,
+  kind: metrics.DeactivationMetricKind,
+  body: fn(port.WriteTxContext) -> Result(a, ScopedAbort(MitamaError)),
+) -> Result(a, MitamaError) {
+  let res = run_mitama_tx(deps, body)
+  case deps.metrics, res {
+    Some(h), Ok(_) -> metrics.inc_deactivation_ok(h, kind)
+    Some(h), Error(StorageError(_)) -> metrics.inc_deactivation_err(h, kind)
+    _, _ -> Nil
+  }
+  res
 }
 
 fn run_mitama_read_tx(

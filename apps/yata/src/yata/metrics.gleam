@@ -15,6 +15,7 @@ pub type MetricsMsg {
   IncGoogleTokenErr
   IncJwksRefreshOk
   IncJwksRefreshErr
+  ObserveGoogleTokenDurationMs(duration_ms: Int)
   Render(reply: Subject(String))
 }
 
@@ -26,11 +27,13 @@ pub type MetricsState {
     google_token_err: Int,
     jwks_refresh_ok: Int,
     jwks_refresh_err: Int,
+    google_token_duration_ms_sum: Int,
+    google_token_duration_ms_count: Int,
   )
 }
 
 pub fn initial_state() -> MetricsState {
-  MetricsState(0, 0, 0, 0, 0, 0)
+  MetricsState(0, 0, 0, 0, 0, 0, 0, 0)
 }
 
 pub fn start_unsupervised() -> Result(MetricsHandle, actor.StartError) {
@@ -69,6 +72,17 @@ pub fn inc_google_token_ok(h: MetricsHandle) -> Nil {
 
 pub fn inc_google_token_err(h: MetricsHandle) -> Nil {
   process.send(h.subject, IncGoogleTokenErr)
+}
+
+pub fn observe_google_token_duration_ms(
+  h: MetricsHandle,
+  duration_ms: Int,
+) -> Nil {
+  let clamped = case duration_ms < 0 {
+    True -> 0
+    False -> duration_ms
+  }
+  process.send(h.subject, ObserveGoogleTokenDurationMs(clamped))
 }
 
 pub fn inc_jwks_refresh_ok(h: MetricsHandle) -> Nil {
@@ -112,6 +126,21 @@ fn handle_msg(
       actor.continue(
         MetricsState(..state, jwks_refresh_err: state.jwks_refresh_err + 1),
       )
+    ObserveGoogleTokenDurationMs(ms) -> {
+      let clamped = case ms < 0 {
+        True -> 0
+        False -> ms
+      }
+      actor.continue(
+        MetricsState(
+          ..state,
+          google_token_duration_ms_sum: state.google_token_duration_ms_sum
+            + clamped,
+          google_token_duration_ms_count: state.google_token_duration_ms_count
+            + 1,
+        ),
+      )
+    }
     Render(reply) -> {
       let body =
         "yata_login_resolution_total{outcome=\"allowed\"} "
@@ -122,6 +151,10 @@ fn handle_msg(
         <> int.to_string(state.google_token_ok)
         <> "\nyata_google_token_exchange_total{outcome=\"error\"} "
         <> int.to_string(state.google_token_err)
+        <> "\nyata_google_token_exchange_duration_ms_sum "
+        <> int.to_string(state.google_token_duration_ms_sum)
+        <> "\nyata_google_token_exchange_duration_ms_count "
+        <> int.to_string(state.google_token_duration_ms_count)
         <> "\nyata_jwks_refresh_total{outcome=\"ok\"} "
         <> int.to_string(state.jwks_refresh_ok)
         <> "\nyata_jwks_refresh_total{outcome=\"error\"} "

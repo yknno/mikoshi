@@ -79,6 +79,8 @@ type State {
     jwks_hits: Int,
     token_hits: Int,
     codes: Dict(String, #(String, MockIdentity)),
+    browser_queue: List(MockIdentity),
+    next_code_seq: Int,
     now_unix: fn() -> Int,
   )
 }
@@ -93,6 +95,15 @@ pub opaque type Msg {
     nonce: String,
     identity: MockIdentity,
     reply: Subject(Nil),
+  )
+  EnqueueBrowserIdentity(identity: MockIdentity, reply: Subject(Nil))
+  HandleBrowserAuth(
+    client_id: String,
+    redirect_uri: String,
+    response_type: String,
+    state: String,
+    nonce: String,
+    reply: Subject(#(Int, List(#(String, String)), BitArray)),
   )
   HandleJwks(reply: Subject(#(Int, List(#(String, String)), BitArray)))
   HandleToken(
@@ -121,6 +132,8 @@ pub fn start(client_id: String, now_unix: fn() -> Int) -> MockGoogle {
       jwks_hits: 0,
       token_hits: 0,
       codes: dict.new(),
+      browser_queue: [],
+      next_code_seq: 1,
       now_unix: now_unix,
     )
   let assert Ok(ctrl_started) =
@@ -131,6 +144,55 @@ pub fn start(client_id: String, now_unix: fn() -> Int) -> MockGoogle {
 
   let handler = fn(req: Request(mist.Connection)) -> Response(mist.ResponseData) {
     case req.method, req.path {
+      Get, "/auth" -> {
+        let params =
+          req.query
+          |> option.unwrap("")
+          |> uri.parse_query
+          |> result.unwrap([])
+        let cid = list.key_find(params, "client_id") |> result.unwrap("")
+        let redir = list.key_find(params, "redirect_uri") |> result.unwrap("")
+        let rtype = list.key_find(params, "response_type") |> result.unwrap("")
+        let st = list.key_find(params, "state") |> result.unwrap("")
+        let nonce = list.key_find(params, "nonce") |> result.unwrap("")
+        let #(status, headers, body) =
+          process.call(ctrl, 5000, fn(reply) {
+            HandleBrowserAuth(
+              client_id: cid,
+              redirect_uri: redir,
+              response_type: rtype,
+              state: st,
+              nonce: nonce,
+              reply: reply,
+            )
+          })
+        build_mist_resp(status, headers, body)
+      }
+      Post, "/__control/enqueue" ->
+        case mist.read_body(req, 16_384) {
+          Error(_) -> build_mist_resp(400, [], <<"invalid body">>)
+          Ok(full_req) -> {
+            let body_str =
+              bit_array.to_string(full_req.body) |> result.unwrap("")
+            let decoder = {
+              use sub <- decode.field("sub", decode.string)
+              use email <- decode.field("email", decode.string)
+              decode.success(#(sub, email))
+            }
+            case json.parse(from: body_str, using: decoder) {
+              Error(_) -> build_mist_resp(400, [], <<"invalid json">>)
+              Ok(#(sub, email)) -> {
+                let id = default_mock_identity(sub, email)
+                process.call(ctrl, 5000, fn(reply) {
+                  EnqueueBrowserIdentity(id, reply)
+                })
+                build_mist_resp(200, [#("content-type", "application/json")], <<
+                  "{\"status\":\"queued\"}",
+                >>)
+              }
+            }
+          }
+        }
       Get, "/jwks" -> {
         let #(status, headers, body) = process.call(ctrl, 15_000, HandleJwks)
         build_mist_resp(status, headers, body)
@@ -213,6 +275,15 @@ pub fn issue_code(
   })
 }
 
+pub fn enqueue_browser_identity(
+  mock: MockGoogle,
+  identity: MockIdentity,
+) -> Nil {
+  process.call(mock.ctrl, 5000, fn(reply) {
+    EnqueueBrowserIdentity(identity:, reply:)
+  })
+}
+
 pub fn get_counts(mock: MockGoogle) -> #(Int, Int) {
   process.call(mock.ctrl, 5000, GetCounts)
 }
@@ -251,6 +322,72 @@ fn handle_msg(state: State, msg: Msg) -> actor.Next(State, Msg) {
         ),
       )
     }
+    EnqueueBrowserIdentity(identity:, reply:) -> {
+      process.send(reply, Nil)
+      actor.continue(
+        State(
+          ..state,
+          browser_queue: list.append(state.browser_queue, [identity]),
+        ),
+      )
+    }
+    HandleBrowserAuth(
+      client_id:,
+      redirect_uri:,
+      response_type:,
+      state: oauth_state,
+      nonce:,
+      reply:,
+    ) ->
+      case
+        client_id == state.client_id
+        && response_type == "code"
+        && redirect_uri != ""
+        && oauth_state != ""
+        && nonce != ""
+      {
+        False -> {
+          process.send(
+            reply,
+            #(400, [], <<"invalid browser authorization request">>),
+          )
+          actor.continue(state)
+        }
+        True ->
+          case state.browser_queue {
+            [] -> {
+              process.send(
+                reply,
+                #(400, [], <<"no queued mock browser identity">>),
+              )
+              actor.continue(state)
+            }
+            [identity, ..rest] -> {
+              let seq = state.next_code_seq
+              let code = "mock_browser_code_" <> int.to_string(seq)
+              let sep = case string.contains(redirect_uri, "?") {
+                True -> "&"
+                False -> "?"
+              }
+              let loc =
+                redirect_uri
+                <> sep
+                <> "code="
+                <> uri.percent_encode(code)
+                <> "&state="
+                <> uri.percent_encode(oauth_state)
+              process.send(reply, #(302, [#("location", loc)], <<>>))
+              actor.continue(
+                State(
+                  ..state,
+                  browser_queue: rest,
+                  next_code_seq: seq + 1,
+                  codes: dict.insert(state.codes, code, #(nonce, identity)),
+                ),
+              )
+            }
+          }
+      }
     GetCounts(reply) -> {
       process.send(reply, #(state.jwks_hits, state.token_hits))
       actor.continue(state)

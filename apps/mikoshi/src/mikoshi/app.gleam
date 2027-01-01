@@ -33,6 +33,7 @@ import mikoshi/http/mitama_api
 import mikoshi/http/ui
 import mikoshi_contracts
 import mikoshi_kernel
+import mitama/metrics as mitama_metrics
 import mitama/port as mitama_port
 import mitama/postgres/repo as mitama_repo
 import mitama/postgres/schema as mitama_schema
@@ -196,7 +197,15 @@ fn build_composition_fn(
         )
     })
 
-    let mitama_deps = build_mitama_deps(ctx.conn, ctx.composed_store)
+    let mitama_metrics_name = process.new_name("mikoshi_mitama_metrics")
+    let mitama_metrics_handle =
+      mitama_metrics.MetricsHandle(process.named_subject(mitama_metrics_name))
+    let mitama_deps =
+      build_mitama_deps(
+        ctx.conn,
+        ctx.composed_store,
+        Some(mitama_metrics_handle),
+      )
     process.send(mitama_deps_box, mitama_deps)
 
     let jwks_name = process.new_name("mikoshi_yata_jwks")
@@ -349,6 +358,9 @@ fn build_composition_fn(
         configure_supervisor: fn(sup) {
           sup
           |> static_supervisor.add(yata_metrics.child_spec(metrics_name))
+          |> static_supervisor.add(mitama_metrics.child_spec(
+            mitama_metrics_name,
+          ))
           |> static_supervisor.add(jwks_actor.child_spec(
             jwks_name,
             yata_cfg.endpoints,
@@ -379,6 +391,7 @@ fn build_composition_fn(
       runtime_extensions: ext,
       extra_metrics_renderer: Some(fn() {
         yata_metrics.render_prometheus(metrics_handle)
+        <> mitama_metrics.render_prometheus(mitama_metrics_handle)
       }),
     ))
   }
@@ -479,6 +492,7 @@ pub fn shutdown(running: RunningMikoshi) -> Nil {
 fn build_mitama_deps(
   conn: pog.Connection,
   composed: kukuri_pg_store.ComposedStore,
+  metrics_opt: Option(mitama_metrics.MetricsHandle),
 ) -> mitama_service.MitamaDeps {
   let tx_runner =
     mitama_port.TxRunner(
@@ -569,6 +583,7 @@ fn build_mitama_deps(
     tx: tx_runner,
     clock: mitama_port.system_clock(),
     crypto: mitama_port.default_crypto(),
+    metrics: metrics_opt,
   )
 }
 

@@ -78,7 +78,7 @@ fn login_html(base_path: String) -> String {
   <> b
   <> "/assets/mikoshi.js\" defer></script></head><body data-page=\"login\" data-base-path=\""
   <> b
-  <> "\"><main class=\"card\"><h1>ログイン</h1><div id=\"ceremony-banner\" class=\"notice\" hidden><strong id=\"ceremony-title\"></strong><p id=\"ceremony-email\" class=\"muted\"></p></div><button id=\"google-login-btn\" type=\"button\">Google でログイン</button><button id=\"cancel-login-btn\" type=\"button\" class=\"secondary\">キャンセルしてアプリに戻る</button><p id=\"error-msg\" class=\"error\" hidden></p></main></body></html>"
+  <> "\"><main class=\"card\"><h1>ログイン</h1><div id=\"ceremony-banner\" class=\"notice\" hidden><strong id=\"ceremony-title\"></strong><p id=\"ceremony-email\" class=\"muted\"></p></div><button id=\"google-login-btn\" type=\"button\" disabled>Google でログイン</button><button id=\"cancel-login-btn\" type=\"button\" class=\"secondary\">キャンセルしてアプリに戻る</button><p id=\"error-msg\" class=\"error\" hidden></p></main></body></html>"
 }
 
 fn consent_html(base_path: String) -> String {
@@ -163,7 +163,7 @@ fn script_js() -> String {
   <> ".then((d)=>{hasInv=Boolean(d.has_invitation);if(hasInv&&d.ceremony){const c=d.ceremony;"
   <> "document.getElementById(\"ceremony-title\").textContent=c.notice_kind===\"managed_binding\"?c.org_name+\" 管理アカウントの紐づけ\":c.org_name+\" への招待参加\";"
   <> "document.getElementById(\"ceremony-email\").textContent=c.expected_email_hint?\"対象メール: \"+c.expected_email_hint:\"\";"
-  <> "document.getElementById(\"ceremony-banner\").hidden=false;}})"
+  <> "document.getElementById(\"ceremony-banner\").hidden=false;}document.getElementById(\"google-login-btn\").disabled=false;})"
   <> ".catch((e)=>showError(e.message));"
   <> "document.getElementById(\"google-login-btn\").addEventListener(\"click\",()=>{"
   <> "fetch(base+\"/login/google/start\",{method:\"POST\",credentials:\"same-origin\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({flow_id:flowId,use_invitation:hasInv})})"
@@ -290,7 +290,7 @@ fn script_js() -> String {
   <> "fetch(base+\"/oauth/token\",{method:\"POST\",headers:{\"content-type\":\"application/x-www-form-urlencoded\"},body:new URLSearchParams({grant_type:\"authorization_code\",code:code,client_id:cid,redirect_uri:redir,code_verifier:v,resource:aud})})"
   <> ".then(async(r)=>{const t=await r.json();if(r.ok&&t.access_token){sessionStorage.setItem(\"mikoshi_access_token\",t.access_token);renderPortal(t.access_token);}else{showError(\"ログインに失敗しました\");showGuest();}})"
   <> ".catch(()=>{showError(\"ログインに失敗しました\");showGuest();});"
-  <> "}else{const saved=sessionStorage.getItem(\"mikoshi_access_token\");if(saved){renderPortal(saved);}else if(autostart){history.replaceState(null,\"\",window.location.pathname);startLogin();}else{showGuest();}}"
+  <> "}else{const saved=sessionStorage.getItem(\"mikoshi_access_token\");if(autostart){const nu=new URL(window.location.href);nu.searchParams.delete(\"autostart\");history.replaceState(null,\"\",nu.pathname+nu.search+nu.hash);}if(saved){renderPortal(saved);}else if(autostart){startLogin();}else{showGuest();}}"
   <> "}})();"
 }
 
