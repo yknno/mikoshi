@@ -7,8 +7,13 @@ import mitama_account.{type EngagementId, type OrgId}
 
 const max_label_bytes = 256
 
+const max_reason_bytes = 512
+
 pub type OrganizationError {
   InvalidOrganizationName
+  InvalidOrganizationReason
+  OrganizationIsSuspended
+  OrganizationNotSuspended
   OrganizationAlreadyDissolved
   InvalidEngagementLabel
   EngagementPartnerSameAsHost
@@ -16,13 +21,24 @@ pub type OrganizationError {
   EngagementAlreadyEnded
 }
 
+pub type OrgDissolutionKind {
+  DissolvedByOwner
+  DissolvedByOperator(reason: String)
+}
+
+pub type OrganizationLifecycle {
+  OrganizationActive
+  OrganizationSuspended(suspended_at: Timestamp, reason: String)
+  OrganizationDissolved(dissolved_at: Timestamp, kind: OrgDissolutionKind)
+}
+
 /// Pure organization entity with zero authentication-provider-specific fields.
 pub type Organization {
   Organization(
     id: OrgId,
     name: String,
+    lifecycle: OrganizationLifecycle,
     created_at: Timestamp,
-    dissolved_at: Option(Timestamp),
   )
 }
 
@@ -53,15 +69,61 @@ pub fn create_organization(
   Ok(Organization(
     id: id,
     name: clean_name,
+    lifecycle: OrganizationActive,
     created_at: created_at,
-    dissolved_at: None,
   ))
 }
 
 pub fn is_organization_active(org: Organization) -> Bool {
-  case org.dissolved_at {
-    None -> True
-    Some(_) -> False
+  case org.lifecycle {
+    OrganizationActive -> True
+    OrganizationSuspended(..) | OrganizationDissolved(..) -> False
+  }
+}
+
+pub fn is_organization_suspended(org: Organization) -> Bool {
+  case org.lifecycle {
+    OrganizationSuspended(..) -> True
+    OrganizationActive | OrganizationDissolved(..) -> False
+  }
+}
+
+pub fn is_organization_dissolved(org: Organization) -> Bool {
+  case org.lifecycle {
+    OrganizationDissolved(..) -> True
+    OrganizationActive | OrganizationSuspended(..) -> False
+  }
+}
+
+pub fn suspend_organization(
+  org: Organization,
+  reason: String,
+  now: Timestamp,
+) -> Result(Organization, OrganizationError) {
+  use clean_reason <- result.try(validate_reason(reason))
+  case org.lifecycle {
+    OrganizationActive | OrganizationSuspended(..) ->
+      Ok(
+        Organization(
+          ..org,
+          lifecycle: OrganizationSuspended(
+            suspended_at: now,
+            reason: clean_reason,
+          ),
+        ),
+      )
+    OrganizationDissolved(..) -> Error(OrganizationAlreadyDissolved)
+  }
+}
+
+pub fn resume_organization(
+  org: Organization,
+) -> Result(Organization, OrganizationError) {
+  case org.lifecycle {
+    OrganizationSuspended(..) ->
+      Ok(Organization(..org, lifecycle: OrganizationActive))
+    OrganizationActive -> Error(OrganizationNotSuspended)
+    OrganizationDissolved(..) -> Error(OrganizationAlreadyDissolved)
   }
 }
 
@@ -69,9 +131,40 @@ pub fn mark_organization_dissolved(
   org: Organization,
   now: Timestamp,
 ) -> Result(Organization, OrganizationError) {
-  case org.dissolved_at {
-    Some(_) -> Error(OrganizationAlreadyDissolved)
-    None -> Ok(Organization(..org, dissolved_at: Some(now)))
+  case org.lifecycle {
+    OrganizationActive ->
+      Ok(
+        Organization(
+          ..org,
+          lifecycle: OrganizationDissolved(
+            dissolved_at: now,
+            kind: DissolvedByOwner,
+          ),
+        ),
+      )
+    OrganizationSuspended(..) -> Error(OrganizationIsSuspended)
+    OrganizationDissolved(..) -> Error(OrganizationAlreadyDissolved)
+  }
+}
+
+pub fn operator_dissolve_organization(
+  org: Organization,
+  reason: String,
+  now: Timestamp,
+) -> Result(Organization, OrganizationError) {
+  use clean_reason <- result.try(validate_reason(reason))
+  case org.lifecycle {
+    OrganizationActive | OrganizationSuspended(..) ->
+      Ok(
+        Organization(
+          ..org,
+          lifecycle: OrganizationDissolved(
+            dissolved_at: now,
+            kind: DissolvedByOperator(reason: clean_reason),
+          ),
+        ),
+      )
+    OrganizationDissolved(..) -> Error(OrganizationAlreadyDissolved)
   }
 }
 
@@ -83,9 +176,10 @@ pub fn create_engagement(
   ends_at ends_at: Option(Timestamp),
   created_at created_at: Timestamp,
 ) -> Result(Engagement, OrganizationError) {
-  use _ <- result.try(case is_organization_active(host_org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationAlreadyDissolved)
+  use _ <- result.try(case host_org.lifecycle {
+    OrganizationActive -> Ok(Nil)
+    OrganizationSuspended(..) -> Error(OrganizationIsSuspended)
+    OrganizationDissolved(..) -> Error(OrganizationAlreadyDissolved)
   })
   use _ <- result.try(case partner {
     PartnerOrg(partner_org_id) if partner_org_id == host_org.id ->
@@ -145,6 +239,16 @@ fn validate_label(
   case size >= 1 && size <= max_label_bytes && no_ascii_control(bytes) {
     True -> Ok(trimmed)
     False -> Error(err)
+  }
+}
+
+pub fn validate_reason(raw: String) -> Result(String, OrganizationError) {
+  let trimmed = string.trim(raw)
+  let bytes = <<trimmed:utf8>>
+  let size = bit_array.byte_size(bytes)
+  case size >= 1 && size <= max_reason_bytes && no_ascii_control(bytes) {
+    True -> Ok(trimmed)
+    False -> Error(InvalidOrganizationReason)
   }
 }
 

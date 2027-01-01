@@ -54,6 +54,7 @@ pub type MembershipError {
   MembershipAlreadyEnded
   LastOwnerProtection(OrgId)
   OrganizationHasActiveManagedAccounts(OrgId)
+  OrganizationIsSuspended
   OrganizationAlreadyDissolved
   DissolveAccountError(account.AccountError)
 }
@@ -80,9 +81,11 @@ pub fn create_home_membership(
   role: OrgRole,
   created_at: Timestamp,
 ) -> Result(Membership, MembershipError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationAlreadyDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationIsSuspended)
+    organization.OrganizationDissolved(..) ->
+      Error(OrganizationAlreadyDissolved)
   })
   case account.ownership {
     OwnedByOrg(owner_org_id) if owner_org_id == org.id ->
@@ -104,9 +107,11 @@ pub fn create_direct_membership(
   role: OrgRole,
   created_at: Timestamp,
 ) -> Result(Membership, MembershipError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationAlreadyDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationIsSuspended)
+    organization.OrganizationDissolved(..) ->
+      Error(OrganizationAlreadyDissolved)
   })
   case account.ownership {
     SelfOwned ->
@@ -131,9 +136,11 @@ pub fn create_engagement_membership(
   role: OrgRole,
   now: Timestamp,
 ) -> Result(Membership, MembershipError) {
-  use _ <- result.try(case organization.is_organization_active(org) {
-    True -> Ok(Nil)
-    False -> Error(OrganizationAlreadyDissolved)
+  use _ <- result.try(case org.lifecycle {
+    organization.OrganizationActive -> Ok(Nil)
+    organization.OrganizationSuspended(..) -> Error(OrganizationIsSuspended)
+    organization.OrganizationDissolved(..) ->
+      Error(OrganizationAlreadyDissolved)
   })
   use _ <- result.try(case engagement.host_org_id == org.id {
     True -> Ok(Nil)
@@ -191,9 +198,9 @@ pub fn ensure_org_retains_usable_owner(
   current_owners: List(OwnerSnapshot),
   removing_subject: Subject,
 ) -> Result(Nil, MembershipError) {
-  case organization.is_organization_active(org) {
-    False -> Ok(Nil)
-    True -> {
+  case organization.is_organization_dissolved(org) {
+    True -> Ok(Nil)
+    False -> {
       let before = count_usable_owners(current_owners)
       case before == 0 {
         True -> Ok(Nil)
@@ -325,7 +332,12 @@ pub fn dissolve_organization(
   )
   use dissolved_org <- result.try(
     organization.mark_organization_dissolved(org, now)
-    |> result.replace_error(OrganizationAlreadyDissolved),
+    |> result.map_error(fn(err) {
+      case err {
+        organization.OrganizationIsSuspended -> OrganizationIsSuspended
+        _ -> OrganizationAlreadyDissolved
+      }
+    }),
   )
   use _ <- result.try(case other_managed_accounts_non_terminated == 0 {
     True -> Ok(Nil)
