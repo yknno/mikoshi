@@ -48,6 +48,22 @@ redact({database_config, _, PoolSize, ConnectTimeoutMs, AutoMigrate}) ->
     {database_config, ?REDACTED, PoolSize, ConnectTimeoutMs, AutoMigrate};
 redact({bearer_credential, _, Scopes}) ->
     {bearer_credential, ?REDACTED, redact(Scopes)};
+redact({onboarding_ticket, Id, _}) ->
+    {onboarding_ticket, Id, ?REDACTED};
+redact({login_attempt_cookie, Id, _}) ->
+    {login_attempt_cookie, Id, ?REDACTED};
+redact({login_state_token, Id, _}) ->
+    {login_state_token, Id, ?REDACTED};
+redact({flow_browser_cookie, Id, _}) ->
+    {flow_browser_cookie, Id, ?REDACTED};
+redact({session_cookie, Id, _}) ->
+    {session_cookie, Id, ?REDACTED};
+redact({consent_csrf_token, Id, _}) ->
+    {consent_csrf_token, Id, ?REDACTED};
+redact({yata_config, Origin, BasePath, Cid, _, Cb, Portal, Endpoints}) ->
+    {yata_config, Origin, BasePath, Cid, ?REDACTED, Cb, Portal, Endpoints};
+redact({mikoshi_config, Kukuri, Cid, _, Endpoints, Aud, _, PortalCid, PortalRedir}) ->
+    {mikoshi_config, redact(Kukuri), Cid, ?REDACTED, Endpoints, Aud, ?REDACTED, PortalCid, PortalRedir};
 redact({Key, Value}) ->
     case is_secret_key(Key) of
         true -> {Key, ?REDACTED};
@@ -76,4 +92,40 @@ is_secret_key(<<"current_client_secret_pepper">>) -> true;
 is_secret_key(previous_client_secret_peppers) -> true;
 is_secret_key("previous_client_secret_peppers") -> true;
 is_secret_key(<<"previous_client_secret_peppers">>) -> true;
+is_secret_key(client_secret) -> true;
+is_secret_key("client_secret") -> true;
+is_secret_key(<<"client_secret">>) -> true;
+is_secret_key(google_client_secret) -> true;
+is_secret_key("google_client_secret") -> true;
+is_secret_key(<<"google_client_secret">>) -> true;
+is_secret_key(operator_bearer_token) -> true;
+is_secret_key("operator_bearer_token") -> true;
+is_secret_key(<<"operator_bearer_token">>) -> true;
+is_secret_key(id_token) -> true;
+is_secret_key("id_token") -> true;
+is_secret_key(<<"id_token">>) -> true;
+is_secret_key(code_verifier) -> true;
+is_secret_key("code_verifier") -> true;
+is_secret_key(<<"code_verifier">>) -> true;
+is_secret_key(invitation_token) -> true;
+is_secret_key("invitation_token") -> true;
+is_secret_key(<<"invitation_token">>) -> true;
+is_secret_key(onboarding_ticket) -> true;
+is_secret_key("onboarding_ticket") -> true;
+is_secret_key(<<"onboarding_ticket">>) -> true;
+is_secret_key(ticket) -> true;
+is_secret_key("ticket") -> true;
+is_secret_key(<<"ticket">>) -> true;
+is_secret_key(ticket_secret) -> true;
+is_secret_key("ticket_secret") -> true;
+is_secret_key(<<"ticket_secret">>) -> true;
+is_secret_key(cookie_secret) -> true;
+is_secret_key("cookie_secret") -> true;
+is_secret_key(<<"cookie_secret">>) -> true;
+is_secret_key(access_token) -> true;
+is_secret_key("access_token") -> true;
+is_secret_key(<<"access_token">>) -> true;
+is_secret_key(refresh_token) -> true;
+is_secret_key("refresh_token") -> true;
+is_secret_key(<<"refresh_token">>) -> true;
 is_secret_key(_) -> false.

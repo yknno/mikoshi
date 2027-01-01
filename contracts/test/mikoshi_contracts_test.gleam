@@ -163,3 +163,92 @@ pub fn account_status_notification_test() {
   assert event.status == mikoshi_contracts.AccountSuspended
   assert event.occurred_at == now
 }
+
+pub fn asserted_email_and_normalization_test() {
+  assert mikoshi_contracts.inspect_asserted_email(
+      mikoshi_contracts.no_asserted_email(),
+    )
+    == mikoshi_contracts.NoEmailView
+
+  let assert Ok(uv) = mikoshi_contracts.unverified_email("  Bob@Example.COM ")
+  assert mikoshi_contracts.inspect_asserted_email(uv)
+    == mikoshi_contracts.UnverifiedEmailView("Bob@Example.COM")
+
+  // Gmail dots and plus tags are preserved verbatim (only ASCII lowercased).
+  let assert Ok(ve) = mikoshi_contracts.verified_email("  A.B+tag@Gmail.COM ")
+  assert mikoshi_contracts.inspect_asserted_email(ve)
+    == mikoshi_contracts.VerifiedEmailView(
+      raw: "A.B+tag@Gmail.COM",
+      normalized: "a.b+tag@gmail.com",
+    )
+
+  assert mikoshi_contracts.normalize_email("")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("no-at-sign")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("a@b@c.com")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("a b@example.com")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("a@.example.com")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("a@example..com")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+  assert mikoshi_contracts.normalize_email("a@example.com.")
+    == Error(mikoshi_contracts.InvalidEmailFormat)
+}
+
+pub fn verified_external_identity_validation_test() {
+  let assert Ok(now) = mikoshi_kernel.timestamp_from_unix_seconds(1_700_000_000)
+  let assert Ok(email) = mikoshi_contracts.verified_email("alice@example.com")
+  let assert Ok(id) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "Google",
+      provider_sub: "12345",
+      email: email,
+      display_name: Some("  Alice  "),
+      given_name: Some("   "),
+      family_name: None,
+      picture_url: Some("http://insecure.example.com/p.png"),
+      locale: Some("ja"),
+      authenticated_at: now,
+      amr: ["ext_oidc"],
+      acr: None,
+    )
+  assert mikoshi_contracts.verified_identity_provider(id) == "google"
+  assert mikoshi_contracts.verified_identity_sub(id) == "12345"
+  assert mikoshi_contracts.verified_identity_display_name(id) == Some("Alice")
+  assert mikoshi_contracts.verified_identity_given_name(id) == None
+  assert mikoshi_contracts.verified_identity_picture_url(id) == None
+  assert mikoshi_contracts.verified_identity_locale(id) == Some("ja")
+
+  assert mikoshi_contracts.new_verified_external_identity(
+      provider: "google!",
+      provider_sub: "12345",
+      email: email,
+      display_name: None,
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: now,
+      amr: [],
+      acr: None,
+    )
+    == Error(mikoshi_contracts.InvalidProviderName)
+
+  assert mikoshi_contracts.new_verified_external_identity(
+      provider: "google",
+      provider_sub: " ",
+      email: email,
+      display_name: None,
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: now,
+      amr: [],
+      acr: None,
+    )
+    == Error(mikoshi_contracts.InvalidProviderSubject)
+}

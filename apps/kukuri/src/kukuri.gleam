@@ -17,6 +17,17 @@ fn get_plain_args() -> List(String)
 @external(erlang, "os_signal_ffi", "halt_with_code")
 fn halt_with_code(code: Int) -> Nil
 
+/// Public wrapper exposing BEAM plain CLI args so composition roots
+/// (`apps/mikoshi`) do not need duplicate Erlang FFI files.
+pub fn cli_args() -> List(String) {
+  get_plain_args()
+}
+
+/// Public wrapper halting the BEAM VM with an exit status code.
+pub fn halt(code: Int) -> Nil {
+  halt_with_code(code)
+}
+
 pub type CliCommand {
   ServeCommand
   MigrateCommand

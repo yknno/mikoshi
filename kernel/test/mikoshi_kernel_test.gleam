@@ -793,3 +793,47 @@ pub fn public_ip_address_validation_test() {
   let assert Error(mikoshi_kernel.InvalidBackChannelLogoutUri(_)) =
     mikoshi_kernel.new_backchannel_logout_uri("https://[3fff:fff::1]/bcl")
 }
+
+pub fn phase2_credentials_roundtrip_and_cross_prefix_test() {
+  let assert Ok(aid) = mikoshi_kernel.new_login_attempt_id("att-42")
+  assert mikoshi_kernel.login_attempt_id_to_string(aid) == "att-42"
+  let assert Ok(tid) = mikoshi_kernel.new_onboarding_ticket_id("inv-99")
+  assert mikoshi_kernel.onboarding_ticket_id_to_string(tid) == "inv-99"
+
+  assert credential.invite_staging_cookie_name == "__Host-yata_invite"
+  assert credential.login_attempt_cookie_name(aid)
+    == Ok("__Host-yata_login_att-42")
+
+  let assert Ok(cookie) =
+    credential.new_login_attempt_cookie(aid, "sec_0123456789abcdef")
+  let cookie_wire = credential.login_attempt_cookie_to_string(cookie)
+  assert cookie_wire == "yac1.att-42.sec_0123456789abcdef"
+  assert credential.parse_login_attempt_cookie(cookie_wire) == Ok(cookie)
+
+  let assert Ok(state) =
+    credential.new_login_state_token(aid, "st_0123456789abcdef")
+  let state_wire = credential.login_state_token_to_string(state)
+  assert state_wire == "yas1.att-42.st_0123456789abcdef"
+  assert credential.parse_login_state_token(state_wire) == Ok(state)
+
+  let assert Ok(ticket) =
+    credential.new_onboarding_ticket(tid, "tk_0123456789abcdef")
+  let ticket_wire = credential.onboarding_ticket_to_string(ticket)
+  assert ticket_wire == "mit1.inv-99.tk_0123456789abcdef"
+  assert credential.parse_onboarding_ticket(ticket_wire) == Ok(ticket)
+
+  // Cross-prefix rejection.
+  assert credential.parse_login_attempt_cookie(state_wire)
+    == Error(credential.InvalidCredentialFormat("login_attempt_cookie"))
+  assert credential.parse_login_state_token(ticket_wire)
+    == Error(credential.InvalidCredentialFormat("login_state_token"))
+  assert credential.parse_onboarding_ticket(cookie_wire)
+    == Error(credential.InvalidCredentialFormat("onboarding_ticket"))
+
+  // Rejects oversized and non-segment characters.
+  let long_seg = string.repeat("a", 129)
+  assert credential.new_onboarding_ticket(tid, long_seg)
+    == Error(credential.InvalidCredentialSegment("secret"))
+  assert credential.new_login_attempt_cookie(aid, "bad.secret")
+    == Error(credential.InvalidCredentialSegment("secret"))
+}

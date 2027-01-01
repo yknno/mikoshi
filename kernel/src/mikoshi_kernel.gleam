@@ -48,6 +48,14 @@ pub opaque type RefreshTokenId {
   RefreshTokenId(String)
 }
 
+pub opaque type LoginAttemptId {
+  LoginAttemptId(String)
+}
+
+pub opaque type OnboardingTicketId {
+  OnboardingTicketId(String)
+}
+
 pub opaque type KeyId {
   KeyId(String)
 }
@@ -145,6 +153,31 @@ pub fn new_refresh_token_id(
 
 pub fn refresh_token_id_to_string(refresh_token_id: RefreshTokenId) -> String {
   let RefreshTokenId(value) = refresh_token_id
+  value
+}
+
+pub fn new_login_attempt_id(
+  value: String,
+) -> Result(LoginAttemptId, KernelError) {
+  validate_identifier("login_attempt_id", value) |> result.map(LoginAttemptId)
+}
+
+pub fn login_attempt_id_to_string(login_attempt_id: LoginAttemptId) -> String {
+  let LoginAttemptId(value) = login_attempt_id
+  value
+}
+
+pub fn new_onboarding_ticket_id(
+  value: String,
+) -> Result(OnboardingTicketId, KernelError) {
+  validate_identifier("onboarding_ticket_id", value)
+  |> result.map(OnboardingTicketId)
+}
+
+pub fn onboarding_ticket_id_to_string(
+  onboarding_ticket_id: OnboardingTicketId,
+) -> String {
+  let OnboardingTicketId(value) = onboarding_ticket_id
   value
 }
 

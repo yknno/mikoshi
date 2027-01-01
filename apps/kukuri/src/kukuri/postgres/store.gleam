@@ -428,15 +428,56 @@ pub fn new_store_with_retry_limit(
   )
 }
 
-/// Creates a PostgreSQL-backed `Store` with an explicit transient retry limit
+/// Opaque handle exposing both a standard `Store` and `run_composed_write_tx`
+/// while sharing a single reentrancy guard across both APIs.
+pub opaque type ComposedStore {
+  ComposedStore(
+    conn: pog.Connection,
+    guard_ref: StoreGuardRef,
+    retry_limit: Int,
+    notifier_port: NotifierPort,
+  )
+}
+
+pub type ComposedTxAbort(e) {
+  AbortBusiness(e)
+  AbortStore(StoreError)
+}
+
+pub type ComposedTxError(e) {
+  ComposedTxAborted(e)
+  ComposedTxStoreError(StoreError)
+}
+
+/// Creates a `ComposedStore` with default transient retry limit and `notifier_port`.
+pub fn new_composed_store_with_notifier(
+  conn: pog.Connection,
+  notifier_port: NotifierPort,
+) -> ComposedStore {
+  new_composed_store(conn, default_max_transient_retries, notifier_port)
+}
+
+/// Creates a `ComposedStore` with an explicit transient retry limit (clamped to `>= 0`)
 /// and a post-commit `NotifierPort`.
-pub fn new_store_with_retry_limit_and_notifier(
+pub fn new_composed_store(
   conn: pog.Connection,
   max_transient_retries: Int,
   notifier_port: NotifierPort,
-) -> Store {
-  let guard_ref = new_guard_ref()
-  let retry_limit = int.max(max_transient_retries, 0)
+) -> ComposedStore {
+  ComposedStore(
+    conn: conn,
+    guard_ref: new_guard_ref(),
+    retry_limit: int.max(max_transient_retries, 0),
+    notifier_port: notifier_port,
+  )
+}
+
+/// Builds a `Store` sharing `composed`'s reentrancy guard, retry limit, and notifier.
+pub fn store_from_composed(composed: ComposedStore) -> Store {
+  let conn = composed.conn
+  let guard_ref = composed.guard_ref
+  let retry_limit = composed.retry_limit
+  let notifier_port = composed.notifier_port
 
   Store(
     run_transaction: fn(callback) {
@@ -496,9 +537,164 @@ pub fn new_store_with_retry_limit_and_notifier(
   )
 }
 
+/// Runs a caller-composed read-write transaction passing the raw `pog.Connection`,
+/// `kukuri` `Repositories`, and query-error classifier (recording SQLSTATE `40001`
+/// and `40P01` for automatic retry). Reuses the same `pgo` checkout, reentrancy
+/// guard, transient retry policy, and post-commit `kagura` wakeup signals.
+pub fn run_composed_write_tx(
+  composed: ComposedStore,
+  callback: fn(pog.Connection, Repositories, fn(pog.QueryError) -> StoreError) ->
+    Result(a, ComposedTxAbort(e)),
+) -> Result(a, ComposedTxError(e)) {
+  case acquire_guard(composed.guard_ref) {
+    False -> Error(ComposedTxStoreError(StorageFailure(reentrant_error_msg)))
+    True -> {
+      use <- exception.defer(fn() { release_guard(composed.guard_ref) })
+      run_composed_write_tx_with_retry(
+        composed.conn,
+        callback,
+        composed.notifier_port,
+        1,
+        composed.retry_limit,
+      )
+    }
+  }
+}
+
+/// Creates a PostgreSQL-backed `Store` with an explicit transient retry limit
+/// and a post-commit `NotifierPort`.
+pub fn new_store_with_retry_limit_and_notifier(
+  conn: pog.Connection,
+  max_transient_retries: Int,
+  notifier_port: NotifierPort,
+) -> Store {
+  new_composed_store(conn, max_transient_retries, notifier_port)
+  |> store_from_composed
+}
+
 type InternalTxAbort {
   TxCallbackAbort
   TxSetupError(StoreError)
+}
+
+type InternalComposedAbort(e) {
+  ComposedBusinessAbort(e)
+  ComposedStoreAbort(StoreError)
+}
+
+fn run_composed_write_tx_with_retry(
+  conn: pog.Connection,
+  callback: fn(pog.Connection, Repositories, fn(pog.QueryError) -> StoreError) ->
+    Result(a, ComposedTxAbort(e)),
+  notifier_port: NotifierPort,
+  attempt: Int,
+  retries_left: Int,
+) -> Result(a, ComposedTxError(e)) {
+  let transient_box = process.new_subject()
+  let staged_box = process.new_subject()
+  use <- exception.defer(fn() {
+    let _ = drain_last_reason(transient_box, None)
+    let _ = drain_staged_signals(staged_box, kagura.no_signal())
+    Nil
+  })
+  let classify = fn(qerr) { map_query_error(qerr, transient_box) }
+  let res =
+    pog.transaction(conn, fn(tx_conn) {
+      let repos = build_repos(tx_conn, False, transient_box, staged_box)
+      case callback(tx_conn, repos, classify) {
+        Ok(value) -> Ok(value)
+        Error(AbortBusiness(err)) -> Error(ComposedBusinessAbort(err))
+        Error(AbortStore(err)) -> Error(ComposedStoreAbort(err))
+      }
+    })
+  let recorded_transient = drain_last_reason(transient_box, None)
+  let staged_signal = drain_staged_signals(staged_box, kagura.no_signal())
+  case res {
+    Ok(value) ->
+      case recorded_transient {
+        Some(reason) ->
+          retry_composed_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
+        None -> {
+          let _ =
+            kagura.run_transactional(
+              execute_tx: fn(body) { body(Nil) },
+              notify_committed: notifier_port.notify,
+              body: fn(_) { Ok(#(Nil, staged_signal)) },
+            )
+          Ok(value)
+        }
+      }
+    Error(pog.TransactionRolledBack(ComposedBusinessAbort(err))) ->
+      case recorded_transient {
+        Some(reason) ->
+          retry_composed_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
+        None -> Error(ComposedTxAborted(err))
+      }
+    Error(pog.TransactionRolledBack(ComposedStoreAbort(err))) ->
+      case recorded_transient {
+        Some(reason) ->
+          retry_composed_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
+        None -> Error(ComposedTxStoreError(err))
+      }
+    Error(pog.TransactionQueryError(err)) ->
+      case transient_reason(err) |> option.or(recorded_transient) {
+        Some(reason) ->
+          retry_composed_or_fail(
+            conn,
+            callback,
+            notifier_port,
+            attempt,
+            retries_left,
+            reason,
+          )
+        None -> Error(ComposedTxStoreError(map_query_error(err, transient_box)))
+      }
+  }
+}
+
+fn retry_composed_or_fail(
+  conn: pog.Connection,
+  callback: fn(pog.Connection, Repositories, fn(pog.QueryError) -> StoreError) ->
+    Result(a, ComposedTxAbort(e)),
+  notifier_port: NotifierPort,
+  attempt: Int,
+  retries_left: Int,
+  reason: String,
+) -> Result(a, ComposedTxError(e)) {
+  case retries_left > 0 {
+    True -> {
+      process.sleep(retry_backoff_step_ms * attempt)
+      run_composed_write_tx_with_retry(
+        conn,
+        callback,
+        notifier_port,
+        attempt + 1,
+        retries_left - 1,
+      )
+    }
+    False -> Error(ComposedTxStoreError(Retryable(reason)))
+  }
 }
 
 fn run_write_tx_with_retry(

@@ -49,9 +49,29 @@ dir = "domains/grant"
 extends = "pkg:check"
 dir = "domains/flow"
 
+[tasks."check:authn"]
+extends = "pkg:check"
+dir = "domains/authn"
+
+[tasks."check:account"]
+extends = "pkg:check"
+dir = "domains/account"
+
 [tasks."check:kukuri"]
 extends = "pkg:check"
 dir = "apps/kukuri"
+
+[tasks."check:mitama"]
+extends = "pkg:check"
+dir = "apps/mitama"
+
+[tasks."check:yata"]
+extends = "pkg:check"
+dir = "apps/yata"
+
+[tasks."check:mikoshi"]
+extends = "pkg:check"
+dir = "apps/mikoshi"
 
 [tasks."test:kernel"]
 extends = "pkg:test"
@@ -85,9 +105,29 @@ dir = "domains/grant"
 extends = "pkg:test"
 dir = "domains/flow"
 
+[tasks."test:authn"]
+extends = "pkg:test"
+dir = "domains/authn"
+
+[tasks."test:account"]
+extends = "pkg:test"
+dir = "domains/account"
+
 [tasks."test:kukuri"]
 extends = "pkg:test"
 dir = "apps/kukuri"
+
+[tasks."test:mitama"]
+extends = "pkg:test"
+dir = "apps/mitama"
+
+[tasks."test:yata"]
+extends = "pkg:test"
+dir = "apps/yata"
+
+[tasks."test:mikoshi"]
+extends = "pkg:test"
+dir = "apps/mikoshi"
 
 [tasks."fmt:kernel"]
 extends = "pkg:fmt"
@@ -121,9 +161,29 @@ dir = "domains/grant"
 extends = "pkg:fmt"
 dir = "domains/flow"
 
+[tasks."fmt:authn"]
+extends = "pkg:fmt"
+dir = "domains/authn"
+
+[tasks."fmt:account"]
+extends = "pkg:fmt"
+dir = "domains/account"
+
 [tasks."fmt:kukuri"]
 extends = "pkg:fmt"
 dir = "apps/kukuri"
+
+[tasks."fmt:mitama"]
+extends = "pkg:fmt"
+dir = "apps/mitama"
+
+[tasks."fmt:yata"]
+extends = "pkg:fmt"
+dir = "apps/yata"
+
+[tasks."fmt:mikoshi"]
+extends = "pkg:fmt"
+dir = "apps/mikoshi"
 
 [tasks.check]
 description = "Download deps, build (--warnings-as-errors), test, and format-check all packages sequentially"
@@ -136,7 +196,12 @@ run = [
   { task = "check:session" },
   { task = "check:grant" },
   { task = "check:flow" },
+  { task = "check:authn" },
+  { task = "check:account" },
   { task = "check:kukuri" },
+  { task = "check:mitama" },
+  { task = "check:yata" },
+  { task = "check:mikoshi" },
 ]
 
 [tasks.test]
@@ -150,7 +215,12 @@ run = [
   { task = "test:session" },
   { task = "test:grant" },
   { task = "test:flow" },
+  { task = "test:authn" },
+  { task = "test:account" },
   { task = "test:kukuri" },
+  { task = "test:mitama" },
+  { task = "test:yata" },
+  { task = "test:mikoshi" },
 ]
 
 [tasks.fmt]
@@ -164,5 +234,10 @@ run = [
   { task = "fmt:session" },
   { task = "fmt:grant" },
   { task = "fmt:flow" },
+  { task = "fmt:authn" },
+  { task = "fmt:account" },
   { task = "fmt:kukuri" },
+  { task = "fmt:mitama" },
+  { task = "fmt:yata" },
+  { task = "fmt:mikoshi" },
 ]

@@ -9,12 +9,13 @@ import kukuri/usecase/types.{
   ClearSessionCookie, ClientCredentials, ClientPolicy, ClientSecretRequired,
   Consent, ConsentNotCovered, Contract, CookieDirectives, Credential,
   CryptoFailure, Flow, GraceClockSkew, GraceParameterMismatch, Grant,
-  GrantClientMismatch, GrantRevoked, InvalidClientSecret, InvalidConfig,
-  KeepFlowBrowserCookie, KeepSessionCookie, Kernel, Keyring, LogoutCsrfRejected,
-  NotFound, RedirectAccessDenied, RedirectInvalidRequest, RedirectInvalidScope,
-  RedirectLoginRequired, RedirectServerError, RedirectTemporarilyUnavailable,
-  Refresh, RefreshTokenExpired, RefreshTokenRevoked, ReplayDetected, Session,
-  Storage, UserInfo, redirect_error_code_to_string,
+  GrantClientMismatch, GrantRevoked, InactiveTokenSubject, InvalidClientSecret,
+  InvalidConfig, KeepFlowBrowserCookie, KeepSessionCookie, Kernel, Keyring,
+  LogoutCsrfRejected, NotFound, RedirectAccessDenied, RedirectInvalidRequest,
+  RedirectInvalidScope, RedirectLoginRequired, RedirectServerError,
+  RedirectTemporarilyUnavailable, Refresh, RefreshTokenExpired,
+  RefreshTokenRevoked, ReplayDetected, Session, Storage, TokenClaimsUnavailable,
+  UserInfo, redirect_error_code_to_string,
 }
 import kukuri_client
 import kukuri_flow
@@ -131,7 +132,7 @@ fn map_userinfo_error(error: UsecaseError) -> MappedError {
         False,
         "openid scope is required",
       )
-    UserInfo(types.UserInfoSourceUnavailable(_)) ->
+    UserInfo(types.UserInfoSourceUnavailable(_)) | TokenClaimsUnavailable(_) ->
       mapped(
         TemporarilyUnavailable,
         503,
@@ -200,6 +201,7 @@ fn map_userinfo_error(error: UsecaseError) -> MappedError {
     | Claim(_)
     | Flow(_)
     | Credential(_)
+    | InactiveTokenSubject
     | LogoutCsrfRejected ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -221,7 +223,8 @@ fn map_revoke_error(error: UsecaseError) -> MappedError {
       )
     Storage(StorageFailure(_))
     | Storage(StoreRetryable(_))
-    | Storage(Conflict(_)) ->
+    | Storage(Conflict(_))
+    | TokenClaimsUnavailable(_) ->
       mapped(
         TemporarilyUnavailable,
         503,
@@ -279,6 +282,7 @@ fn map_revoke_error(error: UsecaseError) -> MappedError {
     | Flow(_)
     | ClientCredentials(_)
     | UserInfo(_)
+    | InactiveTokenSubject
     | LogoutCsrfRejected ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -308,7 +312,8 @@ fn map_logout_error(error: UsecaseError) -> MappedError {
       )
     Storage(StorageFailure(_))
     | Storage(StoreRetryable(_))
-    | Storage(Conflict(_)) ->
+    | Storage(Conflict(_))
+    | TokenClaimsUnavailable(_) ->
       mapped(
         TemporarilyUnavailable,
         503,
@@ -359,6 +364,7 @@ fn map_logout_error(error: UsecaseError) -> MappedError {
     | Flow(_)
     | ClientCredentials(_)
     | UserInfo(_)
+    | InactiveTokenSubject
     | Credential(_) ->
       mapped(ServerError, 500, InternalError, False, "internal server error")
   }
@@ -378,6 +384,31 @@ fn map_oauth_usecase_error(
         "invalid logout request origin",
       )
 
+    InactiveTokenSubject ->
+      case endpoint {
+        TokenEndpoint -> uniform_invalid_grant()
+        AuthorizeEndpoint | ConsentEndpoint ->
+          mapped(
+            LoginRequired,
+            401,
+            ClientError,
+            False,
+            "authentication required",
+          )
+        ParEndpoint
+        | RevokeEndpoint
+        | UserInfoEndpoint
+        | LogoutEndpoint
+        | AdminEndpoint ->
+          mapped(
+            ServerError,
+            500,
+            InternalError,
+            False,
+            "internal server error",
+          )
+      }
+
     InvalidConfig(_) ->
       mapped(
         ServerError,
@@ -387,7 +418,9 @@ fn map_oauth_usecase_error(
         "server configuration error",
       )
 
-    Storage(StorageFailure(_)) | Storage(StoreRetryable(_)) ->
+    Storage(StorageFailure(_))
+    | Storage(StoreRetryable(_))
+    | TokenClaimsUnavailable(_) ->
       mapped(
         TemporarilyUnavailable,
         503,
@@ -1359,7 +1392,9 @@ fn browser_redirect_error_for(
     | Consent(consent.ResourceRequiresApiScope)
     | Kernel(mikoshi_kernel.InvalidResourceUri(_)) ->
       Some(#(RedirectInvalidRequest, "invalid request"))
-    Storage(StoreRetryable(_)) | Storage(StorageFailure(_)) ->
+    Storage(StoreRetryable(_))
+    | Storage(StorageFailure(_))
+    | TokenClaimsUnavailable(_) ->
       Some(#(RedirectTemporarilyUnavailable, "service temporarily unavailable"))
     Storage(Conflict(_)) ->
       Some(#(RedirectTemporarilyUnavailable, "request conflicted; please retry"))
@@ -1398,6 +1433,7 @@ fn browser_redirect_error_for(
     | ClientPolicy(_)
     | ClientCredentials(_)
     | UserInfo(_)
+    | InactiveTokenSubject
     | Refresh(_)
     | Grant(grant.GrantAlreadyRevoked(_))
     | Grant(grant.GrantIsRevoked(_))
