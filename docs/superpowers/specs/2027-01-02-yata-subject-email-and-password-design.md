@@ -48,6 +48,7 @@ Phase 2（PR #37〜#41）および PR #43 では、最初の認証手段が Goog
 - 別プロセス／S2S 構成（`SignedLoginAssertion`・Outbox）。当面は同一 BEAM・同一 PG での合成トランザクションを維持する。
 - マジックリンクによるパスワードレスログイン。
 - 組織／契約単位のメールドメイン許可・拒否ポリシー。
+- セッション単位の認証強度（`acr`）必須ポリシーおよび Step-up 再認証（2FA／パスキー導入時に改めて設計する）。
 
 ### アンチゴール（満たせない場合は設計違反）
 - **新規 `.erl` FFI ファイルの追加禁止**: 本番 `.erl` ファイル数は **`9`** を維持する。`domains/*` および `apps/{yata,mitama,mikoshi}` への `@external` 追加を禁止する（パスワードハッシュは既存依存 `kryptos/crypto.pbkdf2` を使用）。
@@ -111,15 +112,9 @@ pub type EmailManagementPolicy {
   AuthorityManagedEmail
 }
 
-pub type AllowedAuthMethod {
-  ExternalOidc(provider: String)
-  EmailPassword
-}
-
 pub type AuthCeremonySpec {
   AuthCeremonySpec(
     ticket: OnboardingTicket,
-    allowed_methods: List(AllowedAuthMethod),
     expected_email: String, // normalize_email 済み
     email_policy: EmailManagementPolicy,
     notice: CeremonyNotice,
@@ -128,7 +123,7 @@ pub type AuthCeremonySpec {
 }
 
 /// `yata` が認証を完了した主体を `mitama` へ渡す不透明契約。
-/// 生の Google provider_sub やパスワードの詳細は一切含まない。
+/// 生の Google provider_sub・パスワードの詳細・認証強度（amr/acr/authenticated_at）は含まない。
 pub opaque type AuthenticatedPrincipal {
   AuthenticatedPrincipal(
     yata_subject: YataSubject,
@@ -140,19 +135,19 @@ pub opaque type AuthenticatedPrincipal {
     family_name: Option(String),
     picture_url: Option(String),
     locale: Option(String),
-    authenticated_at: Timestamp,
-    amr: List(String),
-    acr: Option(String),
   )
 }
 ```
 
-- `new_authenticated_principal(...)` は `confirmed_email` に `normalize_email` を通し、profile 文字列・`picture_url`（`https://` 限定）・`amr`・`acr` を既存サニタイザで検証する。
+- `new_authenticated_principal(...)` は `confirmed_email` に `normalize_email` を通し、profile 文字列・`picture_url`（`https://` 限定）を既存サニタイザで検証する。
+- **認証方式の公開と `amr` / `acr` の責務**:
+  - `AllowedAuthMethod` および `AuthCeremonySpec.allowed_methods` は撤去する。ログイン／登録画面で利用可能な認証手段の一覧は 100% `yata` 自身が `/login/context` 等で返す（`mitama` は具象方式を一切知らない）。
+  - `authenticated_at` / `amr`（OIDC なら `["fed"]`、パスワードなら `["pwd"]`）/ `acr`（当面 `None`）は `mitama` を経由せず、`yata` から `kukuri` の `CompletedExternalAuth` へ直接渡す。
 - `AssertedEmail` / `VerifiedExternalIdentity` は `domains/authn`（`google_id_token`）内部の外部 IdP 検証出力として残す（`mitama` へは渡さない）。
 - `LoginResolution` は維持する。
   - `LoginAllowed(subject: Subject, claim_material: ClaimMaterial)`
   - `LoginRejected(audit_reason: String)`
-- **ビルダー判断**: `AuthCeremonySpec.expected_email_hint: Option(String)` は `expected_email: String`（必須・正規化済み）へ置き換える。理由は招待には必ず正規化済み宛先メールがあり、OTP 送信先もこの値を使うため `Option` にする理由がなくなるからである。PR 1 では `mitama` の `to_auth_ceremony_spec` が `[ExternalOidc("google")]` を返し、PR 2 で `[ExternalOidc("google"), EmailPassword]` へ拡張する。
+- **ビルダー判断**: `AuthCeremonySpec.expected_email_hint: Option(String)` は `expected_email: String`（必須・正規化済み）へ置き換える。理由は招待には必ず正規化済み宛先メールがあり、OTP 送信先もこの値を使うため `Option` にする理由がなくなるからである。
 
 ### 4.4 `domains/authn`（`yata_authn`）— 純粋 Gleam（0 FFI）
 以下のモジュールを追加する。
@@ -546,9 +541,9 @@ pub type MailSenderPort {
 ### 7.2 PR 2 の追加ルート
 | メソッド / パス | 認証 | 内容 |
 |---|---|---|
-| `POST /login/password/register/start` | `__Host-` flow Cookie + `__Host-yata_invite` Cookie | `{ password }`。`ceremony.allowed_methods` に `email_password` が含まれることを確認。PBKDF2 計算後に `password_register` OTP チャレンジを作成し、`__Host-yata_otp_<cid>` Cookie（`cookie_hash` 紐づけ）をセットして招待先メールへ 6 桁コード送信。レスポンス `{ challenge_id, expires_in }` |
-| `POST /login/password/register/confirm` | `__Host-` flow Cookie + `__Host-yata_otp_<cid>` Cookie | `{ challenge_id, code }`。OTP 消費後、`M → Y` TX で `YataSubject` + パスワード作成＋`mitama` 紐づけ／参加 → `complete_external_login_with_cookie` → `{ redirect_to }` 返却（`__Host-yata_invite` と OTP Cookie をクリア） |
-| `POST /login/password/authenticate` | `__Host-` flow Cookie（＋`use_invitation: true` 時は `__Host-yata_invite` Cookie） | `{ email, password, use_invitation?: Bool }`（`POST /login/google/start` と同じ規約 — **ビルダー判断**）。未登録／パスワード不一致／停止中すべて同一 `401 invalid_credentials`（ダミー PBKDF2 実行）。`use_invitation: true` 時は §5.6 B の招待解決を行い、`LoginAllowed` なら `__Host-yata_invite` をクリアして `complete_external_login_with_cookie` → `{ redirect_to }`、`LoginRejected` なら招待 Cookie を残して汎用エラーを返す |
+| `POST /login/password/register/start` | `__Host-` flow Cookie + `__Host-yata_invite` Cookie | `{ password }`。`yata` 自身でパスワード登録が有効であることを確認し（`mitama` は関与しない）、招待チケットから `expected_email` を取得。PBKDF2 計算後に `password_register` OTP チャレンジを作成し、`__Host-yata_otp_<cid>` Cookie（`cookie_hash` 紐づけ）をセットして招待先メールへ 6 桁コード送信。レスポンス `{ challenge_id, expires_in }` |
+| `POST /login/password/register/confirm` | `__Host-` flow Cookie + `__Host-yata_otp_<cid>` Cookie | `{ challenge_id, code }`。OTP 消費後、`M → Y` TX で `YataSubject` + パスワード作成＋`mitama` 紐づけ／参加 → `complete_external_login_with_cookie`（`amr: ["pwd"]`, `acr: None`）→ `{ redirect_to }` 返却（`__Host-yata_invite` と OTP Cookie をクリア） |
+| `POST /login/password/authenticate` | `__Host-` flow Cookie（＋`use_invitation: true` 時は `__Host-yata_invite` Cookie） | `{ email, password, use_invitation?: Bool }`（`POST /login/google/start` と同じ規約 — **ビルダー判断**）。未登録／パスワード不一致／停止中すべて同一 `401 invalid_credentials`（ダミー PBKDF2 実行）。`use_invitation: true` 時は §5.6 B の招待解決を行い、`LoginAllowed` なら `__Host-yata_invite` をクリアして `complete_external_login_with_cookie`（`amr: ["pwd"]`, `acr: None`）→ `{ redirect_to }`、`LoginRejected` なら招待 Cookie を残して汎用エラーを返す |
 | `POST /login/password/reset/start` | 同一オリジン POST | `{ email }`。アクティブかつ停止・隔離されていない `YataSubject` が存在すれば `password_reset` OTP 送信、存在しない・停止中・隔離中でもダミー challenge 作成＋`__Host-yata_otp_<cid>` Cookie 設定して同じ `200 { challenge_id, expires_in }` を返す |
 | `POST /login/password/reset/confirm` | `__Host-yata_otp_<cid>` Cookie | `{ challenge_id, code, new_password }`。検証後、`M → Y → K` TX で有効性再確認→既存パスワード置換（未設定なら新規作成）＋ `revoke_subject_sessions_and_grants` → `200 { status: "password_reset_complete" }` |
 | `POST /mitama/me/factors/password/set` | Bearer | `{ new_password }`（パスワード未設定時のみ）。既存セッション維持 |
@@ -556,8 +551,8 @@ pub type MailSenderPort {
 | `POST /mitama/me/factors/password/unlink` | Bearer | `{}`（他に有効かつ非ブロックな手段が 1 つ以上残る場合のみ）。同一 TX で `revoke_subject_sessions_and_grants` |
 
 - **ログイン UI（`/login`）**:
-  - 通常時: Google ログインボタンに加え、「メールアドレス＋パスワード」ログインフォームと「パスワードを忘れた場合」OTP リセット導線を表示。
-  - 招待付き時（`ceremony.allowed_methods` に `"email_password"` あり）: Google での登録／ログインボタンに加え、「招待を使って新規パスワード登録（招待先メールは表示のみ＋パスワード入力→6 桁 OTP）」と「既存のメールアドレス＋パスワードで招待を承諾してログイン（`use_invitation: true`）」の両方を表示する。
+  - 通常時: `yata` が `/login/context` 等で返す有効な認証手段に応じて Google ログインボタンに加え、「メールアドレス＋パスワード」ログインフォームと「パスワードを忘れた場合」OTP リセット導線を表示。
+  - 招待付き時: Google での登録／ログインボタンに加え、「招待を使って新規パスワード登録（招待先メールは表示のみ＋パスワード入力→6 桁 OTP）」と「既存のメールアドレス＋パスワードで招待を承諾してログイン（`use_invitation: true`）」の両方を表示する。
 - **ポータル UI（`/portal`）**:
   - パスワード未設定時: 「パスワードを設定」フォーム。
   - パスワード設定済み時: 「パスワードを変更」フォーム（現在＋新パスワード）＋「パスワードを解除」ボタン（`can_unlink` 準拠）。
@@ -575,7 +570,7 @@ pub type MailSenderPort {
   - 不変条件: 本番 `.erl` 数 **`9`**、`mise run fmt && mise run check && mise run test:browser` 全パス。
 
 ### PR 2: メールアドレス＋パスワード認証一式
-- 対象パッケージ: `contracts`（`to_auth_ceremony_spec` が `EmailPassword` を含むよう変更）、`domains/authn`（`password.gleam`）、`apps/yata`（v3）、`apps/mitama`（原則 **`to_auth_ceremony_spec` の 1 行変更のみ**、スキーマ・リポジトリ無変更）、`apps/mikoshi`（HTTP / UI）、`e2e/`。
+- 対象パッケージ: `domains/authn`（`password.gleam`）、`apps/yata`（v3）、`apps/mikoshi`（HTTP / UI）、`e2e/`（**`contracts`・`domains/account`・`apps/mitama` は変更 0 行**）。
 - **検証マトリクス**:
   - ドメイン単体テスト: `password.gleam`（12..128 バイト境界、NUL 拒否、PHC エンコード／検証、ダミー検証）。
   - PostgreSQL / HTTP 統合テスト: 招待→パスワード＋OTP 登録→ログイン→Google 追加連携→パスワード解除→再ログイン→パスワード変更→パスワードリセット（リセット前 `flow_id` の拒否＋セッション失効）、既存メール保有時の招待拒否（暗黙マージ防止）、列挙防止（未登録メールでも同一ステータス）。
