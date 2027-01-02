@@ -1,326 +1,324 @@
-# `YataSubject` 境界刷新・メール確認（OTP）・パスワード認証 設計仕様書
+# 可用性分離（3 独立 DB プール＋Outbox）・単一アカウント認証（薄レルム）・メール確認（OTP）・パスワード認証 設計仕様書
 
-- **作成日**: 2027-01-02
+- **作成日**: 2027-01-02（全面改訂）
 - **対象リポジトリ**: `/home/antigravity/yknno/mikoshi`（ベースコミット: `8502db5` / PR #43 マージ済み）
 - **ステータス**: 設計承認待ち（実装前レビュー対象）
 - **前提**: 本番運用開始前のため、ユーザー合意のもと PostgreSQL スキーマの破壊的更新を許容する
 
 ---
 
-## 1. 背景と目的（Intent & Why）
+## 1. 背景と設計転換（Intent & Why）
 
-Phase 2（PR #37〜#41）および PR #43 では、最初の認証手段が Google OIDC のみであったため、`yata` を「`Subject` を持たず外部 IdP から得た `(provider, provider_sub)`（[`VerifiedExternalIdentity`](../../../contracts/src/mikoshi_contracts.gleam#L232-L246)）を `mitama` へ渡すだけの層」として実装した。その結果、次の構造的なねじれが生じた。
+Phase 2（PR #37〜#41）、PR #43、および本 PR の初版（`YataSubject` 案）を通じて、次の 2 つの構造的なねじれが顕在化した。
 
-1. 認証手段の永続状態（`mitama_external_identities`、`1:N` のリンク／解除、運営ブロック `mitama_operator_identity_blocks`）が組織・契約・ライフサイクル層である `mitama` に入り込んでいる。
-2. [`Account`](../../../domains/account/src/mitama_account/account.gleam#L75-L83) 自身は確認済みメールアドレスを持たず、[`claims_projection.gleam`](../../../domains/account/src/mitama_account/claims_projection.gleam#L18-L41) が外部 IdP の `email` クレームから投影しているため、「Google は `provider_sub` で紐づけたまま、アカウントの確認済みメールアドレスを別アドレスへ変更・確認する」ことができない。
-3. この境界のまま「メールアドレス＋パスワード」「メール確認（OTP）」「将来の 2FA パスキー／パスワードレスパスキー」を追加すると、1 つの認証資格情報が `mitama`（メール）と `yata`（パスワードハッシュ／OTP）に引き裂かれ、双方向の呼び合いと同期ズレを招く。
+1. **認証層への認可の混入**: 「組織管理アカウント（`OwnedByOrg`）」と「個人アカウント（`SelfOwned`）」を認証層（`yata`）で区別しようとした結果、`AuthorityManagedEmail` のような歪なフラグや `AllowedAuthMethod` の境界漏れ、あるいは「同一メールで複数レルムに別 `Subject` を持つ」アカウント切替の複雑さが次々に噴出した。
+2. **共有 DB プール・共有トランザクションによる可用性喪失**: `kukuri`・`yata`・`mitama` が 1 つの PostgreSQL プールと共有トランザクション（`M -> Y -> K`）を握っているため、最も QPS が跳ねやすい `POST /mitama/access/check` で `mitama` が飽和した瞬間に、`yata`（ログイン）も `kukuri`（トークン更新・UserInfo）も巻き添えで共倒れする。
 
-本設計では **モデル 1** を採用し、`yata` が自身の認証主体 ID（**`YataSubject` / `yid_...`**）を発行・所有し、その内側に「確認済みメール（＋OTP 検証・`MailSenderPort`）」「Google 等の外部 IdP 紐づけ」「パスワード」「将来のパスキー」を閉じ込める。`mitama` はプロバイダ詳細とメール保持を手放し、[`Account`](../../../domains/account/src/mitama_account/account.gleam#L75-L83)（RP へ発行する OIDC `sub` = `usr_...`）と `YataSubject` を **`0..1 : 1`** で結ぶ組織・所有権・ライフサイクル管理層へ純化する。
+本仕様書ではこの 2 点を根本から解き直し、次の 3 本柱で再構成する。
 
-なお、前回検討していた「組織／契約単位のメールドメイン制限」は、招待チケット必須・`PartnerOrg` 所有権判定という現行構造のもとでは不要かつ Google 前提に寄りすぎるため本設計から除外した。
+1. **`yata`（純粋な認証・アカウント台帳）**: 全ユーザーを対等な **単一種類のアカウント（`Subject` = `usr_...`）** として扱う。一番外側に薄い **`realm_id` 名前空間**（`yata_realms`）だけ敷き、メール・外部 IdP の一意制約を `(realm_id, ...)` で切る。ただし **当面は全ユーザーを既定レルム `'default'` に入れ、ログイン時のレルム指定 UI やアカウント切替ピッカーは作らない**（将来の企業専用 SAML レルムや空間分離にスキーマ破壊なしで備えるための最小限の受け皿）。
+2. **`mitama`（純粋な認可・組織・契約・`check_access`）**: 認証資格情報もアカウント所有権（`OwnedByOrg` / `SelfOwned`）も一切持たない。社員と外部協力者の違いは **`Membership`（`Direct` / `UnderEngagement`）と `Engagement`（`PartnerOrg` / `PartnerIndividual`）** だけで表す。派遣元組織 `X` がメンバーの `Direct` 所属を停止／解除すれば、`mitama.check_access` は `yata` や `kukuri` を一切待たずに **`0ms` で自 DB のみから `X` と派遣先 `A` / `B` を同時遮断** する。
+3. **3 独立 DB プール＋`kagura` Outbox によるバルクヘッド隔離**: `kukuri_pool`・`yata_pool`・`mitama_pool` の 3 プールに完全分離し、**パッケージをまたぐ共有トランザクションを廃止** する（設定により別 DB インスタンス／別スキーマへそのまま分離可能）。サービス間の状態波及は既存 [`kagura`](../../../kagura/gleam.toml) の Outbox トピックと単調連番・カットオフ時刻で非同期・冪等に収束させる。
 
 ---
 
 ## 2. ゴール・非ゴール・アンチゴール
 
 ### ゴール
-1. **`YataSubject` 境界への刷新（PR 1）**
-   - `yata` が `YataSubject`（`yid_<32hex>`）を発行し、確認済みメールアドレス（アクティブな `YataSubject` 間で一意）、`EmailManagementPolicy`（`SelfManagedEmail` / `AuthorityManagedEmail`）、`1:N` 認証手段（Google OIDC、PR 2 でパスワード）、外部 IdP 運営ブロック、OTP メール確認チャレンジをすべて所有する。
-   - `mitama` から `mitama_external_identities` / `mitama_operator_identity_blocks` およびプロバイダ知識を撤去し、`mitama_principal_bindings`（`0..1 YataSubject <-> 1 Account`）へ置き換える。
-   - OIDC `ClaimMaterial`（`IdTokenClaimsPort` / `UserInfoClaimsPort`）は `apps/mikoshi` で合成する（`mitama` が `Account`・所有組織の有効性と `AccountProfile` を検証・供給し、`yata` が `YataSubject` の有効性と `confirmed_email` を検証・供給する）。
-2. **`MailSenderPort` と確認コード（OTP）基盤（PR 1）**
-   - `yata` 内に `MailSenderPort` を定義し、開発用ログ出力アダプタ（`dev_log_mail_sender`）と自動テスト／E2E 用メモリ捕捉アダプタ（`memory_capture_mail_sender`）を実装する。
-   - 確認方式は **画面に 6 桁ワンタイム確認コードを入力する方式** とする（別端末やメールアプリで開かれても元のブラウザタブの `__Host-` Cookie 付き OAuth フローを完了できる）。
-3. **ポータルでの確認済みメール変更・Google 追加連携・解除（PR 1）**
-   - `SelfManagedEmail`（個人所有アカウント）のみ、`/portal` から 6 桁 OTP 検証を経て確認済みメールアドレスを変更できる（Google の `provider_sub` 紐づけは維持し、保護のため同一トランザクションで `kukuri.revoke_subject_sessions_and_grants_with_repos` を呼ぶ）。
-   - `AuthorityManagedEmail`（組織貸与アカウント）は本人によるメール変更を禁止し、追加連携する外部 IdP も `confirmed_normalized_email` と一致する `VerifiedEmail` を返すものだけに限定する。
-   - Google 追加連携は既存の `/login/google/callback` を `yata_login_attempts.intent = 'login' | 'link'` で再利用する（追加の Google リダイレクト URI 登録は不要）。
-4. **メールアドレス＋パスワード認証一式（PR 2、原則 `mitama` 無変更）**
-   - 招待 URL（`/invite#<ticket>`）→ パスワード設定＋招待先メール宛 6 桁 OTP 送信 → コード検証で `YataSubject` 作成・`mitama` 紐づけ／参加・`kukuri` ログイン完了。
-   - 通常の `email + password` ログイン（列挙防止のダミー PBKDF2 検証付き）。
-   - ログイン画面からの OTP パスワードリセット（同一トランザクションで `revoke_subject_sessions_and_grants_with_repos`）。
-   - `/portal` でのパスワード追加・変更・解除（常に有効な非ブロック認証手段が 1 つ以上残ることを強制し、変更・解除時に `revoke_subject_sessions_and_grants_with_repos`）。
+1. **障害隔離（バルクヘッド可用性）**
+   - `mitama` DB が飽和・停止していても、既存ユーザーのログイン（Google / パスワード）、OTP メール変更、パスワード変更／リセット、認証手段追加／解除、`/oauth/token` リフレッシュ、`/oauth/userinfo` が動作し続けること。
+   - `yata` DB や Google OIDC、メール送信が停止していても、有効な Access Token に対する `POST /mitama/access/check`（および `mitama` 内の組織管理操作）が動作し続けること。
+   - `yata`・`mitama` が両方停止していても、`kukuri` 内の既存セッションによるトークン更新・UserInfo は動作し続けること（ただし停止直後の失効は Outbox 収束後になるトレードオフを受け入れる）。
+2. **薄い `realm_id` 名前空間と単一アカウント台帳（`yata`）**
+   - `yata_realms`（既定 `'default'` をマイグレーションで投入、`allow_open_registration = FALSE`）と単一種類の `yata_accounts`（共通 `Subject`、`confirmed_email`、`AccountProfile`、`security_version`、`projection_seq`）。
+3. **純粋な認可モデル（`mitama`）**
+   - `mitama_subject_projections`（ローカル投影）＋ `Organization` ＋ `Engagement` ＋ `Membership`（`Direct` / `UnderEngagement`、`active` / `suspended` / `ended`）＋ `Invitation`。
+   - `PartnerOrg(X)` 契約経由のアクセスは、`X` 組織の `active` かつ本人の `X` における `Direct` 所属が `active` であることを `check_access` 時に必須とする。
+4. **カットオフ時刻付き失効（`kukuri`）**
+   - `withdraw_subject_at` / `revoke_subject_sessions_and_grants_at` を追加し、`created_at <= cutoff_at` のセッション・フロー・Grant・Consent のみを対象にする。Outbox の遅延リトライが再ログイン後の新しいセッションを誤爆しないことを保証する。
+5. **メール確認（6 桁 OTP）・`MailSenderPort`・メールアドレス＋パスワード認証**
+   - `MailSenderPort`（開発用 `dev_log_mail_sender` とテスト／E2E 用 `memory_capture_mail_sender`）を `yata` に定義。
+   - HMAC-SHA256 署名付き **`RegistrationGrant`** により、`yata` は `/login` 登録時に `mitama` DB を叩かず招待メール適格性を CPU 検証する。
+   - 確認済みメールアドレス変更、`1:N` 認証手段（Google OIDC / PBKDF2-HMAC-SHA256 パスワード）管理、招待登録、通常ログイン、OTP パスワードリセットを一貫して提供する。
 
 ### 非ゴール
+- マルチレルム UI・組織ごとの専用レルム作成（当面は `'default'` 単一レルムのみ有効）。
 - WebAuthn / Passkey（2FA パスキー・パスワードレスパスキーともに後続フェーズへ保留）。
-- 本番向け SMTP / SES / SendGrid 送信アダプタの実装（`MailSenderPort` の差し替え口だけ整える）。
-- 組織オーナーが招待を作成した際の招待メール自動送信（オーナーが `/invite#<ticket>` をコピーして渡す現行運用を維持）。
-- 別プロセス／S2S 構成（`SignedLoginAssertion`・Outbox）。当面は同一 BEAM・同一 PG での合成トランザクションを維持する。
-- マジックリンクによるパスワードレスログイン。
-- 組織／契約単位のメールドメイン許可・拒否ポリシー。
 - セッション単位の認証強度（`acr`）必須ポリシーおよび Step-up 再認証（2FA／パスキー導入時に改めて設計する）。
+- 本番向け SMTP / SES / SendGrid 送信アダプタ（`MailSenderPort` の差し替え口のみ用意）。
+- 組織オーナーによる招待作成時の招待メール自動送信（オーナーが `/invite#<ticket>` をコピーして渡す現行運用を維持）。
+- 組織／契約単位のメールドメイン許可・拒否ポリシー。
+- マジックリンクによるパスワードレスログイン。
+- S2S 別プロセス HTTP 通信・`SignedLoginAssertion` の本番配線（同一 BEAM 内の 3 独立プール＋`kagura` Outbox とし、将来別プロセス化できるポート境界だけ保つ）。
 
 ### アンチゴール（満たせない場合は設計違反）
-- **新規 `.erl` FFI ファイルの追加禁止**: 本番 `.erl` ファイル数は **`9`** を維持する。`domains/*` および `apps/{yata,mitama,mikoshi}` への `@external` 追加を禁止する（パスワードハッシュは既存依存 `kryptos/crypto.pbkdf2` を使用）。
-- **水平依存の禁止**: `apps/kukuri`・`apps/yata`・`apps/mitama` は互いに import しない。合成ルートは `apps/mikoshi` のみ。
-- **`kukuri` のテナント・認証方式非依存維持**: `kukuri` は組織も `YataSubject` も知らないまま維持する。
-- **`AuthorityManagedEmail` の裏口禁止**: 社員アカウントが私用アドレスへメール変更したり、異なるメールの外部 IdP を裏口として追加連携できたりしてはならない。
-- **OTP 試行回数のロールバック禁止**: 不正な確認コード入力時の `attempt_count + 1` は、エラー返却前に確実にコミットする。
-- **アカウント列挙の禁止**: パスワードログイン、パスワードリセット開始、メール変更開始のレスポンス（HTTP ステータス・エラーコード・応答時間）から登録済み／未登録を判別できてはならない。
+- **新規 `.erl` FFI ファイルの追加禁止**: 本番 `.erl` ファイル数は **`9`** を維持する（既存 [`log_redaction_ffi.erl`](../../../apps/kukuri/src/kukuri/internal/log_redaction_ffi.erl) の更新のみ許可）。`domains/*` および `apps/{yata,mitama,mikoshi}` への `@external` 追加禁止。
+- **水平依存・共有 TX の禁止**: `apps/kukuri`・`apps/yata`・`apps/mitama` は互いに import せず、`kukuri_pool`・`yata_pool`・`mitama_pool` をまたぐ単一トランザクションや外部キー制約を一切張らない。
+- **認証・認可の再混入禁止**: `yata` に組織・契約・ロール・アカウント所有権（`OwnedByOrg` / `AuthorityManagedEmail`）を持ち込まない。`mitama` に外部 IdP 名・`provider_sub`・パスワードハッシュ・OTP・`AllowedAuthMethod` を持ち込まない。
+- **OTP 試行回数のロールバック禁止**: 不正な確認コード入力時の `attempt_count + 1` はエラー返却前に確実にコミットする。
+- **アカウント列挙の禁止**: パスワードログイン、パスワードリセット開始、メール変更開始のレスポンス（HTTP ステータス・エラーコード・応答時間）からアカウント有無を判別できてはならない。
 
 ---
 
-## 3. 採用したアプローチと比較
+## 3. 採用したアプローチと検討経緯
 
-### `yata` と `mitama` の責務境界
-| モデル | 内容 | 判断 |
+| 案 | 内容 | 不採用／採用の理由 |
 |---|---|---|
-| 初期案（不採用） | `mitama` がメール、`yata` がパスワードハッシュを持ち双方向参照、または両方に OTP／メール表を持つ | 1 つの資格情報が 2 パッケージに分裂し、境界が危うく同期ズレの温床になるため不採用 |
-| モデル 2（不採用） | `yata` を一時セレモニー層に縮小し、メール・パスワード・外部 IdP をすべて `mitama` に集約 | 単一トランザクションは単純だが `mitama` が認証クレデンシャルまで抱えて肥大化するため不採用 |
-| **モデル 1（採用）** | **`yata` が `YataSubject` を発行し、確認済みメール・認証手段・OTP をすべて所有。`mitama` は `0..1 : 1` の紐づけと組織・ライフサイクルのみ所有** | **将来の 2FA／パスワードレスパスキーや認証層の分離に最も素直に伸びるため採用** |
+| 前案（`YataSubject` + `AuthorityManagedEmail` + 共有 TX） | `yata` に `YataSubject` とメール管理フラグを持たせ、`M -> Y -> K` 共有 TX で連動 | 認証に認可（個人／組織管理）が混入して座りが悪く、さらに `mitama` DB 飽和でログインまで共倒れするため不採用 |
+| 組織 1:1 レルム・複数 `Subject` 切替案 | 組織ごとに `yata` のレルムを 1:1 で作り、同一メールで複数 `Subject` を並立させる | 企業専用アカウントの厳密分離は得られるが、パスワードログイン時のレルム指定やピッカー UX が重くなり、組織と認証が依然密結合になるため見送り |
+| **本案（採用）: 単一アカウント＋薄 `realm_id`（`yata`）× 純粋認可（`mitama`）× 3 独立プール＋Outbox** | アカウントは 1 種類に統一し、`yata` に将来の逃げ道として薄い `realm_id = 'default'` だけ敷く。社員／委託の統制は `mitama` の所属・契約に閉じ込め、サービス間は `kagura` Outbox＋カットオフ時刻／単調連番で疎結合連携する | **境界が最も単純明快で、可用性分離（バルクヘッド）と将来の専用レルム／パスキー拡張の両方に耐えるため採用** |
 
-### モデル 1 内部の実装方式
-| 方式 | 内容 | 判断 |
-|---|---|---|
-| **方式 A（採用）** | `mitama_external_identities` と `mitama_operator_identity_blocks` を撤去し `mitama_principal_bindings` へ置換。OIDC クレームは `apps/mikoshi` で合成。破壊的マイグレーションを実施 | 二重管理・不要コードが残らず境界が完全に澄むため採用 |
-| 方式 B（不採用） | `mitama_external_identities` を `provider = "yata"` で流用し、メール変更のたびに `mitama` へコピー同期 | 残骸と同期ズレリスクが残るため不採用 |
-
-### メール確認の UX
-- **画面での 6 桁ワンタイム確認コード入力（採用）**: 元のブラウザタブに保持された `__Host-` Cookie 付き OAuth フローを、別端末でメールを見てもそのまま完了でき、`dev_log_mail_sender` のログからのコピペも容易。
-- 確認 URL リンククリック（不採用）: 別端末・メールアプリ内ブラウザで開くと OAuth フロー Cookie が無く途中離脱する。
+### 共有 TX 廃止に伴うトレードオフ（明示）
+- `mitama` での所属停止・契約終了は `check_access` に **即座（0ms）** に反映される。
+- `yata` での退会・運営緊急停止・メール変更・パスワード変更・手段解除から `kukuri` セッション失効（および `mitama` 投影更新）までは、`kagura` Outbox 経由（平常時は即時ディスパッチ通知により数ミリ秒、相手 DB 障害時は復旧後に自動収束）となる。
+- `kukuri` の `/oauth/userinfo` および `/oauth/token`（SSO / リフレッシュ）は `subject_claim_snapshots`（`kukuri` DB 内）を返すため、メール変更が既存 UserInfo に反映されるのも Outbox 収束後になる（メール変更時は `revoke_subject_sessions_and_grants_at` でセッション／RT が失効し、既に発行済みのステートレス `at+jwt` は短い TTL〔既定 300 秒〕まで新クレームで応答した後に再ログインが要求される）。
 
 ---
 
-## 4. アーキテクチャ・パッケージ別責務・型契約
+## 4. アーキテクチャ・パッケージ責務・型契約
 
-### 4.1 依存 DAG（既存 14 パッケージのまま変更なし）
-- `kernel` ← `contracts` ← `domains/authn` ← `apps/yata`
-- `kernel` ← `contracts` ← `domains/account` ← `apps/mitama`
-- `apps/mikoshi` が `apps/kukuri`・`apps/yata`・`apps/mitama` を配線し、クレーム合成・同一トランザクション実行・HTTP ルーティング・メトリクス統合を行う。
+### 4.1 3 独立 DB プールと設定（`apps/mikoshi`）
+- [`apps/mikoshi/src/mikoshi/config.gleam`](../../../apps/mikoshi/src/mikoshi/config.gleam#L14-L25) を拡張し、次の環境変数を受け取る（未設定時は開発利便性のため `DATABASE_URL` を使うが、**コネクションプールは必ず 3 つ別々に起動する**）:
+  - `DATABASE_URL`: `kukuri_pool`（必須、既存どおり）
+  - `MIKOSHI_YATA_DATABASE_URL`: `yata_pool`（任意、既定は `DATABASE_URL`）
+  - `MIKOSHI_MITAMA_DATABASE_URL`: `mitama_pool`（任意、既定は `DATABASE_URL`）
+  - `MIKOSHI_REGISTRATION_GRANT_SECRET`: `RegistrationGrant` HMAC-SHA256 署名鍵（必須、32 バイト以上。`base64url` 形式）
+  - `MIKOSHI_MAIL_ADAPTER`: `dev_log` のみ受理（未設定／未知値は起動エラー・フェイルクローズ）
+- **同一 DB で 3 プールを動かすローカル開発／テスト時の分離規則**:
+  - `kagura` のマイグレーションは 3 プールそれぞれで実行しても `CREATE TABLE IF NOT EXISTS` のため冪等。
+  - 各サービスの Outbox ワーカーは **専用 `topic` 文字列のみを claim する**（`kukuri`: `"kukuri.bcl"`、`yata`: `"yata.to_kukuri"` / `"yata.to_mitama"`、`mitama`: `"mitama.account_withdrawal"`）。
+  - テスト時のクリーンアップはトピック指定削除または全表 TRUNCATE を用いる。
+  - 本番で別 DB インスタンス／別スキーマに割る際は環境変数を変えるだけでコード変更ゼロで分離できる。
 
 ### 4.2 `kernel`（`mikoshi_kernel`）
-[`mikoshi_kernel.gleam`](../../../kernel/src/mikoshi_kernel.gleam#L27-L110) に `YataSubject` を追加する。
+[`mikoshi_kernel.gleam`](../../../kernel/src/mikoshi_kernel.gleam#L27-L110) に `RealmId` を追加する。ユーザー識別子は全サービス共通で既存の **`Subject`（`usr_...`）** を使う（`YataSubject` の二重 ID は不要）。
 
 ```gleam
-pub opaque type YataSubject {
-  YataSubject(String)
+pub opaque type RealmId {
+  RealmId(String)
 }
 
-pub fn new_yata_subject(value: String) -> Result(YataSubject, KernelError)
-pub fn yata_subject_to_string(subject: YataSubject) -> String
+pub fn new_realm_id(value: String) -> Result(RealmId, KernelError)
+pub fn realm_id_to_string(realm_id: RealmId) -> String
+pub fn default_realm_id() -> RealmId // "default"
 ```
 
-- 検証規則は既存の `validate_identifier("yata_subject", value)` と同じ。
-- 生成形式は `apps/yata` にて `"yid_" <> 32 lowercase hex`（128 bit CSPRNG）。
-
 ### 4.3 `contracts`（`mikoshi_contracts`）
-[`mikoshi_contracts.gleam`](../../../contracts/src/mikoshi_contracts.gleam#L230-L272) を次のとおり更新する。
+既存の `ClaimMaterial`・`ExternalLoginResult`・`AssertedEmail`・`VerifiedExternalIdentity`・`normalize_email` を維持しつつ、Phase 2 の `AuthCeremonySpec` / `LoginResolution` / `SubjectClaimsError` を次の疎結合契約へ整理する。
 
 ```gleam
-pub type EmailManagementPolicy {
-  SelfManagedEmail
-  AuthorityManagedEmail
-}
-
-pub type AuthCeremonySpec {
-  AuthCeremonySpec(
-    ticket: OnboardingTicket,
-    expected_email: String, // normalize_email 済み
-    email_policy: EmailManagementPolicy,
-    notice: CeremonyNotice,
+/// `mitama` が `POST /mitama/invitations/prepare` で発行し、
+/// `yata` が `mitama` DB へ一切触れずに CPU のみで招待登録適格性を検証するための署名付きトークン中身。
+pub type RegistrationGrantClaims {
+  RegistrationGrantClaims(
+    realm_id: RealmId,
+    invitation_id: String,
+    expected_normalized_email: String,
+    org_name: String,
     expires_at: Timestamp,
   )
 }
 
-/// `yata` が認証を完了した主体を `mitama` へ渡す不透明契約。
-/// 生の Google provider_sub・パスワードの詳細・認証強度（amr/acr/authenticated_at）は含まない。
-pub opaque type AuthenticatedPrincipal {
-  AuthenticatedPrincipal(
-    yata_subject: YataSubject,
+/// `yata` から `mitama`（招待承諾時の同期取得、および `yata.to_mitama` Outbox）へ渡す最小投影。
+pub type VerifiedSubjectSnapshot {
+  VerifiedSubjectSnapshot(
+    subject: Subject,
+    realm_id: RealmId,
     confirmed_email: String,
     confirmed_normalized_email: String,
-    email_policy: EmailManagementPolicy,
     display_name: Option(String),
-    given_name: Option(String),
-    family_name: Option(String),
-    picture_url: Option(String),
-    locale: Option(String),
+    is_usable: Bool,
+    projection_seq: Int,
   )
 }
 ```
 
-- `new_authenticated_principal(...)` は `confirmed_email` に `normalize_email` を通し、profile 文字列・`picture_url`（`https://` 限定）を既存サニタイザで検証する。
-- **認証方式の公開と `amr` / `acr` の責務**:
-  - `AllowedAuthMethod` および `AuthCeremonySpec.allowed_methods` は撤去する。ログイン／登録画面で利用可能な認証手段の一覧は 100% `yata` 自身が `/login/context` 等で返す（`mitama` は具象方式を一切知らない）。
-  - `authenticated_at` / `amr`（OIDC なら `["fed"]`、パスワードなら `["pwd"]`）/ `acr`（当面 `None`）は `mitama` を経由せず、`yata` から `kukuri` の `CompletedExternalAuth` へ直接渡す。
-- `AssertedEmail` / `VerifiedExternalIdentity` は `domains/authn`（`google_id_token`）内部の外部 IdP 検証出力として残す（`mitama` へは渡さない）。
-- `LoginResolution` は維持する。
-  - `LoginAllowed(subject: Subject, claim_material: ClaimMaterial)`
-  - `LoginRejected(audit_reason: String)`
-- **ビルダー判断**: `AuthCeremonySpec.expected_email_hint: Option(String)` は `expected_email: String`（必須・正規化済み）へ置き換える。理由は招待には必ず正規化済み宛先メールがあり、OTP 送信先もこの値を使うため `Option` にする理由がなくなるからである。
+- **境界の純度**: `RegistrationGrantClaims` にはロール・契約・組織 ID を含めない。`VerifiedSubjectSnapshot` にはプロバイダ名・`provider_sub`・パスワードハッシュ・`amr`・`acr` を含めない。
+- `AllowedAuthMethod` や `AuthCeremonySpec.allowed_methods` は存在しない。利用可能なログイン／登録手段の一覧は 100% `yata` が `/login/context` 等で返す。
 
-### 4.4 `domains/authn`（`yata_authn`）— 純粋 Gleam（0 FFI）
-以下のモジュールを追加する。
+### 4.4 `apps/kukuri` — カットオフ時刻付き失効とスナップショット完結
+[`admin_service.gleam`](../../../apps/kukuri/src/kukuri/usecase/admin_service.gleam#L707-L853) を拡張し、遅延 Outbox リトライに安全なカットオフ付き失効関数を追加する。
 
-1. **`yata_authn/principal.gleam`**
-   - `PrincipalStatus`: `PrincipalActive` | `PrincipalRetired(retired_at: Timestamp, reason: String)`
-   - `OidcFactor`: `provider`, `provider_sub`, `provider_email: AssertedEmail`, `linked_at`, `last_login_at`, `unlinked_at`, `unlink_reason`
-   - `PasswordFactor`: `credential_id`, `password_hash`（不透明文字列／PHC 形式）, `created_at`, `updated_at`, `revoked_at`
-   - `YataPrincipal`: `yata_subject`, `confirmed_email`, `confirmed_normalized_email`, `email_policy`, `status`, `created_at`
-   - 主な不変条件と純粋検証関数:
-     - `validate_create_principal_from_oidc(identity, expected_email, policy, now)`: `identity.email` は **`VerifiedEmail`** かつ `normalized == expected_email` 必須。
-     - `validate_link_oidc_factor(principal, active_factors, identity)`:
-       - `principal` が `PrincipalActive` であること。
-       - 既に同じ `(provider, provider_sub)` が有効に紐づいていれば `FactorAlreadyLinked`。
-       - `principal.email_policy == AuthorityManagedEmail` の場合は、`identity.email` が **`VerifiedEmail`** かつ `normalized == principal.confirmed_normalized_email` であることを必須とし、不一致なら `AuthorityManagedEmailMismatch`。
-       - `SelfManagedEmail` の場合は、追加 OIDC のメールが異なっていても（`UnverifiedEmail` / `NoEmail` でも）ログイン手段として紐づけ可能だが、**`principal.confirmed_email` は絶対に上書きしない**。
-     - `validate_unlink_factor(principal, active_unblocked_count, target_kind, now)`:
-       - `principal` が `PrincipalActive` であること。
-       - 解除後に残る **有効かつ運営ブロックされていない** 認証手段が `0` になる場合は `CannotUnlinkLastFactor`。
-       - **ビルダー判断**: `AuthorityManagedEmail` の社員が最後の OIDC 手段を外せないのは上のルールで担保される。さらに PR 2 でパスワードと併用している場合でも、「`confirmed_normalized_email` と一致する `VerifiedEmail` を持つ OIDC を外してよいのは、他の有効かつ非ブロックな認証手段（パスワード等）が 1 つ以上残る場合のみ」とする（これで `email_policy` に関わらずロックアウトしない）。
-     - `validate_email_change(principal, new_email)`:
-       - `principal` が `PrincipalActive` であること。
-       - `principal.email_policy == SelfManagedEmail` であること（`AuthorityManagedEmail` は `AuthorityManagedEmailCannotChange`）。
-       - `normalize_email(new_email)` が通り、現在の `confirmed_normalized_email` と異なること。
-2. **`yata_authn/otp.gleam`**
-   - `OtpPurpose`: `PasswordRegister` | `PasswordReset` | `EmailChange`
-   - 6 桁 ASCII 数字検証（`000000`〜`999999` のみ）。
-   - ドメイン分離 SHA-256 ハッシュ: `<<"yata:email-otp:v1:", challenge_id:utf8, ":", purpose:utf8, ":", code:utf8>>`。
-   - 状態機械: `OtpPending` → `OtpConsumed(consumed_at)` | `OtpInvalidated(resolved_at)` | `OtpExhausted(resolved_at)`。
-   - 既定パラメータ: TTL **`600` 秒**、最大検証失敗回数 **`5` 回**、再送クールダウン **`30` 秒**、同一キー（対象メールまたは `YataSubject`）あたりの発行上限 **`5` 回 / `600` 秒**。
-   - `OtpVerifyOutcome`: `OtpMatched(consumed)` | `OtpWrongCode(updated, attempts_remaining)` | `OtpRejectedExhausted(updated)` | `OtpRejectedExpired` | `OtpRejectedNotPending`。
-   - `OtpWrongCode` / `OtpRejectedExhausted` の場合、呼び出し元は必ず `updated` を **コミットしてから** エラーレスポンスを返す。
-3. **`yata_authn/password.gleam`（PR 2）**
-   - `PasswordCrypto` コールバック（`pbkdf2_sha256`, `random_bytes`, `constant_time_equal`）を注入し、`domains/authn` を 0 FFI に保つ。
-   - 検証ルール: UTF-8 バイト長 **`12..128` バイト**、NUL バイト（`0x00`）禁止（空白や Unicode・パスフレーズは許容、trim は行わず入力をそのまま扱う）。
-   - 保存形式（PHC 風テキスト）: `"$pbkdf2-sha256$i=210000$<salt_b64url>$<dk_b64url>"`（salt 16 bytes、derived key 32 bytes、iterations `210_000` — OWASP PBKDF2-SHA256 推奨値の下限帯ではなく `600_000` だと BEAM/単一コアの負荷が過大になり得るため **ビルダー判断で `210_000` を既定にし、フォーマットに `i=<N>` を埋め込んで将来無停止で引き上げ可能** にする。ただしテスト時のみ高速化できるよう `PasswordParams` で注入可）。
-   - 未知アカウント時も固定ダミーハッシュ（起動時にランダム生成した同 iterations のハッシュ）で PBKDF2 を回す `verify_or_dummy` を提供し、タイミング差を消す。
-4. **`yata_authn/attempt.gleam`（既存拡張）**
-   - `AttemptIntent`: `LoginIntent(auth_flow_id: AuthFlowId, bound_ticket: Option(MaskedOnboardingTicket))` | `LinkOidcIntent(yata_subject: YataSubject, owner_subject: Subject)`。
-   - **ビルダー判断**: `LinkOidcIntent` は `/portal` から開始され `kukuri` の `auth_flow_id` を持たないため、`auth_flow_id` を `LoginIntent` の中へ移動する。また `owner_subject` を試行レコードへ結びつけ、コールバック時の `M -> Y -> K` ロック順で `mitama` 側の `Account` 有効性を再検証できるようにする。
+```gleam
+pub fn withdraw_subject_at(
+  deps: Deps,
+  subject: Subject,
+  cutoff_at: Timestamp,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError)
 
-### 4.5 `domains/account`（`mitama_account`）
-- **撤去するもの**:
-  - `ExternalIdentity` 型および `link_external_identity` / `refresh_identity_on_login` / `validate_link_additional_identity` / `can_unlink_self_identity` / `unlink_self_identity`。
-  - `AccountError` の `IdentityAlreadyLinked` / `CannotUnlinkLastIdentity` / `CannotUnlinkLastVerifiedEmailIdentity` / `ManagedAccountCannotUnlinkEmailIdentity` / `AccountHasNoUsableIdentity`（代わりに `AccountHasNoActiveBinding`）。
-  - `DeactivationAction` の `UnlinkSelfIdentity`（代わりに認証基盤側の資格情報変更・解除・メール変更で `kukuri.revoke_subject_sessions_and_grants` を呼ぶ用途として `RevokeCredentialsSessions` または `apps/mikoshi` から直接 `revoke_subject_sessions_and_grants_with_repos` を呼ぶ — **ビルダー判断**: `mitama` 自身の状態を変更しない自己サービス操作（メール変更・認証手段解除・パスワード変更／リセット）に `PendingAccountDeactivation` を無理に使わず、`apps/mikoshi` のオーケストレーション層で `kukuri.revoke_subject_sessions_and_grants_with_repos` を同一トランザクション内で呼び出す。これにより `mitama` が `yata` の操作種別を知らなくてよくなる）。
-- **追加・変更するもの**:
-  - `PrincipalBinding`: `subject: Subject`, `yata_subject: YataSubject`, `bound_normalized_email: String`（初回紐づけ／招待時のスナップショット。運営の同一組織メール保持チェック `has_operator_held_email_for_org` にのみ使用し、クレーム投影やログイン解決には使わない）, `linked_at: Timestamp`, `unlinked_at: Option(Timestamp)`, `unlink_reason: Option(String)`。
-  - `is_usable_account(account: Account, active_binding: Option(PrincipalBinding), principal_usable: Bool) -> Bool`: `AccountActive` かつ `Some(b)`（`b.subject == account.subject && b.unlinked_at == None`）かつ `principal_usable == True`。
-  - `login_resolution.gleam`: `VerifiedExternalIdentity` を `AuthenticatedPrincipal` に置き換える。
-    - `UninvitedLogin(bound: Option(#(Account, PrincipalBinding)))`
-    - `BindManagedLogin(invitation, org, target_account, bound: Option(#(Account, PrincipalBinding)))`
-    - `JoinOrgLogin(invitation, org, engagement_opt, bound: Option(#(Account, PrincipalBinding)), existing_membership_opt, current_owners, new_subject)`
-    - 招待一致判定は `mikoshi_contracts.authenticated_principal_confirmed_normalized_email(principal) == inv.normalized_email`。
-  - `claims_projection.gleam`:
-    ```gleam
-    pub fn project_oidc_claims(
-      account account: Account,
-      confirmed_email confirmed_email: String,
-    ) -> Result(ClaimMaterial, mikoshi_contracts.ContractError)
-    ```
-    - `account.profile` から `name` / `given_name` / `family_name` / `picture` / `locale` / `updated_at` を出し、`confirmed_email` から `email` + `email_verified: BoolClaim(True)` を出す（`NullClaim` や `hd` は絶対に出さない）。
-  - `invitation.gleam`:
-    - `to_auth_ceremony_spec` は `BindManagedAccount` → `AuthorityManagedEmail`、`JoinOrganization` → `SelfManagedEmail` を設定する。
-    - `expected_email: inv.normalized_email` をそのまま渡す。
-  - `access.gleam`: `identities: List(ExternalIdentity)` 引数を `active_binding_opt: Option(PrincipalBinding), principal_usable: Bool` に置き換える。
+pub fn revoke_subject_sessions_and_grants_at(
+  deps: Deps,
+  subject: Subject,
+  cutoff_at: Timestamp,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError)
+```
+
+- **カットオフ規則**:
+  1. `subject_withdrawals.withdrawn_at` は **`GREATEST(withdrawn_at, cutoff_at)`** で単調更新する（既存より古い `cutoff_at` が後から届いても後退させない）。
+  2. `sessions` は `created_at <= cutoff_at` の `Active` 行のみ終了＋BCL ジョブ投入する。
+  3. `grants`（および配下 `refresh_tokens`）は `created_at <= cutoff_at` の `Active` 行のみ失効させる。
+  4. `consents`（`withdraw_subject_at` のみ）は `updated_at <= cutoff_at` の行のみ削除する（**ビルダー判断**: `cutoff_at` 後に再同意された行を古い Outbox ジョブで消さないため）。
+  - 既存の `withdraw_subject` / `revoke_subject_sessions_and_grants` は `cutoff_at = deps.clock.now()` で維持する。
+- **独立稼働のための `IdTokenClaimsPort` / `UserInfoClaimsPort` 配線（`apps/mikoshi`）**:
+  - **ビルダー判断**: `apps/kukuri` 既存ポートの仕組みを活かすため、`apps/mikoshi` の [`app.gleam`](../../../apps/mikoshi/src/mikoshi/app.gleam#L218-L250) は `mitama` を一切呼ばず **`yata` のスナップショット読取も挟まない `default_oidc_userinfo_claims` / `default_oidc_id_token_claims` に近づけるか、`kukuri` 自身がログイン時の `ClaimMaterial` スナップショットを返す構成** とする。
+  - **既存 `kukuri` コード確認に基づく重要な整理**:
+    - [`id_token_claims.gleam`](../../../apps/kukuri/src/kukuri/port/id_token_claims.gleam#L31-L43) の `default_oidc_id_token_claims()` は `material_opt == Some(material)`（初回コード交換）をそのまま投影し、`None`（SSO / リフレッシュ）は空を返す。一方 [`userinfo_claims.gleam`](../../../apps/kukuri/src/kukuri/port/userinfo_claims.gleam#L40-L42) の `default_oidc_userinfo_claims()` は `sub` のみ返す。
+    - したがって **`kukuri` の DB に `subject_claim_snapshots(subject, claim_material_json, updated_at)` テーブルを 1 枚追加するか、または `apps/kukuri` 側で `complete_external_login` 時に保存した最新 `claim_material` を `Session` / `Grant` から引く** 必要がある。
+    - **ビルダー判断（最小変更・最高可用性・復活防止）**: `apps/kukuri` の Migration v3 として **`subject_claim_snapshots`（トゥームストーン兼クレーム投影）** を追加し、`complete_external_login` 時（`openid` のみの場合も含め全ログインで必須 upsert）と `yata.to_kukuri` Outbox（メール変更／プロフィール更新／停止／`withdraw_subject_at`）で更新する。
+      - `status = 'retired'`（`retired_at` 設定・`claims_json = NULL`）の行は **物理削除せず最小のトゥームストーンとして保持** する。一度 `retired_at IS NOT NULL` になった `Subject` は再利用されないため、別トピック（`"yata.to_kukuri"` vs `"mitama.account_withdrawal"`）の遅延リトライが後から届いても、**PII の再挿入（ゾンビ復活）は原理的に起きない**。
+      - `IdTokenClaimsPort` / `UserInfoClaimsPort` は、`subject_claim_snapshots` の行が存在しないか `status <> 'active'` の場合に **`SubjectInactive`**（`/oauth/userinfo` は `401 invalid_token`、`/oauth/token` は `400 invalid_grant`）を返す。メール変更時は `status = 'active'` のまま `claims_json` を更新し、`revoke_subject_sessions_and_grants_at` でセッション／RT を失効させる（発行済みのステートレス `at+jwt` は短い TTL〔既定 300 秒〕まで新クレームで応答する）。
+      - これにより **`kukuri` は `yata` と `mitama` が両方停止していても、`/oauth/token`（SSO / リフレッシュ）と `/oauth/userinfo` で完全な標準クレームを返し続けられる**！
+
+### 4.5 `domains/authn`（`yata_authn`）— 純粋 Gleam（0 FFI）
+`yata` は単一種類の認証アカウントを完全に所有する。
+
+1. **`yata_authn/account.gleam`**
+   - `YataAccountStatus`: `YataAccountActive` | `YataAccountSuspended(suspended_at, reason)` | `YataAccountRetired(retired_at, reason)`
+   - `YataAccount`: `realm_id`, `subject`, `confirmed_email`, `confirmed_normalized_email`, `status`, `profile`（`display_name`, `given_name`, `family_name`, `picture_url`, `locale`, `updated_at`）, `security_version`, `projection_seq`, `created_at`, `email_confirmed_at`。
+   - `OidcCredential` / `PasswordCredential`（`1:N` 認証手段）。
+   - 主な不変条件:
+     - 作成（OIDC 経由）時は `VerifiedEmail` 必須。
+     - 追加 OIDC 連携時は `YataAccountActive` であれば別メール（`UnverifiedEmail` / `NoEmail` 含む）でもログイン手段として連携可能だが、**`confirmed_email` は絶対に上書きしない**。
+     - 認証手段の解除は、解除後に **有効かつ運営ブロックされていない** 手段が `>= 1` 残る場合のみ許可（`CannotUnlinkLastUsableFactor`）。
+     - 確認済みメール変更は `YataAccountActive` であれば常に本人操作で可能（アカウント種別による分岐なし）。
+     - `is_usable(account, active_unblocked_factors)`: `YataAccountActive` かつ `active_unblocked_factors >= 1`。
+2. **`yata_authn/claims_projection.gleam`**（`domains/account` から移設）
+   - `project_oidc_claims(account: YataAccount) -> Result(ClaimMaterial, ContractError)`: `account.profile` と `account.confirmed_email`（`email_verified: true`）を投影する（`NullClaim`・`hd` は禁止）。
+3. **`yata_authn/registration_grant.gleam`**
+   - `RegistrationGrantClaims` の JSON 化・HMAC-SHA256 署名（ドメイン分離 `"yata:reg-grant:v1:"`）・定数時間検証・期限判定（`now < expires_at`）を純粋 Gleam で実装。
+4. **`yata_authn/otp.gleam`**
+   - `OtpPurpose`: `RegisterAccount` | `ChangeEmail` | `ResetPassword`
+   - 6 桁 ASCII 数字検証、ドメイン分離 SHA-256 ハッシュ `<<"yata:email-otp:v1:", realm_id:utf8, ":", challenge_id:utf8, ":", purpose:utf8, ":", code:utf8>>`。
+   - **`expected_security_version: Option(Int)`**: 開始時点の `yata_accounts.security_version` を保存し、確定時に現在値と一致しない（途中でメール変更・パスワード変更・停止・退会が起きた）場合は **`OtpStaleSecurityVersion` で拒否** する。
+   - TTL `600` 秒、`max_attempts = 5`、再送クールダウン `30` 秒、同一キーあたり `5` 回 / `600` 秒。
+5. **`yata_authn/password.gleam`（PR 3）**
+   - `PasswordCrypto` 注入（0 FFI）。UTF-8 バイト長 `12..128` バイト、NUL バイト禁止（trim しない）。
+   - PHC 風形式: `"$pbkdf2-sha256$i=210000$<salt_b64url>$<dk_b64url>"`（salt 16B / dk 32B、`i=<N>` で将来無停止引き上げ可）。
+   - 未登録・停止時も同 iterations の固定ダミーハッシュで `verify_or_dummy` を回す。
+6. **`yata_authn/attempt.gleam`**
+   - `AttemptIntent`: `LoginIntent(auth_flow_id: AuthFlowId, reg_grant_token: Option(String))` | `LinkOidcIntent(realm_id: RealmId, subject: Subject, expected_security_version: Int)`。
+
+### 4.6 `domains/account`（`mitama_account`）— 純粋な認可ドメイン（0 FFI）
+認証手段・所有権・`claims_projection`・`login_resolution`・`PendingAccountDeactivation`（`kukuri` 受領証）をすべて撤去し、次の 5 モジュールへ純化する。
+
+1. **`organization.gleam`**: `Organization`（`OrganizationActive` | `OrganizationSuspended` | `OrganizationDissolved`）、`Engagement`（`PartnerOrg(org_id)` | `PartnerIndividual`、`ends_at`、`ended_at`）。
+2. **`subject_projection.gleam`**: `SubjectProjection(subject, is_usable, display_email, withdrawn_at, yata_projection_seq)`。`apply_projection_update` は `incoming_seq > current_seq` のときのみ更新し、**かつ既に `withdrawn_at != None` の行は絶対に `is_usable = True` に戻さない**（退会処理中の古い `yata.to_mitama` イベントによるゾンビ復活を防止）。
+3. **`membership.gleam`**:
+   - `MembershipBasis`: `DirectMembership` | `UnderEngagement(engagement_id: EngagementId)`
+   - `OrgRole`: `OrgOwner` | `OrgMember`（`OrgOwner` は `DirectMembership` のみ）
+   - `MembershipStatus`: `MembershipActive` | `MembershipSuspended(suspended_at, reason)` | `MembershipEnded(ended_at)`
+   - `suspend_membership` / `resume_membership` / `revoke_membership` / `leave_organization` / `change_role` / `dissolve_organization`。
+   - **LastOwner 保護**: 解散前の非解散組織において、`DirectMembership`・`OrgOwner`・`MembershipActive`・かつ投影が `is_usable == True` かつ `withdrawn_at == None` のメンバーが常に 1 人以上残ることを強制（`suspend_membership` / `revoke_membership` / `leave_organization` / `change_role` / `withdraw_self` すべてに適用）。
+   - **解散ルール**: `dissolve_organization` は、`DirectMembership` の他メンバーが残っていてもよいが（すべて `ended` 化する）、オーナーは本人のみ（LastOwner）でも可。`Organization` を `dissolved` にし、自組織 host / partner の全 `Engagement` を終了し、全 `Membership` を終了し、全保留 `Invitation` を取り消す。
+4. **`invitation.gleam`**:
+   - `InviteMembershipBasis`: `InviteDirect` | `InviteUnderEngagement(EngagementId)`（`BindManagedAccount` は撤廃）。
+   - 状態機械: `InvitationPending` → `InvitationAccepted` | `InvitationRevoked` | `InvitationExpiredState`。
+5. **`access.gleam`**:
+   ```gleam
+   pub fn check_access(
+     subject_proj_opt subject_proj_opt: Option(SubjectProjection),
+     host_org host_org: Organization,
+     membership_opt membership_opt: Option(Membership),
+     engagement_opt engagement_opt: Option(Engagement),
+     partner_org_opt partner_org_opt: Option(Organization),
+     partner_direct_membership_opt partner_direct_membership_opt: Option(Membership),
+     now now: Timestamp,
+   ) -> AccessDecision
+   ```
+   すべて満たすときだけ `AccessAllowed(role: membership.role)`:
+   1. `subject_proj_opt` が `Some(p)` かつ `p.is_usable == True` かつ `p.withdrawn_at == None`
+   2. `host_org` が `OrganizationActive`
+   3. `membership_opt` が `Some(m)` で `(host_org.id, subject)` に一致し `MembershipActive`
+   4. `m.basis == DirectMembership` なら許可
+   5. `m.basis == UnderEngagement(eng_id)` なら、`eng` が有効（未終了かつ期限内）であり、さらに `eng.partner == PartnerOrg(pid)` の場合は **`partner_org` が `OrganizationActive` かつ `partner_direct_membership_opt` が `Some(pm)`（`pm.org_id == pid`、`pm.basis == DirectMembership`、`pm.status == MembershipActive`）** であること。満たさなければ `AccessDenied(PartnerMembershipInactiveOrMissing)`。
 
 ---
 
-## 5. PostgreSQL 18 スキーマ・制約・トランザクション・ロック順
+## 5. PostgreSQL 18 スキーマ（3 独立 DB、クロス FK ゼロ）
 
-### 5.1 破壊的マイグレーション方針
-- `apps/mitama`: Migration **v6**（`yata_subject_principal_bindings_cutover`）
-  - `DROP TABLE IF EXISTS mitama_operator_identity_blocks`
-  - `DROP TABLE IF EXISTS mitama_external_identities`
-  - `mitama_principal_bindings` を新規作成
-- `apps/yata`: Migration **v2**（`yata_subjects_oidc_and_email_otp`、PR 1）
-  - `yata_login_attempts` を `intent`・`link_yata_subject`・`link_owner_subject` 対応で再作成（既存の一時行は破棄して問題ない）
-  - `yata_subjects`・`yata_oidc_identities`・`yata_operator_identity_blocks`・`yata_email_confirmations` を新規作成
-- `apps/yata`: Migration **v3**（`yata_password_credentials`、PR 2）
-  - `yata_password_credentials` を新規作成
-- **マイグレーション実行順**: 既存どおり `kukuri`（内部で `kagura`）→ `mitama` → `yata`。アドバイザリロック分離（`kukuri: 1_801_545_586`, `mitama: 1_835_627_617`, `yata: 2_036_429_921`）を維持。パッケージ間の外部キー制約は張らない。
-
-### 5.2 `mitama` v6 テーブル DDL
+### 5.1 `kukuri` Migration v3（`subject_claim_snapshots`）
 ```sql
-DROP TABLE IF EXISTS mitama_operator_identity_blocks;
-DROP TABLE IF EXISTS mitama_external_identities;
-
-CREATE TABLE mitama_principal_bindings (
-  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  subject TEXT COLLATE "C" NOT NULL REFERENCES mitama_accounts(subject) ON DELETE RESTRICT,
-  yata_subject TEXT COLLATE "C" NOT NULL CHECK (octet_length(yata_subject) BETWEEN 1 AND 128),
-  bound_normalized_email TEXT COLLATE "C" NOT NULL CHECK (octet_length(bound_normalized_email) BETWEEN 3 AND 254),
-  linked_at BIGINT NOT NULL CHECK (linked_at >= 0),
-  unlinked_at BIGINT CHECK (unlinked_at IS NULL OR unlinked_at >= linked_at),
-  unlink_reason TEXT
+CREATE TABLE IF NOT EXISTS subject_claim_snapshots (
+  subject TEXT COLLATE "C" PRIMARY KEY,
+  status TEXT COLLATE "C" NOT NULL CHECK (status IN ('active', 'suspended', 'retired')),
+  schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+  claims_json JSONB,
+  projection_seq BIGINT NOT NULL DEFAULT 0 CHECK (projection_seq >= 0),
+  updated_at BIGINT NOT NULL CHECK (updated_at >= 0),
+  retired_at BIGINT,
+  CONSTRAINT subject_claim_snapshots_status_chk CHECK (
+    (status = 'active' AND claims_json IS NOT NULL AND jsonb_typeof(claims_json) = 'object' AND retired_at IS NULL)
+    OR (status = 'suspended' AND retired_at IS NULL)
+    OR (status = 'retired' AND claims_json IS NULL AND retired_at IS NOT NULL)
+  )
 );
-
--- 1 Account につき有効な YataSubject は最大 1 つ
-CREATE UNIQUE INDEX mitama_principal_bindings_subject_active_uniq
-  ON mitama_principal_bindings (subject)
-  WHERE unlinked_at IS NULL;
-
--- 1 YataSubject につき有効な Account は最大 1 つ
-CREATE UNIQUE INDEX mitama_principal_bindings_yata_active_uniq
-  ON mitama_principal_bindings (yata_subject)
-  WHERE unlinked_at IS NULL;
-
--- 運営停止時の同一組織メール保持チェック高速化
-CREATE INDEX mitama_principal_bindings_subject_email_idx
-  ON mitama_principal_bindings (subject, bound_normalized_email);
 ```
+- **単調更新・PII 非復活保証**:
+  - `upsert_claim_snapshot` は **`WHERE subject_claim_snapshots.retired_at IS NULL AND EXCLUDED.projection_seq >= subject_claim_snapshots.projection_seq`** の条件付きで更新する（`retired_at IS NOT NULL` の行は二度と `'active'` に戻らず、`claims_json` も再挿入されない）。
+  - `withdraw_subject_at`（退会時）は行を削除せず `status = 'retired', claims_json = NULL, retired_at = COALESCE(retired_at, cutoff_at)` を upsert する（PII は即消去しつつ、`purge_expired` に影響されない恒久トゥームストーンを残す）。`suspend` 時（運営停止）は `status = 'suspended'` へ更新する。
 
-- `has_operator_held_email_for_org` は `mitama_principal_bindings.bound_normalized_email` と最新の `bind_managed` 招待メールを参照する（既存と同じく組織単位スコープ）。
-- `mitama_principal_bindings.bound_normalized_email` の**更新ルール**: 紐づけ作成時に `principal.confirmed_normalized_email` を保存する。**メール変更時は同期更新しない**（`SelfManagedEmail` のメール変更は `yata` で完結し、クレーム投影・パスワードログインとも `yata` の最新値を読むため）。ただし **ビルダー判断** として、`OwnedByOrg` の社員はメール変更不可なので `bound_normalized_email` と `yata_subjects.confirmed_normalized_email` は常に一致する。
-
-### 5.3 `yata` v2 テーブル DDL（PR 1）
+### 5.2 `yata` Migration v2（PR 1・PR 2）および v3（PR 3）
 ```sql
--- 既存の一時ログイン試行テーブルを再作成（intent = 'login' | 'link' 対応）
+-- PR 1 (v2): 旧 v1 一時テーブルを置換
 DROP TABLE IF EXISTS yata_login_attempts;
 
-CREATE TABLE yata_login_attempts (
-  id TEXT COLLATE "C" PRIMARY KEY,
-  intent TEXT COLLATE "C" NOT NULL CHECK (intent IN ('login', 'link')),
-  flow_id TEXT COLLATE "C",
-  link_yata_subject TEXT COLLATE "C",
-  link_owner_subject TEXT COLLATE "C",
-  state_hash BYTEA NOT NULL CHECK (octet_length(state_hash) = 32),
-  cookie_hash BYTEA NOT NULL CHECK (octet_length(cookie_hash) = 32),
-  onboarding_ticket_id TEXT COLLATE "C",
-  onboarding_ticket_ciphertext BYTEA,
-  onboarding_ticket_hash BYTEA CHECK (onboarding_ticket_hash IS NULL OR octet_length(onboarding_ticket_hash) = 32),
-  created_at BIGINT NOT NULL CHECK (created_at >= 0),
-  expires_at BIGINT NOT NULL CHECK (expires_at >= created_at),
-  consumed_at BIGINT CHECK (consumed_at IS NULL OR consumed_at >= created_at),
-  CONSTRAINT yata_attempts_intent_chk CHECK (
-    (intent = 'login' AND flow_id IS NOT NULL AND link_yata_subject IS NULL AND link_owner_subject IS NULL)
-    OR (intent = 'link' AND flow_id IS NULL AND link_yata_subject IS NOT NULL AND link_owner_subject IS NOT NULL
-        AND onboarding_ticket_id IS NULL AND onboarding_ticket_ciphertext IS NULL AND onboarding_ticket_hash IS NULL)
-  ),
-  CONSTRAINT yata_attempts_ticket_chk CHECK (
-    (onboarding_ticket_id IS NULL AND onboarding_ticket_ciphertext IS NULL AND onboarding_ticket_hash IS NULL)
-    OR (onboarding_ticket_id IS NOT NULL AND onboarding_ticket_ciphertext IS NOT NULL AND onboarding_ticket_hash IS NOT NULL)
-  )
+-- Y0: 薄いレルム名前空間（当面 'default' のみ使用）
+CREATE TABLE yata_realms (
+  id TEXT COLLATE "C" PRIMARY KEY CHECK (octet_length(id) BETWEEN 1 AND 64),
+  status TEXT COLLATE "C" NOT NULL CHECK (status IN ('active', 'disabled')),
+  allow_open_registration BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at BIGINT NOT NULL CHECK (created_at >= 0)
 );
-CREATE INDEX yata_login_attempts_expires_idx ON yata_login_attempts (expires_at);
+INSERT INTO yata_realms (id, status, allow_open_registration, created_at)
+VALUES ('default', 'active', FALSE, 0)
+ON CONFLICT (id) DO NOTHING;
 
--- Y1: 認証主体 (YataSubject)
-CREATE TABLE yata_subjects (
-  id TEXT COLLATE "C" PRIMARY KEY CHECK (octet_length(id) BETWEEN 1 AND 128),
+-- Y1: 単一種類の認証アカウント台帳（認証系の競合はこの 1 行ロック + security_version で完結）
+CREATE TABLE yata_accounts (
+  subject TEXT COLLATE "C" PRIMARY KEY CHECK (octet_length(subject) BETWEEN 1 AND 128),
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
+  status TEXT COLLATE "C" NOT NULL CHECK (status IN ('active', 'suspended', 'retired')),
   confirmed_email TEXT NOT NULL CHECK (octet_length(confirmed_email) BETWEEN 3 AND 254),
   confirmed_normalized_email TEXT COLLATE "C" NOT NULL CHECK (octet_length(confirmed_normalized_email) BETWEEN 3 AND 254),
-  email_policy TEXT COLLATE "C" NOT NULL CHECK (email_policy IN ('self_managed', 'authority_managed')),
-  status TEXT COLLATE "C" NOT NULL CHECK (status IN ('active', 'retired')),
+  display_name TEXT,
+  given_name TEXT,
+  family_name TEXT,
+  picture_url TEXT,
+  locale TEXT,
+  profile_updated_at BIGINT NOT NULL CHECK (profile_updated_at >= 0),
+  email_confirmed_at BIGINT NOT NULL CHECK (email_confirmed_at >= 0),
   created_at BIGINT NOT NULL CHECK (created_at >= 0),
-  email_confirmed_at BIGINT NOT NULL CHECK (email_confirmed_at >= created_at),
+  suspended_at BIGINT,
+  suspension_reason TEXT,
   retired_at BIGINT,
   retire_reason TEXT,
-  CONSTRAINT yata_subjects_status_chk CHECK (
-    (status = 'active' AND retired_at IS NULL AND retire_reason IS NULL)
-    OR (status = 'retired' AND retired_at IS NOT NULL AND retire_reason IS NOT NULL)
+  operator_hold_at BIGINT,
+  operator_hold_reason TEXT,
+  security_version BIGINT NOT NULL DEFAULT 1 CHECK (security_version >= 1),
+  projection_seq BIGINT NOT NULL DEFAULT 1 CHECK (projection_seq >= 1),
+  CONSTRAINT yata_accounts_status_chk CHECK (
+    (status = 'active' AND suspended_at IS NULL AND suspension_reason IS NULL AND retired_at IS NULL AND retire_reason IS NULL AND operator_hold_at IS NULL AND operator_hold_reason IS NULL)
+    OR (status = 'suspended' AND suspended_at IS NOT NULL AND suspension_reason IS NOT NULL AND retired_at IS NULL AND retire_reason IS NULL)
+    OR (status = 'retired' AND retired_at IS NOT NULL AND retire_reason IS NOT NULL AND suspended_at IS NULL AND suspension_reason IS NULL)
+  ),
+  CONSTRAINT yata_accounts_op_hold_chk CHECK (
+    (operator_hold_at IS NULL AND operator_hold_reason IS NULL)
+    OR (operator_hold_at IS NOT NULL AND operator_hold_reason IS NOT NULL AND octet_length(operator_hold_reason) BETWEEN 1 AND 512)
   )
 );
-
--- アクティブな YataSubject 間で確認済みメールを一意保証（退会・回収後は解放される）
-CREATE UNIQUE INDEX yata_subjects_active_email_uniq
-  ON yata_subjects (confirmed_normalized_email)
-  WHERE status = 'active';
+CREATE UNIQUE INDEX yata_accounts_realm_email_uniq
+  ON yata_accounts (realm_id, confirmed_normalized_email)
+  WHERE status <> 'retired';
 
 -- Y2a: 外部 OIDC 認証手段
-CREATE TABLE yata_oidc_identities (
+CREATE TABLE yata_oidc_credentials (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  yata_subject TEXT COLLATE "C" NOT NULL REFERENCES yata_subjects(id) ON DELETE RESTRICT,
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
+  subject TEXT COLLATE "C" NOT NULL REFERENCES yata_accounts(subject) ON DELETE RESTRICT,
   provider TEXT COLLATE "C" NOT NULL CHECK (octet_length(provider) BETWEEN 1 AND 64),
   provider_sub TEXT COLLATE "C" NOT NULL CHECK (octet_length(provider_sub) BETWEEN 1 AND 255),
   provider_email TEXT,
@@ -335,39 +333,59 @@ CREATE TABLE yata_oidc_identities (
     OR (provider_email_verified = FALSE AND provider_normalized_email IS NULL)
   )
 );
-
-CREATE UNIQUE INDEX yata_oidc_active_provider_sub_uniq
-  ON yata_oidc_identities (provider, provider_sub)
+CREATE UNIQUE INDEX yata_oidc_active_uniq
+  ON yata_oidc_credentials (realm_id, provider, provider_sub)
   WHERE unlinked_at IS NULL;
-
 CREATE INDEX yata_oidc_subject_active_idx
-  ON yata_oidc_identities (yata_subject, id)
+  ON yata_oidc_credentials (subject, id)
   WHERE unlinked_at IS NULL;
 
--- Y3: 運営による外部 IdP 隔離ブロック（source_subject は mitama の Subject 文字列、FK なし）
+-- Y3: 運営による外部 IdP 隔離ブロック（source_subject は停止トリガーの Subject）
 CREATE TABLE yata_operator_identity_blocks (
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
   provider TEXT COLLATE "C" NOT NULL CHECK (octet_length(provider) BETWEEN 1 AND 64),
   provider_sub TEXT COLLATE "C" NOT NULL CHECK (octet_length(provider_sub) BETWEEN 1 AND 255),
-  source_subject TEXT COLLATE "C" NOT NULL,
+  source_subject TEXT COLLATE "C" NOT NULL REFERENCES yata_accounts(subject) ON DELETE RESTRICT,
   blocked_at BIGINT NOT NULL CHECK (blocked_at >= 0),
   reason TEXT NOT NULL CHECK (octet_length(reason) BETWEEN 1 AND 512),
-  PRIMARY KEY (provider, provider_sub, source_subject)
+  PRIMARY KEY (realm_id, provider, provider_sub, source_subject)
 );
 CREATE INDEX yata_op_id_blocks_source_idx ON yata_operator_identity_blocks (source_subject);
 
--- Y4: メール確認 OTP チャレンジ
+-- 短期 OIDC 試行
+CREATE TABLE yata_login_attempts (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  intent TEXT COLLATE "C" NOT NULL CHECK (intent IN ('login', 'link')),
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
+  flow_id TEXT COLLATE "C",
+  link_subject TEXT COLLATE "C",
+  expected_security_version BIGINT,
+  reg_grant_token TEXT,
+  state_hash BYTEA NOT NULL CHECK (octet_length(state_hash) = 32),
+  cookie_hash BYTEA NOT NULL CHECK (octet_length(cookie_hash) = 32),
+  created_at BIGINT NOT NULL CHECK (created_at >= 0),
+  expires_at BIGINT NOT NULL CHECK (expires_at >= created_at),
+  consumed_at BIGINT CHECK (consumed_at IS NULL OR consumed_at >= created_at),
+  CONSTRAINT yata_attempts_intent_chk CHECK (
+    (intent = 'login' AND flow_id IS NOT NULL AND link_subject IS NULL AND expected_security_version IS NULL)
+    OR (intent = 'link' AND flow_id IS NULL AND link_subject IS NOT NULL AND expected_security_version IS NOT NULL AND reg_grant_token IS NULL)
+  )
+);
+CREATE INDEX yata_login_attempts_expires_idx ON yata_login_attempts (expires_at);
+
+-- Y4 (PR 2): 短期メール確認 OTP チャレンジ
 CREATE TABLE yata_email_confirmations (
   id TEXT COLLATE "C" PRIMARY KEY,
-  purpose TEXT COLLATE "C" NOT NULL CHECK (purpose IN ('password_register', 'password_reset', 'email_change')),
-  target_normalized_email TEXT COLLATE "C" NOT NULL CHECK (octet_length(target_normalized_email) BETWEEN 3 AND 254),
-  target_raw_email TEXT NOT NULL CHECK (octet_length(target_raw_email) BETWEEN 3 AND 254),
-  yata_subject TEXT COLLATE "C" REFERENCES yata_subjects(id) ON DELETE RESTRICT,
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
+  purpose TEXT COLLATE "C" NOT NULL CHECK (purpose IN ('register', 'email_change', 'password_reset')),
+  subject TEXT COLLATE "C" REFERENCES yata_accounts(subject) ON DELETE RESTRICT,
+  expected_security_version BIGINT,
   flow_id TEXT COLLATE "C",
+  reg_grant_token TEXT,
+  target_raw_email TEXT NOT NULL CHECK (octet_length(target_raw_email) BETWEEN 3 AND 254),
+  target_normalized_email TEXT COLLATE "C" NOT NULL CHECK (octet_length(target_normalized_email) BETWEEN 3 AND 254),
   pending_password_hash TEXT,
   cookie_hash BYTEA CHECK (cookie_hash IS NULL OR octet_length(cookie_hash) = 32),
-  onboarding_ticket_id TEXT COLLATE "C",
-  onboarding_ticket_ciphertext BYTEA,
-  onboarding_ticket_hash BYTEA CHECK (onboarding_ticket_hash IS NULL OR octet_length(onboarding_ticket_hash) = 32),
   code_hash BYTEA NOT NULL CHECK (octet_length(code_hash) = 32),
   attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0 AND attempt_count <= max_attempts),
   max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 10),
@@ -376,30 +394,32 @@ CREATE TABLE yata_email_confirmations (
   expires_at BIGINT NOT NULL CHECK (expires_at > created_at),
   resolved_at BIGINT CHECK (resolved_at IS NULL OR resolved_at >= created_at),
   CONSTRAINT yata_email_conf_purpose_chk CHECK (
-    (purpose = 'password_register' AND yata_subject IS NULL AND flow_id IS NOT NULL AND pending_password_hash IS NOT NULL AND cookie_hash IS NOT NULL AND onboarding_ticket_id IS NOT NULL AND onboarding_ticket_ciphertext IS NOT NULL AND onboarding_ticket_hash IS NOT NULL)
-    OR (purpose = 'password_reset' AND pending_password_hash IS NULL AND cookie_hash IS NOT NULL AND onboarding_ticket_id IS NULL AND onboarding_ticket_ciphertext IS NULL AND onboarding_ticket_hash IS NULL)
-    OR (purpose = 'email_change' AND yata_subject IS NOT NULL AND flow_id IS NULL AND pending_password_hash IS NULL AND cookie_hash IS NULL AND onboarding_ticket_id IS NULL AND onboarding_ticket_ciphertext IS NULL AND onboarding_ticket_hash IS NULL)
+    (purpose = 'register' AND subject IS NULL AND expected_security_version IS NULL AND flow_id IS NOT NULL AND reg_grant_token IS NOT NULL AND pending_password_hash IS NOT NULL AND cookie_hash IS NOT NULL)
+    OR (purpose = 'email_change' AND subject IS NOT NULL AND expected_security_version IS NOT NULL AND flow_id IS NULL AND reg_grant_token IS NULL AND pending_password_hash IS NULL AND cookie_hash IS NULL)
+    OR (purpose = 'password_reset' AND reg_grant_token IS NULL AND pending_password_hash IS NULL AND cookie_hash IS NOT NULL)
   )
 );
+CREATE INDEX yata_email_conf_rate_idx ON yata_email_confirmations (realm_id, purpose, target_normalized_email, created_at DESC);
+CREATE INDEX yata_email_conf_subject_rate_idx ON yata_email_confirmations (purpose, subject, created_at DESC) WHERE subject IS NOT NULL;
+CREATE INDEX yata_email_conf_expires_idx ON yata_email_confirmations (expires_at);
 
--- 発行レート制限・再送無効化検索用
-CREATE INDEX yata_email_conf_rate_idx
-  ON yata_email_confirmations (purpose, target_normalized_email, created_at DESC);
-CREATE INDEX yata_email_conf_subject_rate_idx
-  ON yata_email_confirmations (purpose, yata_subject, created_at DESC)
-  WHERE yata_subject IS NOT NULL;
-CREATE INDEX yata_email_conf_expires_idx
-  ON yata_email_confirmations (expires_at);
-```
+-- 監査ログ（追記のみ）
+CREATE TABLE yata_audit_events (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  occurred_at BIGINT NOT NULL CHECK (occurred_at >= 0),
+  realm_id TEXT COLLATE "C" NOT NULL,
+  actor_kind TEXT NOT NULL CHECK (actor_kind IN ('subject', 'operator', 'system')),
+  actor_id TEXT COLLATE "C",
+  action TEXT COLLATE "C" NOT NULL,
+  target_subject TEXT COLLATE "C",
+  detail_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(detail_json) = 'object')
+);
 
-- **補足（列挙防止ダミー `password_reset`）**: `password_reset` 開始時に対象メールのアクティブな `YataSubject` が存在しない場合でも、**`yata_subject = NULL` のダミーチャレンジ行** を挿入して同じ `challenge_id` 形式で `200 OK` を返す（メール送信は行わない）。確認コード入力時は常に失敗（`invalid_or_expired_code`）となり、レスポンスの見た目・ステータスからアカウント有無を判別させない。
-
-### 5.4 `yata` v3 テーブル DDL（PR 2）
-```sql
--- Y2b: パスワード認証手段（1 YataSubject につき有効なパスワードは最大 1 つ）
+-- PR 3 (v3): パスワード認証手段
 CREATE TABLE yata_password_credentials (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  yata_subject TEXT COLLATE "C" NOT NULL REFERENCES yata_subjects(id) ON DELETE RESTRICT,
+  realm_id TEXT COLLATE "C" NOT NULL REFERENCES yata_realms(id) ON DELETE RESTRICT,
+  subject TEXT COLLATE "C" NOT NULL REFERENCES yata_accounts(subject) ON DELETE RESTRICT,
   password_hash TEXT NOT NULL CHECK (octet_length(password_hash) BETWEEN 32 AND 512),
   created_at BIGINT NOT NULL CHECK (created_at >= 0),
   updated_at BIGINT NOT NULL CHECK (updated_at >= created_at),
@@ -407,85 +427,152 @@ CREATE TABLE yata_password_credentials (
   revoked_at BIGINT CHECK (revoked_at IS NULL OR revoked_at >= created_at),
   revoke_reason TEXT
 );
-
 CREATE UNIQUE INDEX yata_password_active_subject_uniq
-  ON yata_password_credentials (yata_subject)
+  ON yata_password_credentials (subject)
   WHERE revoked_at IS NULL;
 ```
 
-### 5.5 統一ロック順序 DAG（`M → Y → K`、循環ゼロ）
-単一 PostgreSQL トランザクション内で複数層の行をロックする場合、必ず次の厳密な順序に従う。
+- **Note**: `yata_email_confirmations` の `password_reset` で未登録・停止・隔離アカウントに対するダミー行を作る際は `subject = NULL` かつ `expected_security_version = NULL` で挿入し、メール送信は行わない。`reg_grant_token` の署名は `MIKOSHI_REGISTRATION_GRANT_SECRET` で保護されるが DB ダンプ時に不要な情報が長く残らないよう、`purge_expired` で期限切れ・解決済み行を定期的に削除する。
 
-1. `M1` `mitama_organizations`（`id COLLATE "C"` 昇順）
-2. `M2` `mitama_engagements`（`id COLLATE "C"` 昇順）
-3. `M3` `mitama_accounts`（`subject COLLATE "C"` 昇順）
-4. `M4a` `mitama_principal_bindings` / `M4b` email advisory locks（昇順）
-5. `M5` `mitama_memberships`
-6. `M6` `mitama_invitations`
-7. `Y1` `yata_subjects`（`id COLLATE "C"` 昇順）
-8. `Y2a` `yata_oidc_identities` / `Y2b` `yata_password_credentials`
-9. `Y3` `yata_operator_identity_blocks`（+ `(provider, provider_sub)` advisory lock 昇順）
-10. `Y4` `yata_email_confirmations`
-11. `K1` `subject_withdrawals` → `K2` `sessions` → `K3` `consents` → `K4` `grants` → `K5` `refresh_tokens` → `K6` `bcl_outbox`
+### 5.3 `mitama` Migration v6（破壊的置換・純粋認可スキーマ）
+```sql
+DROP TABLE IF EXISTS mitama_operator_identity_blocks;
+DROP TABLE IF EXISTS mitama_external_identities;
+DROP TABLE IF EXISTS mitama_invitations;
+DROP TABLE IF EXISTS mitama_memberships;
+DROP TABLE IF EXISTS mitama_accounts;
 
-- `yata_login_attempts` の消費（`UPDATE ... RETURNING`）は独立した短い事前トランザクションで完了させ、`M → Y → K` と混在させない。
-- `yata_email_confirmations` の検証は、**コード不一致時に `attempt_count + 1` をコミットするため独立した短いトランザクションで先に実行し**、一致して `consumed` できたときだけ（または `password_register` なら同一 `M → Y` トランザクションの **外側失敗を許さない構造** にして）本体処理へ進む。
-  - **重要（`password_register` における OTP 消費と失敗時の扱い）**: `password_register` の `confirm` では、OTP 検証（誤入力なら `attempt_count + 1` をコミット）を先に確定させ、成功時のみ `consumed` にしたうえで同一の `M → Y` トランザクションを実行する。もし `M → Y` 側が招待期限切れ・競合で失敗した場合は、`consumed` のまま再登録を要求する（1 回限りの消費性を優先）。`email_change` の場合は、OTP の `confirm` が `attempt_count + 1` を独立コミットし、一致時のみ `M → Y → K` トランザクション内で `Y4` を `consumed` へ遷移させて `yata_subjects` 更新＋`revoke_subject_sessions_and_grants` を原子的にコミットする（したがって DB の一時エラーでメール変更がロールバックされた場合も OTP は消費されない）。
+-- M0: yata アカウントの軽量ローカル投影（check_access / LastOwner を mitama DB 単体で完結させる）
+CREATE TABLE mitama_subject_projections (
+  subject TEXT COLLATE "C" PRIMARY KEY CHECK (octet_length(subject) BETWEEN 1 AND 128),
+  is_usable BOOLEAN NOT NULL,
+  display_email TEXT,
+  withdrawn_at BIGINT CHECK (withdrawn_at IS NULL OR withdrawn_at >= 0),
+  yata_projection_seq BIGINT NOT NULL DEFAULT 0 CHECK (yata_projection_seq >= 0),
+  updated_at BIGINT NOT NULL CHECK (updated_at >= 0)
+);
 
-### 5.6 主要フローのトランザクション境界
+-- M5: 組織所属（Direct または UnderEngagement、所有権区分は撤廃）
+CREATE TABLE mitama_memberships (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  org_id TEXT COLLATE "C" NOT NULL REFERENCES mitama_organizations(id) ON DELETE RESTRICT,
+  subject TEXT COLLATE "C" NOT NULL REFERENCES mitama_subject_projections(subject) ON DELETE RESTRICT,
+  basis TEXT COLLATE "C" NOT NULL CHECK (basis IN ('direct', 'under_engagement')),
+  engagement_id TEXT COLLATE "C",
+  role TEXT COLLATE "C" NOT NULL CHECK (role IN ('owner', 'member')),
+  status TEXT COLLATE "C" NOT NULL CHECK (status IN ('active', 'suspended', 'ended')),
+  suspended_at BIGINT,
+  suspension_reason TEXT,
+  created_at BIGINT NOT NULL CHECK (created_at >= 0),
+  ended_at BIGINT,
+  FOREIGN KEY (engagement_id, org_id)
+    REFERENCES mitama_engagements (id, host_org_id) ON DELETE RESTRICT,
+  CONSTRAINT mitama_memberships_basis_chk CHECK (
+    (basis = 'direct' AND engagement_id IS NULL)
+    OR (basis = 'under_engagement' AND engagement_id IS NOT NULL AND role = 'member')
+  ),
+  CONSTRAINT mitama_memberships_status_chk CHECK (
+    (status = 'active' AND suspended_at IS NULL AND suspension_reason IS NULL AND ended_at IS NULL)
+    OR (status = 'suspended' AND suspended_at IS NOT NULL AND suspension_reason IS NOT NULL AND ended_at IS NULL)
+    OR (status = 'ended' AND suspended_at IS NULL AND suspension_reason IS NULL AND ended_at IS NOT NULL AND ended_at >= created_at)
+  )
+);
+CREATE UNIQUE INDEX mitama_memberships_active_uniq
+  ON mitama_memberships (org_id, subject)
+  WHERE status <> 'ended';
+CREATE INDEX mitama_memberships_subject_active_idx
+  ON mitama_memberships (subject, org_id)
+  WHERE status <> 'ended';
 
-#### A. 未招待ログイン（Google OIDC / Password）
-1. **TX 外**: Google トークン交換＋ID Token 検証（または `confirmed_normalized_email` でアクティブな `YataSubject` とパスワードハッシュを引き、PBKDF2 またはダミー PBKDF2 を実行）。
-2. 未登録（またはパスワード不一致）なら `YataSubject` を一切作らず、`mitama` 監査イベント（`login.rejected`、`unregistered_identity` / `invalid_credentials`）を記録して汎用拒否を返す。
-3. **合成 TX（`M → Y`）**:
-   - `yata_subject` で `mitama_principal_bindings` の紐づけ先 `Subject` を事前参照（ロックなし）→ `M1`（`OwnedByOrg` のみ）→ `M3`（`FOR NO KEY UPDATE`）→ `M4a` をロック。
-   - もし `M3` ロック後にバインディングが消えていれば拒否。`Account` と所有組織が有効であることを確認。
-   - `Y1`（`FOR NO KEY UPDATE`）→ `Y2a` / `Y2b` → `Y3` をロックし、`YataSubject` が `active`・使用した認証手段が有効・**アクティブな全外部 IdP 手段のいずれも `yata_operator_identity_blocks` に載っていない**（既存 PR #41 の quarantine 仕様を厳格維持）ことを確認。
-   - `last_login_at` を更新し、`AccountProfile` に欠損フィールドがあれば補完。
-   - `mitama_account/claims_projection.project_oidc_claims(acc, yata_principal.confirmed_email)` でクレームを生成して `LoginAllowed` を返す。
+-- M6: 組織参加招待（bind_managed は撤廃）
+CREATE TABLE mitama_invitations (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  org_id TEXT COLLATE "C" NOT NULL REFERENCES mitama_organizations(id) ON DELETE RESTRICT,
+  target_kind TEXT COLLATE "C" NOT NULL CHECK (target_kind IN ('join_direct', 'join_under_engagement')),
+  engagement_id TEXT COLLATE "C",
+  normalized_email TEXT COLLATE "C" NOT NULL CHECK (octet_length(normalized_email) BETWEEN 3 AND 254),
+  role TEXT COLLATE "C" NOT NULL CHECK (role IN ('owner', 'member')),
+  token_hash BYTEA NOT NULL CHECK (octet_length(token_hash) = 32),
+  expires_at BIGINT NOT NULL CHECK (expires_at >= 0),
+  state TEXT COLLATE "C" NOT NULL CHECK (state IN ('pending', 'accepted', 'revoked', 'expired')),
+  invited_by TEXT COLLATE "C",
+  accepted_by TEXT COLLATE "C" REFERENCES mitama_subject_projections(subject) ON DELETE RESTRICT,
+  created_at BIGINT NOT NULL CHECK (created_at >= 0),
+  resolved_at BIGINT,
+  FOREIGN KEY (engagement_id, org_id)
+    REFERENCES mitama_engagements (id, host_org_id) ON DELETE RESTRICT,
+  CONSTRAINT mitama_invitations_kind_chk CHECK (
+    (target_kind = 'join_direct' AND engagement_id IS NULL)
+    OR (target_kind = 'join_under_engagement' AND engagement_id IS NOT NULL AND role = 'member')
+  )
+);
+CREATE UNIQUE INDEX mitama_invitations_pending_email_uniq
+  ON mitama_invitations (org_id, normalized_email)
+  WHERE state = 'pending';
+```
 
-#### B. 招待付きログイン（`OnboardingTicket` + Google OIDC / Password OTP）
-1. **TX 外**: Google ID Token 検証（`VerifiedEmail` 必須、かつ `normalized == spec.expected_email`）または `password_register` OTP 消費（検証済みメール＋事前計算済み PBKDF2 ハッシュを保持）。
-2. **合成 TX（`M → Y`）**:
-   - `M1 → M2 → M3 → M4a → M4b → M5 → M6` をロックし、招待・組織・契約・所有権・`has_operator_held_email_for_org` を検証。
-   - **ロールバック保護**: `SAVEPOINT mitama_yata_invite_sp` を作成し、`Y1 → Y2 → Y3` で以下を実行:
-     - 外部 OIDC の場合は `(provider, provider_sub)` が `yata_operator_identity_blocks` に無いことを検証。
-     - 資格情報が既にアクティブな `YataSubject` に属している場合: その `Y1` をロックし、`confirmed_normalized_email == inv.normalized_email` を確認。別の `Account` に紐づいていて `BindManagedAccount` 対象と一致しない場合などは `mitama` が `LoginRejected` を返し、**`ROLLBACK TO SAVEPOINT` してから** `mitama_audit_events` に `login.rejected` を書く。
-     - 資格情報が新規の場合: **`confirmed_normalized_email` が既に別のアクティブな `YataSubject` に所有されていないか確認**。もし所有されていたら **暗黙マージは絶対にせず**（事前乗っ取り・口座乗っ取り防止）、`ROLLBACK TO SAVEPOINT` して監査理由 `"email_already_registered_use_existing_login"` で汎用拒否を返す。
-     - 新規 `yid` を発行し、`yata_subjects`（`email_policy` は招待種別から `authority_managed` / `self_managed`）・`yata_oidc_identities`（または `yata_password_credentials`）を作成。
-   - `mitama_principal_bindings` 作成（既存 `yid` 再利用時は重複なし確認）・招待の `accepted` 更新・`Account`/`Membership` 更新・監査イベント記録を同一 TX でコミットする。
-   - Google の `intent = 'login'` で `LoginAllowed` が返った場合のみ、`kukuri` の `complete_external_login_with_cookie` を呼び、`__Host-yata_invite` Cookie をクリアする。
-
-#### C. 停止・回収・再紐づけ・退会・運営緊急停止・組織解散（`M → Y → K`）
-| 操作 | `mitama` | `yata` | `kukuri` |
-|---|---|---|---|
-| 組織による一時停止 (`SuspendAccount`) | `AccountSuspended(OrgSuspended)` | **`YataSubject` は `active` のまま維持**（復帰時に再紐づけ不要） | `withdraw_subject` |
-| 社員回収 (`ReclaimAccount`) / 自己退会 (`WithdrawSelf`) | `AccountTerminated` + `mitama_principal_bindings.unlinked_at = now` + 全所属終了 | **`YataSubject` を `retired` 化 + 全 OIDC unlink + パスワード revoke**（部分ユニーク索引を解放） | `withdraw_subject` |
-| 社員の紐づけ解除＆再招待 (`UnlinkIdentities`) | `mitama_principal_bindings.unlinked_at = now` + 新 `bind_managed` 招待発行 | **`YataSubject` を `retired` 化 + 全 OIDC unlink + パスワード revoke** | `withdraw_subject` |
-| 運営緊急停止 (`OperatorEmergencySuspend`) | `AccountSuspended(OperatorSuspended)` または `operator_hold` | `target_subject` に紐づいた全履歴 `YataSubject` の全 `(provider, provider_sub)` を `yata_operator_identity_blocks` へ登録（他 `Subject` が同じ外部 IdP を有効保持していればそれも失効対象に含める） | `target_subject`（＋影響を受けた他 `Subject`）に `withdraw_subject` |
-| 運営解除 (`OperatorResume`) | `operator_hold` / `OperatorSuspended` のみ解除 | `DELETE FROM yata_operator_identity_blocks WHERE source_subject = target_subject` | なし |
-| 組織解散（オーナー / 運営） | 既存どおり | 回収対象社員の `YataSubject` をすべて `retired` 化 + 全資格情報解放 | `withdraw_subject` |
-
-#### D. セルフサービス変更（メール変更 / 認証手段追加・解除 / パスワード設定・変更・リセット）
-- **`link_oidc_google`（`/login/google/callback` `intent = 'link'`）**: 既存 `M1 → M3 → M4a → Y1 → Y2a → Y3`。追加のみのためセッション失効は行わない。`AuthorityManagedEmail` の場合は `VerifiedEmail` かつ `confirmed_normalized_email` 完全一致必須。
-- **`unlink_factor`（OIDC / Password 解除）**: `M1 → M3 → M4a → Y1 → Y2 → Y3 → K`。解除後に有効かつ非ブロックな認証手段が `>= 1` 残ることを検証し、**同一 TX で `kukuri.revoke_subject_sessions_and_grants_with_repos`**（Consent 保持、PR #36 cutoff 記録、Session/BCL/Grant/RT 失効）。
-- **`change_email_confirm`**: `M1 → M3 → M4a → Y1 → Y2 → Y4 → K`。`SelfManagedEmail` のみ。`yata_subjects.confirmed_email` / `confirmed_normalized_email` / `email_confirmed_at` を更新し、**同一 TX で `kukuri.revoke_subject_sessions_and_grants_with_repos`**。
-- **`set_password` / `change_password` / `reset_password_confirm`**: `change` と `reset` は同一 TX（`M → Y → K`）で `kukuri.revoke_subject_sessions_and_grants_with_repos` を呼ぶ。`change` は `current_password` の検証（TX 外 PBKDF2）必須。`set`（パスワード未設定状態からの初回追加）は既存セッションを維持してよい。
-- **停止・隔離アカウントのパスワードリセット拒否（ビルダー判断）**: `SuspendAccount`（組織／運営）中および他 `Subject` のブロック済み外部 IdP 共有による隔離中は `yata_subjects.status` が `'active'` のまま維持される。そのため `password/reset/start` では `mitama` の `AccountActive`・所有組織有効性および `yata` の「アクティブな外部 IdP が `yata_operator_identity_blocks` に無いこと」を事前確認し、利用不可なら未登録メールと同一扱い（`yata_subject = NULL` のダミー challenge を作って送信せず `200 OK`）とする。`password/reset/confirm` でも OTP 検証後の `M → Y → K` TX 内で同じ有効条件を再検証し、利用不可なら汎用エラーを返してパスワードの作成・置換を拒否する。
-- **PR #36 cutoff との相互作用**: `reset_password_confirm` は `revoke_subject_sessions_and_grants_with_repos` で `withdrawn_at = now` を記録するため、リセット前に開始していた `flow_id` に対して `complete_external_login` を呼んではならない（`flow.created_at <= withdrawn_at` で `kukuri` に拒否される）。代わりに `200 OK` `{ "status": "password_reset_complete" }` を返し、画面からアプリ／ポータルへ戻って新規ログインを開始するよう案内する。
+- `mitama_organizations`・`mitama_engagements`・`mitama_access_check_clients`・`mitama_audit_events` は既存テーブルをそのまま維持する。
 
 ---
 
-## 6. `MailSenderPort`・OTP セキュリティ・ログ伏せ字
+## 6. 主要フロー・Outbox 整合・レース対策
 
-### 6.1 `MailSenderPort`（`apps/yata/src/yata/mail.gleam`）
+### 6.1 招待の準備 → 登録／ログイン → 承諾（`mitama` DB 非依存ログイン）
+1. **招待 URL（`/invite#<ticket>`）→ `POST /mitama/invitations/prepare`**:
+   - `mitama_pool` で招待が `pending`・期限内・組織（および契約／相手組織）が有効であることを検証。
+   - `__Host-mikoshi_invite`（生の招待チケット）と `__Host-yata_reg_grant`（HMAC-SHA256 署名済み `RegistrationGrantClaims`、TTL = `min(600, expires_at - now)`）の 2 つの Cookie をセットする。
+2. **既にログイン済みのユーザー**: `/portal` へ進み、そのまま明示ボタンで `POST /mitama/invitations/accept` を呼ぶ。
+3. **未ログインのユーザー**: `/login?flow_id=...` へ進む。
+   - **既存ユーザー**: Google またはパスワードで `yata_pool` 単体でログイン完了。
+   - **新規ユーザー**: `__Host-yata_reg_grant` が有効であれば（`mitama_pool` は一切叩かず CPU で署名検証）、Google OIDC（`VerifiedEmail == expected_normalized_email`）またはパスワード＋6 桁 OTP（PR 3）で `yata_accounts` を `'default'` レルムに新規作成してログイン完了する。
+   - **暗黙マージ防止**: 新規 OIDC 登録時、`(realm_id, confirmed_normalized_email)` が既に別のアクティブな `yata_accounts`（例: パスワード専用ユーザー）に所有されていれば、絶対に自動統合せず汎用拒否＋監査記録（`"email_already_registered_use_existing_login"`）とする。
+4. **`POST /mitama/invitations/accept`（`/portal` 上の明示操作）**:
+   - Bearer トークンの `Subject` で `yata_pool` から最新の `VerifiedSubjectSnapshot` を 1 回読み取る。
+   - `mitama_pool` トランザクション内で招待ロック・組織（＋契約）ロック・`snapshot.confirmed_normalized_email == inv.normalized_email` 検証・`mitama_subject_projections` の `withdrawn_at IS NULL` 確認（および単調 upsert）・`PartnerOrg` 契約時は本人の相手組織での `Direct` `active` 所属確認を行い、`mitama_memberships` を作成・招待を `accepted` にする。
+   - もし招待が直前に取り消されていても「所属ゼロの通常アカウント」が残るだけで権限漏れは起きない。
+
+### 6.2 派遣元組織による所属停止・解除（`mitama` 0ms 遮断）
+- 派遣元組織 `X` のオーナーがメンバー `u` を `POST /mitama/organizations/X/members/:u/suspend`（または `revoke`）すると、`mitama_pool` だけで即座にコミットされ、次の API 呼び出しから `X` だけでなく **`PartnerOrg(X)` 契約経由の受入組織 `A` / `B` の `check_access` も即座に `AccessDenied(PartnerMembershipInactiveOrMissing)`** になる。
+- `u` の `yata` アカウントや、無関係な組織 `Z` の `Direct` 所属・`kukuri` セッションには一切影響しない。
+
+### 6.3 セルフサービス変更（メール変更・手段追加／解除・パスワード変更／リセット）
+- すべて **`yata_pool` 単体の 1 トランザクション** で `yata_accounts` 行を `FOR NO KEY UPDATE` ロックし、`security_version` と `projection_seq` を `+1` し、以下の Outbox ジョブを同 TX で積む（コミット直後に各ディスパッチャへ非ブロッキング通知を送る）。
+  - `"yata.to_kukuri"`: `revoke_sessions_and_grants`（`subject`, `cutoff_at = now`, `reason`）および（メール／プロフィール変更時は）最新スナップショットの `upsert_claim_snapshot`（**ビルダー判断**: `revoke_sessions_and_grants` 実行後に `claims_json` も更新することで、直前に始まった別フローや SSO が新メールを拾える。ただし `subject_withdrawals` により `created_at <= now` のログインは拒否される）。
+  - `"yata.to_mitama"`: `subject_projection_updated`（`VerifiedSubjectSnapshot`）。
+- **レース防止（`expected_security_version`）**: OTP 開始時および Google 追加連携開始時に `security_version` をチャレンジ／試行レコードに保存し、確定時に現在値とズレていれば拒否する。これにより「メール変更直後に、変更前メール宛の古いパスワードリセット OTP が通る」「停止直後に、停止前の連携フローが通る」レースを `yata` 単体で完全に塞ぐ。
+- **PR #36 cutoff との整合**: パスワードリセット（`reset/confirm`）は `revoke_subject_sessions_and_grants_at` を Outbox へ積むため、リセット前に開始していた `flow_id` に対して `complete_external_login` を呼ばず、`200 { status: "password_reset_complete" }` を返して新規ログインを案内する。
+- **同一トランザクション内での `LastOwner` 保護不要の範囲**: メール変更・手段追加／解除・パスワード変更／リセットはアカウント自体を止めないため `mitama` を一切参照しない。
+
+### 6.4 自己退会サガ（`POST /mitama/me/withdraw`）
+1. `mitama_pool` TX: `mitama_subject_projections` 行ロック → 全所属組織の `LastOwner` チェック（1 つでも最後の有効オーナーなら `409 last_owner_protected`）→ 全所属を `ended` → `withdrawn_at = now`, `is_usable = FALSE` → Outbox トピック `"mitama.account_withdrawal"` に `(subject, occurred_at = now)` を積んでコミット。
+2. ワーカー（冪等リトライ）:
+   - `yata.retire_account(subject, occurred_at)`（`status = 'retired'`、全 OIDC unlink、全パスワード revoke、`security_version + 1`、`projection_seq + 1`）を実行。
+   - `kukuri.withdraw_subject_at(subject, occurred_at)` を実行。
+   - **両方が `Ok` を返したときだけ** ジョブを `complete` する（片方が障害中ならバックオフリトライし、`mitama` では既に `check_access` が `0ms` 遮断済み、かつ `withdrawn_at IS NOT NULL` のため再承諾も拒否される）。
+
+### 6.5 運営緊急停止・再開（`POST /internal/yata/accounts/:subject/suspend` / `/resume`）
+- `yata_pool` 単体 TX で実行（**ビルダー判断 — PR #41 互換の厳格隔離**）:
+  - 対象アカウント `A` が `active` / `suspended` なら `status = 'suspended'`（`operator_hold_at = now`、`operator_hold_reason = reason`）、**既に `retired`（自己退会済み）なら `status = 'retired'` のまま `operator_hold_at` / `operator_hold_reason` を記録** し、`security_version` / `projection_seq` を `+1` する（過去のメール再利用可能性を壊さず、外部 IdP だけグローバルに隔離）。
+  - 履歴含む全 `(realm_id, provider, provider_sub)` を `yata_operator_identity_blocks`（`source_subject = A`）に登録。
+  - 同じ外部 IdP を有効保持している他アカウント `B` があれば、`B` は **全認証手段（パスワード含む）でログイン・リセット・手段変更を拒否する隔離状態** とし、`B` にも `security_version + 1` / `projection_seq + 1` と `yata.to_kukuri`（`withdraw_subject_at`）および `yata.to_mitama`（`is_usable = FALSE`）を積む。
+  - 対象アカウント `A` にも `yata.to_kukuri`（`withdraw_subject_at`＋`status = 'suspended'`）と `yata.to_mitama`（`is_usable = FALSE`）を積む。
+- 運営再開（`/resume`）:
+  - `source_subject = A` のブロックを `yata_operator_identity_blocks` から削除し、解放された `(realm_id, provider, provider_sub)` を保持する **影響を受けた他アカウント `B` も含めて**、`is_usable`（`status = 'active'` かつ有効手段 `>= 1` かつ残余ブロックなし）を再計算する。
+  - `A` が `suspended` だった場合は `status = 'active'`・`operator_hold_* = NULL` へ戻し（`retired` だった場合は `status = 'retired'` のまま `operator_hold_* = NULL` のみ解除）、`A` および状態が戻った `B` それぞれに `projection_seq + 1` と `yata.to_mitama`（`is_usable = TRUE`）＋ `yata.to_kukuri`（`status = 'active'`）を積む（これで `B` が `mitama` 側で永久に取り残されるのを防ぐ）。
+- もし運営停止されたユーザーが組織の唯一のオーナーだった場合、`mitama_subject_projections.is_usable` が `FALSE` になるため、既存の運営オーナー復旧招待 API（`POST /internal/mitama/organizations/:org_id/owner-recovery-invitations`）がそのまま使える。
+
+---
+
+## 7. `MailSenderPort`・OTP セキュリティ・ログ伏せ字
+
+### 7.1 `MailSenderPort`（`apps/yata/src/yata/mail.gleam`）
 ```gleam
 pub type OutboundEmail {
   OutboundEmail(
     to: String,
     subject: String,
     text_body: String,
-    template: String, // "otp_password_register" | "otp_password_reset" | "otp_email_change"
+    template: String, // "otp_register" | "otp_password_reset" | "otp_email_change"
   )
 }
 
@@ -498,88 +585,81 @@ pub type MailSenderPort {
   MailSenderPort(send: fn(OutboundEmail) -> Result(Nil, MailSendError))
 }
 ```
+- `dev_log_mail_sender()`: `MIKOSHI_MAIL_ADAPTER=dev_log` の明示指定時のみ有効化。`[DEV-MAIL] template=... to=... subject=... code=...` を 1 行ログ出力。
+- `memory_capture_mail_sender()`: OTP アクターに送信履歴を保持（自動テスト／E2E ハーネスからの明示注入のみ、環境変数では有効化不可）。
+- **起動時検証**: `MIKOSHI_MAIL_ADAPTER` 未設定・未知値の場合は起動エラー（フェイルクローズ）。
 
-- **`dev_log_mail_sender()`**: `MIKOSHI_MAIL_ADAPTER=dev_log` が明示指定された場合のみ有効化。構造化テキスト 1 行で `[DEV-MAIL] template=... to=... subject=... code=...` を出力する（開発・ローカル確認用）。
-- **`memory_capture_mail_sender()`**: OTP アクターに送信済み `OutboundEmail` を蓄積し、自動テストおよび E2E テスト用サーバー（**テストビルド／明示プログラマティック注入のみ、環境変数では有効化不可**）から最新の確認コードを取得できるようにする。
-- **起動時検証（フェイルクローズ）**: [`apps/mikoshi/src/mikoshi/config.gleam`](../../../apps/mikoshi/src/mikoshi/config.gleam#L89-L129) の `from_env()` では `MIKOSHI_MAIL_ADAPTER` 未設定または未知値の場合に起動エラーとする（本番でうっかりログ出力へ落ちるのを防止）。
+### 7.2 OTP 生成・永続化セキュリティ
+- **偏りなし 6 桁乱数**: `crypto.strong_random_bytes(3)` を 24-bit 符号なし整数 `n` として読み、`n < 16_000_000` まで再試行、`n % 1_000_000` を 6 桁ゼロ埋め。
+- **誤入力回数の永続化**: `attempt_count + 1`（上限 `5` で `exhausted`）は **独立した短いトランザクションでコミットしてから** エラーレスポンスを返す。
+- **定数時間比較**: `code_hash` 比較は `crypto.secure_compare`。
+- **レート制限**: 同一 `(realm_id, purpose, target_normalized_email)` または `(purpose, subject)` で直近 `600` 秒間 `5` 回まで。再発行時は直前の `pending` 行を `invalidated` に更新。
 
-### 6.2 OTP 生成とセキュリティ要件
-- **偏りなし 6 桁乱数**: `crypto.strong_random_bytes(3)` を 24-bit 符号なし整数 `n` として読み、`n < 16_000_000` になるまで再試行（`16_000_000 = 16 × 1_000_000` なので剰余バイアスは完全に `0`）。`n % 1_000_000` を 6 桁ゼロ埋め文字列にする。
-- **定数時間比較**: `code_hash` 比較は `crypto.secure_compare` を使用。
-- **発行レート制限**: 同一 `(purpose, target_normalized_email)` または `(purpose, yata_subject)` で直近 `600` 秒間の発行数が `5` 件以上なら送信をスキップ／`429`（列挙対象エンドポイントである `password_reset/start` では `429` も含め同一応答方針とし、メール送信だけ抑止する）。再発行時は直前の `pending` 行を `invalidated` に更新する。
-- **期限切れ掃除**: 既存の `extra_maintenance_hook`（[app.gleam](../../../apps/mikoshi/src/mikoshi/app.gleam#L371-L387)）の `yata_store.purge_expired` で期限切れ／解決済みの `yata_email_confirmations` 行も削除する。
-
-### 6.3 ログ伏せ字（[`log_redaction_ffi.erl`](../../../apps/kukuri/src/kukuri/internal/log_redaction_ffi.erl#L63-L132)）
-- 新規 `.erl` ファイルは増やさず、既存 `log_redaction_ffi.erl` のみ更新する:
+### 7.3 ログ伏せ字（[`log_redaction_ffi.erl`](../../../apps/kukuri/src/kukuri/internal/log_redaction_ffi.erl#L63-L132)）
+- 新規 `.erl` は追加せず、既存 `log_redaction_ffi.erl` のみ更新:
   - `{mikoshi_config, ...}` のタプルマッチをフィールド追加後のアリティへ更新。
-  - `is_secret_key/1` に `confirmation_code`・`otp_code`・`current_password`・`new_password`・`password_hash`・`pending_password_hash`・`code` を追加（`password` は既に登録済み）。
-  - `yata_email_confirmations` や `OtpChallenge` を含むクラッシュログでも平文コードが出ないよう注意する（平文コードは `OutboundEmail` 生成関数内の一時変数にのみ存在させる）。
+  - `is_secret_key/1` に `confirmation_code`・`otp_code`・`current_password`・`new_password`・`password_hash`・`pending_password_hash`・`reg_grant_token`・`registration_grant_secret`・`code` を追加（`password` は既に登録済み）。
 
 ---
 
-## 7. HTTP API と Strict CSP UI
+## 8. HTTP API 構成と UI
 
-すべての POST エンドポイントは既存どおり CSRF 保護（`/login/*` は `Origin` + `Sec-Fetch-Site: same-origin` + `Content-Type: application/json` + `__Host-` Cookie、`/mitama/*` は `Authorization: Bearer <access_token>` かつ `aud == mitama_resource_uri`）、UI は既存 Strict CSP（`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`、インライン script/style 禁止、`textContent` のみ）を維持する。
-
-### 7.1 PR 1 の変更・追加ルート
-| メソッド / パス | 認証 | 内容 |
-|---|---|---|
-| `GET /mitama/me` | Bearer | レスポンスの `identities` を `confirmed_email`, `email_policy` (`"self_managed"` \| `"authority_managed"`), `factors` (`[{ id, kind: "oidc", provider, provider_email, provider_email_verified, linked_at, last_login_at, can_unlink }]`) へ変更 |
-| `POST /mitama/me/factors/oidc/google/link/start` | Bearer | `intent = 'link'` の `yata_login_attempts` を作り、`__Host-yata_login_<id>` Cookie をセットし `{ redirect_to }` を返す |
-| `GET /login/google/callback` | `__Host-yata_login_<id>` Cookie | `intent = 'login'` は既存ログイン／招待フロー、`intent = 'link'` は `link_oidc_factor` を実行して `/portal?linked=google` または `/portal?link_error=generic` へリダイレクト |
-| `POST /mitama/me/factors/oidc/:id/unlink` | Bearer | `yata` の OIDC 手段を解除し、同一 TX で `revoke_subject_sessions_and_grants` |
-| `POST /mitama/me/email/change/start` | Bearer | `{ new_email }`。`SelfManagedEmail` のみ。他ユーザー使用中・同一メールの場合でも列挙防止のため `{ status: "ok", challenge_id }` を返す（別ユーザーが保有済みの場合は送信せず `yata_subject` 付きのダミー challenge または監査のみ記録し、`confirm` で汎用エラーを返す — **ビルダー判断**: `yata_email_confirmations` に `target_normalized_email` のユニーク制約は張らないため、重複メールでも安全にダミー保存でき、コード不一致で汎用拒否となる） |
-| `POST /mitama/me/email/change/confirm` | Bearer | `{ challenge_id, code }`。OTP 検証後、同一 TX（`M → Y → K`）で `confirmed_email` を更新し `revoke_subject_sessions_and_grants` |
-| `POST /mitama/invitations/accept`（Path B） | Bearer + `__Host-yata_invite` Cookie | **ビルダー判断（モデル 1 準拠）**: 従来の「任意の連携済み Google メールと一致」から変更し、**`yata_subjects.confirmed_normalized_email == inv.normalized_email`** の完全一致のみで判定する。`apps/mikoshi` が現在の `YataSubject` の確認済みメール（＋有効性）を取得して `mitama` へ渡す |
-| `GET /internal/mitama/accounts/:subject` | Operator Bearer | **ビルダー判断（既存運用可視性の維持）**: `apps/mikoshi` が `mitama` の `Account`・`mitama_principal_bindings` 履歴と `yata` のライブ状態（`yata_subject`、`confirmed_email`、`email_policy`、全 `factors` 履歴・`is_operator_blocked`）を合成して返す。`effective_status`（`suspended_operator` / `suspended_both`）と `has_operator_suspension` は引き続きアクティブかつブロック済み外部 IdP の有無から算出する |
-| `GET /mitama/organizations/:org_id` | Bearer（オーナー） | **ビルダー判断**: `ManagedEmployeeSummary.active_email` / `OrgMemberSummary.active_email` は `apps/mikoshi` で `mitama_principal_bindings` のアクティブな `yata_subject` から `yata_subjects.confirmed_email` を引いて埋める（未紐づけ／退役済みなら `None`）。これにより `SelfOwned` 協力者がメール変更した後も管理画面に最新メールが表示される |
-
-- **ポータル UI（`/portal`）**:
-  - 「メールアドレス」セクション: 現在の確認済みメールアドレスとポリシーバッジ（「本人変更可」／「組織管理のため変更不可」）。`self_managed` のときのみ「新しいメールアドレス」入力 → 「確認コードを送信」→ 6 桁コード入力 → 「変更を確定」フォームを表示（成功時は全セッション失効を通知し再ログイン導線を表示）。
-  - 「ログイン手段」セクション: 連携済み認証手段一覧（各行に「解除」ボタン、`can_unlink == false` 時は無効化）＋「Google アカウントを追加連携」ボタン。
-
-### 7.2 PR 2 の追加ルート
-| メソッド / パス | 認証 | 内容 |
-|---|---|---|
-| `POST /login/password/register/start` | `__Host-` flow Cookie + `__Host-yata_invite` Cookie | `{ password }`。`yata` 自身でパスワード登録が有効であることを確認し（`mitama` は関与しない）、招待チケットから `expected_email` を取得。PBKDF2 計算後に `password_register` OTP チャレンジを作成し、`__Host-yata_otp_<cid>` Cookie（`cookie_hash` 紐づけ）をセットして招待先メールへ 6 桁コード送信。レスポンス `{ challenge_id, expires_in }` |
-| `POST /login/password/register/confirm` | `__Host-` flow Cookie + `__Host-yata_otp_<cid>` Cookie | `{ challenge_id, code }`。OTP 消費後、`M → Y` TX で `YataSubject` + パスワード作成＋`mitama` 紐づけ／参加 → `complete_external_login_with_cookie`（`amr: ["pwd"]`, `acr: None`）→ `{ redirect_to }` 返却（`__Host-yata_invite` と OTP Cookie をクリア） |
-| `POST /login/password/authenticate` | `__Host-` flow Cookie（＋`use_invitation: true` 時は `__Host-yata_invite` Cookie） | `{ email, password, use_invitation?: Bool }`（`POST /login/google/start` と同じ規約 — **ビルダー判断**）。未登録／パスワード不一致／停止中すべて同一 `401 invalid_credentials`（ダミー PBKDF2 実行）。`use_invitation: true` 時は §5.6 B の招待解決を行い、`LoginAllowed` なら `__Host-yata_invite` をクリアして `complete_external_login_with_cookie`（`amr: ["pwd"]`, `acr: None`）→ `{ redirect_to }`、`LoginRejected` なら招待 Cookie を残して汎用エラーを返す |
-| `POST /login/password/reset/start` | 同一オリジン POST | `{ email }`。アクティブかつ停止・隔離されていない `YataSubject` が存在すれば `password_reset` OTP 送信、存在しない・停止中・隔離中でもダミー challenge 作成＋`__Host-yata_otp_<cid>` Cookie 設定して同じ `200 { challenge_id, expires_in }` を返す |
-| `POST /login/password/reset/confirm` | `__Host-yata_otp_<cid>` Cookie | `{ challenge_id, code, new_password }`。検証後、`M → Y → K` TX で有効性再確認→既存パスワード置換（未設定なら新規作成）＋ `revoke_subject_sessions_and_grants` → `200 { status: "password_reset_complete" }` |
-| `POST /mitama/me/factors/password/set` | Bearer | `{ new_password }`（パスワード未設定時のみ）。既存セッション維持 |
-| `POST /mitama/me/factors/password/change` | Bearer | `{ current_password, new_password }`。同一 TX で `revoke_subject_sessions_and_grants` |
-| `POST /mitama/me/factors/password/unlink` | Bearer | `{}`（他に有効かつ非ブロックな手段が 1 つ以上残る場合のみ）。同一 TX で `revoke_subject_sessions_and_grants` |
-
-- **ログイン UI（`/login`）**:
-  - 通常時: `yata` が `/login/context` 等で返す有効な認証手段に応じて Google ログインボタンに加え、「メールアドレス＋パスワード」ログインフォームと「パスワードを忘れた場合」OTP リセット導線を表示。
-  - 招待付き時: Google での登録／ログインボタンに加え、「招待を使って新規パスワード登録（招待先メールは表示のみ＋パスワード入力→6 桁 OTP）」と「既存のメールアドレス＋パスワードで招待を承諾してログイン（`use_invitation: true`）」の両方を表示する。
-- **ポータル UI（`/portal`）**:
-  - パスワード未設定時: 「パスワードを設定」フォーム。
-  - パスワード設定済み時: 「パスワードを変更」フォーム（現在＋新パスワード）＋「パスワードを解除」ボタン（`can_unlink` 準拠）。
+### 8.1 ルーティングのプール対応（すべて Strict CSP・同一オリジン CSRF 保護を維持）
+- **`yata_pool` のみで応答するルート（`mitama` 停止時も稼働）**:
+  - `GET /login/context?flow_id=...`（有効な認証手段一覧と、`__Host-yata_reg_grant` 検証結果の `org_name` / `expected_email` を返す）
+  - `POST /login/google/start` / `GET /login/google/callback`（`intent = 'login' | 'link'`）
+  - `POST /login/password/register/start` / `confirm`（PR 3、**ビルダー判断**: `register/start` で `expected_normalized_email` が既にアクティブな `yata_accounts` に保有されていれば列挙防止のためダミー challenge を保存してメール送信なしで `200` を返し、`confirm` で汎用エラーとする。`register/confirm` 成功時は `complete_external_login_with_cookie` で自動ログインし、`__Host-yata_otp_<cid>` / `__Host-yata_reg_grant` をクリアして `__Host-mikoshi_invite` のみ残したまま `/portal` へ戻す。UI には「既にアカウントをお持ちの方はログインフォームをご利用ください」と常時案内する）
+  - `POST /login/password/authenticate`（PR 3、列挙防止のダミー PBKDF2）
+  - `POST /login/password/reset/start` / `confirm`（PR 3、**ビルダー判断**: `yata` アカウントの `status = 'active'`・非ブロック・**かつ有効な `yata_password_credentials` 行を保持していること** を検査し、Google 専用アカウントや未登録／停止／隔離アカウントにはダミー応答を返してメールを送らない。Google 専用ユーザーがパスワードを追加したい場合は Google ログイン後に `/yata/me/factors/password/set` を使う）
+  - `GET /yata/me`: 確認済みメール、プロフィール、連携済み `factors`（`oidc` / `password`、`can_unlink`）
+  - `POST /yata/me/factors/oidc/google/link/start` / `POST /yata/me/factors/oidc/:id/unlink`
+  - `POST /yata/me/email/change/start` / `confirm`（PR 2、他ユーザー保有済みでもダミー challenge 保存で列挙防止）
+  - `POST /yata/me/factors/password/set` / `change` / `unlink`（PR 3）
+  - `POST /internal/yata/accounts/:subject/suspend` / `resume` および `GET /internal/yata/accounts/:subject`（運営 API）
+- **`mitama_pool` を主として応答するルート（`yata` 停止時も `check_access`・組織操作が稼働）**:
+  - `POST /mitama/access/check`（`mitama_pool` 単体、`0ms` 遮断）
+  - `GET /mitama/me`（本人の所属組織・ロール一覧）
+  - `POST /mitama/invitations/prepare` / `GET /mitama/invitations/current` / `POST /mitama/invitations/clear`
+  - `POST /mitama/invitations/accept`（`yata_pool` から `VerifiedSubjectSnapshot` を 1 回読み、`mitama_pool` で原子的に所属追加）
+  - `GET /mitama/organizations/:org_id` / `POST /mitama/organizations/:org_id/engagements` / `POST /mitama/organizations/:org_id/invitations`
+  - `POST /mitama/organizations/:org_id/members/:subject/suspend` / `resume` / `revoke` / `role`
+  - `POST /mitama/organizations/:org_id/leave` / `dissolve`
+  - `POST /mitama/me/withdraw`（`LastOwner` チェック → 所属終了 → `"mitama.account_withdrawal"` Outbox 投入）
+  - `/internal/mitama/organizations/*`（作成・停止・再開・解散・オーナー復旧招待・監査ログ）
+- **ヘルスチェック・プローブ（バルクヘッド維持 — ビルダー判断）**:
+  - `GET /readyz`: 既存どおり **`kukuri_pool` の疎通のみ** を確認する（`yata_pool` や `mitama_pool` の障害でロードバランサから切り離されて `/oauth/token` や `/oauth/userinfo` まで止まる事態を防ぐ）。
+  - `GET /health/yata` / `GET /health/mitama`: 各プールの独立疎通チェック（`200` / `503`）を提供し、`/metrics` に `mikoshi_pool_ready{pool="kukuri|yata|mitama"}` ゲージを追加して監視・アラートで即検知できるようにする。
+- **既存 API の互換メモ**: `/portal` は `GET /yata/me` と `GET /mitama/me` を並列取得して表示する（`mitama` が落ちていても `/portal` のメール変更・認証手段管理は使える）。運営のアカウント調査時は `GET /internal/yata/accounts/:subject`（認証手段・ブロック状態・確認済みメール）と `GET /internal/mitama/accounts/:subject`（所属組織・`withdrawn_at`・`is_usable` 投影）を独立に参照する。
 
 ---
 
-## 8. 段階実装計画（2 PR）と検証戦略
+## 9. 段階実装計画（3 PR）と検証戦略
 
-### PR 1: `YataSubject` 境界刷新・`MailSenderPort`・OTP メール変更・Google `1:N` 移管
-- 対象パッケージ: `kernel`, `contracts`, `domains/authn`, `domains/account`, `apps/yata`（v2）, `apps/mitama`（v6）, `apps/kukuri`（`log_redaction_ffi.erl` のみ）, `apps/mikoshi`, `e2e/`。
+### PR 1: 3 独立 DB プール・Outbox・単一アカウント `yata`（薄レルム）・純粋認可 `mitama`
+- 対象: `kernel`, `contracts`, `domains/authn`, `domains/account`, `apps/kukuri`（v3 `subject_claim_snapshots` トゥームストーン + `*_at` カットオフ失効）, `apps/yata`（v2、`kagura` Outbox）, `apps/mitama`（v6、`kagura` Outbox）, `apps/mikoshi`（3 プール配線・`RegistrationGrant`・`/yata/*` & `/mitama/*` 分離・`/health/*`・`/portal`）, `e2e/`。
 - **検証マトリクス**:
-  - ドメイン単体テスト: `yata_authn/principal`（`AuthorityManagedEmail` 異ドメイン OIDC 拒否、最終手段解除拒否、メール変更拒否）、`yata_authn/otp`（6 桁検証、上限 5 回、期限切れ、再発行無効化、偏りなし生成）、`mitama_account`（`PrincipalBinding`、`login_resolution`、`claims_projection`）。
-  - PostgreSQL 統合テスト（PR #41 互換維持＋新規）: 停止／回収／再紐づけ／退会／運営緊急停止（他 `Subject` 巻き込み失効含む）／組織解散、Google 追加連携・解除時の同一 TX 失効、OTP 誤入力時の `attempt_count` コミット永続化、メール変更時の既存 Google `provider_sub` 維持と新メールでの UserInfo / ID Token 反映＋同一 TX 失効、同時初回ログイン競合、ロック順デッドロックなし。
-  - HTTP / Playwright E2E: `dev_log_mail_sender` 起動検証、`memory_capture_mail_sender` 経由での `/portal` メール変更・Google 追加連携・解除・失効確認。
+  - ドメイン単体テスト: `mitama_account/access`（`PartnerOrg` 派遣元の所属停止で受入先も即時拒否）、`mitama_account/subject_projection`（`seq` 逆転・退会後ゾンビ復活拒否）、`mitama_account/membership`（`LastOwner`）、`yata_authn/account`・`registration_grant`・`attempt`。
+  - PostgreSQL / 統合テスト:
+    - 障害隔離テスト: `mitama_pool` 接続不可／モック障害中でも Google ログイン・`/oauth/token` リフレッシュ・`/oauth/userinfo`・`/readyz` が通ること。`yata_pool` 接続不可中でも `POST /mitama/access/check` と `/readyz` が通ること（`/health/yata` のみ `503`）。
+    - Outbox カットオフ・非復活テスト: 停止／解除の遅延リトライが再ログイン後の新セッション・新 Grant・新 Consent を切らないこと。退会後の遅延 `upsert_claim_snapshot` が `subject_claim_snapshots` のトゥームストーン（`claims_json = NULL`）を上書き復活させないこと。
+    - 自己退会サガ: `LastOwner` 拒否、成功時の `mitama` 即遮断 → `yata` retired（同メール再登録可）→ `kukuri` 失効＋スナップショット PII 消去（トゥームストーン化）。
+    - 運営緊急停止／再開: 外部 IdP ブロック＋他 `Subject` `B` 巻き込み隔離／失効＋`A` 再開時の `B` 再計算通知＋`retired` アカウントへの hold 付与。
+  - Playwright E2E: 組織作成 → 招待（`RegistrationGrant`）→ Google 登録 → 招待承諾 → 派遣契約 → 派遣元での所属停止で派遣先 `check_access` 即拒否。
   - 不変条件: 本番 `.erl` 数 **`9`**、`mise run fmt && mise run check && mise run test:browser` 全パス。
 
-### PR 2: メールアドレス＋パスワード認証一式
-- 対象パッケージ: `domains/authn`（`password.gleam`）、`apps/yata`（v3）、`apps/mikoshi`（HTTP / UI）、`e2e/`（**`contracts`・`domains/account`・`apps/mitama` は変更 0 行**）。
-- **検証マトリクス**:
-  - ドメイン単体テスト: `password.gleam`（12..128 バイト境界、NUL 拒否、PHC エンコード／検証、ダミー検証）。
-  - PostgreSQL / HTTP 統合テスト: 招待→パスワード＋OTP 登録→ログイン→Google 追加連携→パスワード解除→再ログイン→パスワード変更→パスワードリセット（リセット前 `flow_id` の拒否＋セッション失効）、既存メール保有時の招待拒否（暗黙マージ防止）、列挙防止（未登録メールでも同一ステータス）。
-  - Playwright E2E: 招待 URL からパスワード＋OTP 登録 → ポータルでメール変更＋Google 連携＋解除 → 新メール＋パスワードで再ログイン。
+### PR 2: `MailSenderPort`・6 桁 OTP 基盤・確認済みメール変更
+- 対象: `domains/authn`（`otp.gleam`）, `apps/yata`（`mail.gleam`、OTP ストア、メール変更ユースケース）, `apps/kukuri`（`log_redaction_ffi.erl` のみ）, `apps/mikoshi`（`/yata/me/email/change/*`・`/portal` UI・`MIKOSHI_MAIL_ADAPTER`）, `e2e/`。
+- **検証**: 偏りなし 6 桁生成、誤入力 5 回永続化、`expected_security_version` ズレ拒否、列挙防止ダミー保存、メール変更後の Outbox 収束（`kukuri` UserInfo 新メール反映＋旧セッション失効＋`mitama` `display_email` 更新＋既存 Google `provider_sub` 維持）、`dev_log_mail_sender` 起動検証。
+
+### PR 3: メールアドレス＋パスワード認証一式
+- 対象: `domains/authn`（`password.gleam`）, `apps/yata`（v3 `yata_password_credentials`）, `apps/mikoshi`（`/login/password/*`・`/yata/me/factors/password/*`・`/login` / `/portal` UI）, `e2e/`（**`domains/account`・`apps/mitama`・`apps/kukuri` は変更 0 行**）。
+- **検証**: `12..128` バイト境界・NUL 拒否・PHC・ダミー検証、招待→パスワード＋OTP 登録（自動ログイン）→Google 追加連携→パスワード解除→再ログイン→パスワード変更→OTP リセット（リセット前 `flow_id` 拒否＋Outbox 失効）、既存メール保有時の招待登録ダミー応答（暗黙マージ防止）、Google 専用・停止中・隔離中ユーザーのリセット抑止。
 
 ---
 
-## 9. 実装者（ビルダー）に委ねる事項
-- `apps/yata/src/yata/` 配下の内部モジュール分割ファイル名（例: `principal_store.gleam`, `otp_store.gleam`, `mail.gleam` 等）。
-- `apps/mikoshi/src/mikoshi/http/ui.gleam` の既存スタイルに合わせた CSS クラス名・画面文言の微調整。
-- `yata_metrics` / `mitama_metrics` の追加カウンタ名（既存命名規則・低カーディナリティ原則 — Subject/Email/Org をラベルに入れない — に従うこと）。
-- `e2e/` で `memory_capture_mail_sender` の最新 OTP コードを読み出すテスト専用ハーネス口（本番エントリポイント `mikoshi/main` には一切公開しないこと）。
+## 10. 実装者（ビルダー）に委ねる事項
+- `apps/yata/src/yata/`・`apps/mitama/src/mitama/` 配下の内部モジュール分割ファイル名。
+- `kagura` Outbox ペイロード JSON の細かなフィールド名・リトライバックオフ定数（最大リトライ・DLQ 監視メトリクスは既存 `kagura` 規約に従う）。
+- `apps/mikoshi/src/mikoshi/http/ui.gleam` の CSS クラス名・画面文言の微調整。
+- 追加メトリクスカウンタ名（Subject / Email / Org をラベルに入れない低カーディナリティ原則を維持）。
+- `e2e/` における `memory_capture_mail_sender` 読み出し用テスト専用ハーネス口（本番エントリポイントには公開しない）。
