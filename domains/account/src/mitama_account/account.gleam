@@ -86,6 +86,7 @@ pub type DeactivationAction {
   SuspendAccount
   ReclaimAccount
   UnlinkIdentities
+  UnlinkSelfIdentity
   WithdrawSelf
   QuarantineLinkedSubject
 }
@@ -684,7 +685,10 @@ pub fn finalize_deactivation(
     True -> {
       let end_memberships = case pending.action {
         ReclaimAccount | WithdrawSelf -> True
-        SuspendAccount | UnlinkIdentities | QuarantineLinkedSubject -> False
+        SuspendAccount
+        | UnlinkIdentities
+        | UnlinkSelfIdentity
+        | QuarantineLinkedSubject -> False
       }
       Ok(FinalizedDeactivation(
         action: pending.action,
@@ -729,15 +733,14 @@ pub fn validate_link_additional_identity(
   }
 }
 
-/// Validates self-service unlinking of one external identity while ensuring
-/// the account remains usable and retains at least one verified-email identity
+/// Pure read-only check verifying whether `target` can be unlinked by self
+/// while keeping the account usable with at least one verified-email identity
 /// (and preventing managed employees from detaching corporate email identities).
-pub fn unlink_self_identity(
+pub fn can_unlink_self_identity(
   account: Account,
   target: ExternalIdentity,
   remaining_usable_identities: List(ExternalIdentity),
-  now: Timestamp,
-) -> Result(ExternalIdentity, AccountError) {
+) -> Result(Nil, AccountError) {
   use _ <- result.try(case account.lifecycle {
     AccountActive -> Ok(Nil)
     AccountSuspended(..) -> Error(AccountIsSuspended)
@@ -777,13 +780,34 @@ pub fn unlink_self_identity(
     })
   case has_verified_email_remaining {
     False -> Error(CannotUnlinkLastVerifiedEmailIdentity)
-    True ->
-      Ok(
-        ExternalIdentity(
-          ..target,
-          unlinked_at: Some(now),
-          unlink_reason: Some("unlinked_by_self"),
-        ),
-      )
+    True -> Ok(Nil)
   }
+}
+
+/// Validates self-service unlinking of one external identity and returns an
+/// opaque `PendingAccountDeactivation` requiring session & grant revocation
+/// before persistence via `finalize_deactivation`.
+pub fn unlink_self_identity(
+  account: Account,
+  target: ExternalIdentity,
+  remaining_usable_identities: List(ExternalIdentity),
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  use _ <- result.try(can_unlink_self_identity(
+    account,
+    target,
+    remaining_usable_identities,
+  ))
+  let unlinked =
+    ExternalIdentity(
+      ..target,
+      unlinked_at: Some(now),
+      unlink_reason: Some("unlinked_by_self"),
+    )
+  Ok(PendingAccountDeactivation(
+    action: UnlinkSelfIdentity,
+    account: account,
+    identities_to_unlink: [unlinked],
+    occurred_at: now,
+  ))
 }

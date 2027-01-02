@@ -3178,7 +3178,8 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
   let t2 = ts(1_760_000_100)
   let t3 = ts(1_760_000_200)
   let #(clk_actor, clock) = new_fake_clock(t1)
-  let deps = make_deps(conn, clock, None)
+  let revoked_box = process.new_subject()
+  let deps = make_deps(conn, clock, Some(revoked_box))
 
   // Create org with managed owner.
   let assert Ok(created) =
@@ -3208,6 +3209,7 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
     == Error(service.DomainAccountError(
       account.ManagedAccountCannotUnlinkEmailIdentity,
     ))
+  assert drain_revoked_subjects(revoked_box, []) == []
 
   // Link email-less secondary identity onto managed owner.
   let sec_owner = make_secondary_id("sec-owner-1", t2)
@@ -3248,10 +3250,13 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
     == Error(service.DomainAccountError(
       account.ManagedAccountCannotUnlinkEmailIdentity,
     ))
+  assert drain_revoked_subjects(revoked_box, []) == []
 
-  // Self-service unlink of secondary identity succeeds; Google continues working, secondary is rejected.
+  // Self-service unlink of secondary identity succeeds and revokes sessions/grants at t2.
   let assert Ok(unlinked_sec) =
     service.unlink_own_external_identity(deps, owner_sub, sec_row.id)
+  assert process.receive(revoked_box, within: 0) == Ok(#(owner_sub, t2))
+  assert process.receive(revoked_box, within: 0) == Error(Nil)
   assert unlinked_sec.provider == "secondary_idp"
   assert unlinked_sec.provider_sub == "sec-owner-1"
   let assert Ok(mikoshi_contracts.LoginRejected(_)) =
@@ -3279,6 +3284,7 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
   let assert [collab_g_row] = collab_sum0.identity_summaries
   assert service.unlink_own_external_identity(deps, collab_sub, collab_g_row.id)
     == Error(service.DomainAccountError(account.CannotUnlinkLastIdentity))
+  assert drain_revoked_subjects(revoked_box, []) == []
 
   let collab_sec = make_secondary_id("sec-collab-1", t2)
   let assert Ok(collab_sec_row) =
@@ -3288,6 +3294,7 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
     == Error(service.DomainAccountError(
       account.CannotUnlinkLastVerifiedEmailIdentity,
     ))
+  assert drain_revoked_subjects(revoked_box, []) == []
   // Linking a second verified-email Google identity allows unlinking the first verified-email identity.
   let collab_google2 =
     make_verified_id("g-mi-collab-2", "collab2@personal.example", t2)
@@ -3299,14 +3306,19 @@ pub fn multi_identity_link_unlink_claims_and_deactivation_test() {
     )
   let assert Ok(_) =
     service.unlink_own_external_identity(deps, collab_sub, collab_g_row.id)
+  assert process.receive(revoked_box, within: 0) == Ok(#(collab_sub, t2))
+  assert process.receive(revoked_box, within: 0) == Error(Nil)
   let assert Ok(_) =
     service.unlink_own_external_identity(deps, collab_sub, collab_sec_row.id)
+  assert process.receive(revoked_box, within: 0) == Ok(#(collab_sub, t2))
+  assert process.receive(revoked_box, within: 0) == Error(Nil)
   assert service.unlink_own_external_identity(
       deps,
       collab_sub,
       collab_g2_row.id,
     )
     == Error(service.DomainAccountError(account.CannotUnlinkLastIdentity))
+  assert drain_revoked_subjects(revoked_box, []) == []
 
   // Re-link secondary identity on owner, verify operator emergency suspend blocks BOTH Google and secondary.
   actor.send(clk_actor, SetTime(t3))

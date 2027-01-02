@@ -286,7 +286,7 @@ fn script_js() -> String {
   <> "info.appendChild(mkEl(\"span\",\"badge\",id.provider));"
   <> "info.appendChild(document.createTextNode(\" \"+(id.email||id.provider_sub)));"
   <> "li.appendChild(info);"
-  <> "if(id.can_unlink){li.appendChild(mkBtn(\"解除\",\"danger\",async()=>{try{await apiPost(tok,\"/mitama/me/identities/\"+encodeURIComponent(String(id.id))+\"/unlink\",{});showNotice(\"認証手段を解除しました\");await renderPortal(tok);}catch(err){showError(err.message);}}));}"
+  <> "if(id.can_unlink){li.appendChild(mkBtn(\"解除\",\"danger\",async()=>{try{await apiPost(tok,\"/mitama/me/identities/\"+encodeURIComponent(String(id.id))+\"/unlink\",{});showNotice(\"認証手段を解除し、保護のため全セッション・リフレッシュトークンを失効させました\");await renderPortal(tok);}catch(err){showError(err.message);}}));}"
   <> "idl.appendChild(li);});}"
   <> "renderOrgs(tok,me.managed_orgs||[]);"
   <> "document.getElementById(\"portal-logout-btn\").onclick=async()=>{if(await doLogout())window.location.reload();};};"

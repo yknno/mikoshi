@@ -1722,7 +1722,7 @@ pub fn unlink_own_external_identity(
       False -> Error(InvalidInput("invalid_identity_id"))
     },
   )
-  run_mitama_tx(deps, fn(ctx) {
+  run_deactivation_tx(deps, metrics.MetricIdentityUnlink, fn(ctx) {
     use peek_opt <- result.try(
       repo.get_account(ctx.conn, ctx.classify_error, actor_subject, False)
       |> result.map_error(AbortStorage),
@@ -1816,8 +1816,10 @@ pub fn unlink_own_external_identity(
       usable_stored
       |> list.filter(fn(si) { si.id != target_stored.id })
       |> list.map(fn(si) { si.identity })
+    // Sample `now` strictly AFTER acquiring M3 and M4 locks so in-flight
+    // logins started prior to unlink are rejected by kukuri's cutoff.
     let now = deps.clock.now()
-    use unlinked <- result.try(
+    use pending <- result.try(
       account.unlink_self_identity(
         acc,
         target_stored.identity,
@@ -1826,6 +1828,20 @@ pub fn unlink_own_external_identity(
       )
       |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
     )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use unlinked <- result.try(case finalized.unlinked_identities {
+      [single] -> Ok(single)
+      _ ->
+        Error(
+          AbortStorage(StorageFailure("unexpected_unlinked_identity_count")),
+        )
+    })
     use _ <- result.try(
       repo.update_identity(
         ctx.conn,

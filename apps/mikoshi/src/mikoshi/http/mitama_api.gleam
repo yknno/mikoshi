@@ -236,11 +236,10 @@ fn handle_me(
               }
             })
           let can_unlink =
-            result.is_ok(account.unlink_self_identity(
+            result.is_ok(account.can_unlink_self_identity(
               summary.account,
               id,
               others,
-              summary.account.profile.updated_at,
             ))
           json.object([
             #("id", json.int(entry.id)),

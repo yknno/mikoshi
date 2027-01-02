@@ -3681,12 +3681,32 @@ pub fn operator_read_apis_and_metrics_http_e2e_test() {
 pub fn multi_identity_self_service_http_e2e_test() {
   truncate_all_tables(test_database_url())
   let mock = mock_google.start(test_google_cid, now_unix_seconds)
-  let #(running, pub_port, int_port, _ops_port) = start_test_mikoshi(mock)
+  let #(running, pub_port, int_port, ops_port) = start_test_mikoshi(mock)
   use <- exception.defer(fn() { mikoshi_app.shutdown(running) })
 
   let kdeps = kukuri_app.deps(running.kukuri_app)
   let assert Ok(kid) = mikoshi_kernel.new_key_id("mi-e2e-k1")
   let assert Ok(Nil) = admin_service.init_signing_key(kdeps, kid)
+
+  let assert Ok(mitama_aud) = mikoshi_kernel.new_resource_uri(test_mitama_aud)
+  let assert Ok(s_openid) = mikoshi_kernel.new_scope("openid")
+  let assert Ok(s_profile) = mikoshi_kernel.new_scope("profile")
+  let assert Ok(s_email) = mikoshi_kernel.new_scope("email")
+  let assert Ok(s_offline) = mikoshi_kernel.new_scope("offline_access")
+  let assert Ok(s_portal) = mikoshi_kernel.new_scope("mitama:portal")
+  let assert Ok(rp_mi_cid) = mikoshi_kernel.new_client_id("rp-mi")
+  let assert Ok(rp_mi_redir) =
+    mikoshi_kernel.new_redirect_uri("https://rpmi.example.com/cb")
+  let assert Ok(#(_, rp_mi_sec)) =
+    admin_service.register_confidential_client(
+      deps: kdeps,
+      id: rp_mi_cid,
+      redirect_uris: [rp_mi_redir],
+      allowed_scopes: [s_openid, s_profile, s_email, s_offline, s_portal],
+      allowed_resources: [mitama_aud],
+      backchannel_logout_uri: None,
+      initial_secret_id: "rpmi-s1",
+    )
 
   let op_hdr = [#("authorization", "Bearer " <> test_operator_token)]
   let #(c_org, _) =
@@ -3776,7 +3796,7 @@ pub fn multi_identity_self_service_http_e2e_test() {
     )
   assert unlink_bad_id.status == 400
 
-  // 3. Invite and onboard a SelfOwned external collaborator.
+  // 3. Invite and onboard a SelfOwned external collaborator (and get RT + active SSO session).
   let #(inv_resp, _) =
     post_json(
       pub_port,
@@ -3792,20 +3812,22 @@ pub fn multi_identity_self_service_http_e2e_test() {
   assert inv_resp.status == 201
   let collab_ticket = json_string_field(inv_resp.body, "onboarding_ticket")
 
-  let collab =
+  let collab_rp =
     full_browser_login(
       pub_port,
       mock,
       Some(collab_ticket),
-      test_portal_cid,
-      test_portal_redirect,
-      None,
-      "openid profile email mitama:portal",
+      "rp-mi",
+      "https://rpmi.example.com/cb",
+      Some(rp_mi_sec.raw_secret),
+      "openid profile email offline_access mitama:portal",
       "g-mi-collab-1",
       "collab1@personal.example",
       empty_jar(),
     )
-  let collab_hdr = [#("authorization", "Bearer " <> collab.access_token)]
+  let assert Some(collab_rp_rt) = collab_rp.refresh_token
+  let collab_sso_jar = collab_rp.jar
+  let collab_hdr = [#("authorization", "Bearer " <> collab_rp.access_token)]
 
   // 4. Collaborator sees 1 identity (can_unlink=false); unlink returns 409 cannot_unlink_last_identity.
   let #(collab_me0, _) =
@@ -3871,7 +3893,65 @@ pub fn multi_identity_self_service_http_e2e_test() {
   assert list.length(ids1) == 2
   assert list.all(ids1, fn(entry) { entry.4 == True })
 
-  // 7. Unlink the second identity (200); remaining identity reverts to can_unlink=false; double unlink returns 404.
+  // Start an in-flight login BEFORE unlinking the secondary identity.
+  let #(_v_inf, ch_inf) = pkce_pair()
+  let #(inf_auth_resp, inf_jar1) =
+    start_authorize_flow(
+      pub_port,
+      "rp-mi",
+      "https://rpmi.example.com/cb",
+      Some(rp_mi_sec.raw_secret),
+      "openid profile email",
+      None,
+      ch_inf,
+      "mi-inf-state-01",
+      empty_jar(),
+    )
+  assert inf_auth_resp.status == 303
+  let inf_flow_id =
+    query_param(header_val(inf_auth_resp, "location"), "flow_id")
+  let #(inf_start, inf_jar2) =
+    post_json(
+      pub_port,
+      "/login/google/start",
+      inf_jar1,
+      [],
+      json.object([
+        #("flow_id", json.string(inf_flow_id)),
+        #("use_invitation", json.bool(False)),
+      ]),
+    )
+  assert inf_start.status == 200
+  let inf_g_url = json_string_field(inf_start.body, "redirect_to")
+  let inf_g_state = query_param(inf_g_url, "state")
+  let inf_g_nonce = query_param(inf_g_url, "nonce")
+  mock_google.issue_code(
+    mock,
+    "gc-mi-inflight",
+    inf_g_nonce,
+    mock_google.default_mock_identity(
+      "g-mi-collab-1",
+      "collab1@personal.example",
+    ),
+  )
+  let #(inf_gcb, inf_jar3) =
+    send_raw(
+      pub_port,
+      Get,
+      "/login/google/callback?"
+        <> uri.query_to_string([
+        #("code", "gc-mi-inflight"),
+        #("state", inf_g_state),
+      ]),
+      inf_jar2,
+      [],
+      "",
+    )
+  assert inf_gcb.status == 303
+  let inf_kukuri_cb = path_and_query_of(header_val(inf_gcb, "location"))
+
+  // 7. Unlink the second identity (200); atomically revokes sessions, RTs, and in-flight logins
+  //    while preserving stored user consents.
   let #(unlink_ok, _) =
     post_json(
       pub_port,
@@ -3883,6 +3963,145 @@ pub fn multi_identity_self_service_http_e2e_test() {
   assert unlink_ok.status == 200
   assert json_string_field(unlink_ok.body, "status") == "unlinked"
 
+  // 7a) Refresh token is immediately revoked (400 invalid_grant).
+  let basic_mi =
+    "Basic "
+    <> bit_array.base64_encode(
+      <<"rp-mi":utf8, ":", rp_mi_sec.raw_secret:utf8>>,
+      True,
+    )
+  let rt_resp =
+    post_form(pub_port, "/oauth/token", [#("authorization", basic_mi)], [
+      #("grant_type", "refresh_token"),
+      #("refresh_token", collab_rp_rt),
+      #("resource", test_mitama_aud),
+    ])
+  assert rt_resp.status == 400
+  assert json_string_field(rt_resp.body, "error") == "invalid_grant"
+
+  // 7b) Pre-unlink in-flight login callback is rejected (no session cookie, no code/consent).
+  let #(inf_final, inf_jar4) =
+    send_raw(pub_port, Get, inf_kukuri_cb, inf_jar3, [], "")
+  assert dict.get(inf_jar4, credential.session_cookie_name) == Error(Nil)
+  case inf_final.status {
+    303 -> {
+      let loc = header_val(inf_final, "location")
+      assert !string.contains(loc, "/consent")
+      assert !string.contains(loc, "code=")
+    }
+    400 | 401 | 403 -> Nil
+    other ->
+      panic as {
+        "unexpected in-flight callback status: " <> int.to_string(other)
+      }
+  }
+
+  // 7c) Advance past unix-second withdrawal cutoff: old SSO session cookie must redirect to /login.
+  process.sleep(1100)
+  let #(_v_re, ch_re) = pkce_pair()
+  let #(re_auth_resp, re_jar1) =
+    start_authorize_flow(
+      pub_port,
+      "rp-mi",
+      "https://rpmi.example.com/cb",
+      Some(rp_mi_sec.raw_secret),
+      "openid profile email offline_access mitama:portal",
+      Some(test_mitama_aud),
+      ch_re,
+      "mi-relogin-state-01",
+      collab_sso_jar,
+    )
+  assert re_auth_resp.status == 303
+  let re_auth_loc = header_val(re_auth_resp, "location")
+  assert string.contains(re_auth_loc, "/login?flow_id=")
+  assert !string.contains(re_auth_loc, "code=")
+
+  // 7d) Re-authenticating with the remaining identity satisfies stored Consent automatically.
+  let re_flow_id = query_param(re_auth_loc, "flow_id")
+  let #(re_start, re_jar2) =
+    post_json(
+      pub_port,
+      "/login/google/start",
+      re_jar1,
+      [],
+      json.object([
+        #("flow_id", json.string(re_flow_id)),
+        #("use_invitation", json.bool(False)),
+      ]),
+    )
+  assert re_start.status == 200
+  let re_g_url = json_string_field(re_start.body, "redirect_to")
+  let re_g_state = query_param(re_g_url, "state")
+  let re_g_nonce = query_param(re_g_url, "nonce")
+  mock_google.issue_code(
+    mock,
+    "gc-mi-relogin",
+    re_g_nonce,
+    mock_google.default_mock_identity(
+      "g-mi-collab-1",
+      "collab1@personal.example",
+    ),
+  )
+  let #(re_gcb, re_jar3) =
+    send_raw(
+      pub_port,
+      Get,
+      "/login/google/callback?"
+        <> uri.query_to_string([
+        #("code", "gc-mi-relogin"),
+        #("state", re_g_state),
+      ]),
+      re_jar2,
+      [],
+      "",
+    )
+  assert re_gcb.status == 303
+  let #(re_kcb, re_jar4) =
+    send_raw(
+      pub_port,
+      Get,
+      path_and_query_of(header_val(re_gcb, "location")),
+      re_jar3,
+      [],
+      "",
+    )
+  assert re_kcb.status == 303
+  let re_after_cb = header_val(re_kcb, "location")
+  case string.contains(re_after_cb, "code=") {
+    True -> Nil
+    False -> {
+      assert string.contains(re_after_cb, "/consent")
+      let #(consent_ctx, _) =
+        get_json(pub_port, "/oauth/consent?flow_id=" <> re_flow_id, re_jar4, [])
+      assert consent_ctx.status == 200
+      assert json_string_field(consent_ctx.body, "status")
+        == "consent_satisfied"
+      let #(cont, _) =
+        post_json(
+          pub_port,
+          "/oauth/consent/continue",
+          re_jar4,
+          [],
+          json.object([#("flow_id", json.string(re_flow_id))]),
+        )
+      assert cont.status == 200
+      assert string.contains(
+        json_string_field(cont.body, "redirect_to"),
+        "code=",
+      )
+    }
+  }
+
+  // 7e) /metrics records identity_unlink=ok 1.
+  let #(metrics_resp, _) =
+    send_raw(ops_port, Get, "/metrics", empty_jar(), [], "")
+  assert metrics_resp.status == 200
+  assert string.contains(
+    metrics_resp.body,
+    "mitama_deactivations_total{kind=\"identity_unlink\",outcome=\"ok\"} 1",
+  )
+
+  // Remaining identity reverts to can_unlink=false; double unlink returns 404.
   let #(collab_me2, _) =
     send_raw(pub_port, Get, "/mitama/me", empty_jar(), collab_hdr, "")
   assert collab_me2.status == 200

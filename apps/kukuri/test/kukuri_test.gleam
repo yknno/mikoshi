@@ -12790,3 +12790,119 @@ fn start_conf_login(
     )
   started
 }
+
+pub fn revoke_subject_sessions_and_grants_preserves_consents_test() {
+  let #(deps, clock, _client, raw_secret) = setup_env()
+  let user = sub("user-unlink-keep-consent")
+  let verifier_pkce = "pkce-withdraw-0123456789abcdefghij-01234567"
+  let login = fn(started: types.AuthStartResult, authenticated_at) {
+    let assert Ok(material) =
+      mikoshi_contracts.new_claim_material(1, dict.new())
+    let assert Ok(result) =
+      authorize_service.complete_external_login(
+        deps,
+        started.auth_flow_id,
+        authn.TrustedDirectLogin(
+          subject: user,
+          authenticated_at: authenticated_at,
+          amr: ["fed"],
+          acr: None,
+          claim_material: material,
+        ),
+      )
+    result.verifier
+  }
+
+  // 1. Initial login, consent approval, and token exchange (yielding RT).
+  let s1 = start_conf_login(deps, raw_secret)
+  let v1 = login(s1, deps.clock.now())
+  let assert Ok(types.LoginCallbackCompleted(ret1)) =
+    authorize_service.verify_login_callback(deps, s1.browser_cookie, v1, None)
+  let assert Ok(code1) =
+    authorize_service.approve_consent_and_issue_code(
+      deps,
+      s1.browser_cookie,
+      ret1.session_cookie,
+      require_csrf(ret1.consent_csrf_token),
+    )
+  let assert Ok(tok1) =
+    token_service.exchange_authorization_code(
+      deps: deps,
+      raw_code: credential.authorization_code_to_string(code1.code),
+      pkce_verifier: verifier_pkce,
+      client_id: cid("conf-app"),
+      redirect_uri: cb_uri("https://app.example.com/cb"),
+      raw_client_secret: Some(raw_secret),
+      requested_resource: Some(uri("https://api.example.com")),
+    )
+  let assert Some(rt1) = tok1.refresh_token
+
+  // 2. Start an in-flight login flow before revocation.
+  let inflight = start_conf_login(deps, raw_secret)
+  let inflight_verifier = login(inflight, deps.clock.now())
+
+  // 3. Revoke sessions & grants while preserving consents.
+  let _ = fake_clock.advance_seconds(clock, 5)
+  let assert Ok(stats) =
+    admin_service.revoke_subject_sessions_and_grants(
+      deps,
+      user,
+      kukuri_session.UserLogout,
+      grant.UserRevoked,
+    )
+  assert stats.sessions_terminated == 1
+  assert stats.grants_revoked == 1
+  assert stats.consents_deleted == 0
+
+  // 4. Refresh token is revoked, active session is gone, in-flight login is rejected.
+  let _ = fake_clock.advance_seconds(clock, 5)
+  assert result.is_error(token_service.exchange_refresh_token(
+    deps: deps,
+    raw_refresh_token: credential.refresh_token_to_string(rt1),
+    client_id: cid("conf-app"),
+    raw_client_secret: Some(raw_secret),
+    requested_scopes: None,
+    requested_resources: Some([uri("https://api.example.com")]),
+    requested_aud: None,
+  ))
+  assert authorize_service.verify_login_callback(
+      deps,
+      inflight.browser_cookie,
+      inflight_verifier,
+      None,
+    )
+    == Error(types.Flow(kukuri_flow.FlowAlreadyTerminated))
+
+  // 5. New login after revocation requires fresh authentication (SSO session gone)
+  //    but satisfies stored consent automatically (consents preserved).
+  let s2 = start_conf_login(deps, raw_secret)
+  let assert Ok(par2) =
+    authorize_service.submit_par(
+      deps,
+      make_auth_request(
+        cid("conf-app"),
+        cb_uri("https://app.example.com/cb"),
+        [scope("openid"), scope("items:read"), scope("offline_access")],
+        [uri("https://api.example.com")],
+        verifier_pkce,
+      ),
+      Some(raw_secret),
+    )
+  let assert Ok(sso_check) =
+    authorize_service.start_authorization_from_par(
+      deps,
+      cid("conf-app"),
+      credential.par_request_uri_to_string(par2.request_uri),
+      Some(ret1.session_cookie),
+    )
+  let assert types.ProceedToExternalLogin(..) = sso_check.step
+  let v2 = login(s2, deps.clock.now())
+  let assert Ok(types.LoginCallbackCompleted(ret2)) =
+    authorize_service.verify_login_callback(deps, s2.browser_cookie, v2, None)
+  let assert Ok(types.ConsentAlreadySatisfied(..)) =
+    authorize_service.get_consent_prompt(
+      deps,
+      s2.browser_cookie,
+      ret2.session_cookie,
+    )
+}
