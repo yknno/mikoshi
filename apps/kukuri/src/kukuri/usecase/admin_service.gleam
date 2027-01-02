@@ -717,6 +717,7 @@ pub fn withdraw_subject(
       deps.clock.now(),
       session_reason,
       grant_reason,
+      True,
     )
   })
 }
@@ -739,6 +740,51 @@ pub fn withdraw_subject_with_repos(
     now,
     session_reason,
     grant_reason,
+    True,
+  ))
+  Ok(stats)
+}
+
+/// Revokes all active sessions, grants, and refresh tokens for `subject`
+/// and records the subject withdrawal timestamp cutoff (rejecting in-flight
+/// logins started at or before `now`), while preserving stored user consents.
+/// DAG order: `SubjectWithdrawal -> Session -> Grant -> RefreshToken -> BclOutbox`.
+pub fn revoke_subject_sessions_and_grants(
+  deps: Deps,
+  subject: Subject,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError) {
+  types.with_session_termination_tx(deps, fn(repos) {
+    withdraw_subject_with_receipt(
+      repos,
+      subject,
+      deps.clock.now(),
+      session_reason,
+      grant_reason,
+      False,
+    )
+  })
+}
+
+/// Transaction-composable variant of `revoke_subject_sessions_and_grants` using
+/// caller-managed `repos` and an explicit timestamp `now` sampled strictly
+/// after locking any external account row.
+/// DAG order: `SubjectWithdrawal -> Session -> Grant -> RefreshToken -> BclOutbox`.
+pub fn revoke_subject_sessions_and_grants_with_repos(
+  repos: Repositories,
+  subject: Subject,
+  now: Timestamp,
+  session_reason: TerminationReason,
+  grant_reason: grant.GrantRevocationReason,
+) -> Result(SubjectWithdrawalStats, UsecaseError) {
+  use #(_receipt, stats) <- result.try(withdraw_subject_with_receipt(
+    repos,
+    subject,
+    now,
+    session_reason,
+    grant_reason,
+    False,
   ))
   Ok(stats)
 }
@@ -749,6 +795,7 @@ fn withdraw_subject_with_receipt(
   now: Timestamp,
   session_reason: TerminationReason,
   grant_reason: grant.GrantRevocationReason,
+  delete_consents: Bool,
 ) -> Result(
   #(store.SessionTerminationReceipt, SubjectWithdrawalStats),
   UsecaseError,
@@ -778,10 +825,12 @@ fn withdraw_subject_with_receipt(
   use #(term_receipt, all_jobs, #(consents_deleted, grants_revoked)) <- result.try(
     {
       use <- types.with_terminated_sessions(repos, pendings)
-      use consents_deleted <- result.try(
-        repos.delete_consents_by_subject(subject)
-        |> result.map_error(types.Storage),
-      )
+      use consents_deleted <- result.try(case delete_consents {
+        True ->
+          repos.delete_consents_by_subject(subject)
+          |> result.map_error(types.Storage)
+        False -> Ok(0)
+      })
       use grants <- result.try(
         repos.list_grants_by_subject(subject)
         |> result.map_error(types.Storage),

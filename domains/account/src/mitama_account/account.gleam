@@ -86,6 +86,7 @@ pub type DeactivationAction {
   SuspendAccount
   ReclaimAccount
   UnlinkIdentities
+  UnlinkSelfIdentity
   WithdrawSelf
   QuarantineLinkedSubject
 }
@@ -135,6 +136,11 @@ pub type AccountError {
   AccountAlreadyTerminated
   IdentityAlreadyUnlinked
   InvalidDeactivationReceipt
+  AccountHasNoUsableIdentity
+  IdentityAlreadyLinked
+  CannotUnlinkLastIdentity
+  CannotUnlinkLastVerifiedEmailIdentity
+  ManagedAccountCannotUnlinkEmailIdentity
 }
 
 pub fn empty_profile(now: Timestamp) -> AccountProfile {
@@ -679,7 +685,10 @@ pub fn finalize_deactivation(
     True -> {
       let end_memberships = case pending.action {
         ReclaimAccount | WithdrawSelf -> True
-        SuspendAccount | UnlinkIdentities | QuarantineLinkedSubject -> False
+        SuspendAccount
+        | UnlinkIdentities
+        | UnlinkSelfIdentity
+        | QuarantineLinkedSubject -> False
       }
       Ok(FinalizedDeactivation(
         action: pending.action,
@@ -690,4 +699,115 @@ pub fn finalize_deactivation(
       ))
     }
   }
+}
+
+/// Validates linking an additional external identity onto an existing active
+/// and usable account (`1 Subject : N ExternalIdentity`).
+pub fn validate_link_additional_identity(
+  account: Account,
+  usable_identities: List(ExternalIdentity),
+  incoming: VerifiedExternalIdentity,
+  now: Timestamp,
+) -> Result(ExternalIdentity, AccountError) {
+  use _ <- result.try(case account.lifecycle {
+    AccountActive -> Ok(Nil)
+    AccountSuspended(..) -> Error(AccountIsSuspended)
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+  })
+  use _ <- result.try(case is_usable_account(account, usable_identities) {
+    True -> Ok(Nil)
+    False -> Error(AccountHasNoUsableIdentity)
+  })
+  let provider = mikoshi_contracts.verified_identity_provider(incoming)
+  let provider_sub = mikoshi_contracts.verified_identity_sub(incoming)
+  let duplicate =
+    list.any(usable_identities, fn(id) {
+      id.subject == account.subject
+      && is_identity_active(id)
+      && id.provider == provider
+      && id.provider_sub == provider_sub
+    })
+  case duplicate {
+    True -> Error(IdentityAlreadyLinked)
+    False -> Ok(link_external_identity(account.subject, incoming, now))
+  }
+}
+
+/// Pure read-only check verifying whether `target` can be unlinked by self
+/// while keeping the account usable with at least one verified-email identity
+/// (and preventing managed employees from detaching corporate email identities).
+pub fn can_unlink_self_identity(
+  account: Account,
+  target: ExternalIdentity,
+  remaining_usable_identities: List(ExternalIdentity),
+) -> Result(Nil, AccountError) {
+  use _ <- result.try(case account.lifecycle {
+    AccountActive -> Ok(Nil)
+    AccountSuspended(..) -> Error(AccountIsSuspended)
+    AccountTerminated(..) -> Error(AccountAlreadyTerminated)
+  })
+  use _ <- result.try(
+    case target.subject == account.subject && is_identity_active(target) {
+      True -> Ok(Nil)
+      False -> Error(IdentityAlreadyUnlinked)
+    },
+  )
+  use _ <- result.try(case account.ownership {
+    OwnedByOrg(_) ->
+      case mikoshi_contracts.inspect_asserted_email(target.email) {
+        mikoshi_contracts.NoEmailView -> Ok(Nil)
+        mikoshi_contracts.VerifiedEmailView(..)
+        | mikoshi_contracts.UnverifiedEmailView(_) ->
+          Error(ManagedAccountCannotUnlinkEmailIdentity)
+      }
+    SelfOwned -> Ok(Nil)
+  })
+  let active_remaining =
+    list.filter(remaining_usable_identities, fn(id) {
+      id.subject == account.subject && is_identity_active(id)
+    })
+  use _ <- result.try(case active_remaining {
+    [] -> Error(CannotUnlinkLastIdentity)
+    _ -> Ok(Nil)
+  })
+  let has_verified_email_remaining =
+    list.any(active_remaining, fn(id) {
+      case mikoshi_contracts.inspect_asserted_email(id.email) {
+        mikoshi_contracts.VerifiedEmailView(..) -> True
+        mikoshi_contracts.NoEmailView
+        | mikoshi_contracts.UnverifiedEmailView(_) -> False
+      }
+    })
+  case has_verified_email_remaining {
+    False -> Error(CannotUnlinkLastVerifiedEmailIdentity)
+    True -> Ok(Nil)
+  }
+}
+
+/// Validates self-service unlinking of one external identity and returns an
+/// opaque `PendingAccountDeactivation` requiring session & grant revocation
+/// before persistence via `finalize_deactivation`.
+pub fn unlink_self_identity(
+  account: Account,
+  target: ExternalIdentity,
+  remaining_usable_identities: List(ExternalIdentity),
+  now: Timestamp,
+) -> Result(PendingAccountDeactivation, AccountError) {
+  use _ <- result.try(can_unlink_self_identity(
+    account,
+    target,
+    remaining_usable_identities,
+  ))
+  let unlinked =
+    ExternalIdentity(
+      ..target,
+      unlinked_at: Some(now),
+      unlink_reason: Some("unlinked_by_self"),
+    )
+  Ok(PendingAccountDeactivation(
+    action: UnlinkSelfIdentity,
+    account: account,
+    identities_to_unlink: [unlinked],
+    occurred_at: now,
+  ))
 }

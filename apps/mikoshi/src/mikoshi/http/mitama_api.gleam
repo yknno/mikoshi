@@ -3,6 +3,7 @@ import gleam/dynamic/decode
 import gleam/http.{Get, Post}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -10,6 +11,7 @@ import gleam/result
 import gleam/string
 import kukuri/usecase/types as kukuri_types
 import kukuri/usecase/userinfo_service
+import mikoshi_contracts
 import mikoshi_kernel.{type ResourceUri, type Subject}
 import mikoshi_kernel/credential
 import mitama/port as mitama_port
@@ -118,6 +120,8 @@ fn dispatch_portal(
 ) -> Response(String) {
   case req.method, segments {
     Get, ["mitama", "me"] -> handle_me(deps, actor)
+    Post, ["mitama", "me", "identities", raw_id, "unlink"] ->
+      handle_unlink_identity(deps, actor, raw_id)
     Get, ["mitama", "organizations", raw_org] ->
       handle_get_org_view(deps, actor, raw_org)
     Post, ["mitama", "invitations", "accept"] ->
@@ -214,6 +218,47 @@ fn handle_me(
           "org:" <> mitama_account.org_id_to_string(oid)
         account.SelfOwned -> "self"
       }
+      let identities =
+        list.map(summary.identity_summaries, fn(entry) {
+          let id = entry.identity
+          let email_opt = case
+            mikoshi_contracts.inspect_asserted_email(id.email)
+          {
+            mikoshi_contracts.VerifiedEmailView(raw:, ..) -> Some(raw)
+            mikoshi_contracts.UnverifiedEmailView(raw) -> Some(raw)
+            mikoshi_contracts.NoEmailView -> None
+          }
+          let others =
+            list.filter_map(summary.identity_summaries, fn(other) {
+              case other.id == entry.id {
+                True -> Error(Nil)
+                False -> Ok(other.identity)
+              }
+            })
+          let can_unlink =
+            result.is_ok(account.can_unlink_self_identity(
+              summary.account,
+              id,
+              others,
+            ))
+          json.object([
+            #("id", json.int(entry.id)),
+            #("provider", json.string(id.provider)),
+            #("provider_sub", json.string(id.provider_sub)),
+            #("email", json.nullable(email_opt, json.string)),
+            #(
+              "linked_at",
+              json.int(mikoshi_kernel.timestamp_to_unix_seconds(id.linked_at)),
+            ),
+            #(
+              "last_login_at",
+              json.int(mikoshi_kernel.timestamp_to_unix_seconds(
+                id.last_login_at,
+              )),
+            ),
+            #("can_unlink", json.bool(can_unlink)),
+          ])
+        })
       let mems =
         list.map(summary.memberships, fn(m) {
           json.object([
@@ -240,11 +285,31 @@ fn handle_me(
             )),
           ),
           #("ownership", json.string(ownership)),
+          #("identities", json.preprocessed_array(identities)),
           #("memberships", json.preprocessed_array(mems)),
           #("managed_orgs", json.preprocessed_array(managed_orgs)),
         ]),
       )
     }
+  }
+}
+
+fn handle_unlink_identity(
+  deps: mitama_service.MitamaDeps,
+  actor: Subject,
+  raw_id: String,
+) -> Response(String) {
+  case int.parse(raw_id) {
+    Error(Nil) -> json_error(400, "invalid_request", "invalid identity id")
+    Ok(id) ->
+      case mitama_service.unlink_own_external_identity(deps, actor, id) {
+        Error(err) -> map_mitama_error(err)
+        Ok(_) ->
+          json_response(
+            200,
+            json.object([#("status", json.string("unlinked"))]),
+          )
+      }
   }
 }
 
@@ -1253,6 +1318,40 @@ fn map_mitama_error(err: mitama_service.MitamaError) -> Response(String) {
         "organization must retain a usable owner",
       )
     mitama_service.ConflictError(m) -> json_error(409, "conflict", m)
+    mitama_service.DomainAccountError(account.CannotUnlinkLastIdentity) ->
+      json_error(
+        409,
+        "cannot_unlink_last_identity",
+        "cannot unlink the last authentication method",
+      )
+    mitama_service.DomainAccountError(
+      account.CannotUnlinkLastVerifiedEmailIdentity,
+    ) ->
+      json_error(
+        409,
+        "cannot_unlink_last_verified_email_identity",
+        "at least one verified email identity must remain linked",
+      )
+    mitama_service.DomainAccountError(
+      account.ManagedAccountCannotUnlinkEmailIdentity,
+    ) ->
+      json_error(
+        409,
+        "managed_account_cannot_unlink_email_identity",
+        "managed accounts cannot unlink corporate email identities",
+      )
+    mitama_service.DomainAccountError(account.IdentityAlreadyLinked) ->
+      json_error(
+        409,
+        "identity_already_linked",
+        "identity is already linked to an active account",
+      )
+    mitama_service.DomainAccountError(account.AccountHasNoUsableIdentity) ->
+      json_error(
+        409,
+        "account_has_no_usable_identity",
+        "account has no usable identity",
+      )
     mitama_service.DomainAccountError(_)
     | mitama_service.DomainOrgError(_)
     | mitama_service.DomainMembershipError(_)

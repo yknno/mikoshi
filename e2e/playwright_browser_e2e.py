@@ -380,6 +380,13 @@ def run_scenarios() -> None:
 
                     mem_text_a = page_a.locator("#membership-list").inner_text()
                     assert "Playwright Corp A [owner]" in mem_text_a, f"unexpected memberships: {mem_text_a}"
+                    id_text_a = page_a.locator("#identity-list").inner_text()
+                    assert "google" in id_text_a and "owner-a@pwa.example" in id_text_a, (
+                        f"unexpected identities: {id_text_a}"
+                    )
+                    assert page_a.locator("#identity-list button:has-text('解除')").count() == 0, (
+                        "sole corporate identity must not show unlink button"
+                    )
 
                     # Provision employee via portal UI form.
                     org_a_form = page_a.locator("#org-list .org-card form").first

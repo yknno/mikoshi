@@ -1360,3 +1360,165 @@ pub fn organization_lifecycle_state_machine_test() {
       kind: organization.DissolvedByOperator(reason: "tos_violation"),
     )
 }
+
+pub fn multi_identity_link_and_unlink_guards_test() {
+  let t0 = ts(1_700_000_000)
+  let t1 = ts(1_700_000_100)
+  let assert Ok(em1) = mikoshi_contracts.verified_email("alice@example.com")
+  let assert Ok(em2) = mikoshi_contracts.verified_email("alice2@example.com")
+  let google_v1 = make_verified_identity("g-sub-1", em1, t0)
+  let assert Ok(google_v2) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "google",
+      provider_sub: "g-sub-2",
+      email: em2,
+      display_name: Some("Alice"),
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: t1,
+      amr: ["fed"],
+      acr: None,
+    )
+  let assert Ok(secondary_v1) =
+    mikoshi_contracts.new_verified_external_identity(
+      provider: "secondary_idp",
+      provider_sub: "sec-sub-1",
+      email: mikoshi_contracts.no_asserted_email(),
+      display_name: None,
+      given_name: None,
+      family_name: None,
+      picture_url: None,
+      locale: None,
+      authenticated_at: t1,
+      amr: ["fed"],
+      acr: None,
+    )
+
+  let self_acc =
+    account.create_self_owned_account(sub("u-mi-self"), google_v1, t0)
+  let g1 = account.link_external_identity(self_acc.subject, google_v1, t0)
+
+  // Linking without any usable identity fails.
+  assert account.validate_link_additional_identity(
+      self_acc,
+      [],
+      secondary_v1,
+      t1,
+    )
+    == Error(account.AccountHasNoUsableIdentity)
+
+  // Linking duplicate active (provider, provider_sub) fails.
+  assert account.validate_link_additional_identity(
+      self_acc,
+      [g1],
+      google_v1,
+      t1,
+    )
+    == Error(account.IdentityAlreadyLinked)
+
+  // Linking an email-less secondary identity succeeds.
+  let assert Ok(sec1) =
+    account.validate_link_additional_identity(self_acc, [g1], secondary_v1, t1)
+  assert sec1.provider == "secondary_idp"
+  assert sec1.provider_sub == "sec-sub-1"
+
+  // SelfOwned cannot unlink sole identity.
+  assert account.can_unlink_self_identity(self_acc, g1, [])
+    == Error(account.CannotUnlinkLastIdentity)
+  assert account.unlink_self_identity(self_acc, g1, [], t1)
+    == Error(account.CannotUnlinkLastIdentity)
+
+  // SelfOwned cannot unlink sole verified-email identity when only email-less identity remains.
+  assert account.can_unlink_self_identity(self_acc, g1, [sec1])
+    == Error(account.CannotUnlinkLastVerifiedEmailIdentity)
+  assert account.unlink_self_identity(self_acc, g1, [sec1], t1)
+    == Error(account.CannotUnlinkLastVerifiedEmailIdentity)
+
+  // SelfOwned CAN unlink secondary identity when google remains; requires revocation receipt.
+  assert account.can_unlink_self_identity(self_acc, sec1, [g1]) == Ok(Nil)
+  let assert Ok(sec_pending) =
+    account.unlink_self_identity(self_acc, sec1, [g1], t1)
+  assert account.pending_deactivation_action(sec_pending)
+    == account.UnlinkSelfIdentity
+  let assert Ok(sec_final) =
+    account.finalize_deactivation(
+      sec_pending,
+      account.acknowledge_subject_revocation(sec_pending),
+    )
+  assert !sec_final.should_end_all_memberships
+  let assert [sec_unlinked] = sec_final.unlinked_identities
+  assert sec_unlinked.unlinked_at == Some(t1)
+  assert sec_unlinked.unlink_reason == Some("unlinked_by_self")
+
+  // SelfOwned CAN unlink google_1 when google_2 (verified email) remains.
+  let t2 = ts(1_700_000_200)
+  let assert Ok(g2) =
+    account.validate_link_additional_identity(self_acc, [g1], google_v2, t1)
+  let assert Ok(g1_pending) =
+    account.unlink_self_identity(self_acc, g1, [g2, sec1], t2)
+  // Receipt from a different pending timestamp must be rejected.
+  assert account.finalize_deactivation(
+      g1_pending,
+      account.acknowledge_subject_revocation(sec_pending),
+    )
+    == Error(account.InvalidDeactivationReceipt)
+  let assert Ok(g1_final) =
+    account.finalize_deactivation(
+      g1_pending,
+      account.acknowledge_subject_revocation(g1_pending),
+    )
+  assert !g1_final.should_end_all_memberships
+  let assert [g1_unlinked] = g1_final.unlinked_identities
+  assert g1_unlinked.unlinked_at == Some(t2)
+
+  // Managed employee cannot unlink email identity even if another verified email exists.
+  let managed =
+    account.create_managed_account(sub("u-mi-emp"), oid("org-mi"), None, t0)
+  let mg1 = account.link_external_identity(managed.subject, google_v1, t0)
+  let mg2 = account.link_external_identity(managed.subject, google_v2, t1)
+  let msec = account.link_external_identity(managed.subject, secondary_v1, t1)
+  assert account.can_unlink_self_identity(managed, mg1, [mg2, msec])
+    == Error(account.ManagedAccountCannotUnlinkEmailIdentity)
+  assert account.unlink_self_identity(managed, mg1, [mg2, msec], t1)
+    == Error(account.ManagedAccountCannotUnlinkEmailIdentity)
+  // Managed employee CAN unlink their email-less secondary identity while corporate Google identity remains.
+  let assert Ok(msec_pending) =
+    account.unlink_self_identity(managed, msec, [mg1], t1)
+  let assert Ok(msec_final) =
+    account.finalize_deactivation(
+      msec_pending,
+      account.acknowledge_subject_revocation(msec_pending),
+    )
+  let assert [msec_unlinked] = msec_final.unlinked_identities
+  assert msec_unlinked.unlinked_at == Some(t1)
+
+  // Already-unlinked identity cannot be unlinked again.
+  assert account.unlink_self_identity(managed, msec_unlinked, [mg1], t1)
+    == Error(account.IdentityAlreadyUnlinked)
+
+  // Suspended account cannot link or unlink.
+  let assert Ok(susp_pend) =
+    account.suspend_account(self_acc, "hold", account.SuspendedByOperator, t1)
+  let assert Ok(susp_fin) =
+    account.finalize_deactivation(
+      susp_pend,
+      account.acknowledge_subject_revocation(susp_pend),
+    )
+  assert account.validate_link_additional_identity(
+      susp_fin.account,
+      [g1],
+      secondary_v1,
+      t1,
+    )
+    == Error(account.AccountIsSuspended)
+  assert account.unlink_self_identity(susp_fin.account, sec1, [g1], t1)
+    == Error(account.AccountIsSuspended)
+  // Mismatched receipt from suspension cannot finalize an unlink pending.
+  assert account.finalize_deactivation(
+      sec_pending,
+      account.acknowledge_subject_revocation(susp_pend),
+    )
+    == Error(account.InvalidDeactivationReceipt)
+}

@@ -188,10 +188,15 @@ pub type ManagedOrgSummary {
   )
 }
 
+pub type ActorIdentitySummary {
+  ActorIdentitySummary(id: Int, identity: ExternalIdentity)
+}
+
 pub type ActorSummary {
   ActorSummary(
     account: Account,
     identities: List(ExternalIdentity),
+    identity_summaries: List(ActorIdentitySummary),
     memberships: List(ActorMembershipSummary),
     managed_orgs: List(ManagedOrgSummary),
   )
@@ -1536,12 +1541,333 @@ pub fn get_actor_summary(
         load_managed_org_summary(ctx.conn, ctx.classify_error, oid, now)
       }),
     )
+    use usable_stored <- result.try(
+      repo.list_usable_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let id_summaries =
+      list.map(usable_stored, fn(si) {
+        ActorIdentitySummary(id: si.id, identity: si.identity)
+      })
     Ok(ActorSummary(
       account: acc,
       identities: ids,
+      identity_summaries: id_summaries,
       memberships: mem_summaries,
       managed_orgs: managed_orgs,
     ))
+  })
+}
+
+/// Links an additional verified external identity onto an authenticated, usable
+/// account following the strict `M1 -> M3 -> M4` lock DAG.
+pub fn link_external_identity_authenticated(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  identity: VerifiedExternalIdentity,
+) -> Result(ActorIdentitySummary, MitamaError) {
+  let provider = mikoshi_contracts.verified_identity_provider(identity)
+  let provider_sub = mikoshi_contracts.verified_identity_sub(identity)
+  run_mitama_tx(deps, fn(ctx) {
+    // Peek ownership so M1 Organization lock precedes M3 Account lock.
+    use peek_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, actor_subject, False)
+      |> result.map_error(AbortStorage),
+    )
+    use peek <- result.try(case peek_opt {
+      None -> Error(AbortDomain(Unauthenticated))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(case peek.ownership {
+      OwnedByOrg(oid) ->
+        repo.get_organization(ctx.conn, ctx.classify_error, oid, True)
+        |> result.map_error(AbortStorage)
+        |> result.try(fn(o_opt) {
+          case o_opt {
+            Some(o) ->
+              case organization.is_organization_active(o) {
+                True -> Ok(Nil)
+                False -> Error(AbortDomain(Unauthenticated))
+              }
+            None -> Error(AbortDomain(Unauthenticated))
+          }
+        })
+      SelfOwned -> Ok(Nil)
+    })
+    use #(acc, _) <- result.try(require_usable_actor_locked(
+      ctx.conn,
+      ctx.classify_error,
+      actor_subject,
+    ))
+    use _ <- result.try(
+      repo.lock_external_identity_keys_sorted(ctx.conn, ctx.classify_error, [
+        #(provider, provider_sub),
+      ])
+      |> result.map_error(AbortStorage),
+    )
+    use blocked <- result.try(
+      repo.is_external_identity_blocked_by_operator(
+        ctx.conn,
+        ctx.classify_error,
+        provider,
+        provider_sub,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case blocked {
+      True -> Error(AbortDomain(Forbidden("identity_blocked_by_operator")))
+      False -> Ok(Nil)
+    })
+    use existing <- result.try(
+      repo.find_active_identity_by_provider_sub(
+        ctx.conn,
+        ctx.classify_error,
+        provider,
+        provider_sub,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case existing {
+      Some(_) -> Error(AbortDomain(ConflictError("identity_already_linked")))
+      None -> Ok(Nil)
+    })
+    use usable_stored <- result.try(
+      repo.list_usable_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let now = deps.clock.now()
+    use new_ext <- result.try(
+      account.validate_link_additional_identity(
+        acc,
+        list.map(usable_stored, fn(s) { s.identity }),
+        identity,
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    let next_profile =
+      account.merge_profile_from_identity(acc.profile, identity, now)
+    use _ <- result.try(case next_profile != acc.profile {
+      True ->
+        repo.update_account(
+          ctx.conn,
+          ctx.classify_error,
+          account.Account(..acc, profile: next_profile),
+        )
+        |> result.map_error(AbortStorage)
+      False -> Ok(Nil)
+    })
+    use _ <- result.try(
+      repo.insert_external_identity(ctx.conn, ctx.classify_error, new_ext)
+      |> result.map_error(fn(se) {
+        case se {
+          Conflict(_) -> AbortDomain(ConflictError("identity_already_linked"))
+          other -> AbortStorage(other)
+        }
+      }),
+    )
+    use inserted_opt <- result.try(
+      repo.find_active_identity_by_provider_sub(
+        ctx.conn,
+        ctx.classify_error,
+        provider,
+        provider_sub,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use inserted <- result.try(case inserted_opt {
+      Some(si) -> Ok(si)
+      None -> Error(AbortStorage(StorageFailure("inserted_identity_missing")))
+    })
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "identity.linked",
+        org_id: ownership_org_opt(acc),
+        target_subject: Some(actor_subject),
+        detail: json.object([#("provider", json.string(provider))]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(ActorIdentitySummary(id: inserted.id, identity: inserted.identity))
+  })
+}
+
+/// Self-service unlinking of one external identity owned by `actor_subject`,
+/// preserving at least one active verified-email identity and preventing
+/// managed employees from detaching corporate email identities.
+pub fn unlink_own_external_identity(
+  deps: MitamaDeps,
+  actor_subject: Subject,
+  identity_row_id: Int,
+) -> Result(ExternalIdentity, MitamaError) {
+  use _ <- result.try(
+    case identity_row_id > 0 && identity_row_id <= max_pg_bigint {
+      True -> Ok(Nil)
+      False -> Error(InvalidInput("invalid_identity_id"))
+    },
+  )
+  run_deactivation_tx(deps, metrics.MetricIdentityUnlink, fn(ctx) {
+    use peek_opt <- result.try(
+      repo.get_account(ctx.conn, ctx.classify_error, actor_subject, False)
+      |> result.map_error(AbortStorage),
+    )
+    use peek <- result.try(case peek_opt {
+      None -> Error(AbortDomain(Unauthenticated))
+      Some(a) -> Ok(a)
+    })
+    use _ <- result.try(case peek.ownership {
+      OwnedByOrg(oid) ->
+        repo.get_organization(ctx.conn, ctx.classify_error, oid, True)
+        |> result.map_error(AbortStorage)
+        |> result.try(fn(o_opt) {
+          case o_opt {
+            Some(o) ->
+              case organization.is_organization_active(o) {
+                True -> Ok(Nil)
+                False -> Error(AbortDomain(Unauthenticated))
+              }
+            None -> Error(AbortDomain(Unauthenticated))
+          }
+        })
+      SelfOwned -> Ok(Nil)
+    })
+    use acc_opt <- result.try(
+      repo.get_account_for_no_key_update(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use acc <- result.try(case acc_opt {
+      None -> Error(AbortDomain(Unauthenticated))
+      Some(a) -> Ok(a)
+    })
+    use stored_ids <- result.try(
+      repo.list_active_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        True,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use has_blocked <- result.try(
+      repo.has_operator_blocked_active_identity(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(case has_blocked {
+      True -> Error(AbortDomain(Unauthenticated))
+      False -> Ok(Nil)
+    })
+    use _ <- result.try(
+      case
+        account.is_usable_account(
+          acc,
+          list.map(stored_ids, fn(si) { si.identity }),
+        )
+      {
+        True -> Ok(Nil)
+        False -> Error(AbortDomain(Unauthenticated))
+      },
+    )
+    use target_stored <- result.try(
+      case list.find(stored_ids, fn(si) { si.id == identity_row_id }) {
+        Error(Nil) -> Error(AbortDomain(EntityNotFound("identity_not_found")))
+        Ok(si) -> Ok(si)
+      },
+    )
+    use _ <- result.try(
+      repo.lock_external_identity_keys_sorted(ctx.conn, ctx.classify_error, [
+        #(target_stored.identity.provider, target_stored.identity.provider_sub),
+      ])
+      |> result.map_error(AbortStorage),
+    )
+    use usable_stored <- result.try(
+      repo.list_usable_identities_by_subject(
+        ctx.conn,
+        ctx.classify_error,
+        actor_subject,
+        False,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    let remaining_usable =
+      usable_stored
+      |> list.filter(fn(si) { si.id != target_stored.id })
+      |> list.map(fn(si) { si.identity })
+    // Sample `now` strictly AFTER acquiring M3 and M4 locks so in-flight
+    // logins started prior to unlink are rejected by kukuri's cutoff.
+    let now = deps.clock.now()
+    use pending <- result.try(
+      account.unlink_self_identity(
+        acc,
+        target_stored.identity,
+        remaining_usable,
+        now,
+      )
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use receipt <- result.try(
+      ctx.revoke_subject(pending) |> result.map_error(AbortStorage),
+    )
+    use finalized <- result.try(
+      account.finalize_deactivation(pending, receipt)
+      |> result.map_error(fn(e) { AbortDomain(DomainAccountError(e)) }),
+    )
+    use unlinked <- result.try(case finalized.unlinked_identities {
+      [single] -> Ok(single)
+      _ ->
+        Error(
+          AbortStorage(StorageFailure("unexpected_unlinked_identity_count")),
+        )
+    })
+    use _ <- result.try(
+      repo.update_identity(
+        ctx.conn,
+        ctx.classify_error,
+        target_stored.id,
+        unlinked,
+      )
+      |> result.map_error(AbortStorage),
+    )
+    use _ <- result.try(
+      repo.insert_audit_event(
+        ctx.conn,
+        ctx.classify_error,
+        occurred_at: now,
+        actor: repo.SubjectActor(actor_subject),
+        action: "identity.unlinked_by_self",
+        org_id: ownership_org_opt(acc),
+        target_subject: Some(actor_subject),
+        detail: json.object([
+          #("identity_id", json.int(target_stored.id)),
+          #("provider", json.string(unlinked.provider)),
+        ]),
+      )
+      |> result.map_error(AbortStorage),
+    )
+    Ok(unlinked)
   })
 }
 

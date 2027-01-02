@@ -512,20 +512,48 @@ fn build_mitama_deps(
                 }
               }
               let revoke_subject = fn(pending) {
-                case
-                  admin_service.withdraw_subject_with_repos(
-                    repos,
-                    account.pending_deactivation_subject(pending),
-                    account.pending_deactivation_timestamp(pending),
-                    kukuri_session.AdminRevoked,
-                    grant.AdminRevoked,
-                  )
-                {
-                  Ok(_) -> Ok(account.acknowledge_subject_revocation(pending))
-                  Error(err) ->
-                    Error(mitama_port.StorageFailure(
-                      "withdraw_subject_failed:" <> kukuri_err_label(err),
-                    ))
+                let sub = account.pending_deactivation_subject(pending)
+                let ts = account.pending_deactivation_timestamp(pending)
+                case account.pending_deactivation_action(pending) {
+                  account.UnlinkSelfIdentity ->
+                    case
+                      admin_service.revoke_subject_sessions_and_grants_with_repos(
+                        repos,
+                        sub,
+                        ts,
+                        kukuri_session.UserLogout,
+                        grant.UserRevoked,
+                      )
+                    {
+                      Ok(_) ->
+                        Ok(account.acknowledge_subject_revocation(pending))
+                      Error(err) ->
+                        Error(mitama_port.StorageFailure(
+                          "revoke_sessions_and_grants_failed:"
+                          <> kukuri_err_label(err),
+                        ))
+                    }
+                  account.SuspendAccount
+                  | account.ReclaimAccount
+                  | account.UnlinkIdentities
+                  | account.WithdrawSelf
+                  | account.QuarantineLinkedSubject ->
+                    case
+                      admin_service.withdraw_subject_with_repos(
+                        repos,
+                        sub,
+                        ts,
+                        kukuri_session.AdminRevoked,
+                        grant.AdminRevoked,
+                      )
+                    {
+                      Ok(_) ->
+                        Ok(account.acknowledge_subject_revocation(pending))
+                      Error(err) ->
+                        Error(mitama_port.StorageFailure(
+                          "withdraw_subject_failed:" <> kukuri_err_label(err),
+                        ))
+                    }
                 }
               }
               let ctx =
